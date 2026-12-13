@@ -58,51 +58,55 @@ Byeol does not encrypt data itself. It keeps data in three places, and each is e
 
 A plain disk writes to the customer's bucket with no encryption header, so that bucket's default encryption applies. When that default is an SSE-KMS key, the credentials given for the bucket need `kms:GenerateDataKey` and `kms:Decrypt` on it.
 
-### Kubernetes sketch
+### Kubernetes: the Helm chart
 
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: byeol
-spec:
-  replicas: 1
-  strategy:
-    type: Recreate
-  selector:
-    matchLabels: { app: byeol }
-  template:
-    metadata:
-      labels: { app: byeol }
-    spec:
-      terminationGracePeriodSeconds: 30
-      containers:
-        - name: byeol
-          image: byeol:latest
-          args:
-            [
-              serve,
-              --listen,
-              "0.0.0.0:7070",
-              --admin,
-              "0.0.0.0:7071",
-              --data-dir,
-              /data,
-              --store,
-              "s3://bucket/prefix",
-              --tls-cert,
-              /tls/tls.crt,
-              --tls-key,
-              /tls/tls.key,
-            ]
-          volumeMounts:
-            - { name: data, mountPath: /data }
-            - { name: tls, mountPath: /tls, readOnly: true }
-      volumes:
-        - name: data
-          persistentVolumeClaim: { claimName: byeol-data }
-        - name: tls
-          secret: { secretName: byeol-tls }
+`deploy/helm/byeol` installs the server and the CSI driver. The server runs as one replica with `strategy: Recreate`, its data dir on a PersistentVolumeClaim, TLS from a Secret, as a non-root user with a read-only root filesystem. The mount port has its own Service; the admin port has a ClusterIP Service of its own.
+
+```sh
+kubectl create secret generic byeol-tls --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+helm install byeol deploy/helm/byeol --namespace byeol \
+  --set server.store=s3://bucket/prefix --set server.tls.secretName=byeol-tls \
+  --set server.envFrom[0].secretRef.name=byeol-aws
 ```
 
-Expose only port 7070 outside the cluster. Keep 7071 on a cluster-internal Service.
+The certificate names both Services: `<release>.<namespace>.svc` and `<release>-admin.<namespace>.svc` (the release name gets a `-byeol` suffix when it does not contain `byeol`).
+
+| Value | Default | What |
+| - | - | - |
+| `secrets.existingSecret` | `""` | Secret with `token-secret`, `admin-secret` and optionally `token-secret-previous`. Empty: the chart makes one with random values and keeps it across upgrades and uninstall. |
+| `server.enabled` | `true` | Install the server. |
+| `server.image.repository`, `.tag`, `.pullPolicy` | `ghcr.io/beeblastco/byeol`, appVersion, `IfNotPresent` | Server image. |
+| `server.store` | required | `s3://bucket/prefix` or `gs://bucket/prefix`. |
+| `server.tls.secretName` | required | Secret with `tls.crt` and `tls.key` for both ports, and `ca.crt` for a private CA. |
+| `server.insecure` | `false` | Serve without TLS. For test clusters only. |
+| `server.extraArgs` | `[]` | More `byeol serve` flags, such as `--sse-kms-key` or `--trash-days`. |
+| `server.env`, `server.envFrom` | `[]` | Store credentials and region (`AWS_*`, `GOOGLE_*`). |
+| `server.persistence.existingClaim` | `""` | Use your own claim for the data dir. |
+| `server.persistence.storageClassName`, `.size` | cluster default, `20Gi` | The chart's data dir claim. It is kept on uninstall. |
+| `server.service.type`, `.port`, `.adminPort` | `ClusterIP`, `7070`, `7071` | The mount Service's type and ports. The admin Service is always ClusterIP. |
+| `server.resources`, `.nodeSelector`, `.tolerations`, `.affinity`, `.podAnnotations` | empty | Pod scheduling and resources. |
+| `server.terminationGracePeriodSeconds` | `45` | SIGTERM gives the server up to 20 s to push what is left to the store. |
+| `csi.enabled` | `true` | Install the CSI driver `byeol.csi.beeblast.co`. |
+| `csi.image.repository`, `.tag`, `.pullPolicy` | `ghcr.io/beeblastco/byeol-csi`, appVersion, `IfNotPresent` | Driver image; it holds `byeol` too. |
+| `csi.server`, `csi.adminUrl` | this release's Services | Where nodes mount and where the controller calls the admin API, for a server outside the chart. |
+| `csi.tls` | on when `server.tls.secretName` is set | Mount and call the admin API over TLS. |
+| `csi.caSecretName` | `server.tls.secretName` | Secret whose `ca.crt` the driver trusts. |
+| `csi.kubeletDir` | `/var/lib/kubelet` | The kubelet's root dir on the nodes. |
+| `csi.storageClass.create`, `.name`, `.isDefault` | `true`, `byeol`, `false` | The StorageClass. |
+| `csi.storageClass.reclaimPolicy` | `Delete` | Delete moves the disk to the server's trash for `--trash-days`; `Retain` keeps it. |
+| `csi.storageClass.volumeBindingMode` | `Immediate` | When the disk is made. |
+| `csi.storageClass.parameters` | `{}` | `mode` (octal), `uid` and `gid` of each new disk's root directory. |
+| `csi.controller.enabled`, `.resources`, `.nodeSelector`, `.tolerations`, `.affinity` | `true`, empty | The controller (dynamic provisioning). Static PVs need only the nodes. |
+| `csi.node.resources`, `.nodeSelector`, `.tolerations` | empty, tolerate all | The node plugin DaemonSet. |
+| `csi.node.updateStrategy` | `OnDelete` | A node plugin restart ends the mounts it runs. Drain a node, then delete its plugin pod. |
+| `csi.sidecars.provisioner.image`, `csi.sidecars.registrar.image` | csi-provisioner v6.4.1, node-driver-registrar v2.18.1 | Kubernetes CSI sidecars. |
+
+How the driver behaves:
+
+- Every access mode works, ReadWriteMany included: Byeol's leases keep one file tree across any number of writers. ReadWriteOnce is not an exclusive mount. Raw block volumes are refused.
+- Each pod's volume is its own `byeol mount`, with a token for that pod: its `sub` is the pod uid, it lasts 24 h and the node plugin renews it after 12 h. The node plugin holds the token secret to mint them, so it can mount any disk.
+- A volume is read-only when the pod or PV says `readOnly`, the access mode is a reader mode, or the volume attribute `readOnly` is `"true"`. The token is read-only then, so the server refuses writes.
+- A static PV names an existing disk as its `volumeHandle`, with `csi.driver: byeol.csi.beeblast.co`.
+- Capacity is not enforced: a disk grows as needed.
+
+`deploy/helm/test-kind.sh` installs the chart on a kind cluster with TLS, mounts an RWX PVC in two pods on two nodes that read each other's writes, checks a read-only pod, a static PV and that deleting the PVC trashes the disk, then deletes the cluster.
