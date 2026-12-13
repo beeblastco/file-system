@@ -1982,6 +1982,7 @@ fn api_appends_and_mode_changes() {
 
 /// A log file that could not be set up after it was created does not block the commits after.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn failed_log_setup_does_not_block_the_next_commit() {
     let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "new-log")]);
     assert_eq!(server.json("PUT", "/v1/disks/logs", None).0, 201);
@@ -2416,6 +2417,7 @@ fn conditional_writes_check_the_file_version() {
 /// From the start of a delete no writable mount may join the disk; once the delete stops short,
 /// one may again. The `pause-delete` hook holds the delete for 2 s after its start.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn delete_keeps_new_writers_out_until_it_stops() {
     let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "pause-delete")]);
     assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
@@ -2454,6 +2456,7 @@ fn delete_keeps_new_writers_out_until_it_stops() {
 /// every later one, although the kernel would let a second fsync succeed, until a restart
 /// replays the log. The `sync-data` hook fails the first fsync.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn failed_fsync_fences_the_disk_until_a_restart() {
     let mut server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "sync-data")]);
     assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);

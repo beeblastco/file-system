@@ -360,6 +360,7 @@ fn swapped_files_reach_the_bucket_swapped() {
 /// of writing them over an acknowledged edit, and the edits reach the bucket. The
 /// `pause-localize` hook holds the copy for 6 s before its first commit.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn edit_during_a_cycle_copy_is_kept() {
     let bucket = Bucket::new();
     let server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "pause-localize")]);
@@ -857,6 +858,7 @@ fn removed_file_stays_readable_while_a_mount_holds_it() {
 /// The `crash-in-upload` hook holds the upload for 6 s before its PUT and crashes after it.
 /// Runs against a real bucket too, see `Bucket::from_env`.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn crash_after_an_upload_keeps_the_later_edit() {
     let bucket = Bucket::from_env();
     let mut server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "crash-in-upload")]);
@@ -903,6 +905,7 @@ fn crash_after_an_upload_keeps_the_later_edit() {
 /// hook holds the upload for 6 s before its PUT and crashes after it. Runs against a real bucket
 /// too, see `Bucket::from_env`.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn crash_after_an_upload_keeps_the_bytes_the_file_never_changed() {
     let bucket = Bucket::from_env();
     bucket.write("log.txt", b"imported\n");

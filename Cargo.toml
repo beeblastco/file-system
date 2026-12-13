@@ -33,6 +33,10 @@ url = "2.5.9"
 webpki-roots = "1"
 zeroize = "1"
 
+[features]
+# BYEOL_FAULT test hooks; tests that need them are ignored without it.
+faults = []
+
 [profile.release]
 debug = 1
 

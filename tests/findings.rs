@@ -170,6 +170,7 @@ fn f3_exclude_check_sees_every_op() {
 /// round's upload of `agent/x` for 6 s; the exclude lands meanwhile, then the agent disk's own
 /// object is written. Before, the paused upload overwrote it with the base disk's copy.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn f4_set_exclude_waits_for_the_round_in_flight() {
     let bucket = tempfile::tempdir().unwrap();
     let root = bucket.path().join("p");
@@ -199,6 +200,7 @@ fn f4_set_exclude_waits_for_the_round_in_flight() {
 /// F5: after a restart the commit clock starts from the latest record, not the latest ctime.
 /// The `clock-behind` hook makes the first clock reading after the restart 0.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn f5_clock_restarts_after_the_latest_record() {
     let mut server = Harness::start(&["--upload-delay-ms", "60000"]);
     assert_eq!(server.json("PUT", "/v1/disks/clk", None).0, 201);
@@ -263,6 +265,7 @@ fn f6_resume_cannot_nest_delegations() {
 /// F7: a restore with `save_as` is one record. When it cannot be written, neither the restore
 /// nor the snapshot happened, and asking again works.
 #[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn f7_restore_with_save_as_is_all_or_nothing() {
     let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "restore-append")]);
     assert_eq!(server.json("PUT", "/v1/disks/rs", None).0, 201);

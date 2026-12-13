@@ -7,10 +7,10 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.elan/bin:$PATH"
 failed=0
 
-echo "== record: cargo test --test formal_replay"
+echo "== record: cargo test --features faults --test formal_replay"
 rm -rf replay/traces
 recorded=$(mktemp)
-if (cd .. && cargo test --test formal_replay -q > "$recorded" 2>&1); then
+if (cd .. && cargo test --features faults --test formal_replay -q > "$recorded" 2>&1); then
   grep -E "^test result" "$recorded"
 else
   grep -E "^test result|FAILED|panicked" "$recorded" || tail -20 "$recorded"

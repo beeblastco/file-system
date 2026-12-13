@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use table::Refusal;
 use tokio::net::TcpListener;
@@ -306,13 +306,22 @@ impl Server {
 }
 
 /// Test hook: true the first time the server reaches `point` while `BYEOL_FAULT` names it, so a
-/// test can fail or stop the server at that step. Never set outside tests.
+/// test can fail or stop the server at that step. Only built with the `faults` feature.
+#[cfg(feature = "faults")]
 pub fn fault(point: &str) -> bool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
     static NAMED: OnceLock<Option<String>> = OnceLock::new();
     static FIRED: AtomicBool = AtomicBool::new(false);
     let named = NAMED.get_or_init(|| std::env::var("BYEOL_FAULT").ok());
 
     named.as_deref() == Some(point) && !FIRED.swap(true, Ordering::SeqCst)
+}
+
+/// Without the `faults` feature no test hook fires, whatever the environment says.
+#[cfg(not(feature = "faults"))]
+pub fn fault(_point: &str) -> bool {
+    false
 }
 
 /// Runs the file server. `args` are the command line arguments after `serve`.

@@ -738,3 +738,11 @@ fn plain_buckets_reach_public_endpoints_only() {
         "{status} {body}"
     );
 }
+
+/// 11: built without the `faults` feature, the binary holds no `BYEOL_FAULT` hook to set.
+#[test]
+#[cfg_attr(feature = "faults", ignore = "the faults feature builds the hooks in")]
+fn binary_without_faults_has_no_hooks() {
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_byeol")).unwrap();
+    assert!(!binary.windows(11).any(|window| window == b"BYEOL_FAULT"));
+}
