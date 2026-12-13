@@ -10,13 +10,12 @@
 
 use crate::client::ranges::Ranges;
 use crate::proto::{Attr, Changed, Ino, Kind, Node, Op, Overwrite, ROOT_INO};
-use bytes::{Bytes, BytesMut};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// An append shipped in one commit holds at most about this much, so it lands in one piece.
@@ -39,8 +38,6 @@ const SLAB_LIMIT_BYTES: u64 = 4 << 30;
 /// A new file written in one piece up to this size goes into the slab.
 const SLAB_MAX_BYTES: usize = 128 << 10;
 const MAX_OPEN_CACHE_FILES: usize = 512;
-/// Fetched bytes kept in memory, on their way to the cache files or read from there since.
-const HOT_BYTES: u64 = 64 << 20;
 
 /// A Linux errno.
 pub type Errno = i32;
@@ -93,30 +90,18 @@ pub struct Change {
     pub uid: Option<u32>,
 }
 
-/// Where cached bytes of a file are: zeros the cache never wrote, a place in a file, bytes in
-/// memory, or several of these one after the other.
+/// Where cached bytes of a file are: zeros the cache never wrote, or a place in a file.
 #[derive(Clone)]
 pub enum Located {
     Zeros(usize),
     At(Arc<File>, u64, usize),
-    Memory(Bytes),
-    Parts(Vec<Located>),
 }
 
 impl Located {
     /// The bytes, read in full; a file that ends early leaves zeros, as a sparse cache file does.
-    pub fn read(&self) -> Result<Bytes, Errno> {
+    pub fn read(&self) -> Result<Vec<u8>, Errno> {
         match self {
-            Located::Memory(data) => Ok(data.clone()),
-            Located::Parts(parts) => {
-                let mut data = BytesMut::new();
-                for part in parts {
-                    data.extend_from_slice(&part.read()?);
-                }
-
-                Ok(data.freeze())
-            }
-            Located::Zeros(len) => Ok(Bytes::from(vec![0u8; *len])),
+            Located::Zeros(len) => Ok(vec![0u8; *len]),
             Located::At(file, at, len) => {
                 let mut data = vec![0u8; *len];
                 let mut filled = 0;
@@ -130,7 +115,7 @@ impl Located {
                     }
                 }
 
-                Ok(Bytes::from(data))
+                Ok(data)
             }
         }
     }
@@ -159,18 +144,6 @@ pub struct Table {
     /// Counts up whenever cached file data is dropped, so a read that was on its way to the
     /// server meanwhile does not store what it brings back.
     data_epoch: u64,
-    /// Bytes of every file's `hot` entries, and of those not in their cache file yet.
-    hot_bytes: u64,
-    hot_unwritten: u64,
-    /// `(ino, start, id)` of `hot` entries in the order they came; those before `hot_written`
-    /// went to `write_hot` already. An entry gone since, or another under the same start,
-    /// is skipped.
-    hot_queue: VecDeque<(Ino, u64, u64)>,
-    hot_written: usize,
-    /// Held while `write_hot` writes outside the table lock.
-    hot_gate: Arc<Mutex<()>>,
-    /// Ids the `hot` entries are known by in `hot_queue`.
-    hot_ids: u64,
     /// In shared mode, the directories whose subtrees this mount changes alone.
     delegations: HashSet<Ino>,
     /// Inodes whose attributes or data changed since the last `take`.
@@ -227,9 +200,6 @@ struct FileState {
     appends: Vec<(u64, u64)>,
     dirty: Ranges,
     has_cache_file: bool,
-    /// Fetched bytes in memory by where they start: present, not dirty, never overlapping.
-    /// Those not `written` yet are not in the cache file.
-    hot: BTreeMap<u64, Hot>,
     /// A directory that names the file, to find the files likely read next. 0 when unknown.
     home: Ino,
     present: Ranges,
@@ -245,12 +215,6 @@ struct FileState {
     window: u64,
     /// Read-ahead was asked for up to here.
     asked_to: u64,
-}
-
-struct Hot {
-    data: Bytes,
-    id: u64,
-    written: bool,
 }
 
 struct Inode {
@@ -285,12 +249,6 @@ impl Table {
             cache_limit: u64::MAX,
             cached: 0,
             data_epoch: 0,
-            hot_bytes: 0,
-            hot_gate: Arc::new(Mutex::new(())),
-            hot_ids: 0,
-            hot_queue: VecDeque::new(),
-            hot_unwritten: 0,
-            hot_written: 0,
             delegations: HashSet::new(),
             dirty: BTreeSet::new(),
             dropped: HashSet::new(),
@@ -656,33 +614,16 @@ impl Table {
     }
 
     /// Stores bytes the server sent for `offset..offset + asked`, without touching anything that
-    /// was written or cut locally while the request was away. A short answer means zeros. The
-    /// bytes stay in memory while `write_hot` puts them in the cache file, unless too much is
-    /// waiting for it already. Returns true when it left `write_hot` work.
-    pub fn fill(&mut self, ino: Ino, offset: u64, asked: u32, data: &Bytes) -> Result<bool, Errno> {
+    /// was written or cut locally while the request was away. A short answer means zeros.
+    pub fn fill(&mut self, ino: Ino, offset: u64, asked: u32, data: &[u8]) -> Result<(), Errno> {
         let size = self.inodes.get(&ino).ok_or(libc::ENOENT)?.attr.size;
         let end = (offset + asked as u64).min(size);
         let gaps = self.file(ino)?.present.gaps(offset, end);
-        let mut queued = false;
         for (start, stop) in gaps {
             let from = ((start - offset) as usize).min(data.len());
             let to = ((stop - offset) as usize).min(data.len());
-            let len = (to - from) as u64;
-            if from < to && self.hot_unwritten + len <= HOT_BYTES {
-                self.open_cache_file(ino)?;
-                self.hot_ids += 1;
-                let hot = Hot {
-                    data: data.slice(from..to),
-                    id: self.hot_ids,
-                    written: false,
-                };
-                self.file(ino)?.hot.insert(start, hot);
-                self.hot_queue.push_back((ino, start, self.hot_ids));
-                self.hot_bytes += len;
-                self.hot_unwritten += len;
-                queued = true;
-            } else if from < to {
-                self.open_cache_file(ino)?
+            if from < to {
+                self.cache_file(ino)?
                     .write_all_at(&data[from..to], start)
                     .map_err(errno)?;
             }
@@ -690,39 +631,8 @@ impl Table {
         }
         self.tick += 1;
         self.file(ino)?.used = self.tick;
-        self.evict_hot();
 
-        Ok(queued)
-    }
-
-    /// Puts the oldest fetched bytes not in their cache file yet there. The write runs
-    /// outside the table lock and under `hot_gate`, which whatever drops hot bytes takes too,
-    /// so it never lands after them. Returns false when nothing was waiting.
-    pub fn write_hot(table: &Mutex<Table>) -> bool {
-        let mut locked = lock(table);
-        let (ino, start, id, data) = loop {
-            let Some(&(ino, start, id)) = locked.hot_queue.get(locked.hot_written) else {
-                return false;
-            };
-            locked.hot_written += 1;
-            let hot = locked.inodes.get(&ino).and_then(|inode| match &inode.body {
-                Body::File(file) => file.hot.get(&start),
-                _ => None,
-            });
-            if let Some(hot) = hot.filter(|hot| hot.id == id && !hot.written) {
-                break (ino, start, id, hot.data.clone());
-            }
-        };
-        let opened = locked.open_cache_file(ino).is_ok();
-        let file = locked.open_files.get(&ino).cloned().filter(|_| opened);
-        let gate = Arc::clone(&locked.hot_gate);
-        let held = lock(&gate);
-        drop(locked);
-        let wrote = file.is_some_and(|file| file.write_all_at(&data, start).is_ok());
-        drop(held);
-        lock(table).wrote_hot(ino, start, id, wrote);
-
-        true
+        Ok(())
     }
 
     /// The kernel dropped `count` references. An unlinked inode goes away with its last one.
@@ -741,7 +651,6 @@ impl Table {
     pub fn forget_cached(&mut self) -> Vec<Stale> {
         let inos: Vec<Ino> = self.inodes.keys().copied().collect();
         for ino in &inos {
-            self.cool(*ino, (0, 0));
             if self.leave_slab(*ino).is_ok()
                 && let Ok(file) = self.file(*ino)
             {
@@ -1051,64 +960,32 @@ impl Table {
             return Ok(None);
         }
         let (slab_at, has_cache_file) = (file.slab_at, file.has_cache_file);
-        let before = file.hot.range(..=offset).next_back();
-        let hot: Vec<(u64, Bytes)> = before
-            .into_iter()
-            .chain(file.hot.range(offset + 1..end))
-            .map(|(start, hot)| (*start, hot.data.clone()))
-            .filter(|(start, data)| start + data.len() as u64 > offset)
-            .collect();
         self.tick += 1;
         self.file(ino)?.used = self.tick;
-        let mut parts = Vec::new();
-        let mut at = offset;
-        for (start, data) in hot {
-            if start > at {
-                parts.push(self.locate_stored(ino, slab_at, has_cache_file, at, start)?);
+        let len = (end - offset) as usize;
+        let located = match (slab_at, has_cache_file) {
+            (Some(at), _) => {
+                let slab = self.slab.clone().ok_or(libc::EIO)?;
+                Located::At(slab, at + offset, len)
             }
-            let stop = (start + data.len() as u64).min(end);
-            parts.push(Located::Memory(
-                data.slice((at.max(start) - start) as usize..(stop - start) as usize),
-            ));
-            at = stop;
-        }
-        if at < end {
-            parts.push(self.locate_stored(ino, slab_at, has_cache_file, at, end)?);
-        }
-        let located = match parts.len() {
-            1 => parts.remove(0),
-            _ => Located::Parts(parts),
+            (None, true) => {
+                self.cache_file(ino)?;
+                let cache_file = self.open_files.get(&ino).cloned().ok_or(libc::EIO)?;
+                Located::At(cache_file, offset, len)
+            }
+            (None, false) => Located::Zeros(len),
         };
 
         Ok(Some(located))
     }
 
-    /// Where `start..end` of a file is, outside memory: in the slab, its cache file, or zeros.
-    fn locate_stored(
+    /// Reads from the cache. `None` when part of the range has to come from the server first.
+    pub fn read_local(
         &mut self,
         ino: Ino,
-        slab_at: Option<u64>,
-        has_cache_file: bool,
-        start: u64,
-        end: u64,
-    ) -> Result<Located, Errno> {
-        let len = (end - start) as usize;
-        match (slab_at, has_cache_file) {
-            (Some(at), _) => {
-                let slab = self.slab.clone().ok_or(libc::EIO)?;
-                Ok(Located::At(slab, at + start, len))
-            }
-            (None, true) => {
-                self.open_cache_file(ino)?;
-                let cache_file = self.open_files.get(&ino).cloned().ok_or(libc::EIO)?;
-                Ok(Located::At(cache_file, start, len))
-            }
-            (None, false) => Ok(Located::Zeros(len)),
-        }
-    }
-
-    /// Reads from the cache. `None` when part of the range has to come from the server first.
-    pub fn read_local(&mut self, ino: Ino, offset: u64, size: u32) -> Result<Option<Bytes>, Errno> {
+        offset: u64,
+        size: u32,
+    ) -> Result<Option<Vec<u8>>, Errno> {
         self.locate_local(ino, offset, size)?
             .map(|located| located.read())
             .transpose()
@@ -1509,7 +1386,6 @@ impl Table {
     /// mount wrote them: the cached bytes from there on go, the size becomes the server's,
     /// and the kernel drops its copy. Bytes not shipped yet stay.
     pub fn appended(&mut self, ino: Ino, from: u64, server_size: u64) -> Vec<Stale> {
-        self.cool(ino, (0, from));
         let Some(inode) = self.inodes.get_mut(&ino) else {
             return Vec::new();
         };
@@ -1616,13 +1492,6 @@ impl Table {
             }
             return;
         }
-        let shrinks = self
-            .inodes
-            .get(&ino)
-            .is_some_and(|inode| node.attr.size < inode.attr.size);
-        if data != Overwrite::Nothing || shrinks {
-            self.cool(ino, (0, u64::MAX));
-        }
         if data != Overwrite::Nothing {
             let _ = self.leave_slab(ino);
             self.data_epoch += 1;
@@ -1707,96 +1576,7 @@ impl Table {
         inode.attr = attr;
     }
 
-    /// The cache file of `ino`, to change: the bytes still in memory go there first.
     fn cache_file(&mut self, ino: Ino) -> Result<&File, Errno> {
-        self.cool(ino, (0, u64::MAX));
-
-        self.open_cache_file(ino)
-    }
-
-    /// Takes the hot bytes of `ino` out of memory, once a write of one is not in flight. Those
-    /// that overlap `keep` and are not written yet go to the cache file first.
-    fn cool(&mut self, ino: Ino, keep: (u64, u64)) {
-        let Some(Inode {
-            body: Body::File(file),
-            ..
-        }) = self.inodes.get_mut(&ino)
-        else {
-            return;
-        };
-        if file.hot.is_empty() {
-            return;
-        }
-        let gate = Arc::clone(&self.hot_gate);
-        let _held = lock(&gate);
-        let hot = std::mem::take(&mut file.hot);
-        for (start, hot) in hot {
-            let (len, end) = (hot.data.len() as u64, start + hot.data.len() as u64);
-            self.hot_bytes -= len;
-            if hot.written {
-                continue;
-            }
-            self.hot_unwritten -= len;
-            if start >= keep.1 || end <= keep.0 {
-                continue;
-            }
-            let wrote = self
-                .open_cache_file(ino)
-                .is_ok_and(|file| file.write_all_at(&hot.data, start).is_ok());
-            if !wrote && let Ok(file) = self.file(ino) {
-                file.present.remove(start, end);
-            }
-        }
-    }
-
-    /// Drops the oldest hot bytes in their cache file already while memory holds too many.
-    fn evict_hot(&mut self) {
-        while self.hot_bytes > HOT_BYTES && self.hot_written > 0 {
-            let Some(&(ino, start, id)) = self.hot_queue.front() else {
-                return;
-            };
-            if let Some(Inode {
-                body: Body::File(file),
-                ..
-            }) = self.inodes.get_mut(&ino)
-                && let Some(hot) = file.hot.get(&start).filter(|hot| hot.id == id)
-            {
-                if !hot.written {
-                    return;
-                }
-                self.hot_bytes -= hot.data.len() as u64;
-                file.hot.remove(&start);
-            }
-            self.hot_queue.pop_front();
-            self.hot_written -= 1;
-        }
-    }
-
-    /// After `write_hot` wrote hot entry `id` of `ino` at `start`, or failed to: a failed one
-    /// leaves memory and the cache, to be fetched again.
-    fn wrote_hot(&mut self, ino: Ino, start: u64, id: u64, wrote: bool) {
-        let Some(Inode {
-            body: Body::File(file),
-            ..
-        }) = self.inodes.get_mut(&ino)
-        else {
-            return;
-        };
-        let Some(hot) = file.hot.get_mut(&start).filter(|hot| hot.id == id) else {
-            return;
-        };
-        let len = hot.data.len() as u64;
-        hot.written = true;
-        self.hot_unwritten -= len;
-        if !wrote {
-            file.hot.remove(&start);
-            file.present.remove(start, start + len);
-            self.hot_bytes -= len;
-        }
-        self.evict_hot();
-    }
-
-    fn open_cache_file(&mut self, ino: Ino) -> Result<&File, Errno> {
         if !self.open_files.contains_key(&ino) {
             if self.open_files.len() >= MAX_OPEN_CACHE_FILES {
                 self.open_files.clear();
@@ -1851,7 +1631,6 @@ impl Table {
     /// Takes the shipped bytes of file `ino` out of the cache, except those in `keep`, and gives
     /// their space back. Returns how many bytes it took out.
     fn drop_clean(&mut self, ino: Ino, keep: (u64, u64)) -> u64 {
-        self.cool(ino, keep);
         let Ok(file) = self.file(ino) else {
             return 0;
         };
@@ -2083,7 +1862,6 @@ impl Table {
     }
 
     fn remove(&mut self, ino: Ino) {
-        self.cool(ino, (0, 0));
         self.open_files.remove(&ino);
         self.outdated.remove(&ino);
         self.unlinked.remove(&ino);
@@ -2165,12 +1943,6 @@ pub fn cache_path(cache_dir: &std::path::Path, ino: Ino) -> PathBuf {
 /// Where the bytes of small new files live.
 pub fn slab_path(cache_dir: &std::path::Path) -> PathBuf {
     cache_dir.join("slab")
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn now_ns() -> i64 {
@@ -2357,11 +2129,7 @@ mod tests {
         assert_eq!((found.attr.size, found.generation), (60, 1));
         assert_eq!(table.read_local(mine.ino, 0, 100).unwrap(), None);
         assert_eq!(
-            table
-                .read_local(mine.ino, 40, 20)
-                .unwrap()
-                .unwrap()
-                .as_ref(),
+            table.read_local(mine.ino, 40, 20).unwrap().unwrap(),
             vec![2u8; 20]
         );
         assert_eq!(
@@ -2555,10 +2323,7 @@ mod tests {
         assert_eq!(table.unshipped_bytes(), 5);
         table.unlink(ROOT_INO, b"tmp", false, true).unwrap();
         assert_eq!(table.unshipped_bytes(), 0);
-        assert_eq!(
-            table.read_local(attr.ino, 0, 5).unwrap().unwrap().as_ref(),
-            b"hello"
-        );
+        assert_eq!(table.read_local(attr.ino, 0, 5).unwrap().unwrap(), b"hello");
         let (items, bytes) = table.take();
         assert_eq!(bytes, 0);
         assert!(
@@ -2568,47 +2333,6 @@ mod tests {
         );
         table.forget(attr.ino, 1);
         assert_eq!(table.attr(attr.ino), Err(libc::ENOENT));
-        std::fs::remove_dir_all(&table.cache_dir).unwrap();
-    }
-
-    /// Fetched bytes read from memory at once and reach the cache file in the background. A
-    /// local write over them wins, and bytes the cache drops are never written.
-    #[test]
-    fn fetched_bytes_read_from_memory_then_reach_the_cache_file() {
-        let mut table = table("hot");
-        let node = Node {
-            attr: Attr {
-                ino: 9,
-                kind: Kind::File,
-                size: 300,
-                nlink: 1,
-                ..table.attr(ROOT_INO).unwrap()
-            },
-            entries: None,
-            target: None,
-        };
-        table.take_named(vec![(ROOT_INO, node)]);
-        table.fill(9, 0, 200, &Bytes::from(vec![7u8; 200])).unwrap();
-        let cache = cache_path(&table.cache_dir, 9);
-        assert_eq!(std::fs::metadata(&cache).unwrap().len(), 0);
-        assert_eq!(
-            table.read_local(9, 50, 100).unwrap().unwrap().as_ref(),
-            [7u8; 100]
-        );
-        table.write(9, 10, b"mine").unwrap();
-        assert_eq!(
-            &std::fs::read(&cache).unwrap()[8..16],
-            b"\x07\x07mine\x07\x07"
-        );
-        table
-            .fill(9, 200, 100, &Bytes::from(vec![8u8; 100]))
-            .unwrap();
-        table.drop_clean(9, (0, 0));
-        let locked = Mutex::new(table);
-        assert!(!Table::write_hot(&locked));
-        let table = locked.into_inner().unwrap();
-        assert_eq!(std::fs::read(&cache).unwrap().len(), 200);
-        assert_eq!((table.hot_bytes, table.hot_unwritten), (0, 0));
         std::fs::remove_dir_all(&table.cache_dir).unwrap();
     }
 
@@ -2658,9 +2382,7 @@ mod tests {
             table.fetch_plan(3, 0, 4096).unwrap(),
             vec![(3, 0, 10), (4, 0, 20), (6, 0, 30)]
         );
-        table
-            .fill(4, 0, 20, &Bytes::from_static(&[1u8; 20]))
-            .unwrap();
+        table.fill(4, 0, 20, &[1u8; 20]).unwrap();
         assert_eq!(
             table.fetch_plan(3, 0, 4096).unwrap(),
             vec![(3, 0, 10), (6, 0, 30)]
@@ -2674,7 +2396,7 @@ mod tests {
             table.fetch_plan(7, 50 << 20, 200 << 10).unwrap(),
             vec![(7, 50 << 20, 256 << 10)]
         );
-        table.fill(7, 0, 4 << 20, &Bytes::new()).unwrap();
+        table.fill(7, 0, 4 << 20, &[]).unwrap();
         let next = table.fetch_plan(7, 4 << 20, 4096).unwrap();
         assert_eq!(next, vec![(7, 4 << 20, 4 << 20)]);
         let mib = 1u64 << 20;
@@ -2821,19 +2543,11 @@ mod tests {
         table.write(first.ino, 6, b"FILE, longer").unwrap();
         assert!(cache_path(&table.cache_dir, first.ino).exists());
         assert_eq!(
-            table
-                .read_local(first.ino, 0, 100)
-                .unwrap()
-                .unwrap()
-                .as_ref(),
+            table.read_local(first.ino, 0, 100).unwrap().unwrap(),
             b"first FILE, longer"
         );
         assert_eq!(
-            table
-                .read_local(second.ino, 0, 100)
-                .unwrap()
-                .unwrap()
-                .as_ref(),
+            table.read_local(second.ino, 0, 100).unwrap().unwrap(),
             b"second file"
         );
         table
@@ -2847,11 +2561,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            table
-                .read_local(second.ino, 0, 100)
-                .unwrap()
-                .unwrap()
-                .as_ref(),
+            table.read_local(second.ino, 0, 100).unwrap().unwrap(),
             b"second file\0\0\0\0\0\0\0\0\0"
         );
         let (items, bytes) = table.take();

@@ -195,8 +195,6 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let notifier = session.notifier();
     std::thread::spawn(move || tell_kernel(&notifier, stale));
     let worker = std::thread::spawn(move || background.run());
-    let writer = Arc::clone(&shared);
-    std::thread::spawn(move || writer.write_cache());
     let control = control::Mounted {
         client_id: client_id.clone(),
         disk: disk,

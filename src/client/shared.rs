@@ -17,7 +17,6 @@ use crate::proto::{
     Usage, read_claims, unix_now,
 };
 use anyhow::{Context, anyhow, bail};
-use bytes::Bytes;
 use fuser::ReplyWrite;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -30,6 +29,8 @@ use std::time::{Duration, Instant};
 
 /// Chunks one read-ahead exchange brings, so reads that miss meanwhile wait for little.
 const AHEAD_CHUNKS: usize = 2;
+/// How much of a read's answer goes into the cache under one hold of the table.
+const FILL_SLICE: usize = 256 << 10;
 /// A commit is sent once it holds this much, so a read never waits long behind one.
 const COMMIT_BYTES: usize = 16 << 20;
 const COMMIT_OPS: usize = 20_000;
@@ -70,9 +71,6 @@ pub struct Shared {
     /// Set when the disk moved past what this mount has seen; pulled within `CATCH_UP_GAP`.
     behind: AtomicBool,
     cache_dir: PathBuf,
-    /// Wakes `write_cache` when fetched bytes wait in memory for their cache file.
-    cache_writes: Condvar,
-    cache_writes_due: Mutex<bool>,
     /// Set when the mount is going away.
     closing: Arc<AtomicBool>,
     /// Dirty bytes taken from the table that the server has not confirmed yet.
@@ -184,8 +182,6 @@ impl Shared {
             }),
             behind: AtomicBool::new(false),
             cache_dir: cache_dir,
-            cache_writes: Condvar::new(),
-            cache_writes_due: Mutex::new(false),
             closing: closing,
             in_flight_bytes: AtomicU64::new(0),
             link: Mutex::new(link),
@@ -391,7 +387,7 @@ impl Shared {
     /// Reads `offset..offset + size` of a file, asking the server for what the cache lacks. One
     /// exchange also brings what is likely to be read next: the next chunks of a big file, or
     /// the small files that follow in the same directory.
-    pub fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Bytes, Errno> {
+    pub fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
         loop {
             if let Some(data) = self.table().read_local(ino, offset, size)? {
                 return Ok(data);
@@ -662,22 +658,6 @@ impl Shared {
                 true => CATCH_UP_GAP.saturating_sub(pulled.elapsed()),
                 false => TICK,
             };
-        }
-    }
-
-    /// Puts fetched bytes that reads take from memory into the cache files, on a thread of its
-    /// own until the mount goes away.
-    pub fn write_cache(&self) {
-        while !self.closing.load(Ordering::Relaxed) {
-            if Table::write_hot(&self.table) {
-                continue;
-            }
-            let due = lock(&self.cache_writes_due);
-            let (mut due, _) = self
-                .cache_writes
-                .wait_timeout_while(due, TICK, |due| !*due)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *due = false;
         }
     }
 
@@ -1495,23 +1475,28 @@ impl Shared {
         Ok(())
     }
 
-    /// Stores what a read brought, unless cached data was dropped since the read was planned
-    /// (`epoch`), and wakes `write_cache` for what it left in memory.
+    /// Stores what a read brought, `FILL_SLICE` at a time, so reads from the cache get the
+    /// table between slices. Stops, keeping nothing more, once cached data was dropped since
+    /// the read was planned (`epoch`).
     fn store_read(
         &self,
         ino: Ino,
         start: u64,
         asked: u32,
-        data: &Bytes,
+        data: &[u8],
         epoch: u64,
     ) -> Result<(), Errno> {
-        let mut table = self.table();
-        if table.data_epoch() != epoch || !table.fill(ino, start, asked, data)? {
-            return Ok(());
+        let mut at = 0;
+        while at < asked as usize {
+            let len = FILL_SLICE.min(asked as usize - at);
+            let mut table = self.table();
+            if table.data_epoch() != epoch {
+                return Ok(());
+            }
+            let piece = &data[at.min(data.len())..(at + len).min(data.len())];
+            table.fill(ino, start + at as u64, len as u32, piece)?;
+            at += len;
         }
-        drop(table);
-        *lock(&self.cache_writes_due) = true;
-        self.cache_writes.notify_one();
 
         Ok(())
     }
@@ -1560,7 +1545,7 @@ impl Shared {
                     self.stats
                         .bytes_fetched
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    let filled = self.store_read(wanted, start, length, &Bytes::from(data), epoch);
+                    let filled = self.store_read(wanted, start, length, &data, epoch);
                     if index == 0 {
                         filled?;
                     }
