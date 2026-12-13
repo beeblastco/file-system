@@ -415,7 +415,7 @@ fn public_key(jwk: &Jwk) -> Option<(&'static str, Vec<u8>, Vec<u8>)> {
         ("RSA", _) => Some(("RS256", decode(&jwk.n)?, decode(&jwk.e)?)),
         ("EC", Some("P-256")) => {
             let (x, y) = (decode(&jwk.x)?, decode(&jwk.y)?);
-            (x.len() == 32 && y.len() == 32).then(|| ("ES256", x, y))
+            (x.len() == 32 && y.len() == 32).then_some(("ES256", x, y))
         }
         _ => None,
     }
