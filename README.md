@@ -6,6 +6,20 @@ A shared POSIX filesystem for agent sandboxes, backed by object storage. One bin
 - `byeol mount` is the FUSE client.
 - `byeol token` mints mount tokens.
 
+## Install
+
+Each release has a `.deb`, `.rpm` and `.apk` per arch (x86_64, aarch64), a static musl binary, `SHA256SUMS` and `install.sh`. Every file has a GitHub build provenance attestation. The packages need `fuse3` and `ca-certificates` and pull them in.
+
+`install.sh` holds the release's version and the SHA-256 of every file, and refuses a download whose hash differs. It picks apt, dnf, microdnf, yum, zypper or apk, or installs the static binary in `/usr/local/bin` (`BYEOL_STATIC=1` forces that). Check the script itself before running it:
+
+```sh
+curl -fsSLO https://github.com/beeblastco/byeol/releases/download/v0.1.0/install.sh
+gh attestation verify install.sh --repo beeblastco/byeol
+sh install.sh
+```
+
+Running a newer release's `install.sh` upgrades. `packaging/test.sh` installs each package in debian:stable, AL2023 minimal and alpine, runs `install.sh` in ubuntu and AL2023 minimal, and does a mount round trip in each; the release workflow runs it before publishing.
+
 ## Running `byeol serve` in production
 
 ```sh

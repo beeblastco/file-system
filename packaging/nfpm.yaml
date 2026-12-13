@@ -1,0 +1,23 @@
+# One package per format from the static musl binary: packaging/package.sh runs it in a folder
+# holding the binary and LICENSE.md, with VERSION and NFPM_ARCH set.
+name: byeol
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+release: "1"
+section: utils
+priority: optional
+maintainer: BeeBlast
+description: Shared POSIX filesystem for agent sandboxes, backed by object storage.
+homepage: https://github.com/beeblastco/byeol
+license: FSL-1.1-ALv2
+contents:
+  - src: byeol
+    dst: /usr/bin/byeol
+    file_info:
+      mode: 0755
+  - src: LICENSE.md
+    dst: /usr/share/doc/byeol/LICENSE.md
+depends:
+  - fuse3
+  - ca-certificates
