@@ -331,7 +331,9 @@ pub enum Audience {
 /// What a token grants. Core mints tokens; the server only verifies them. `iat` and `exp` are
 /// Unix seconds; a disk's revocation refuses tokens issued before it. `sub` names the session
 /// the token is for (Broods sends the sandbox id): a disk can revoke one session's tokens, and
-/// a session's writers are its own, apart from any other session's.
+/// a session's writers are its own, apart from any other session's. `root` confines the token
+/// to a directory of the disk, a path such as `/users/42`: the mount sees it as its root and
+/// the server refuses anything outside it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Claims {
     pub aud: Audience,
@@ -341,6 +343,8 @@ pub struct Claims {
     pub write: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 /// The longest session id a token may carry.
@@ -456,10 +460,13 @@ pub fn data_header(len: usize) -> Vec<u8> {
     header
 }
 
-/// `byeol token <disk> <ttl-seconds> [ro]` prints a mount token, for tests and scripts.
+/// `byeol token <disk> <ttl-seconds> [ro] [root=<dir>]` prints a mount token, for tests and
+/// scripts.
 pub fn token_main(args: &[String]) -> anyhow::Result<()> {
     let [disk, ttl, rest @ ..] = args else {
-        bail!("usage: BYEOL_TOKEN_SECRET=<secret> byeol token <disk> <ttl-seconds> [ro]");
+        bail!(
+            "usage: BYEOL_TOKEN_SECRET=<secret> byeol token <disk> <ttl-seconds> [ro] [root=<dir>]"
+        );
     };
     let secret = std::env::var("BYEOL_TOKEN_SECRET").context("BYEOL_TOKEN_SECRET is not set")?;
     if secret.len() < MIN_SECRET_BYTES {
@@ -471,8 +478,12 @@ pub fn token_main(args: &[String]) -> anyhow::Result<()> {
         disk: disk.clone(),
         exp: now + ttl.parse::<u64>()?,
         iat: now,
-        write: rest.first().map(String::as_str) != Some("ro"),
+        write: !rest.iter().any(|arg| arg == "ro"),
         sub: None,
+        root: rest
+            .iter()
+            .find_map(|arg| arg.strip_prefix("root="))
+            .map(str::to_string),
     };
     println!("{}", mint_token(secret.as_bytes(), &claims));
 
@@ -560,6 +571,7 @@ mod tests {
             iat: unix_now(),
             write: true,
             sub: None,
+            root: None,
         };
         let token = mint_token(b"secret", &claims);
         assert!(

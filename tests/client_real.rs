@@ -327,6 +327,7 @@ fn mountpoint_must_be_a_directory() {
             iat: unix_now(),
             write: true,
             sub: None,
+            root: None,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1038,6 +1039,46 @@ fn extra_connections_only_read() {
         clients["clients"].as_array().map(Vec::len),
         Some(1),
         "{clients}"
+    );
+    assert!(mount.stop().0);
+}
+
+/// A mount with a token confined to `/jail` sees that directory as its root and nothing
+/// else: `..` at its root leaves the mount, and what it makes lands under `/jail`.
+#[test]
+fn subdir_mount_sees_only_subtree() {
+    let server = Server::start(false);
+    assert!(server.put("/outside/secret", b"secret"));
+    assert!(server.put("/jail/in", b"inside"));
+    let Some(mount) = Mount::start(&server.mounts, &server.token_at("/jail"), &[]) else {
+        return;
+    };
+    let root = mount.path();
+    let mut names: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["in"]);
+    assert_eq!(fs::read(root.join("in")).unwrap(), b"inside");
+    assert!(fs::metadata(root.join("outside")).is_err());
+    let above = fs::canonicalize(root.join("..")).unwrap();
+    assert_eq!(
+        above,
+        fs::canonicalize(mount.path().parent().unwrap()).unwrap()
+    );
+    fs::create_dir(root.join("made")).unwrap();
+    fs::write(root.join("made/new"), b"new").unwrap();
+    fs::rename(root.join("in"), root.join("made/in")).unwrap();
+    File::open(root.join("made")).unwrap().sync_all().unwrap();
+    assert_eq!(server.read("/jail/made/new").as_deref(), Some(&b"new"[..]));
+    assert_eq!(
+        server.read("/jail/made/in").as_deref(),
+        Some(&b"inside"[..])
+    );
+    assert_eq!(
+        server.read("/outside/secret").as_deref(),
+        Some(&b"secret"[..])
     );
     assert!(mount.stop().0);
 }

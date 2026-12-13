@@ -62,6 +62,9 @@ pub struct Inode {
     pub atime_ns: i64,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
+    /// The directories that name a file or symlink, one per link. Empty for a directory, whose
+    /// parent is in its body.
+    pub links: Vec<Ino>,
 }
 
 /// An `Op` as it is stored in a segment: a write names its bytes by position instead of
@@ -376,6 +379,7 @@ impl Table {
             atime_ns: time_ns,
             mtime_ns: time_ns,
             ctime_ns: time_ns,
+            links: Vec::new(),
         };
 
         Table {
@@ -384,6 +388,19 @@ impl Table {
             next_ino: ROOT_INO + 1,
             objects: OrdMap::new(),
             uploads: OrdMap::new(),
+        }
+    }
+
+    /// True when `ino` is the directory `root`, sits below it, or is a file or symlink that a
+    /// directory there names: what a token confined to `root` may reach.
+    pub fn inside(&self, ino: Ino, root: Ino) -> bool {
+        match self.inodes.get(&ino) {
+            Some(Inode {
+                body: Body::Dir { .. },
+                ..
+            }) => self.is_inside(ino, root),
+            Some(inode) => inode.links.iter().any(|dir| self.is_inside(*dir, root)),
+            None => false,
         }
     }
 
@@ -653,6 +670,10 @@ impl Table {
             atime_ns: mtime_ns,
             mtime_ns: mtime_ns,
             ctime_ns: place.time_ns,
+            links: match kind {
+                Kind::Dir => Vec::new(),
+                _ => vec![parent],
+            },
         };
         self.inodes.insert(ino, inode);
         self.entries_mut(parent, place)?.insert(name.to_vec(), ino);
@@ -674,11 +695,15 @@ impl Table {
     }
 
     /// Takes one link away from an inode and removes it when none are left.
-    fn drop_link(&mut self, ino: Ino, place: &Place) {
+    /// Drops the link to `ino` from directory `parent`. The inode goes with its last.
+    fn drop_link(&mut self, ino: Ino, parent: Ino, place: &Place) {
         let gone = match self.inodes.get_mut(&ino) {
             Some(inode) if inode.nlink > 1 => {
                 inode.nlink -= 1;
                 inode.ctime_ns = place.time_ns;
+                if let Some(at) = inode.links.iter().position(|dir| *dir == parent) {
+                    inode.links.swap_remove(at);
+                }
                 false
             }
             _ => true,
@@ -733,6 +758,7 @@ impl Table {
             .checked_add(1)
             .ok_or_else(|| Refusal::new(libc::EMLINK, "too many links"))?;
         inode.ctime_ns = place.time_ns;
+        inode.links.push(parent);
         self.entries_mut(parent, place)?.insert(name.to_vec(), ino);
 
         Ok(())
@@ -785,7 +811,7 @@ impl Table {
             if moved_is_dir {
                 self.count_subdir(new_parent, -1);
             }
-            self.drop_link(replaced, place);
+            self.drop_link(replaced, new_parent, place);
         }
         self.entries_mut(parent, place)?.remove(name);
         self.entries_mut(new_parent, place)?
@@ -796,8 +822,13 @@ impl Table {
         }
         if let Some(inode) = self.inodes.get_mut(&moved) {
             inode.ctime_ns = place.time_ns;
-            if let Body::Dir { parent, .. } = &mut inode.body {
-                *parent = new_parent;
+            match &mut inode.body {
+                Body::Dir { parent, .. } => *parent = new_parent,
+                _ => {
+                    if let Some(link) = inode.links.iter_mut().find(|dir| **dir == parent) {
+                        *link = new_parent;
+                    }
+                }
             }
         }
 
@@ -855,7 +886,7 @@ impl Table {
         if self.is_dir(ino) {
             self.count_subdir(parent, -1);
         }
-        self.drop_link(ino, place);
+        self.drop_link(ino, parent, place);
 
         Ok(())
     }
@@ -1360,6 +1391,34 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    /// A file is inside a directory while a link to it is: links, renames and unlinks move
+    /// what `inside` says, and a directory is inside by its parents.
+    #[test]
+    fn inside_follows_every_link() {
+        let mut table = table();
+        for op in [
+            create(ROOT_INO, "a", 2, Kind::Dir),
+            create(ROOT_INO, "b", 3, Kind::Dir),
+            create(2, "f", 4, Kind::File),
+            create(2, "sub", 5, Kind::Dir),
+        ] {
+            table.apply(&op, &PLACE).unwrap();
+        }
+        let link = LogOp::Change(Op::Link {
+            parent: 3,
+            name: b"g".to_vec(),
+            ino: 4,
+        });
+        table.apply(&link, &PLACE).unwrap();
+        assert!(table.inside(4, 2) && table.inside(4, 3) && table.inside(5, 2));
+        table.apply(&unlink(2, "f"), &PLACE).unwrap();
+        assert!(!table.inside(4, 2) && table.inside(4, 3));
+        table.apply(&rename(3, "g", 5, "h"), &PLACE).unwrap();
+        assert!(table.inside(4, 2) && table.inside(4, 5) && !table.inside(4, 3));
+        table.apply(&rename(2, "sub", 3, "sub"), &PLACE).unwrap();
+        assert!(table.inside(4, 3) && !table.inside(4, 2) && table.inside(4, ROOT_INO));
     }
 
     /// A read's atime moves forward only, leaves the ctime, and skips a gone inode; utimensat

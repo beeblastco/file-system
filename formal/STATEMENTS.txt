@@ -1,4 +1,4 @@
-AUDIT PASSED: 2477 declarations, 1068 theorems, standard axioms only
+AUDIT PASSED: 2571 declarations, 1143 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -186,6 +186,17 @@ Byeol.Controls.K_append_at_the_end_a_mount_saw_overwrites
 Byeol.Controls.K_bucket_clock_ahead_loses_local_write
   Byeol.Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true
 
+Byeol.Controls.K_confine_link_checked_at_inode_reaches_out
+  have op := Byeol.Op.link 3 ['g'] 4;
+Byeol.Controls.confineInside 4 = true ∧
+  Byeol.Controls.changesOut op = true ∧ Byeol.Confine.opInside Byeol.Controls.confineInside op = false
+
+Byeol.Controls.K_confine_rename_checked_at_source_moves_out
+  have op := Byeol.Op.rename 2 ['f'] 3 ['f'];
+Byeol.Controls.confineInside 2 = true ∧
+  Byeol.Controls.changesOut op = true ∧
+    (Byeol.Controls.confineDisk.get 3).isSome = true ∧ Byeol.Confine.opInside Byeol.Controls.confineInside op = false
+
 Byeol.Controls.K_delete_at_now_admits_its_second
   Byeol.Security.refuses (Byeol.Security.revoke { before := 0, subs := [] } (some 10) none) 10 none = false ∧
   Byeol.Security.refuses (Byeol.Security.delete { before := 0, subs := [] } 10) 10 none = true
@@ -333,6 +344,13 @@ Byeol.Theorems.commit_clock_strictly_monotonic
   ∀ (inputs : List Byeol.Clock.Input) (now : Nat) (stamps : Bool) (r : Byeol.Clock.Rec),
   r ∈ (Byeol.Clock.run true inputs).recs →
     r.time < (Byeol.Clock.step true (Byeol.Clock.run true inputs) (Byeol.Clock.Input.record now stamps)).clock
+
+Byeol.Theorems.confined_op_stays_inside
+  ∀ {t t' : Byeol.Table} {inside : Byeol.Ino → Bool},
+  Byeol.Confine.Closed t inside →
+    ∀ {op : Byeol.Op} {time : Nat},
+      Byeol.Confine.opInside inside op = true →
+        t.applyOp op time = Except.ok t' → ∀ (j : Byeol.Ino), t'.get j ≠ t.get j → inside j = true ∨ t.get j = none
 
 Byeol.Theorems.delegation_blocks_foreign_commits
   ∀ {s s' : Byeol.Lease.Leases} {cl : Option Nat} {parent : Nat → Option Nat} {fuel : Nat} {dirs subs : List Nat}

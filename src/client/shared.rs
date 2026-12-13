@@ -1863,6 +1863,7 @@ mod tests {
             iat: unix_now(),
             write: true,
             sub: None,
+            root: None,
         };
         let target = Target {
             ca: None,

@@ -397,6 +397,15 @@ impl Server {
     }
 
     fn mint(&self, write: bool, exp: u64) -> String {
+        self.mint_at(write, exp, None)
+    }
+
+    /// A token that may write, confined to the directory `root` of the disk.
+    pub fn token_at(&self, root: &str) -> String {
+        self.mint_at(true, unix_now() + 600, Some(root))
+    }
+
+    fn mint_at(&self, write: bool, exp: u64, root: Option<&str>) -> String {
         mint_token(
             TOKEN_SECRET.as_bytes(),
             &Claims {
@@ -406,6 +415,7 @@ impl Server {
                 iat: unix_now(),
                 write: write,
                 sub: None,
+                root: root.map(str::to_string),
             },
         )
     }

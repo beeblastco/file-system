@@ -1235,7 +1235,7 @@ async fn commit_if<'a>(
 
 /// Splits an API path into names. Empty parts are skipped, so `/a//b/` is `a`, `b`; `.`, `..`
 /// and NUL are refused.
-fn components(path: &str) -> Result<Vec<Vec<u8>>, Refusal> {
+pub(super) fn components(path: &str) -> Result<Vec<Vec<u8>>, Refusal> {
     path.split('/')
         .filter(|part| !part.is_empty())
         .map(|part| table::check_name(part.as_bytes()).map(|()| part.as_bytes().to_vec()))

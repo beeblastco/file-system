@@ -91,6 +91,16 @@ theorem if_version_refuses_after_change {a b : Head} (r : Reach a b) (inv : Tabl
       (b.table.get x).map Inode.sansAtime = (a.table.get x).map Inode.sansAtime :=
   if_version_sound r inv read now
 
+/-- A token confined to a directory: every op the server lets through changes only inodes
+inside the root, or makes new ones. Inside is closed under names (a name in a directory inside
+names an inode inside), which `Table::inside` is by construction. Controls:
+`K_confine_rename_checked_at_source_moves_out`, `K_confine_link_checked_at_inode_reaches_out`. -/
+theorem confined_op_stays_inside {t t' : Table} {inside : Ino → Bool}
+    (closed : Confine.Closed t inside) {op : Op} {time : Nat}
+    (checked : Confine.opInside inside op = true) (ok : t.applyOp op time = .ok t') :
+    ∀ j, t'.get j ≠ t.get j → inside j = true ∨ t.get j = none :=
+  Confine.confined_op_stays_inside closed checked ok
+
 /-- A read moves only the atime (relatime, `Op::Accessed`): every path keeps its version, so
 `if_version` never refuses a write because someone read the file. -/
 theorem read_keeps_version (t : Table) (i : Ino) (atime : Nat) (names : List Name) :

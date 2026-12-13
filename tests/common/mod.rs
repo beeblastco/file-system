@@ -466,6 +466,7 @@ impl Harness {
                 iat: unix_now(),
                 write: write,
                 sub: None,
+                root: None,
             },
         )
     }

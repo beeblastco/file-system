@@ -6,12 +6,13 @@
 //! borrows write data from the frame, so the bytes of a commit go from the socket buffer to the
 //! log without another copy.
 
+use super::admin::components;
 use super::disk::{ANSWER_ENTRIES, Change, Connected, Disk, Io, Mount, Revocation};
 use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Server, is_disk_id};
 use crate::proto::{
-    Audience, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Op, Response, Usage,
-    data_header, is_sub, unix_now, verify_token,
+    Audience, Changed, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Node, Op,
+    ROOT_INO, Response, Usage, data_header, is_sub, unix_now, verify_token,
 };
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
@@ -181,10 +182,86 @@ struct Session {
     lease: Lease,
     /// An extra connection of a mount that only reads (`Request::Reader`).
     reader: bool,
+    /// The directory the token confines the mount to (`Claims::root`), which the mount sees as
+    /// its root inode. None for the whole disk.
+    root: Option<Ino>,
     write: bool,
 }
 
 impl Session {
+    /// Keeps of a `Pulled` what the token's root reaches, in the mount's numbers. A change that
+    /// says an inode is gone stays: it names nothing.
+    fn confine_pulled(&self, pulled: Response) -> Response {
+        let Some(root) = self.root else {
+            return pulled;
+        };
+        let Response::Pulled {
+            head_seq,
+            lease,
+            recall,
+            next_ino,
+            changes,
+            flush,
+            recalled,
+        } = pulled
+        else {
+            return pulled;
+        };
+        let table = self.disk.head().0;
+        let changes = changes.map(|changes| {
+            let kept = changes
+                .into_iter()
+                .filter(|change| change.node.is_none() || table.inside(change.ino, root));
+
+            kept.map(|change| Changed {
+                ino: self.outbound(change.ino),
+                node: change.node.map(|node| self.node_out(node)),
+                data: change.data,
+            })
+            .collect()
+        });
+
+        Response::Pulled {
+            head_seq: head_seq,
+            lease: lease,
+            recall: recall,
+            next_ino: next_ino,
+            changes: changes,
+            flush: flush,
+            recalled: recalled.into_iter().map(|ino| self.outbound(ino)).collect(),
+        }
+    }
+
+    /// The inode the mount means by `ino`: its root inode is the token's root.
+    fn inbound(&self, ino: Ino) -> Ino {
+        inbound(self.root, ino)
+    }
+
+    /// A node as the mount numbers it.
+    fn node_out(&self, mut node: Node) -> Node {
+        node.attr.ino = self.outbound(node.attr.ino);
+        if let Some(entries) = &mut node.entries {
+            for (_, ino) in entries.iter_mut() {
+                *ino = self.outbound(*ino);
+            }
+        }
+
+        node
+    }
+
+    /// The number the mount knows `ino` by: the token's root is its root inode.
+    fn outbound(&self, ino: Ino) -> Ino {
+        match self.root {
+            Some(root) if ino == root => ROOT_INO,
+            _ => ino,
+        }
+    }
+
+    /// True when the token may reach `ino`: always without a root, else when it is inside.
+    fn reaches(&self, table: &Table, ino: Ino) -> bool {
+        self.root.is_none_or(|root| table.inside(ino, root))
+    }
+
     /// Tells the disk that this writer is alive, and with `shipping` that it is sending a commit.
     fn touch(&self, shipping: bool) {
         if self.write {
@@ -411,16 +488,22 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                             ));
                         }
                         let whole = leases.whole() == Some(session.client_id.as_str());
+                        let mut ops = ops;
+                        if let Some(root) = session.root {
+                            confine(root, table, &mut ops)?;
+                        }
                         let (ops, data) = log_ops(ops, table, !whole);
 
                         Ok(Change::Ops(ops, data))
                     })
             })?;
 
+            let out = |inos: Vec<Ino>| inos.into_iter().map(|ino| session.outbound(ino)).collect();
+
             Ok(Response::Committed {
                 seq: committed.seq,
-                created: committed.created,
-                delegated: committed.delegated,
+                created: out(committed.created),
+                delegated: out(committed.delegated),
                 inos: committed.inos,
             })
         }
@@ -433,30 +516,53 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
         } => Ok(block_in_place(|| {
             let (client_id, connection) = (&session.client_id, session.connection);
             let disk = &session.disk;
-
-            disk.pull(
+            let into = |inos: Vec<Ino>| -> Vec<Ino> {
+                inos.into_iter().map(|ino| session.inbound(ino)).collect()
+            };
+            let (released, holding) = (into(released), into(holding));
+            let pulled = disk.pull(
                 client_id, connection, since, release, flushed, &released, &holding,
-            )
+            );
+
+            session.confine_pulled(pulled)
         })),
         Incoming::Read { len, .. } if len > MAX_READ_BYTES => {
             Err(Refusal::new(libc::E2BIG, "read is larger than the limit"))
         }
-        Incoming::Read { ino, offset, len } => Ok(Response::Data {
-            data: session.disk.read(ino, offset, len as u64).await?,
-        }),
+        Incoming::Read { ino, offset, len } => {
+            let ino = session.inbound(ino);
+            if !session.reaches(&session.disk.head().0, ino) {
+                return Err(outside());
+            }
+
+            Ok(Response::Data {
+                data: session.disk.read(ino, offset, len as u64).await?,
+            })
+        }
         Incoming::Tree => {
             let (table, head_seq, restored) = session.disk.tree();
+
+            let nodes = block_in_place(|| table.nodes());
+            let nodes = nodes
+                .into_iter()
+                .filter(|node| session.reaches(&table, node.attr.ino))
+                .map(|node| session.node_out(node))
+                .collect();
 
             Ok(Response::Tree {
                 head_seq: head_seq,
                 restored: restored,
-                nodes: block_in_place(|| table.nodes()),
+                nodes: nodes,
             })
         }
         Incoming::Nodes { inos } if inos.len() > MAX_NODES => {
             Err(Refusal::new(libc::E2BIG, "too many inodes in one request"))
         }
         Incoming::Nodes { inos } => {
+            let inos: Vec<(Ino, bool)> = inos
+                .into_iter()
+                .map(|(ino, entries)| (session.inbound(ino), entries))
+                .collect();
             let listed = inos.iter().filter(|(_, entries)| *entries);
             let disk = &session.disk;
             disk.note_listed(&session.client_id, listed.map(|(ino, _)| *ino));
@@ -466,7 +572,11 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 let nodes = inos.iter();
 
                 nodes
-                    .map(|(ino, entries)| table.node(*ino, entries.then_some(&mut budget)))
+                    .map(|(ino, entries)| match session.reaches(&table, *ino) {
+                        true => table.node(*ino, entries.then_some(&mut budget)),
+                        false => None,
+                    })
+                    .map(|node| node.map(|node| session.node_out(node)))
                     .collect()
             });
 
@@ -477,16 +587,25 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             })
         }
         Incoming::List { dir, after } => {
+            let dir = session.inbound(dir);
             let disk = &session.disk;
-            disk.note_listed(&session.client_id, std::iter::once(dir));
             let (table, head_seq, restored) = disk.tree();
+            if !session.reaches(&table, dir) {
+                return Err(outside());
+            }
+            disk.note_listed(&session.client_id, std::iter::once(dir));
             let page = block_in_place(|| table.page(dir, after.as_deref(), LIST_PAGE))?;
+            let mut attr = page.dir;
+            attr.ino = session.outbound(attr.ino);
+            let entries = page.entries.into_iter();
 
             Ok(Response::Listed {
                 head_seq: head_seq,
                 restored: restored,
-                dir: page.dir,
-                entries: page.entries,
+                dir: attr,
+                entries: entries
+                    .map(|(name, node)| (name, session.node_out(node)))
+                    .collect(),
                 next: page.next,
             })
         }
@@ -537,6 +656,8 @@ async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Ses
         _ => return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello")),
     };
     let (disk, claims) = admit(server, &token, &client_id).await?;
+    let root = confined_root(&disk, &claims)?;
+    let delegated: Vec<Ino> = delegated.iter().map(|ino| inbound(root, *ino)).collect();
     let connection = server.next_connection.fetch_add(1, Ordering::Relaxed);
     let client_id = client_key(&claims, &client_id);
     let io = Arc::new(Io::default());
@@ -578,6 +699,7 @@ async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Ses
         ends_at: token_deadline(claims.exp),
         lease: lease,
         reader: false,
+        root: root,
         write: claims.write,
         claims: claims,
     })
@@ -586,6 +708,7 @@ async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Ses
 /// Admits an extra connection that only reads for a mount (`Request::Reader`).
 async fn greet_reader(server: &Server, token: &str, client_id: &str) -> Result<Session, Refusal> {
     let (disk, claims) = admit(server, token, client_id).await?;
+    let root = confined_root(&disk, &claims)?;
     let slot = disk
         .connect(server.limits.max_disk_connections, None)
         .ok_or_else(|| Refusal::new(libc::EBUSY, "the disk has too many connections"))?;
@@ -600,9 +723,82 @@ async fn greet_reader(server: &Server, token: &str, client_id: &str) -> Result<S
         ends_at: token_deadline(claims.exp),
         lease: Lease::ReadOnly,
         reader: true,
+        root: root,
         write: false,
         claims: claims,
     })
+}
+
+/// Maps the inodes of a confined session's ops to the disk's and refuses the commit when one
+/// reaches outside `root`: a directory changed must be inside, and so must a file written,
+/// linked or changed. An inode made earlier in the commit, or one that does not exist, which
+/// the commit then cannot change, passes. `..` at the root names the root itself, on the mount.
+fn confine(root: Ino, table: &Table, ops: &mut [IncomingOp<'_>]) -> Result<(), Refusal> {
+    let mut made = HashSet::new();
+    for op in ops.iter_mut() {
+        let named: Vec<&mut Ino> = match op {
+            IncomingOp::Create { parent, .. } | IncomingOp::Unlink { parent, .. } => vec![parent],
+            IncomingOp::Link { parent, ino, .. } => vec![parent, ino],
+            IncomingOp::Rename {
+                parent, new_parent, ..
+            } => vec![parent, new_parent],
+            IncomingOp::SetAttr { ino, .. }
+            | IncomingOp::Accessed { ino, .. }
+            | IncomingOp::Write { ino, .. }
+            | IncomingOp::Append { ino, .. } => vec![ino],
+        };
+        for ino in named {
+            *ino = inbound(Some(root), *ino);
+            let reached =
+                !table.inodes.contains_key(ino) || made.contains(ino) || table.inside(*ino, root);
+            if !reached {
+                return Err(Refusal::new(libc::EACCES, "outside the token's root"));
+            }
+        }
+        if let IncomingOp::Create { ino, .. } = op
+            && *ino != 0
+        {
+            made.insert(*ino);
+        }
+    }
+
+    Ok(())
+}
+
+/// The directory a token is confined to, from `Claims::root`: None for the whole disk. The
+/// path must name a directory; `.`, `..` and empty names are refused.
+fn confined_root(disk: &Disk, claims: &Claims) -> Result<Option<Ino>, Refusal> {
+    let Some(path) = &claims.root else {
+        return Ok(None);
+    };
+    if !path.starts_with('/') {
+        return Err(Refusal::new(
+            libc::EINVAL,
+            "a token's root is an absolute path",
+        ));
+    }
+    let names = components(path)?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let table = disk.head().0;
+    let root = table.resolve(&names)?;
+    table.dir(root)?;
+
+    Ok(Some(root))
+}
+
+/// The inode a mount confined to `root` means by `ino`: its root inode is `root`.
+fn inbound(root: Option<Ino>, ino: Ino) -> Ino {
+    match root {
+        Some(root) if ino == ROOT_INO => root,
+        _ => ino,
+    }
+}
+
+/// What a confined session gets for anything outside its root: as if it did not exist.
+fn outside() -> Refusal {
+    Refusal::new(libc::ENOENT, "outside the token's root")
 }
 
 /// Turns wire ops into log ops and the list of their write data, in order. `shared` is the

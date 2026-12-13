@@ -79,6 +79,7 @@ fn token_for(disk: &str, aud: Audience, iat: u64, write: bool) -> String {
             iat: iat,
             write: write,
             sub: None,
+            root: None,
         },
     )
 }
@@ -193,6 +194,7 @@ fn core_path() {
             iat: unix_now(),
             write: true,
             sub: None,
+            root: None,
         },
     );
     let forged = mint_token(
@@ -204,6 +206,7 @@ fn core_path() {
             iat: unix_now(),
             write: true,
             sub: None,
+            root: None,
         },
     );
     let tampered = server.token("main", false).replacen("v2.", "v2.A", 1);
@@ -667,6 +670,7 @@ fn expired_token_ends_the_connection() {
                 iat: unix_now(),
                 write: write,
                 sub: None,
+                root: None,
             },
         )
     };
@@ -1537,6 +1541,7 @@ fn watchers_are_told_when_to_pull() {
             iat: unix_now(),
             write: true,
             sub: None,
+            root: None,
         },
     );
     assert!(matches!(
@@ -2585,6 +2590,7 @@ fn status_lists_clients_leases_and_io() {
                 iat: unix_now(),
                 write: write,
                 sub: Some(sub.to_string()),
+                root: None,
             },
         )
     };
@@ -2969,4 +2975,129 @@ fn a_reader_connection_only_reads() {
         Some(1),
         "{leases}"
     );
+}
+
+/// A token confined to `/jail` reaches nothing outside it: the mount's root inode is `/jail`,
+/// the outside directory and its file are unknown by number, and no rename, link, create,
+/// unlink or write reaches out of the root. A root with `..`, a missing one and a file are
+/// refused at connect. Inside, everything works.
+#[test]
+fn subdir_token_cannot_reach_parent() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/sub", None).0, 201);
+    let mut setup = server.connect(&server.token("sub", true), "setup").unwrap();
+    setup.commit(
+        vec![
+            create(ROOT_INO, "outside", 2, Kind::Dir),
+            create(2, "secret", 3, Kind::File),
+            write(3, 0, b"secret"),
+            create(ROOT_INO, "jail", 4, Kind::Dir),
+            create(4, "in", 5, Kind::File),
+            write(5, 0, b"inside"),
+        ],
+        true,
+    );
+    setup.bye();
+    let confined = |root: &str| {
+        let now = unix_now();
+        let claims = Claims {
+            aud: Audience::Mount,
+            disk: "sub".to_string(),
+            exp: now + 600,
+            iat: now,
+            write: true,
+            sub: None,
+            root: Some(root.to_string()),
+        };
+        mint_token(TOKEN_SECRET.as_bytes(), &claims)
+    };
+    for (root, code) in [
+        ("/jail/../outside", libc::EINVAL),
+        ("jail", libc::EINVAL),
+        ("/nope", libc::ENOENT),
+        ("/jail/in", libc::ENOTDIR),
+    ] {
+        assert_eq!(
+            server.connect(&confined(root), "x").err(),
+            Some(code),
+            "{root}"
+        );
+    }
+    let mut jail = server.connect(&confined("/jail"), "m").unwrap();
+    let tree = jail.tree();
+    let mut inos: Vec<u64> = tree.iter().map(|node| node.attr.ino).collect();
+    inos.sort();
+    assert_eq!(inos, [ROOT_INO, 5]);
+    let root = find(&tree, ROOT_INO).unwrap();
+    assert_eq!(root.entries, Some(vec![(b"in".to_vec(), 5)]));
+    let nodes = Request::Nodes {
+        inos: vec![(2, true), (3, false), (5, false)],
+    };
+    match jail.request(&nodes) {
+        Response::Nodes { nodes, .. } => {
+            assert!(nodes[0].is_none() && nodes[1].is_none() && nodes[2].is_some())
+        }
+        other => panic!("{other:?}"),
+    }
+    let read = Request::Read {
+        ino: 3,
+        offset: 0,
+        len: 10,
+    };
+    assert!(matches!(
+        jail.request(&read),
+        Response::Error {
+            code: libc::ENOENT,
+            ..
+        }
+    ));
+    assert_eq!(jail.read(5, 0, 10), b"inside");
+    let out = |parent, name: &str| Op::Rename {
+        parent: ROOT_INO,
+        name: b"in".to_vec(),
+        new_parent: parent,
+        new_name: name.as_bytes().to_vec(),
+    };
+    let link = |parent: u64, ino: u64| Op::Link {
+        parent: parent,
+        name: b"l".to_vec(),
+        ino: ino,
+    };
+    for op in [
+        out(2, "in"),
+        link(2, 5),
+        link(ROOT_INO, 3),
+        create(2, "new", 20, Kind::File),
+        Op::Unlink {
+            parent: 2,
+            name: b"secret".to_vec(),
+        },
+        write(3, 0, b"x"),
+    ] {
+        assert_eq!(jail.commit_error(vec![op.clone()]), libc::EACCES, "{op:?}");
+    }
+    jail.commit(
+        vec![
+            create(ROOT_INO, "made", 21, Kind::Dir),
+            create(21, "file", 22, Kind::File),
+            out(21, "moved"),
+        ],
+        true,
+    );
+    jail.bye();
+    let mut setup = server.connect(&server.token("sub", true), "setup").unwrap();
+    let tree = setup.tree();
+    let jail_node = find(&tree, 4).unwrap();
+    assert_eq!(jail_node.entries, Some(vec![(b"made".to_vec(), 21)]));
+    assert_eq!(setup.read(3, 0, 10), b"secret");
+    let made = find(&tree, 21).unwrap();
+    let mut names: Vec<Vec<u8>> = made
+        .entries
+        .clone()
+        .unwrap()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    assert_eq!(names, [b"file".to_vec(), b"moved".to_vec()]);
 }

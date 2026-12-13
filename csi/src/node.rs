@@ -297,7 +297,8 @@ impl Inner {
 
 /// Reads one publish request into the claims of the pod's token. The volume is read-only when
 /// the pod or PV asks (`readOnly`), the access mode is a reader mode, or the volume attribute
-/// `readOnly` is "true".
+/// `readOnly` is "true". The volume attribute `subdir` confines the token to that directory of
+/// the disk, which the pod then sees as the volume.
 fn plan(request: &NodePublishVolumeRequest, now: u64) -> anyhow::Result<Plan> {
     if request.volume_id.is_empty() || request.target_path.is_empty() {
         bail!("volume id and target path are required");
@@ -330,6 +331,10 @@ fn plan(request: &NodePublishVolumeRequest, now: u64) -> anyhow::Result<Plan> {
             iat: now,
             write: !(request.readonly || reader || attribute),
             sub: sub,
+            root: request
+                .volume_context
+                .get("subdir")
+                .map(|dir| format!("/{}", dir.trim_start_matches('/'))),
         },
         target: PathBuf::from(&request.target_path),
     })
@@ -490,6 +495,25 @@ mod tests {
             false,
             &[("readOnly", "false")]
         ));
+    }
+
+    #[test]
+    fn the_subdir_attribute_confines_the_token() {
+        let root = |context: &[(&str, &str)]| {
+            plan(&request(Mode::MultiNodeMultiWriter, false, context), 0)
+                .unwrap()
+                .claims
+                .root
+        };
+        assert_eq!(root(&[]), None);
+        assert_eq!(
+            root(&[("subdir", "users/42")]).as_deref(),
+            Some("/users/42")
+        );
+        assert_eq!(
+            root(&[("subdir", "/users/42")]).as_deref(),
+            Some("/users/42")
+        );
     }
 
     #[test]

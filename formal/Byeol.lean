@@ -1,5 +1,6 @@
 import Byeol.Table
 import Byeol.TableProofs
+import Byeol.Confine
 import Byeol.Api
 import Byeol.Wal
 import Byeol.Prealloc

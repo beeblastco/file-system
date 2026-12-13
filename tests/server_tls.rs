@@ -128,6 +128,7 @@ fn mount_and_admin_over_tls() {
             iat: unix_now(),
             write: true,
             sub: None,
+            root: None,
         },
     );
     write_frame(

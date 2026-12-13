@@ -65,6 +65,7 @@ fn token(disk: &str, write: bool) -> String {
             iat: unix_now(),
             write: write,
             sub: None,
+            root: None,
         },
     )
 }

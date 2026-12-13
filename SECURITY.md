@@ -16,6 +16,7 @@ Only the latest release gets security fixes.
 - Tokens can be revoked by issue time and by session (`sub`). A holder of a mount token can revoke its own session with `byeol revoke-self` (a `RevokeSelf` frame on the mount port), and no other. A token may live at most `--max-token-life` (default 24 h); a revoked session is forgotten once every token issued for it before its revocation has expired.
 - Deleting a disk moves it to the trash and revokes every token issued so far; an undelete keeps them revoked. The trash is purged after `--trash-days` (default 7).
 - A token can be read-only: the server refuses every write from that mount.
+- A token can be confined to a directory (`root`): the server maps the mount's root to it and refuses every read, listing and change that reaches outside it, renames and hard links out included. The rule is modelled in `formal/Byeol/Confine.lean`. Disks remain the isolation unit Broods uses between tenants; a confined token adds a boundary inside one disk.
 - The admin API needs a bearer secret (`BYEOL_ADMIN_SECRET`) and belongs on a private port.
 - S3 access keys (`--s3-listen`) are made per disk through the admin API. A key reaches only its disk, a read-only key only reads, and a key can expire. Its secret is the HMAC of the key id under the token secret: answered once, never stored or logged. Revoking a key revokes its session on the disk; deleting a disk ends its keys.
 - Every secret is at least 32 bytes.

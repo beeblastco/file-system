@@ -1,4 +1,5 @@
 import Byeol.Api
+import Byeol.Confine
 import Byeol.Wal
 import Byeol.Prealloc
 import Byeol.LeaseTree
@@ -473,6 +474,40 @@ theorem K_skipping_recovery_leaves_a_hole :
     Prealloc.Survives 1 (Prealloc.file [1, 2, 3] 0) after ∧
       Prealloc.recoverSkipping after = [1, 3] ∧ Prealloc.recover after = [1] := by
   exact ⟨.synced _ (.torn _ (.kept _ (.nil 0))), rfl, rfl⟩
+
+/-! ### Confined tokens -/
+
+/-- The disk of the confinement controls: `/in` (2), the root of the token, holds file `f` (4);
+`/out` (3) is outside. -/
+def confineDisk : Table :=
+  let ops : List Op := [.create rootIno ['i', 'n'] 2 .dir 0o755 none,
+    .create rootIno ['o', 'u', 't'] 3 .dir 0o755 none, .create 2 ['f'] 4 .file 0o644 none]
+  match (Table.fresh 0o755 0).applyOps ops 1 with
+  | .ok t => t
+  | .error _ => Table.fresh 0o755 0
+
+def confineInside (j : Ino) : Bool := j == 2 || j == 4
+
+/-- Whether `op` on `confineDisk` goes through and changes `/out`, which is neither inside nor
+new. -/
+def changesOut (op : Op) : Bool :=
+  match confineDisk.applyOp op 2 with
+  | .ok t => t.get 3 != confineDisk.get 3
+  | .error _ => false
+
+/-- K: a rename checked by its source directory alone moves `f` out of the root into `/out`.
+The check in the code refuses it: the new parent is outside. -/
+theorem K_confine_rename_checked_at_source_moves_out :
+    let op : Op := .rename 2 ['f'] 3 ['f']
+    confineInside 2 = true ∧ changesOut op = true ∧ (confineDisk.get 3).isSome ∧
+      Confine.opInside confineInside op = false := by
+  decide
+
+/-- K: a link checked by its inode alone puts `f` in `/out`. The code checks the directory. -/
+theorem K_confine_link_checked_at_inode_reaches_out :
+    let op : Op := .link 3 ['g'] 4
+    confineInside 4 = true ∧ changesOut op = true ∧ Confine.opInside confineInside op = false := by
+  decide
 
 /-! ### atime -/
 
