@@ -55,6 +55,9 @@ const OP_NAMES: [&str; 23] = [
     "unlink",
     "write",
 ];
+/// A cached read of at least this much is copied and answered on a worker, so the kernel's
+/// read-ahead requests run side by side; a smaller one is answered at once.
+const HANDOFF_BYTES: u32 = 64 << 10;
 const WORKERS: usize = 4;
 
 /// What `init` needs to print the "mounted" line.
@@ -519,18 +522,48 @@ impl Filesystem for ByeolFs {
     ) {
         let _timed = self.ops.time(12);
         let writable = !self.shared.read_only();
-        let (local, ahead) = {
+        let (located, epoch, ahead) = {
             let mut table = self.shared.table();
             if writable {
                 table.note_read(ino);
             }
-            let local = table.read_local(ino, offset as u64, size);
-            let ahead = match local {
+            let located = table.locate_local(ino, offset as u64, size);
+            let ahead = match located {
                 Ok(Some(_)) => table.ahead(ino, offset as u64, size),
                 _ => None,
             };
 
-            (local, ahead)
+            (located, table.data_epoch(), ahead)
+        };
+        if let Ok(Some(located)) = &located
+            && size >= HANDOFF_BYTES
+        {
+            self.shared.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+            let (located, offset) = (located.clone(), offset as u64);
+            self.later(move |shared| {
+                let data = match located.read() {
+                    Ok(data) if shared.table().data_epoch() == epoch => Ok(data),
+                    Ok(_) => shared.read(ino, offset, size),
+                    Err(code) => Err(code),
+                };
+                match data {
+                    Ok(data) => reply.data(&data),
+                    Err(code) => reply.error(code),
+                }
+            });
+            if let Some((start, end)) = ahead {
+                self.later(move |shared| shared.read_ahead(ino, start, end));
+            }
+            return;
+        }
+        let local = match located {
+            Ok(Some(located)) => match located.read() {
+                Ok(data) if self.shared.table().data_epoch() == epoch => Ok(Some(data)),
+                Ok(_) => Ok(None),
+                Err(code) => Err(code),
+            },
+            Ok(None) => Ok(None),
+            Err(code) => Err(code),
         };
         match local {
             Ok(Some(data)) => {

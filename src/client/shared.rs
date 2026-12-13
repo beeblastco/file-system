@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 /// Chunks one read-ahead exchange brings, so reads that miss meanwhile wait for little.
 const AHEAD_CHUNKS: usize = 2;
+/// How much of a read's answer goes into the cache under one hold of the table.
+const FILL_SLICE: usize = 256 << 10;
 /// A commit is sent once it holds this much, so a read never waits long behind one.
 const COMMIT_BYTES: usize = 16 << 20;
 const COMMIT_OPS: usize = 20_000;
@@ -87,6 +89,10 @@ pub struct Shared {
     read_only: AtomicBool,
     /// Why the mount is read-only, for `byeol status`.
     read_only_reason: Mutex<Option<String>>,
+    /// The mount's extra connections, which only read file data (`--connections`).
+    readers: Vec<Mutex<Link>>,
+    /// Which extra connection a read waits for when none is free.
+    reader_turn: AtomicUsize,
     /// Reads waiting for the connection. The shipper lets them go first between commits.
     readers_waiting: AtomicUsize,
     reload_wanted: AtomicBool,
@@ -154,6 +160,7 @@ impl Shared {
     pub fn new(
         table: Table,
         link: Link,
+        readers: Vec<Link>,
         stats: Arc<Stats>,
         closing: Arc<AtomicBool>,
         cache_dir: PathBuf,
@@ -185,6 +192,8 @@ impl Shared {
             pull_wanted: AtomicBool::new(false),
             read_only: AtomicBool::new(read_only.is_some()),
             read_only_reason: Mutex::new(read_only),
+            readers: readers.into_iter().map(Mutex::new).collect(),
+            reader_turn: AtomicUsize::new(0),
             readers_waiting: AtomicUsize::new(0),
             reload_wanted: AtomicBool::new(false),
             ship_wanted: AtomicBool::new(false),
@@ -379,9 +388,15 @@ impl Shared {
             if let Some(data) = self.table().read_local(ino, offset, size)? {
                 return Ok(data);
             }
-            self.readers_waiting.fetch_add(1, Ordering::Relaxed);
-            let link = lock(&self.link);
-            self.readers_waiting.fetch_sub(1, Ordering::Relaxed);
+            let link = match self.readers.is_empty() {
+                true => {
+                    self.readers_waiting.fetch_add(1, Ordering::Relaxed);
+                    let link = lock(&self.link);
+                    self.readers_waiting.fetch_sub(1, Ordering::Relaxed);
+                    link
+                }
+                false => self.reader(),
+            };
             let (plan, epoch) = {
                 let table = self.table();
 
@@ -395,18 +410,29 @@ impl Shared {
 
     /// Fetches what a file read in order will want next, `start..end` of `ino`, while the
     /// kernel reads what is cached. Failures are left to the read that needs the bytes.
+    /// With extra connections the chunks go out over all of them at once.
     pub fn read_ahead(&self, ino: Ino, start: u64, end: u64) {
         let plan = self.table().gaps_plan(ino, start, end);
-        for chunks in plan.chunks(AHEAD_CHUNKS) {
-            let link = lock(&self.link);
-            let epoch = self.table().data_epoch();
-            if self
-                .fetch(link, chunks.to_vec(), epoch, (ino, start, start))
-                .is_err()
-            {
-                return;
+        let groups: Vec<&[(Ino, u64, u32)]> = plan.chunks(AHEAD_CHUNKS).collect();
+        let fetch_every = |links: usize, first: usize, link: &Mutex<Link>| {
+            for chunks in groups.iter().skip(first).step_by(links) {
+                let epoch = self.table().data_epoch();
+                if self
+                    .fetch(lock(link), chunks.to_vec(), epoch, (ino, start, start))
+                    .is_err()
+                {
+                    return;
+                }
             }
+        };
+        if self.readers.is_empty() {
+            return fetch_every(1, 0, &self.link);
         }
+        std::thread::scope(|scope| {
+            for (first, link) in self.readers.iter().enumerate() {
+                scope.spawn(move || fetch_every(self.readers.len(), first, link));
+            }
+        });
     }
 
     /// Times `rounds` round trips to the server, each a small `Nodes` request, for
@@ -1445,6 +1471,44 @@ impl Shared {
         Ok(())
     }
 
+    /// Stores what a read brought, `FILL_SLICE` at a time, so reads from the cache get the
+    /// table between slices. Stops, keeping nothing more, once cached data was dropped since
+    /// the read was planned (`epoch`).
+    fn store_read(
+        &self,
+        ino: Ino,
+        start: u64,
+        asked: u32,
+        data: &[u8],
+        epoch: u64,
+    ) -> Result<(), Errno> {
+        let mut at = 0;
+        while at < asked as usize {
+            let len = FILL_SLICE.min(asked as usize - at);
+            let mut table = self.table();
+            if table.data_epoch() != epoch {
+                return Ok(());
+            }
+            let piece = &data[at.min(data.len())..(at + len).min(data.len())];
+            table.fill(ino, start + at as u64, len as u32, piece)?;
+            at += len;
+        }
+
+        Ok(())
+    }
+
+    /// An extra connection for a read: a free one, else the next in turn.
+    fn reader(&self) -> MutexGuard<'_, Link> {
+        for link in &self.readers {
+            if let Ok(free) = link.try_lock() {
+                return free;
+            }
+        }
+        let turn = self.reader_turn.fetch_add(1, Ordering::Relaxed);
+
+        lock(&self.readers[turn % self.readers.len()])
+    }
+
     /// Sends the reads of `plan` in one exchange and stores what comes back, unless cached
     /// data was dropped meanwhile (`epoch`). Only the first read's failure counts. Then trims
     /// the cache, keeping `keep`, the bytes a read is about to answer from.
@@ -1469,10 +1533,6 @@ impl Shared {
             eprintln!("byeol: read of inode {} failed: {error:#}", keep.0);
             libc::EIO
         })?;
-        let mut table = self.table();
-        if table.data_epoch() != epoch {
-            return Ok(());
-        }
         for (index, ((wanted, start, length), response)) in
             plan.into_iter().zip(responses).enumerate()
         {
@@ -1481,7 +1541,7 @@ impl Shared {
                     self.stats
                         .bytes_fetched
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    let filled = table.fill(wanted, start, length, &data);
+                    let filled = self.store_read(wanted, start, length, &data, epoch);
                     if index == 0 {
                         filled?;
                     }
@@ -1494,7 +1554,7 @@ impl Shared {
                 _ => {}
             }
         }
-        table.trim_cache(keep);
+        self.table().trim_cache(keep);
 
         Ok(())
     }
@@ -1813,13 +1873,14 @@ mod tests {
             given: Arc::default(),
         };
         let (stats, closing) = (Arc::new(Stats::default()), Arc::new(AtomicBool::new(false)));
-        let link = Link::connect(target, stats.clone(), closing.clone()).unwrap();
+        let link = Link::connect(target, stats.clone(), closing.clone(), false).unwrap();
         let cache = tempfile::tempdir().unwrap();
         let table = Table::load(vec![root()], 2, cache.path().join("cache"), false).unwrap();
         let (notices, _stale) = std::sync::mpsc::channel();
         let shared = Shared::new(
             table,
             link,
+            Vec::new(),
             stats,
             closing,
             cache.path().to_path_buf(),

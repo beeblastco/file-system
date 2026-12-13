@@ -2914,3 +2914,59 @@ fn log_is_zeroed_ahead_and_recovery_cuts_the_zeros() {
     assert_eq!(client.read(2, 0, 100), b"kept");
     assert_eq!(log().len(), bytes.len() - zeros);
 }
+
+/// A `Reader` connection reads file data with the mount's token and nothing else: it holds no
+/// lease and is no mount in the disk's list.
+#[test]
+fn a_reader_connection_only_reads() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/rd", None).0, 201);
+    let token = server.token("rd", true);
+    let mut writer = server.connect(&token, "m").unwrap();
+    writer.commit(
+        vec![create(ROOT_INO, "f", 2, Kind::File), write(2, 0, b"data")],
+        true,
+    );
+    let mut raw = server.raw();
+    let reader = Request::Reader {
+        token: token,
+        client_id: "m".to_string(),
+    };
+    write_frame(&mut raw, &reader).unwrap();
+    assert!(matches!(
+        read_frame::<Response>(&mut raw).unwrap(),
+        Response::Welcome {
+            lease: Lease::ReadOnly,
+            ..
+        }
+    ));
+    let read = Request::Read {
+        ino: 2,
+        offset: 0,
+        len: 10,
+    };
+    write_frame(&mut raw, &read).unwrap();
+    assert!(
+        matches!(read_frame::<Response>(&mut raw).unwrap(), Response::Data { data } if data == b"data")
+    );
+    write_frame(&mut raw, &Request::Tree).unwrap();
+    assert!(matches!(
+        read_frame::<Response>(&mut raw).unwrap(),
+        Response::Error {
+            code: libc::EPROTO,
+            ..
+        }
+    ));
+    let clients = server.json("GET", "/v1/disks/rd/clients", None).1;
+    assert_eq!(
+        clients["clients"].as_array().map(Vec::len),
+        Some(1),
+        "{clients}"
+    );
+    let leases = server.json("GET", "/v1/disks/rd/leases", None).1;
+    assert_eq!(
+        leases["writers"].as_array().map(Vec::len),
+        Some(1),
+        "{leases}"
+    );
+}

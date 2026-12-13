@@ -211,6 +211,12 @@ pub enum Request {
     RevokeSelf {
         token: String,
     },
+    /// Sent instead of `Hello` by one of a mount's extra connections (`--connections`): it
+    /// answers `Read` only, joins no lease and holds no removed files. Answered with `Welcome`.
+    Reader {
+        token: String,
+        client_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

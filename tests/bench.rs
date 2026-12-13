@@ -621,3 +621,48 @@ fn mounted_ms(printed: &str) -> Option<Duration> {
 
     Some(Duration::from_millis(ms))
 }
+
+/// A cold 1 GiB sequential read through a fresh mount over TLS on this host, with one
+/// connection and with four (`--connections`): the median of three passes each.
+#[test]
+#[ignore]
+fn sequential_read_with_parallel_connections() {
+    let server = Server::start(true);
+    let ca = server.cert.clone().unwrap();
+    let tls = ["--tls", "--ca", ca.to_str().unwrap()];
+    let Some(writer) = Mount::start(&server.mounts, &server.token(), &tls) else {
+        return;
+    };
+    let chunk = vec![0x33u8; 1 << 20];
+    let mut big = File::create(writer.path().join("big")).unwrap();
+    for _ in 0..1024 {
+        big.write_all(&chunk).unwrap();
+    }
+    big.sync_all().unwrap();
+    drop(big);
+    writer.stop();
+    for connections in ["1", "4"] {
+        let mut rates = Vec::new();
+        for _ in 0..3 {
+            let mut args = tls.to_vec();
+            args.extend(["--connections", connections]);
+            let reader = Mount::start(&server.mounts, &server.read_token(), &args).unwrap();
+            let started = Instant::now();
+            let mut big = File::open(reader.path().join("big")).unwrap();
+            let mut buffer = vec![0u8; 1 << 20];
+            let mut total = 0usize;
+            while let read @ 1.. = big.read(&mut buffer).unwrap() {
+                total += read;
+            }
+            assert_eq!(total, 1 << 30);
+            rates.push(1073.741824 / started.elapsed().as_secs_f64());
+            drop(big);
+            reader.stop();
+        }
+        rates.sort_by(f64::total_cmp);
+        println!(
+            "1 GiB cold sequential read over TLS, {connections} connection(s): {:.0} MB/s median of {rates:.0?}",
+            rates[1]
+        );
+    }
+}

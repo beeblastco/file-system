@@ -82,6 +82,8 @@ pub struct Link {
     give_up_at: Option<Instant>,
     /// The latest seq of the disk that an answer to a commit of this mount showed.
     heard: u64,
+    /// One of the mount's extra connections, which only read (`Request::Reader`).
+    reader: bool,
     /// The lease this mount works under. A reconnect asks for the whole lease back only while
     /// this says `Whole`, and sets it to `ReadOnly` when the server does not give it back.
     lease: Lease,
@@ -121,21 +123,24 @@ impl Stream for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
 }
 
 impl Link {
-    /// Connects and says `Hello` once. A failure here ends the mount before it starts.
+    /// Connects and says `Hello`, or `Reader` for an extra connection that only reads, once. A
+    /// failure here ends the mount before it starts.
     pub fn connect(
         target: Target,
         stats: Arc<Stats>,
         closing: Arc<AtomicBool>,
+        reader: bool,
     ) -> anyhow::Result<Link> {
         let token = target.read_token()?;
         let mut stream = open(&target)?;
-        let welcome = hello(&mut stream, &target, &token, None, &[])?;
+        let welcome = hello(&mut stream, &target, &token, None, &[], reader)?;
 
         Ok(Link {
             closing: closing,
             delegated: Vec::new(),
             give_up_at: None,
             heard: 0,
+            reader: reader,
             lease: welcome.lease,
             renew_at: target.renew_at(&token),
             seen: 0,
@@ -330,6 +335,7 @@ impl Link {
             &token,
             resume_at,
             &self.delegated,
+            self.reader,
         )
         .map_err(Failure::Retry)?;
         if welcome.disk != self.welcome.disk {
@@ -529,7 +535,7 @@ fn exchange(stream: &mut Box<dyn Stream>, requests: &[Request]) -> anyhow::Resul
     Ok(responses)
 }
 
-/// Says `Hello`. `resume_at` asks for the whole lease, or the delegations in `delegated`,
+/// Says `Hello`, or `Reader` with `reader`. `resume_at` asks for the whole lease, or the delegations in `delegated`,
 /// back after a lost connection.
 fn hello(
     stream: &mut Box<dyn Stream>,
@@ -537,12 +543,19 @@ fn hello(
     token: &str,
     resume_at: Option<u64>,
     delegated: &[Ino],
+    reader: bool,
 ) -> anyhow::Result<Welcome> {
-    let request = Request::Hello {
-        token: token.to_string(),
-        client_id: target.client_id.clone(),
-        resume_at: resume_at,
-        delegated: delegated.to_vec(),
+    let request = match reader {
+        true => Request::Reader {
+            token: token.to_string(),
+            client_id: target.client_id.clone(),
+        },
+        false => Request::Hello {
+            token: token.to_string(),
+            client_id: target.client_id.clone(),
+            resume_at: resume_at,
+            delegated: delegated.to_vec(),
+        },
     };
     write_frame(stream, &request)?;
     match read_frame(stream)? {

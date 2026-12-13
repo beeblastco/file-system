@@ -1014,3 +1014,30 @@ fn reads_move_atime_as_relatime_in_a_batch() {
     assert_eq!(stat(&root, 1).accessed().unwrap(), read.accessed().unwrap());
     mount.stop();
 }
+
+/// `--connections 3`: file data comes over the extra connections, which only read and are no
+/// mounts of their own; what the mount writes still ships over its own connection.
+#[test]
+fn extra_connections_only_read() {
+    let server = Server::start(false);
+    let body: Vec<u8> = (0..(24u32 << 20)).map(|at| (at % 251) as u8).collect();
+    assert!(server.put("/big", &body));
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &["--connections", "3"]) else {
+        return;
+    };
+    assert!(fs::read(mount.path().join("big")).unwrap() == body);
+    fs::write(mount.path().join("small"), b"shipped").unwrap();
+    File::open(mount.path().join("small"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    assert_eq!(server.read("/small").as_deref(), Some(&b"shipped"[..]));
+    let clients = server.api("GET", "/v1/disks/main/clients", None).unwrap();
+    let clients: serde_json::Value = serde_json::from_slice(&clients).unwrap();
+    assert_eq!(
+        clients["clients"].as_array().map(Vec::len),
+        Some(1),
+        "{clients}"
+    );
+    assert!(mount.stop().0);
+}

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// An append shipped in one commit holds at most about this much, so it lands in one piece.
@@ -88,6 +89,37 @@ pub struct Change {
     pub uid: Option<u32>,
 }
 
+/// Where cached bytes of a file are: zeros the cache never wrote, or a place in a file.
+#[derive(Clone)]
+pub enum Located {
+    Zeros(usize),
+    At(Arc<File>, u64, usize),
+}
+
+impl Located {
+    /// The bytes, read in full; a file that ends early leaves zeros, as a sparse cache file does.
+    pub fn read(&self) -> Result<Vec<u8>, Errno> {
+        match self {
+            Located::Zeros(len) => Ok(vec![0u8; *len]),
+            Located::At(file, at, len) => {
+                let mut data = vec![0u8; *len];
+                let mut filled = 0;
+                while filled < data.len() {
+                    match file
+                        .read_at(&mut data[filled..], at + filled as u64)
+                        .map_err(errno)?
+                    {
+                        0 => break,
+                        count => filled += count,
+                    }
+                }
+
+                Ok(data)
+            }
+        }
+    }
+}
+
 /// Who makes a new inode and how it looks.
 pub struct NewInode<'a> {
     pub gid: u32,
@@ -125,14 +157,14 @@ pub struct Table {
     /// With the writeback cache the kernel keeps file times and sends them with `setattr`.
     kernel_keeps_times: bool,
     next_ino: Ino,
-    open_files: HashMap<Ino, File>,
+    open_files: HashMap<Ino, Arc<File>>,
     /// Directories a pull or reload brought without their entries after this table had listed
     /// them, with the entries they had: unlisted again until listed, which then tells the
     /// kernel every name that changed, as a pull that brought them would have.
     outdated: HashMap<Ino, BTreeMap<Vec<u8>, Ino>>,
     /// One append-only file for the bytes of small new files. Making a cache file per small
     /// file was the largest cost of creating one.
-    slab: Option<File>,
+    slab: Option<Arc<File>>,
     slab_end: u64,
     /// Namespace ops since the last `take`, in the order they happened. `None` was cancelled.
     pending: Vec<Option<Op>>,
@@ -903,6 +935,46 @@ impl Table {
         self.next_ino = self.next_ino.max(next_ino);
     }
 
+    /// Where the cache holds `offset..offset + size` of a file, to read without holding the
+    /// table: the caller reads it, then checks `data_epoch` did not move meanwhile. `None` when
+    /// part of the range has to come from the server first.
+    pub fn locate_local(
+        &mut self,
+        ino: Ino,
+        offset: u64,
+        size: u32,
+    ) -> Result<Option<Located>, Errno> {
+        let inode = self.live(ino)?;
+        let Body::File(file) = &inode.body else {
+            return Err(libc::EISDIR);
+        };
+        let end = (offset + size as u64).min(inode.attr.size);
+        if offset >= end {
+            return Ok(Some(Located::Zeros(0)));
+        }
+        if !file.present.contains(offset, end) {
+            return Ok(None);
+        }
+        let (slab_at, has_cache_file) = (file.slab_at, file.has_cache_file);
+        self.tick += 1;
+        self.file(ino)?.used = self.tick;
+        let len = (end - offset) as usize;
+        let located = match (slab_at, has_cache_file) {
+            (Some(at), _) => {
+                let slab = self.slab.clone().ok_or(libc::EIO)?;
+                Located::At(slab, at + offset, len)
+            }
+            (None, true) => {
+                self.cache_file(ino)?;
+                let cache_file = self.open_files.get(&ino).cloned().ok_or(libc::EIO)?;
+                Located::At(cache_file, offset, len)
+            }
+            (None, false) => Located::Zeros(len),
+        };
+
+        Ok(Some(located))
+    }
+
     /// Reads from the cache. `None` when part of the range has to come from the server first.
     pub fn read_local(
         &mut self,
@@ -910,42 +982,9 @@ impl Table {
         offset: u64,
         size: u32,
     ) -> Result<Option<Vec<u8>>, Errno> {
-        let inode = self.live(ino)?;
-        let Body::File(file) = &inode.body else {
-            return Err(libc::EISDIR);
-        };
-        let end = (offset + size as u64).min(inode.attr.size);
-        if offset >= end {
-            return Ok(Some(Vec::new()));
-        }
-        if !file.present.contains(offset, end) {
-            return Ok(None);
-        }
-        self.tick += 1;
-        self.file(ino)?.used = self.tick;
-        let file = match &self.live(ino)?.body {
-            Body::File(file) => file,
-            _ => return Err(libc::EISDIR),
-        };
-        let mut data = vec![0u8; (end - offset) as usize];
-        if let Some(at) = file.slab_at {
-            let slab = self.slab.as_ref().ok_or(libc::EIO)?;
-            slab.read_exact_at(&mut data, at + offset).map_err(errno)?;
-        } else if file.has_cache_file {
-            let cache_file = self.cache_file(ino)?;
-            let mut filled = 0;
-            while filled < data.len() {
-                match cache_file
-                    .read_at(&mut data[filled..], offset + filled as u64)
-                    .map_err(errno)?
-                {
-                    0 => break,
-                    count => filled += count,
-                }
-            }
-        }
-
-        Ok(Some(data))
+        self.locate_local(ino, offset, size)?
+            .map(|located| located.read())
+            .transpose()
     }
 
     pub fn readlink(&self, ino: Ino) -> Result<Vec<u8>, Errno> {
@@ -1545,11 +1584,15 @@ impl Table {
                 .create(true)
                 .truncate(false)
                 .open(path);
-            self.open_files.insert(ino, opened.map_err(errno)?);
+            self.open_files
+                .insert(ino, Arc::new(opened.map_err(errno)?));
             self.file(ino)?.has_cache_file = true;
         }
 
-        self.open_files.get(&ino).ok_or(libc::EIO)
+        self.open_files
+            .get(&ino)
+            .map(|file| &**file)
+            .ok_or(libc::EIO)
     }
 
     fn cache_path(&self, ino: Ino) -> PathBuf {
@@ -1867,10 +1910,10 @@ impl Table {
                 .create(true)
                 .truncate(true)
                 .open(path);
-            self.slab = Some(opened.map_err(errno)?);
+            self.slab = Some(Arc::new(opened.map_err(errno)?));
         }
 
-        self.slab.as_ref().ok_or(libc::EIO)
+        self.slab.as_deref().ok_or(libc::EIO)
     }
 
     /// Marks a directory as changed now and moves its link count by `links`. With `ahead` its

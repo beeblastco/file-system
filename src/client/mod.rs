@@ -65,13 +65,16 @@ use table::{DEFAULT_READ_AHEAD, Stale, Table};
 const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
 /// `statfs` type of ramfs, from linux/magic.h; libc does not name it.
 const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
+const MAX_CONNECTIONS: usize = 16;
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
-                     [--read-only] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] <mountpoint>\n\
+                     [--read-only] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] <mountpoint>\n\
                      or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect";
 
 struct Options {
     ca: Option<PathBuf>,
     cache_dir: PathBuf,
+    /// Connections to the server: the mount's own, and the rest only read file data.
+    connections: usize,
     max_cache_bytes: Option<u64>,
     max_dirty_bytes: u64,
     mountpoint: PathBuf,
@@ -115,7 +118,17 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         given: Arc::default(),
     };
     let watch_target = target.clone();
-    let mut link = Link::connect(target, Arc::clone(&stats), Arc::clone(&closing))?;
+    let readers = (1..options.connections)
+        .map(|_| {
+            Link::connect(
+                target.clone(),
+                Arc::clone(&stats),
+                Arc::clone(&closing),
+                true,
+            )
+        })
+        .collect::<anyhow::Result<Vec<Link>>>()?;
+    let mut link = Link::connect(target, Arc::clone(&stats), Arc::clone(&closing), false)?;
     let (head_seq, _, root) = shared::fetch_nodes(&mut link, &[(ROOT_INO, false)])
         .context("the server did not send the root of the disk")?;
     link.saw(head_seq);
@@ -144,6 +157,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let shared = Arc::new(Shared::new(
         table,
         link,
+        readers,
         Arc::clone(&stats),
         Arc::clone(&closing),
         cache_dir.clone(),
@@ -260,6 +274,7 @@ fn mount_options(read_only: bool) -> Vec<MountOption> {
 fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut ca = None;
     let mut cache_dir = None;
+    let mut connections = 1;
     let mut max_cache_bytes = None;
     let mut max_dirty_bytes = DEFAULT_MAX_DIRTY_BYTES;
     let mut mountpoint = None;
@@ -279,6 +294,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         match arg.as_str() {
             "--ca" => ca = Some(PathBuf::from(value()?)),
             "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--connections" => connections = value()?.parse().context("bad --connections")?,
             "--max-cache-bytes" => {
                 max_cache_bytes = Some(value()?.parse().context("bad --max-cache-bytes")?)
             }
@@ -301,6 +317,9 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     if ca.is_some() && !tls {
         bail!("--ca only makes sense with --tls\n{USAGE}");
     }
+    if !(1..=MAX_CONNECTIONS).contains(&connections) {
+        bail!("--connections is 1 to {MAX_CONNECTIONS}");
+    }
     let mountpoint = mountpoint.context(USAGE)?;
     if !mountpoint.is_dir() {
         bail!(
@@ -312,6 +331,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     Ok(Options {
         ca: ca,
         cache_dir: cache_dir.context(USAGE)?,
+        connections: connections,
         max_cache_bytes: max_cache_bytes,
         max_dirty_bytes: max_dirty_bytes,
         mountpoint: mountpoint,

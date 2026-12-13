@@ -103,6 +103,10 @@ enum Incoming<'a> {
     RevokeSelf {
         token: String,
     },
+    Reader {
+        token: String,
+        client_id: String,
+    },
 }
 
 /// `proto::Op` as it is read off the wire, in the same order, with borrowed write data.
@@ -175,6 +179,8 @@ struct Session {
     ends_at: Instant,
     io: Arc<Io>,
     lease: Lease,
+    /// An extra connection of a mount that only reads (`Request::Reader`).
+    reader: bool,
     write: bool,
 }
 
@@ -190,8 +196,10 @@ impl Session {
 impl Drop for Session {
     /// Gives up the place among the mounts and the writers however the connection ended.
     fn drop(&mut self) {
-        self.disk
-            .leave(&self.client_id, self.connection, self.clean, self.write);
+        if !self.reader {
+            self.disk
+                .leave(&self.client_id, self.connection, self.clean, self.write);
+        }
     }
 }
 
@@ -376,7 +384,11 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
         Incoming::Bye
         | Incoming::Hello { .. }
         | Incoming::Watch { .. }
-        | Incoming::RevokeSelf { .. } => Err(Refusal::new(libc::EPROTO, "unexpected frame")),
+        | Incoming::RevokeSelf { .. }
+        | Incoming::Reader { .. } => Err(Refusal::new(libc::EPROTO, "unexpected frame")),
+        _ if session.reader && !matches!(request, Incoming::Read { .. }) => {
+            Err(Refusal::new(libc::EPROTO, "a reader connection only reads"))
+        }
         Incoming::Commit { id: 0, .. } => Err(Refusal::new(libc::EINVAL, "commit ids start at 1")),
         Incoming::Commit { .. } if !session.write => {
             Err(Refusal::new(libc::EROFS, "this mount is read-only"))
@@ -509,16 +521,20 @@ async fn expire(stream: &mut (impl AsyncWrite + Unpin)) {
 
 /// Checks the `Hello` of a new connection and hands out its lease. A new writer waits here
 /// while the holder of the whole lease shares it. A read-only connection is known by its client
-/// id under `ro:`, so its pulls and goodbye never touch the removed files a writer holds.
+/// id under `ro:`, so its pulls and goodbye never touch the removed files a writer holds. A
+/// `Reader` connection only reads: it is no mount of its own and joins no lease.
 async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Session, Refusal> {
-    let Incoming::Hello {
-        token,
-        client_id,
-        resume_at,
-        delegated,
-    } = hello
-    else {
-        return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello"));
+    let (token, client_id, resume_at, delegated) = match hello {
+        Incoming::Hello {
+            token,
+            client_id,
+            resume_at,
+            delegated,
+        } => (token, client_id, resume_at, delegated),
+        Incoming::Reader { token, client_id } => {
+            return greet_reader(server, &token, &client_id).await;
+        }
+        _ => return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello")),
     };
     let (disk, claims) = admit(server, &token, &client_id).await?;
     let connection = server.next_connection.fetch_add(1, Ordering::Relaxed);
@@ -561,7 +577,30 @@ async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Ses
         disk: disk,
         ends_at: token_deadline(claims.exp),
         lease: lease,
+        reader: false,
         write: claims.write,
+        claims: claims,
+    })
+}
+
+/// Admits an extra connection that only reads for a mount (`Request::Reader`).
+async fn greet_reader(server: &Server, token: &str, client_id: &str) -> Result<Session, Refusal> {
+    let (disk, claims) = admit(server, token, client_id).await?;
+    let slot = disk
+        .connect(server.limits.max_disk_connections, None)
+        .ok_or_else(|| Refusal::new(libc::EBUSY, "the disk has too many connections"))?;
+
+    Ok(Session {
+        _slot: slot,
+        clean: false,
+        io: Arc::new(Io::default()),
+        client_id: format!("read:{}", client_key(&claims, client_id)),
+        connection: server.next_connection.fetch_add(1, Ordering::Relaxed),
+        disk: disk,
+        ends_at: token_deadline(claims.exp),
+        lease: Lease::ReadOnly,
+        reader: true,
+        write: false,
         claims: claims,
     })
 }
@@ -1272,6 +1311,15 @@ mod tests {
             decode(&revoke).unwrap(),
             Incoming::RevokeSelf { token } if token == "t"
         ));
+        let reader = bincode::serialize(&Request::Reader {
+            token: "t".to_string(),
+            client_id: "c".to_string(),
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&reader).unwrap(),
+            Incoming::Reader { token, client_id } if token == "t" && client_id == "c"
+        ));
         for request in [
             Request::Hello {
                 token: String::new(),
@@ -1293,7 +1341,8 @@ mod tests {
                 | Request::Nodes { .. }
                 | Request::List { .. }
                 | Request::Usage
-                | Request::RevokeSelf { .. } => {}
+                | Request::RevokeSelf { .. }
+                | Request::Reader { .. } => {}
             }
         }
     }
