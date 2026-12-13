@@ -3,8 +3,10 @@
 //! a file, and returns once the disk is mounted, as mount(8) expects of a helper.
 
 use anyhow::{Context, bail};
+use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,10 +17,33 @@ const DEFAULT_CACHE_DIR: &str = "/var/cache/byeol";
 /// How long the helper waits for the mount to come up.
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Options mount(8) and systemd pass that a FUSE mount of byeol has nothing to do with: byeol
-/// mounts are always `nosuid` and `nodev`.
+/// mounts are always `nosuid` and `nodev`, and keep atime as relatime does.
 const PASSED_OVER: &[&str] = &[
-    "_netdev", "async", "atime", "auto", "defaults", "dev", "exec", "noatime", "noauto", "nodev",
-    "noexec", "nofail", "nosuid", "nouser", "relatime", "rw", "suid", "user", "users",
+    "_netdev",
+    "async",
+    "atime",
+    "auto",
+    "defaults",
+    "dev",
+    "diratime",
+    "exec",
+    "lazytime",
+    "noatime",
+    "noauto",
+    "nodev",
+    "nodiratime",
+    "noexec",
+    "nofail",
+    "nolazytime",
+    "nostrictatime",
+    "nosuid",
+    "nouser",
+    "relatime",
+    "rw",
+    "strictatime",
+    "suid",
+    "user",
+    "users",
 ];
 const USAGE: &str = "usage: mount.byeol <host:port> <mountpoint> [-sfnv] -o token_file=<path>[,tls][,ca=<pem>][,cache_dir=<dir>]\
                      [,ro][,exclusive[,force]][,xattrs][,connections=<n>][,read_ahead=<n>][,max_cache_bytes=<n>]\
@@ -27,6 +52,15 @@ const USAGE: &str = "usage: mount.byeol <host:port> <mountpoint> [-sfnv] -o toke
 /// Mounts as mount(8) asks: `args` are what follows the program name.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let (spec, mountpoint, options, flags) = parse_args(args)?;
+    let named = |wanted: &str| {
+        options
+            .iter()
+            .flat_map(|list| list.split(','))
+            .any(|option| option == wanted)
+    };
+    if named("remount") {
+        return remount(&mountpoint, named("ro"));
+    }
     let sloppy = flags.contains('s');
     let mut server = spec.clone();
     let mut cache_dir = PathBuf::from(DEFAULT_CACHE_DIR);
@@ -140,6 +174,27 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Changes a mounted disk between read-only and writable, as `mount -o remount,ro` asks; the
+/// kernel then refuses writes before they reach the mount.
+fn remount(mountpoint: &Path, read_only: bool) -> anyhow::Result<()> {
+    let path = CString::new(mountpoint.as_os_str().as_bytes())?;
+    let mut flags = libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME;
+    if read_only {
+        flags |= libc::MS_RDONLY;
+    }
+    let null = std::ptr::null();
+    let done = unsafe { libc::mount(null, path.as_ptr(), null, flags, std::ptr::null()) };
+    if done != 0 {
+        bail!(
+            "remounting {}: {}",
+            mountpoint.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    Ok(())
 }
 
 /// `(spec, mountpoint, -o lists, single-letter flags)` from mount(8)'s helper arguments.

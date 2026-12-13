@@ -8,6 +8,7 @@ Last run: 2026-12-13, Linux 7.0, pjdfstest commit `85a8aea`. The applications ra
 | - | - | - | - |
 | pjdfstest, 238 test files | 134 | 104 | 0 |
 | Applications, 6 checks | 6 | 0 | 0 |
+| xfstests `-g quick`, 652 tests (2026-12-13, not in CI) | 143 | 487 | 22 |
 
 ## Run it
 
@@ -43,6 +44,19 @@ Every failure has one cause. The list of files is in `tests/posix/known-skips.ts
 
 The other 71 skips are files pjdfstest runs no checks for on Linux or on FUSE: `chflags`, NFSv4 ACLs, FreeBSD-only cases, birth time. `run.sh` marks a file so when its whole output is pjdfstest's one-line early exit.
 
-## Not run
+## xfstests
 
-- xfstests. Its `generic` group mounts the file system under test itself with `mount -t <type>`, which needs the `mount.byeol` helper of work item BP-02. Add it to this job once that helper exists.
+`tests/posix/xfstests.sh <byeol binary> <out dir> [check arguments]` runs xfstests (commit `7164121`) in a privileged debian container: `FSTYP=fuse`, `FUSE_SUBTYP=.byeol`, the test and scratch devices two disks of one `byeol serve`, mounted by `mount.fuse.byeol` with `--xattrs`. It is not in CI: the quick group took 20 minutes here and needed a hand to get past one hang (generic/478, below). Last run: 2026-12-13, Linux 7.0, 143 passed, 487 not run, 22 failed of the 652 tests of `-g quick`. After the run `mount.byeol` learned the atime options and `remount`, and generic/452 passed on its own.
+
+Not run, mostly for what a FUSE file system cannot offer: reflink and dedupe (153), a block device for the scratch disk (81), `fpunch`, `fzero` and `fiemap` (40), encryption (23), quotas (23), `exchangerange` (16), shutdown (15), swapfiles (13), device nodes (10), fs-verity (10), `_scratch_mkfs_sized` (8).
+
+| Cause | Tests | What fails |
+| - | - | - |
+| File handles: `open_by_handle_at` answers ESTALE | 426, 467, 477, 756, 777 | The mount exports no handles the kernel can open again. |
+| OFD locks | 478, 504 | 478 hung: an `F_OFD_SETLKW` waited in the mount and SIGKILL did not end it; the run went on after the test mount's FUSE connection was aborted. 504: FUSE locks are not in `/proc/locks`. |
+| ACLs and setgid | 099, 319, 375, 444, 683 | Listings of default ACLs and inherited masks differ; setgid is not cleared by `chmod`, `setfacl` or `fallocate` as the kernel's own file systems clear it, and a subdirectory made by a non-member keeps it. |
+| atime | 003 | strictatime and an atime moved by the first read; and the ctime changes after a remount. |
+| Directory reads | 471 | Names added after `opendir` do not show after `rewinddir`. |
+| Two mounts of one disk on one host | 732 | A rename on one mount is not seen at once through the other's cached names. |
+| Sizes and offsets | 213, 525, 634, 706 | `fallocate` past the space left does not answer ENOSPC; a write at offset 2^63-2 fails; timestamps beyond year 2038 or before 1901 come back clamped; `SEEK_DATA` on a 1-byte file. |
+| ioctls | 169, 633 | `FS_IOC_GETXATTR` is not served; idmapped mounts with setid binaries. |
