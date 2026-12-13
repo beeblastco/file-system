@@ -582,6 +582,16 @@ pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
     Ok(())
 }
 
+/// Prometheus text: the server's connections, open disks and free data dir space, and per
+/// open disk its size, mounts, commits, fsync latency and upload backlog.
+async fn metrics(State(server): App) -> Response {
+    (
+        [(CONTENT_TYPE, "text/plain; version=0.0.4")],
+        server.metrics(),
+    )
+        .into_response()
+}
+
 async fn collect_garbage(State(server): App, Path(id): Path<String>) -> Api<Json<disk::Collected>> {
     Ok(Json(existing(&server, &id).await?.collect().await?))
 }
@@ -891,6 +901,7 @@ fn router(server: Arc<Server>) -> Router {
         .route("/v1/disks/{id}/rename", post(rename_file))
         .route("/v1/disks/{id}/revoke", post(revoke_tokens))
         .route("/v1/disks/{id}/undelete", post(undelete_disk))
+        .route("/metrics", get(metrics))
         .route(
             "/v1/disks/{id}/snapshots",
             post(create_snapshot).get(list_snapshots),

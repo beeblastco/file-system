@@ -28,6 +28,7 @@ The server acknowledges a commit once it is durable in its data dir, and uploads
 - Updates stop the old server before the new one starts. In Kubernetes use a Deployment with `replicas: 1` and `strategy: Recreate`, or a StatefulSet with one replica. Keep `terminationGracePeriodSeconds` at 30 or more: on SIGTERM the server spends up to 20 s pushing what is left to the store.
 - TLS on any port reachable from outside the host. `--tls-cert` and `--tls-key` cover both the mount port and the admin port. Mounts then connect with `byeol mount --tls` (and `--ca` for a private CA). Without TLS, mount tokens, the admin secret and file data travel in the clear.
 - The admin port is for the operator only: bind it to a private address.
+- The admin port serves Prometheus text at `/metrics`, behind the same bearer secret: per open disk its bytes, inodes, writers, connections, commits, fsync latency and upload backlog, and the server's connections, open disks and data dir free space.
 - `s3://` or `gs://` for the store. `file://` is for tests and single-machine setups.
 - A plain disk's bucket must be on a public endpoint: loopback, private and link-local addresses are refused at every connect unless the server runs with `--allow-private-endpoints`. A `file://` bucket needs `--allow-file-plain`.
 

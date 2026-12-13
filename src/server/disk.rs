@@ -103,6 +103,8 @@ pub struct Disk {
     pub id: String,
     pub plain: Option<Plain>,
     commit_kick: Notify,
+    /// Commits and fsync latencies since the disk opened, for `/metrics`.
+    pub counters: super::metrics::DiskCounters,
     /// Mount connections to this disk now, notification connections included.
     connections: Arc<AtomicUsize>,
     flush_kick: Notify,
@@ -927,6 +929,7 @@ impl Disk {
             id: id.to_string(),
             plain: plain,
             commit_kick: Notify::new(),
+            counters: Default::default(),
             connections: Arc::new(AtomicUsize::new(0)),
             flush_kick: Notify::new(),
             label: Mutex::new(label),
@@ -1597,6 +1600,7 @@ impl Disk {
             seal(state);
         }
 
+        self.counters.commits.fetch_add(1, Ordering::Relaxed);
         Ok((created, reserved))
     }
 
@@ -2336,10 +2340,12 @@ impl Disk {
                         .collect(),
                 )
             };
+            let started = Instant::now();
             let result = match super::fault("sync-data") {
                 true => Err(std::io::Error::other("injected fault")),
                 false => files.iter().try_for_each(|file| file.sync_data()),
             };
+            self.counters.fsync(started.elapsed());
             sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
             sync.leader = false;
             match &result {

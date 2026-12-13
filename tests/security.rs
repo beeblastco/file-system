@@ -830,3 +830,48 @@ fn deleted_disks_go_to_the_trash() {
     }
     assert_eq!(soon.json("PUT", "/v1/disks/gone", None).0, 201);
 }
+
+/// 13: `/metrics` on the admin port needs the admin secret and gives the server's and each
+/// open disk's numbers, with no label but the disk id.
+#[test]
+fn metrics_cover_the_server_and_each_disk() {
+    let server = common::Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/m", None).0, 201);
+    let put = server.http("PUT", "/v1/disks/m/file?path=/a", Some(b"12345"), &[]);
+    assert_eq!(put.0, 200);
+    let (_welcome, _live) = hello(&server.mounts_address(), &token("m", true), "w");
+    let unauthorized = ureq::get(&format!("http://{}/metrics", server.admin_address())).call();
+    assert!(matches!(unauthorized, Err(ureq::Error::Status(401, _))));
+
+    let (status, body) = server.http("GET", "/metrics", None, &[]);
+    let text = String::from_utf8(body).unwrap();
+    assert_eq!(status, 200, "{text}");
+    let value = |name: &str| -> f64 {
+        let line = text
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("no {name} in\n{text}"));
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    assert_eq!(value("byeol_connections"), 1.0);
+    assert!(value("byeol_open_disks") >= 1.0);
+    assert!(value("byeol_data_dir_free_bytes") > 0.0);
+    assert_eq!(value("byeol_disk_bytes{disk=\"m\"}"), 5.0);
+    assert_eq!(value("byeol_disk_inodes{disk=\"m\"}"), 2.0);
+    assert_eq!(value("byeol_disk_writers{disk=\"m\"}"), 1.0);
+    assert_eq!(value("byeol_disk_connections{disk=\"m\"}"), 1.0);
+    assert!(value("byeol_disk_commits_total{disk=\"m\"}") >= 1.0);
+    assert!(value("byeol_disk_fsync_seconds_count{disk=\"m\"}") >= 1.0);
+    value("byeol_disk_upload_backlog_records{disk=\"m\"}");
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let labels = line
+            .split_once('{')
+            .map_or("", |(_, rest)| rest.split('}').next().unwrap());
+        for label in labels.split(',').filter(|label| !label.is_empty()) {
+            assert!(
+                label.starts_with("disk=") || label.starts_with("le="),
+                "{line}"
+            );
+        }
+    }
+}

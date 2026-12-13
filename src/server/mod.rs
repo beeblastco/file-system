@@ -10,6 +10,7 @@ mod disk;
 mod exclude;
 mod extent;
 mod lease;
+mod metrics;
 mod orphans;
 mod plain;
 mod segment;
@@ -250,13 +251,7 @@ impl Server {
 
     /// Pushes every open disk to the store before the process exits.
     async fn flush_all(&self) {
-        let open: Vec<Arc<Disk>> = self
-            .disks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter_map(|cell| cell.get().cloned())
-            .collect();
+        let open = self.open_disks();
         let flushes = futures_util::future::join_all(open.iter().map(|disk| disk.flush()));
         if tokio::time::timeout(SHUTDOWN_FLUSH, flushes).await.is_err() {
             eprintln!(
@@ -288,6 +283,41 @@ impl Server {
             Some(label) => labels.insert(id.to_string(), label),
             None => labels.remove(id),
         };
+    }
+
+    /// The prometheus text for `/metrics`: this server and every disk open in it.
+    fn metrics(&self) -> String {
+        let open = self.open_disks();
+        let statuses: Vec<disk::Status> = open.iter().map(|disk| disk.status()).collect();
+        let samples: Vec<metrics::DiskSample> = open
+            .iter()
+            .zip(&statuses)
+            .map(|(disk, status)| metrics::DiskSample {
+                id: &disk.id,
+                bytes: status.bytes,
+                inodes: status.inodes as u64,
+                writers: status.writers as u64,
+                connections: disk.connection_count() as u64,
+                counters: &disk.counters,
+                upload_backlog_records: status.head_seq.saturating_sub(status.uploaded_seq),
+                plain_backlog_bytes: disk.plain.as_ref().map(|plain| plain.backlog()),
+            })
+            .collect();
+        let server = metrics::ServerSample {
+            connections: self.connections.load(std::sync::atomic::Ordering::SeqCst) as u64,
+            open_disks: open.len() as u64,
+            data_dir_free_bytes: disk::free_bytes(&self.shared.data_dir).unwrap_or(0),
+        };
+
+        metrics::render(&server, &samples)
+    }
+
+    /// Every disk open in this server now.
+    fn open_disks(&self) -> Vec<Arc<Disk>> {
+        lock(&self.disks)
+            .values()
+            .filter_map(|cell| cell.get().cloned())
+            .collect()
     }
 
     /// Purges the disks that have been in the trash for `trash_after`. One that cannot go yet,
