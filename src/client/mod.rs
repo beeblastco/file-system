@@ -34,6 +34,7 @@
 //! the log and turns read-only. From then on every fsync answers EIO, and so does the close of
 //! a file whose changes it dropped, until the disk is mounted again.
 
+pub mod control;
 mod fs;
 mod link;
 mod ranges;
@@ -103,6 +104,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         server: options.server.clone(),
         tls: options.tls,
         token: token,
+        given: Arc::default(),
     };
     let watch_target = target.clone();
     let mut link = Link::connect(target, Arc::clone(&stats), Arc::clone(&closing))?;
@@ -111,7 +113,12 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     link.saw(head_seq);
     let disk = link.welcome().disk.clone();
     let lease = link.welcome().lease;
-    let read_only = options.read_only || lease == Lease::ReadOnly;
+    let reason = match (options.read_only, lease) {
+        (true, _) => Some("mounted with --read-only".to_string()),
+        (false, Lease::ReadOnly) => Some("the token is read-only".to_string()),
+        (false, _) => None,
+    };
+    let read_only = reason.is_some();
     let cache_dir = options.cache_dir.join(format!("byeol-{client_id}"));
     let next_ino = link.welcome().next_ino;
     let table = Table::load(
@@ -129,17 +136,13 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         Arc::clone(&closing),
         cache_dir.clone(),
         options.max_dirty_bytes,
-        read_only,
+        reason,
         notices,
     ));
 
     let banner = Banner {
-        disk: disk,
-        lease: match lease {
-            Lease::Whole => "whole",
-            Lease::Shared => "shared",
-            Lease::ReadOnly => "read-only",
-        },
+        disk: disk.clone(),
+        lease: shared::lease_name(lease),
         started: started,
     };
     let ops = Arc::new(OpStats::default());
@@ -166,6 +169,12 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let notifier = session.notifier();
     std::thread::spawn(move || tell_kernel(&notifier, stale));
     let worker = std::thread::spawn(move || background.run());
+    let control = control::Mounted {
+        client_id: client_id.clone(),
+        disk: disk,
+        server: options.server.clone(),
+    };
+    let socket = control::serve(&options.mountpoint, Arc::clone(&shared), control);
     let (watcher, watch_closing) = (Arc::clone(&shared), Arc::clone(&closing));
     std::thread::spawn(move || {
         link::watch(&watch_target, &watch_closing, |head_seq, wanted| {
@@ -175,6 +184,9 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
 
     let served = session.run();
     drop(session);
+    if let Some(socket) = socket {
+        let _ = std::fs::remove_file(socket);
+    }
     closing.store(true, Ordering::Relaxed);
     shared.kick();
     let _ = worker.join();

@@ -6,6 +6,10 @@ A shared POSIX filesystem for agent sandboxes, backed by object storage. One bin
 - `byeol mount` is the FUSE client.
 - `byeol token` mints mount tokens.
 
+## Commands to a running mount
+
+`byeol status <mountpoint>` prints what the mount is doing as JSON: its lease, whether it is read-only and why, whether it lost changes, and its counters. `byeol delegations <mountpoint>` lists the directories it changes alone. `byeol invalidate <mountpoint>` ships what it kept back, drops its cached file data and the kernel's, and in shared mode loads its table again. `byeol speed-test <mountpoint>` times 20 round trips to the server. `byeol update-token <mountpoint>` reads a new token from stdin and uses it from then on; a read-only token turns the mount read-only after it shipped what it kept back. A mount answers these on a Unix socket in a directory only its user can enter (`$XDG_RUNTIME_DIR/byeol`, else `/tmp/byeol-<uid>`). `byeol --version` prints the version.
+
 ## Running `byeol serve` in production
 
 ```sh

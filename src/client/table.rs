@@ -510,6 +510,23 @@ impl Table {
         }
     }
 
+    /// Drops the cached bytes of every file that are shipped already, so the next read asks the
+    /// server, and returns the kernel's copies to drop: every inode. Call it with nothing on its
+    /// way to the server: what is not shipped yet stays.
+    pub fn forget_cached(&mut self) -> Vec<Stale> {
+        let inos: Vec<Ino> = self.inodes.keys().copied().collect();
+        for ino in &inos {
+            if self.leave_slab(*ino).is_ok()
+                && let Ok(file) = self.file(*ino)
+            {
+                file.present = file.dirty.clone();
+            }
+        }
+        self.data_epoch += 1;
+
+        inos.into_iter().map(Stale::Data).collect()
+    }
+
     /// Drops every delegation and the inode numbers set aside, when the server no longer
     /// counts this mount as their holder.
     pub fn forget_delegations(&mut self) {

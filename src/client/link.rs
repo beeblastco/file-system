@@ -8,8 +8,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long `bye` waits for the server to close the connection.
@@ -49,6 +49,9 @@ pub struct Target {
     pub server: String,
     pub tls: bool,
     pub token: TokenSource,
+    /// A token given with `byeol update-token`, used instead of `token` from then on. Shared
+    /// by the clones of one mount's target.
+    pub given: Arc<Mutex<Option<String>>>,
 }
 
 /// Where the token comes from. A file is read again on every connect, so whoever writes it can
@@ -122,7 +125,7 @@ impl Link {
         stats: Arc<Stats>,
         closing: Arc<AtomicBool>,
     ) -> anyhow::Result<Link> {
-        let token = target.token.read()?;
+        let token = target.read_token()?;
         let mut stream = open(&target)?;
         let welcome = hello(&mut stream, &target, &token, None, &[])?;
 
@@ -132,7 +135,7 @@ impl Link {
             give_up_at: None,
             heard: 0,
             lease: welcome.lease,
-            renew_at: target.token.renew_at(&token),
+            renew_at: target.renew_at(&token),
             seen: 0,
             stats: stats,
             stream: Some(stream),
@@ -230,6 +233,19 @@ impl Link {
         self.lease
     }
 
+    /// Uses `token` from now on, here and on the notification connection: says `Bye` on the
+    /// connection, so the server frees what it held at once, and the next request says `Hello`
+    /// with the new token.
+    pub fn update_token(&mut self, token: String) {
+        self.bye();
+        *self
+            .target
+            .given
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(token);
+        self.renew_at = None;
+    }
+
     /// Drops the connection, so the next request says `Hello` again and gets a fresh lease.
     pub fn rejoin(&mut self) {
         self.stream = None;
@@ -298,11 +314,10 @@ impl Link {
     fn reconnect(&mut self) -> Result<Box<dyn Stream>, Failure> {
         let token = self
             .target
-            .token
-            .read()
-            .map_err(|error| match self.target.token {
-                TokenSource::Fixed(_) => Failure::Stop(error),
-                TokenSource::File(_) => Failure::Retry(error),
+            .read_token()
+            .map_err(|error| match self.target.renewable() {
+                true => Failure::Retry(error),
+                false => Failure::Stop(error),
             })?;
         let mut stream = open(&self.target).map_err(Failure::Retry)?;
         let held = self.lease == Lease::Whole || !self.delegated.is_empty();
@@ -328,7 +343,7 @@ impl Link {
             self.lease = Lease::ReadOnly;
         }
         self.welcome.last_commit = welcome.last_commit;
-        self.renew_at = self.target.token.renew_at(&token);
+        self.renew_at = self.target.renew_at(&token);
         self.token = token;
         self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
 
@@ -344,8 +359,7 @@ impl Link {
         }
         if self
             .target
-            .token
-            .read()
+            .read_token()
             .is_ok_and(|token| token != self.token)
         {
             return true;
@@ -362,6 +376,41 @@ impl Drop for Link {
     /// FUSE mount says it in `main`: a FUSE worker thread may drop the last reference too late.
     fn drop(&mut self) {
         self.bye();
+    }
+}
+
+impl Target {
+    /// The token to say `Hello` with: the one given with `byeol update-token`, else the
+    /// source's. It must not have expired.
+    pub fn read_token(&self) -> anyhow::Result<String> {
+        let given = self
+            .given
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(token) = given else {
+            return self.token.read();
+        };
+        if read_claims(&token).is_ok_and(|claims| claims.exp <= unix_now()) {
+            bail!("the token given with update-token has expired; give a new one");
+        }
+
+        Ok(token)
+    }
+
+    /// True when a token that cannot be read now may be readable later: it comes from a file.
+    fn renewable(&self) -> bool {
+        let given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+
+        given.is_none() && matches!(self.token, TokenSource::File(_))
+    }
+
+    /// When to start looking for a token that replaces `token`, see `TokenSource::renew_at`.
+    fn renew_at(&self, token: &str) -> Option<Instant> {
+        match self.renewable() {
+            true => self.token.renew_at(token),
+            false => None,
+        }
     }
 }
 
@@ -501,7 +550,7 @@ fn hello(
 /// One notification connection, from `Watch` until it ends. Ok when the server ended it
 /// because the token expired.
 fn listen(target: &Target, mut notified: impl FnMut(u64, bool)) -> anyhow::Result<()> {
-    let token = target.token.read()?;
+    let token = target.read_token()?;
     let mut stream = open(target)?;
     let request = Request::Watch {
         token: token,

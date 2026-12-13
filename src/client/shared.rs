@@ -12,8 +12,11 @@ use crate::client::link::{Link, Stats};
 use crate::client::table::{
     Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, cache_path, now_ns, slab_path,
 };
-use crate::proto::{Attr, Ino, Lease, MAX_COMMIT_BYTES, Node, Op, Request, Response, Restored};
-use anyhow::{anyhow, bail};
+use crate::proto::{
+    Attr, Ino, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response, Restored,
+    read_claims, unix_now,
+};
+use anyhow::{Context, anyhow, bail};
 use fuser::ReplyWrite;
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -77,6 +80,8 @@ pub struct Shared {
     pull_wanted: AtomicBool,
     /// True for a read-only mount and after the lease was lost.
     read_only: AtomicBool,
+    /// Why the mount is read-only, for `byeol status`.
+    read_only_reason: Mutex<Option<String>>,
     /// Reads waiting for the connection. The shipper lets them go first between commits.
     readers_waiting: AtomicUsize,
     reload_wanted: AtomicBool,
@@ -148,7 +153,7 @@ impl Shared {
         closing: Arc<AtomicBool>,
         cache_dir: PathBuf,
         max_dirty_bytes: u64,
-        read_only: bool,
+        read_only: Option<String>,
         notices: Sender<Stale>,
     ) -> Shared {
         let works_ahead = !table.is_shared();
@@ -173,7 +178,8 @@ impl Shared {
             notices: notices,
             parked: Mutex::new(Vec::new()),
             pull_wanted: AtomicBool::new(false),
-            read_only: AtomicBool::new(read_only),
+            read_only: AtomicBool::new(read_only.is_some()),
+            read_only_reason: Mutex::new(read_only),
             readers_waiting: AtomicUsize::new(0),
             reload_wanted: AtomicBool::new(false),
             ship_wanted: AtomicBool::new(false),
@@ -249,6 +255,42 @@ impl Shared {
             }
             reply.written(written);
         }
+    }
+
+    /// The directories this mount changes alone, with their paths, for `byeol delegations`.
+    pub fn delegated(&self) -> Vec<(Ino, String)> {
+        let table = self.table();
+        let mut held: Vec<(Ino, String)> = table
+            .delegations()
+            .into_iter()
+            .map(|dir| (dir, table.path(dir)))
+            .collect();
+        held.sort();
+
+        held
+    }
+
+    /// Drops what the mount cached of file data and tells the kernel to drop its copies of
+    /// every inode, for `byeol invalidate`. What is not shipped yet is shipped first and kept.
+    /// In shared mode the table is loaded again from the server; under the whole lease it is
+    /// the truth already. Returns how many inodes the kernel was told about.
+    pub fn invalidate(&self) -> anyhow::Result<usize> {
+        let mut backlog = lock(&self.backlog);
+        if !self.read_only() {
+            self.ship_all(&mut backlog, false)?;
+        }
+        if !self.works_ahead() {
+            self.reload(&mut backlog);
+            if self.reload_wanted.load(Ordering::Relaxed) {
+                bail!("the server did not answer; try again");
+            }
+        }
+        let stale = self.table().forget_cached();
+        drop(backlog);
+        let count = stale.len();
+        self.notice(stale);
+
+        Ok(count)
     }
 
     /// Wakes the background loop before its next tick.
@@ -383,6 +425,100 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// Times `rounds` round trips to the server, each a small `Nodes` request, for
+    /// `byeol speed-test`.
+    pub fn speed_test(&self, rounds: usize) -> anyhow::Result<Vec<Duration>> {
+        let request = Request::Nodes {
+            inos: vec![(ROOT_INO, false)],
+        };
+        let mut times = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let mut link = lock(&self.link);
+            let started = Instant::now();
+            link.call(&request, Some(started + READ_TIMEOUT))?;
+            times.push(started.elapsed());
+        }
+
+        Ok(times)
+    }
+
+    /// What the mount is doing, for `byeol status`.
+    pub fn status(&self) -> serde_json::Value {
+        let (lease, seen) = {
+            let link = lock(&self.link);
+            (link.lease(), link.seen())
+        };
+        let (loaded, unshipped, delegations) = {
+            let table = self.table();
+            (
+                table.inode_count(),
+                table.unshipped_bytes(),
+                table.delegations().len(),
+            )
+        };
+        let stats = &self.stats;
+        let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+
+        serde_json::json!({
+            "lease": lease_name(lease),
+            "read_only": self.read_only(),
+            "read_only_reason": *lock(&self.read_only_reason),
+            "lost": self.lost(),
+            "seen_seq": seen,
+            "delegations": delegations,
+            "loaded_inodes": loaded,
+            "unshipped_bytes": unshipped + self.in_flight_bytes.load(Ordering::Relaxed),
+            "round_trips": count(&stats.round_trips),
+            "bytes_fetched": count(&stats.bytes_fetched),
+            "bytes_shipped": count(&stats.bytes_shipped),
+            "cache_hits": count(&stats.cache_hits),
+            "cache_misses": count(&stats.cache_misses),
+            "reconnects": count(&stats.reconnects),
+        })
+    }
+
+    /// Uses `token` from now on, for `byeol update-token`. It must be for this disk. With a
+    /// read-only token the mount ships what it kept back, gives up its lease and turns
+    /// read-only; a mount that is read-only stays so.
+    pub fn update_token(&self, token: String) -> anyhow::Result<()> {
+        let claims = read_claims(&token).context("that is no byeol token")?;
+        let disk = lock(&self.link).welcome().disk.clone();
+        if claims.disk != disk {
+            bail!(
+                "the token is for disk {}, this mount has {disk}",
+                claims.disk
+            );
+        }
+        if claims.exp <= unix_now() {
+            bail!("the token has expired");
+        }
+        let mut backlog = lock(&self.backlog);
+        let to_read_only = !claims.write && !self.read_only();
+        if to_read_only {
+            self.ship_all(&mut backlog, true)?;
+            let mut table = self.table();
+            table.set_shared(true);
+            table.forget_delegations();
+            self.works_ahead.store(false, Ordering::Relaxed);
+            self.read_only.store(true, Ordering::Relaxed);
+            *lock(&self.read_only_reason) = Some("the token is read-only".to_string());
+        }
+        {
+            let mut link = lock(&self.link);
+            link.update_token(token);
+            if to_read_only {
+                link.set_lease(Lease::ReadOnly);
+                link.set_delegated(Vec::new());
+            }
+        }
+        self.pull(&mut backlog, false);
+        if to_read_only {
+            eprintln!("byeol: the token is read-only now, so is the mount");
+        }
+
+        Ok(())
     }
 
     /// True for a read-only mount and after the lease was lost.
@@ -847,6 +983,10 @@ impl Shared {
         } else {
             link.set_lease(Lease::ReadOnly);
             self.read_only.store(true, Ordering::Relaxed);
+            *lock(&self.read_only_reason) = Some(format!(
+                "the lease was lost while {} changes had not reached the server",
+                lost.len()
+            ));
             self.lost.store(true, Ordering::Relaxed);
             eprintln!(
                 "byeol: LEASE LOST: other writers took over this disk while {} changes of this mount had \
@@ -1338,6 +1478,15 @@ pub fn fetch_nodes(
     Some((head_seq, restored, nodes))
 }
 
+/// How `byeol status` and the mount line name a lease.
+pub fn lease_name(lease: Lease) -> &'static str {
+    match lease {
+        Lease::Whole => "whole",
+        Lease::Shared => "shared",
+        Lease::ReadOnly => "read-only",
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -1433,10 +1582,13 @@ mod tests {
                         flush: None,
                         recalled: Vec::new(),
                     },
-                    Request::Tree => Response::Tree {
+                    Request::Nodes { inos } => Response::Nodes {
                         head_seq: 1,
                         restored: None,
-                        nodes: vec![root()],
+                        nodes: inos
+                            .iter()
+                            .map(|(ino, _)| (*ino == ROOT_INO).then(root))
+                            .collect(),
                     },
                     Request::Bye => return,
                     _ => Response::Error {
@@ -1487,6 +1639,7 @@ mod tests {
             server: losing_server(),
             tls: false,
             token: TokenSource::Fixed(mint_token(b"secret", &claims)),
+            given: Arc::default(),
         };
         let (stats, closing) = (Arc::new(Stats::default()), Arc::new(AtomicBool::new(false)));
         let link = Link::connect(target, stats.clone(), closing.clone()).unwrap();
@@ -1500,7 +1653,7 @@ mod tests {
             closing,
             cache.path().to_path_buf(),
             1 << 20,
-            false,
+            None,
             notices,
         );
         let file = NewInode {

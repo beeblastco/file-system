@@ -639,3 +639,174 @@ fn mounts_are_nosuid_and_nodev() {
     );
     mount.stop();
 }
+
+/// Runs `byeol` with `args` and `stdin`: whether it exited 0, and what it printed on stdout.
+fn byeol(args: &[&str], stdin: &str) -> (bool, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// What `byeol <command> <mountpoint>` answers, as JSON.
+fn ask(command: &str, mountpoint: &Path) -> serde_json::Value {
+    let (ok, printed) = byeol(&[command, mountpoint.to_str().unwrap()], "");
+    assert!(ok, "byeol {command} failed: {printed}");
+
+    serde_json::from_str(&printed).unwrap()
+}
+
+#[test]
+fn version_prints_crate_version() {
+    let expected = format!("byeol {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "version"] {
+        assert_eq!(byeol(&[flag], ""), (true, expected.clone()));
+    }
+}
+
+/// `byeol status` shows the lease and, once an operator released it while the mount held
+/// changes back, that the mount lost them and is read-only and why. The other commands answer.
+#[test]
+fn status_shows_lost_lease_and_read_only() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let mount = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let root = mount.path();
+    write_synced(&root.join("kept.txt"), b"shipped");
+    let status = ask("status", &root);
+    assert_eq!(
+        (
+            &status["lease"],
+            &status["read_only"],
+            &status["lost"],
+            &status["disk"]
+        ),
+        (
+            &"whole".into(),
+            &false.into(),
+            &false.into(),
+            &"main".into()
+        ),
+        "{status}"
+    );
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(ask("speed-test", &root)["round_trips"], 20);
+    assert_eq!(
+        ask("delegations", &root)["delegations"],
+        serde_json::json!([])
+    );
+    assert!(ask("invalidate", &root)["invalidated"].as_u64().unwrap() >= 2);
+    assert_eq!(fs::read(root.join("kept.txt")).unwrap(), b"shipped");
+    assert!(!byeol(&["status", "/nowhere/mounted"], "").0);
+
+    let clients: serde_json::Value =
+        serde_json::from_slice(&server.api("GET", "/v1/disks/main/clients", None).unwrap())
+            .unwrap();
+    let client = clients["clients"][0]["client"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut round = 0;
+    loop {
+        round += 1;
+        let stuck = format!("stuck-{round}.txt");
+        fs::write(root.join(&stuck), "never shipped").unwrap();
+        mount.signal(libc::SIGSTOP);
+        std::thread::sleep(Duration::from_millis(300));
+        if server.read(&format!("/{stuck}")).is_none() {
+            break;
+        }
+        assert!(round < 5, "the change was shipped every time");
+        mount.signal(libc::SIGCONT);
+    }
+    let release = serde_json::json!({ "client": client });
+    assert!(
+        server
+            .post_json("/v1/disks/main/leases/release", &release)
+            .is_some()
+    );
+    mount.signal(libc::SIGCONT);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let status = ask("status", &root);
+        if status["lost"] == true {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status["read_only"], true);
+    assert_eq!(status["lease"], "read-only");
+    let reason = status["read_only_reason"].as_str().unwrap();
+    assert!(reason.contains("lease was lost"), "{reason}");
+    assert!(!mount.stop().0);
+}
+
+/// `byeol update-token` with a read-only token ships what the mount kept back, gives up its
+/// lease and turns the mount read-only; reads keep working.
+#[test]
+fn update_token_to_read_only_turns_mount_read_only() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let mount = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let root = mount.path();
+    fs::write(root.join("before.txt"), "written before the switch").unwrap();
+    let (ok, printed) = byeol(
+        &["update-token", root.to_str().unwrap()],
+        &server.read_token(),
+    );
+    assert!(ok, "{printed}");
+    let answer: serde_json::Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(answer["read_only"], true);
+    assert_eq!(
+        server.read("/before.txt"),
+        Some(b"written before the switch".to_vec())
+    );
+    let status = ask("status", &root);
+    assert_eq!(status["read_only"], true);
+    assert_eq!(status["read_only_reason"], "the token is read-only");
+    assert_eq!(
+        fs::write(root.join("after.txt"), "x").unwrap_err().kind(),
+        ErrorKind::ReadOnlyFilesystem
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("before.txt")).unwrap(),
+        "written before the switch"
+    );
+    let leases: serde_json::Value =
+        serde_json::from_slice(&server.api("GET", "/v1/disks/main/leases", None).unwrap()).unwrap();
+    assert_eq!(leases["writers"], serde_json::json!([]));
+    let wrong = byeol(&["update-token", root.to_str().unwrap()], "not a token");
+    assert!(!wrong.0 && wrong.1.contains("no byeol token"), "{wrong:?}");
+    server.put("/later.txt", b"the reader keeps following");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fs::read(root.join("later.txt")).ok().as_deref()
+        != Some(b"the reader keeps following".as_slice())
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the mount stopped following"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(mount.stop().0);
+}
