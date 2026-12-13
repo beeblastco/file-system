@@ -13,6 +13,7 @@ import Byeol.Security
 import Byeol.Lazy
 import Byeol.Append
 import Byeol.Xattr
+import Byeol.Locks
 import Byeol.S3
 import Byeol.Access
 
@@ -704,6 +705,45 @@ theorem X_create_without_the_check_lets_the_second_win :
     let both := [[Xattr.Op.set 1 5 true false], [Xattr.Op.set 1 6 true false]]
     both.foldl (fun a c => (c.foldlM stepNoCreate a).getD a) [] = [(1, 6)] ∧
       Xattr.get (Xattr.serve [] both) 1 = some 5 := by
+  decide
+
+/-! ### File locks across mounts -/
+
+def lk (client owner start stop : Nat) (write : Bool) : Locks.Lock :=
+  ⟨client, owner, start, stop, write⟩
+
+/-- A server that grants every lock: two mounts both hold a write lock on byte 0. -/
+def grantAlways (s : Locks.State) : Locks.Input → Locks.State
+  | .set l unlock now => { s with held := s.held.flatMap (Locks.cut l) ++ (if unlock then [] else [l]) }
+  | i => Locks.step s i
+
+theorem L_grant_without_the_check_lets_two_writers_in :
+    let inputs := [Locks.Input.set (lk 1 0 0 9 true) false 0, .set (lk 2 0 0 0 true) false 0]
+    (inputs.foldl grantAlways ⟨[], []⟩).held = [lk 1 0 0 9 true, lk 2 0 0 0 true] ∧
+      (Locks.run ⟨[], []⟩ inputs).held = [lk 1 0 0 9 true] := by
+  decide
+
+/-- A check that compares mounts only: two processes of one mount both write byte 0. -/
+def conflictsByMount (a b : Locks.Lock) : Bool :=
+  a.client != b.client && Locks.overlap a b && (a.write || b.write)
+
+theorem L_check_by_mount_lets_two_owners_of_one_mount_in :
+    conflictsByMount (lk 1 0 0 0 true) (lk 1 1 0 0 true) = false ∧
+      Locks.conflicts (lk 1 0 0 0 true) (lk 1 1 0 0 true) = true := by
+  decide
+
+/-- A server that never lets the locks of a mount that died go: they block the others for good. -/
+def stepKeep (s : Locks.State) : Locks.Input → Locks.State
+  | .set l unlock now =>
+    if !unlock && s.held.any (Locks.conflicts l) then s
+    else { s with held := s.held.flatMap (Locks.cut l) ++ (if unlock then [] else [l]) }
+  | i => Locks.step s i
+
+theorem L_locks_of_a_dead_mount_kept_block_for_good :
+    let inputs := [Locks.Input.set (lk 1 0 0 0 true) false 0, .leave 1 false 1,
+      .set (lk 2 0 0 0 true) false 6]
+    (inputs.foldl stepKeep ⟨[], []⟩).held = [lk 1 0 0 0 true] ∧
+      (Locks.run ⟨[], []⟩ inputs).held = [lk 2 0 0 0 true] := by
   decide
 
 end Byeol.Controls

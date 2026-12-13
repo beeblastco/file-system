@@ -14,8 +14,8 @@ use crate::client::table::{
     slab_path,
 };
 use crate::proto::{
-    Attr, Ino, Kind, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response, Restored,
-    Usage, read_claims, unix_now,
+    Attr, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response,
+    Restored, Usage, read_claims, unix_now,
 };
 use anyhow::{Context, anyhow, bail};
 use fuser::ReplyWrite;
@@ -43,6 +43,8 @@ const NODES_PER_REQUEST: usize = 20_000;
 /// How long a mount waits between pulls while a `Notify` only says that others keep
 /// committing, so a busy writer elsewhere does not turn every commit into a pull here.
 const CATCH_UP_GAP: Duration = Duration::from_millis(20);
+/// How many pulls a mount makes at most to stand at the seq a lock was granted at.
+const CATCH_UP_PULLS: usize = 3;
 /// How often a writer pulls when no `Notify` asked it to. The server takes these pulls as the
 /// writer's sign of life, so this stays well under the server's grace of 5 s.
 const PULL_INTERVAL: Duration = Duration::from_secs(1);
@@ -59,6 +61,7 @@ const SHIP_INTERVAL: Duration = Duration::from_secs(1);
 /// How much one read of `prefetch` asks for.
 const PREFETCH_BYTES: u32 = 4 << 20;
 const TICK: Duration = Duration::from_millis(200);
+const TOLD_TIMEOUT: Duration = Duration::from_secs(2);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_OP_BYTES: u64 = 4 << 20;
 
@@ -77,6 +80,9 @@ pub struct Shared {
     /// Dirty bytes taken from the table that the server has not confirmed yet.
     in_flight_bytes: AtomicU64,
     link: Mutex<Link>,
+    /// The files and lock owners this mount may hold a lock for on the server, to give those
+    /// up when the owner closes the file.
+    locked: Mutex<HashSet<(Ino, u64)>>,
     /// Set when the lease was lost while changes had not reached the server.
     lost: AtomicBool,
     max_dirty_bytes: u64,
@@ -186,6 +192,7 @@ impl Shared {
             closing: closing,
             in_flight_bytes: AtomicU64::new(0),
             link: Mutex::new(link),
+            locked: Mutex::new(HashSet::new()),
             lost: AtomicBool::new(false),
             max_dirty_bytes: max_dirty_bytes,
             notices: notices,
@@ -499,6 +506,82 @@ impl Shared {
         }
 
         Ok((files, bytes))
+    }
+
+    /// Takes, changes or drops the lock of `owner` on `range` of `ino` on the server, so it excludes the
+    /// locks of every mount, or with `test` only asks what is in the way. Answers the lock in
+    /// the way; a set that meets one is not taken. Before a lock goes or turns into a read
+    /// lock, what this mount kept back reaches the server (the caller has the kernel hand over
+    /// what it holds first), and so does a file the server does not know yet; once a lock is
+    /// taken, the mount and the kernel drop what they
+    /// cached that others changed before it was granted.
+    pub fn file_lock(
+        &self,
+        ino: Ino,
+        owner: u64,
+        range: FileLock,
+        test: bool,
+    ) -> Result<Option<FileLock>, Errno> {
+        if !test && range.typ != libc::F_WRLCK {
+            self.ship(false).map_err(|_| libc::EIO)?;
+        }
+        let request = Request::Lock {
+            ino: ino,
+            owner: owner,
+            lock: range,
+            test: test,
+        };
+        let ask = || lock(&self.link).call(&request, Some(Instant::now() + READ_TIMEOUT));
+        let mut answer = ask();
+        if let Ok(Response::Error {
+            code: libc::ENOENT, ..
+        }) = answer
+        {
+            self.ship(false).map_err(|_| libc::EIO)?;
+            answer = ask();
+        }
+        let (head_seq, conflict) = match answer {
+            Ok(Response::Lock { head_seq, conflict }) => (head_seq, conflict),
+            Ok(Response::Error { code, .. }) => return Err(code),
+            _ => return Err(libc::EIO),
+        };
+        let whole = range.start == 0 && range.end >= i64::MAX as u64;
+        match range.typ {
+            _ if test || conflict.is_some() => {}
+            libc::F_UNLCK if whole => drop(lock(&self.locked).remove(&(ino, owner))),
+            libc::F_UNLCK => {}
+            _ => drop(lock(&self.locked).insert((ino, owner))),
+        }
+        if !test && conflict.is_none() && range.typ != libc::F_UNLCK {
+            let mut backlog = lock(&self.backlog);
+            for _ in 0..CATCH_UP_PULLS {
+                if lock(&self.link).seen() >= head_seq {
+                    break;
+                }
+                self.pull(&mut backlog, false);
+            }
+            drop(backlog);
+            self.told();
+        }
+
+        Ok(conflict)
+    }
+
+    /// Gives up every lock `owner` may hold on `ino`, as a close does. A failure leaves them to
+    /// the server, which drops them with the mount.
+    pub fn drop_locks(&self, ino: Ino, owner: u64) {
+        let everything = FileLock {
+            start: 0,
+            end: u64::MAX,
+            typ: libc::F_UNLCK,
+            pid: 0,
+        };
+        let _ = self.file_lock(ino, owner, everything, false);
+    }
+
+    /// True when `owner` may hold a lock on `ino`.
+    pub fn may_lock(&self, ino: Ino, owner: u64) -> bool {
+        lock(&self.locked).contains(&(ino, owner))
     }
 
     /// Sets the extended attribute `name` of an inode, or removes it with None, on the server
@@ -1200,6 +1283,15 @@ impl Shared {
         drop(link);
         self.reload(backlog);
         self.release_parked();
+    }
+
+    /// Waits until the kernel was told everything queued so far, up to `TOLD_TIMEOUT`: the
+    /// kernel may hold a call to forget a name until the mount answered a request that is
+    /// itself waiting.
+    fn told(&self) {
+        let (done, told) = std::sync::mpsc::channel();
+        self.notice(vec![Stale::Barrier(done)]);
+        let _ = told.recv_timeout(TOLD_TIMEOUT);
     }
 
     /// Queues what the kernel must forget.

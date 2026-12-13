@@ -13,6 +13,7 @@ mod extent;
 mod grep;
 mod import;
 mod lease;
+mod locks;
 mod metrics;
 mod orphans;
 mod patch;

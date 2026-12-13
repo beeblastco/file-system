@@ -8,19 +8,20 @@ use crate::client::shared::Shared;
 use crate::client::table::{
     Change, Errno, Found, Located, NOT_LISTED, NewInode, Table, Xattrs, now_ns,
 };
-use crate::proto::{Attr, Ino, Kind, Usage};
+use crate::proto::{Attr, FileLock, Ino, Kind, Usage};
 use fuser::consts::{
-    FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_PARALLEL_DIROPS, FUSE_POSIX_ACL,
-    FUSE_WRITEBACK_CACHE,
+    FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_FLOCK_LOCKS, FUSE_PARALLEL_DIROPS,
+    FUSE_POSIX_ACL, FUSE_POSIX_LOCKS, FUSE_WRITEBACK_CACHE,
 };
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
-    Request, TimeOrNow,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyLock, ReplyOpen, ReplyStatfs, ReplyWrite,
+    ReplyXattr, Request, TimeOrNow,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -36,7 +37,10 @@ const RENAME_WHITEOUT: u32 = 4;
 /// it does not trust what it cached for longer than this.
 const SHARED_TTL: Duration = Duration::from_secs(1);
 const STATFS_BLOCKS: u64 = 1 << 32;
-const OP_NAMES: [&str; 28] = [
+/// The first and the longest wait before a lock that waits asks the server again.
+const LOCK_FIRST_NAP: Duration = Duration::from_millis(1);
+const LOCK_LONGEST_NAP: Duration = Duration::from_millis(50);
+const OP_NAMES: [&str; 30] = [
     "create",
     "flush",
     "forget",
@@ -65,6 +69,8 @@ const OP_NAMES: [&str; 28] = [
     "listxattr",
     "removexattr",
     "setxattr",
+    "getlk",
+    "setlk",
 ];
 /// A cached read of at least this much is copied and answered on a worker, so the kernel's
 /// read-ahead requests run side by side; a smaller one is answered at once.
@@ -125,6 +131,7 @@ pub struct ByeolFs {
     writeback: bool,
     /// Extended attributes and POSIX ACLs are on (`--xattrs`).
     xattrs: bool,
+    mountpoint: Arc<PathBuf>,
 }
 
 /// Work that may wait on the server.
@@ -210,6 +217,7 @@ impl ByeolFs {
         ops: Arc<OpStats>,
         writeback: bool,
         xattrs: bool,
+        mountpoint: PathBuf,
     ) -> ByeolFs {
         let (jobs, queue) = channel();
         let queue = Arc::new(Mutex::new(queue));
@@ -228,6 +236,7 @@ impl ByeolFs {
             shared: shared,
             writeback: writeback,
             xattrs: xattrs,
+            mountpoint: Arc::new(mountpoint),
         }
     }
 
@@ -408,6 +417,8 @@ impl Filesystem for ByeolFs {
             (FUSE_CACHE_SYMLINKS, "cache_symlinks"),
             (FUSE_PARALLEL_DIROPS, "parallel_dirops"),
             (FUSE_AUTO_INVAL_DATA, "auto_inval_data"),
+            (FUSE_POSIX_LOCKS, "posix_locks"),
+            (FUSE_FLOCK_LOCKS, "flock_locks"),
         ];
         if self.writeback {
             wanted.push((FUSE_WRITEBACK_CACHE, "writeback_cache"));
@@ -535,10 +546,19 @@ impl Filesystem for ByeolFs {
         _request: &Request,
         ino: u64,
         _handle: u64,
-        _lock_owner: u64,
+        lock_owner: u64,
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(1);
+        if self.shared.may_lock(ino, lock_owner) {
+            let root = Arc::clone(&self.mountpoint);
+            self.later(move |shared| {
+                let _ = write_back(&root);
+                shared.drop_locks(ino, lock_owner);
+                reply.ok();
+            });
+            return;
+        }
         if self.shared.works_ahead() {
             reply.ok();
             return;
@@ -597,6 +617,35 @@ impl Filesystem for ByeolFs {
             Ok(attr) => reply.attr(&ttl(&self.shared), &file_attr(&attr)),
             Err(code) => reply.error(code),
         }
+    }
+
+    /// F_GETLK: the lock of another owner, on any mount, that stands in the way.
+    fn getlk(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        owner: u64,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        reply: ReplyLock,
+    ) {
+        let _timed = self.ops.time(28);
+        let lock = FileLock {
+            start: start,
+            end: end,
+            typ: typ,
+            pid: pid,
+        };
+        self.later(
+            move |shared| match shared.file_lock(ino, owner, lock, true) {
+                Ok(Some(found)) => reply.locked(found.start, found.end, found.typ, found.pid),
+                Ok(None) => reply.locked(start, end, libc::F_UNLCK, 0),
+                Err(code) => reply.error(code),
+            },
+        );
     }
 
     fn getxattr(
@@ -838,6 +887,26 @@ impl Filesystem for ByeolFs {
         }
     }
 
+    /// A close of the last descriptor of an open file: its flock locks go.
+    fn release(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        _flags: i32,
+        lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        match lock_owner.filter(|owner| self.shared.may_lock(ino, *owner)) {
+            Some(owner) => self.later(move |shared| {
+                shared.drop_locks(ino, owner);
+                reply.ok();
+            }),
+            None => reply.ok(),
+        }
+    }
+
     fn releasedir(
         &mut self,
         _request: &Request,
@@ -950,6 +1019,53 @@ impl Filesystem for ByeolFs {
             self.change(&[], server, move |shared| {
                 reply_attr(shared, shared.set_attr(ino, change), reply)
             });
+        }
+    }
+
+    /// fcntl F_SETLK and F_SETLKW, and flock, which the kernel sends as a lock on the whole
+    /// file. A lock that waits (`sleep`) asks the server again until it gets it, on a thread
+    /// of its own so the workers stay free.
+    fn setlk(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        owner: u64,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.ops.time(29);
+        let lock = FileLock {
+            start: start,
+            end: end,
+            typ: typ,
+            pid: pid,
+        };
+        let (shared, root) = (Arc::clone(&self.shared), Arc::clone(&self.mountpoint));
+        let take = move || {
+            if typ != libc::F_WRLCK
+                && let Err(code) = write_back(&root)
+            {
+                return reply.error(code);
+            }
+            let mut nap = LOCK_FIRST_NAP;
+            loop {
+                match shared.file_lock(ino, owner, lock, false) {
+                    Ok(None) => return reply.ok(),
+                    Ok(Some(_)) if sleep => std::thread::sleep(nap),
+                    Ok(Some(_)) => return reply.error(libc::EAGAIN),
+                    Err(code) => return reply.error(code),
+                }
+                nap = (nap * 2).min(LOCK_LONGEST_NAP);
+            }
+        };
+        match sleep {
+            true => drop(std::thread::spawn(take)),
+            false => self.later(move |_| take()),
         }
     }
 
@@ -1124,6 +1240,19 @@ fn no_inode() -> Attr {
 }
 
 /// Locks a mutex, also one a panicked thread held.
+/// Has the kernel write what it holds dirty on this mount, mapped pages included, to the mount
+/// (syncfs on its root), so a lock given up leaves nothing behind for the next holder.
+fn write_back(root: &Path) -> Result<(), Errno> {
+    let dir =
+        std::fs::File::open(root).map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?;
+    match unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&dir)) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)),
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()

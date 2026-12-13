@@ -18,6 +18,7 @@ use super::conn::TOKEN_GRACE;
 use super::exclude::Placed;
 use super::extent::{BUCKET, Extent, ExtentMap, Piece};
 use super::lease::{Join, LeaseTable, Resume};
+use super::locks::{Held, Locks};
 use super::orphans::Orphans;
 use super::plain::{self, Plain};
 use super::segment::{self, Body, Header, Writer};
@@ -599,6 +600,7 @@ struct State {
     leases: LeaseTable,
     lifecycle: VecDeque<Lifecycle>,
     orphans: Orphans,
+    locks: Locks,
     /// The sum of all file sizes in the head's tree, kept up to date by each record.
     usage_bytes: u64,
     /// Per client: its live connections, and when the last one ended.
@@ -1007,6 +1009,19 @@ impl Disk {
         released
     }
 
+    /// Takes, changes or drops a file lock of a mount, or with `test` only looks. Answers the
+    /// head seq and the lock of another owner in the way, None when there is none.
+    pub fn file_lock(&self, ino: Ino, lock: Held, test: bool) -> (u64, Option<Held>) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        let conflict = match test {
+            true => state.locks.test(ino, &lock, now),
+            false => state.locks.set(ino, lock, now).err(),
+        };
+
+        (state.head.seq, conflict)
+    }
+
     /// How many connections the disk has now.
     pub fn connection_count(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
@@ -1018,6 +1033,7 @@ impl Disk {
         let mut state = self.lock();
         let head = state.head.seq;
         state.orphans.joined(client_id, head);
+        state.locks.joined(client_id);
         let connected = state
             .connected
             .entry(client_id.to_string())
@@ -1100,6 +1116,7 @@ impl Disk {
         if state.orphans.left(client_id, clean, now) {
             self.orphans_released();
         }
+        state.locks.left(client_id, clean, now);
         if !write {
             return;
         }
@@ -1271,6 +1288,7 @@ impl Disk {
                 leases: leases,
                 lifecycle: recovered.lifecycle,
                 orphans: Orphans::default(),
+                locks: Locks::default(),
                 usage_bytes: usage_bytes,
                 connected: HashMap::new(),
                 listed: HashMap::new(),

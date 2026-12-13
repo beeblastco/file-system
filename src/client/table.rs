@@ -78,6 +78,8 @@ pub enum Stale {
     Attr(Ino),
     Data(Ino),
     Entry(Ino, Vec<u8>),
+    /// Answered once the kernel was told everything queued before it.
+    Barrier(std::sync::mpsc::Sender<()>),
 }
 
 /// Attribute changes of one `setattr` call. `None` leaves a field alone.

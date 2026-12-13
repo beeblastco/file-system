@@ -183,6 +183,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         Arc::clone(&ops),
         writeback,
         options.xattrs,
+        options.mountpoint.clone(),
     );
     let mut session = match Session::new(filesystem, &options.mountpoint, &mount_options(read_only))
     {
@@ -437,6 +438,10 @@ fn tell_kernel(notifier: &Notifier, stale: Receiver<Stale>) {
             Stale::Attr(ino) => notifier.inval_inode(ino, -1, 0),
             Stale::Data(ino) => notifier.inval_inode(ino, 0, 0),
             Stale::Entry(parent, name) => notifier.inval_entry(parent, OsStr::from_bytes(&name)),
+            Stale::Barrier(done) => {
+                let _ = done.send(());
+                Ok(())
+            }
         };
     }
 }

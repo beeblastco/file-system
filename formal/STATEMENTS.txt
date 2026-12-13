@@ -1,4 +1,4 @@
-AUDIT PASSED: 3141 declarations, 1388 theorems, standard axioms only
+AUDIT PASSED: 3269 declarations, 1442 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -316,6 +316,25 @@ Byeol.Prealloc.Survives 1 stale stale ∧
   Byeol.Prealloc.recover stale = [1, 99] ∧
     (¬∃ k, List.take k [1] = [1, 99]) ∧ Byeol.Prealloc.recover (Byeol.Prealloc.file [1] 1) = [1]
 
+Byeol.Controls.L_check_by_mount_lets_two_owners_of_one_mount_in
+  Byeol.Controls.conflictsByMount (Byeol.Controls.lk 1 0 0 0 true) (Byeol.Controls.lk 1 1 0 0 true) = false ∧
+  Byeol.Locks.conflicts (Byeol.Controls.lk 1 0 0 0 true) (Byeol.Controls.lk 1 1 0 0 true) = true
+
+Byeol.Controls.L_grant_without_the_check_lets_two_writers_in
+  have inputs :=
+  [Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 9 true) false 0,
+    Byeol.Locks.Input.set (Byeol.Controls.lk 2 0 0 0 true) false 0];
+(List.foldl Byeol.Controls.grantAlways { held := [], left := [] } inputs).held =
+    [Byeol.Controls.lk 1 0 0 9 true, Byeol.Controls.lk 2 0 0 0 true] ∧
+  (Byeol.Locks.run { held := [], left := [] } inputs).held = [Byeol.Controls.lk 1 0 0 9 true]
+
+Byeol.Controls.L_locks_of_a_dead_mount_kept_block_for_good
+  have inputs :=
+  [Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 0 true) false 0, Byeol.Locks.Input.leave 1 false 1,
+    Byeol.Locks.Input.set (Byeol.Controls.lk 2 0 0 0 true) false 6];
+(List.foldl Byeol.Controls.stepKeep { held := [], left := [] } inputs).held = [Byeol.Controls.lk 1 0 0 0 true] ∧
+  (Byeol.Locks.run { held := [], left := [] } inputs).held = [Byeol.Controls.lk 2 0 0 0 true]
+
 Byeol.Controls.MP_complete_early_shows_a_part
   have k :=
   Byeol.Plain.urun { early := true } { object := [1], inflight := none }
@@ -434,6 +453,11 @@ Byeol.Theorems.confined_op_stays_inside
       Byeol.Confine.opInside inside op = true →
         t.applyOp op time = Except.ok t' → ∀ (j : Byeol.Ino), t'.get j ≠ t.get j → inside j = true ∨ t.get j = none
 
+Byeol.Theorems.dead_mount_locks_go
+  ∀ (s : Byeol.Locks.State) (c t now : Nat),
+  (c, t) ∈ s.left →
+    t + Byeol.Locks.grace ≤ now → ∀ (l : Byeol.Locks.Lock), l ∈ (Byeol.Locks.expire s now).held → l.client ≠ c
+
 Byeol.Theorems.delegation_blocks_foreign_commits
   ∀ {s s' : Byeol.Lease.Leases} {cl : Option Nat} {parent : Nat → Option Nat} {fuel : Nat} {dirs subs : List Nat}
   {now : Nat},
@@ -459,6 +483,9 @@ Byeol.Theorems.exclude_changes_commute
       ∀ (k : Byeol.Plain.Key),
         k ∈ Byeol.Plain.changeExclude (Byeol.Plain.changeExclude cur a1 r1) a2 r2 ↔
           k ∈ Byeol.Plain.changeExclude (Byeol.Plain.changeExclude cur a2 r2) a1 r1
+
+Byeol.Theorems.file_locks_exclude
+  ∀ (inputs : List Byeol.Locks.Input), Byeol.Locks.Exclusive (Byeol.Locks.run { held := [], left := [] } inputs)
 
 Byeol.Theorems.if_version_ctime_only_refuses_change_to_same_inode
   ∀ {a b : Byeol.Head},

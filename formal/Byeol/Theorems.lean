@@ -559,4 +559,20 @@ theorem xattr_create_once (a : Xattr.Attrs) (n v w : Nat) (h : Xattr.get a n = n
     Xattr.get (Xattr.serve a [[.set n v true false], [.set n w true false]]) n = some v :=
   Xattr.create_once a n v w h
 
+/-! ## File locks across mounts (`Locks.lean`) -/
+
+/-- Whatever mounts lock, unlock, leave and come back, no two locks of different owners that
+overlap are held with one of them writing, also when they are on different mounts or are two
+processes of one mount. `Controls.L_grant_without_the_check_lets_two_writers_in`,
+`Controls.L_check_by_mount_lets_two_owners_of_one_mount_in`. -/
+theorem file_locks_exclude (inputs : List Locks.Input) :
+    Locks.Exclusive (Locks.run ⟨[], []⟩ inputs) :=
+  Locks.run_exclusive ⟨[], []⟩ inputs (by intro a ha; simp at ha)
+
+/-- The locks of a mount that left without a goodbye hold nothing once the grace has passed.
+`Controls.L_locks_of_a_dead_mount_kept_block_for_good`. -/
+theorem dead_mount_locks_go (s : Locks.State) (c t now : Nat) (hl : (c, t) ∈ s.left)
+    (hn : t + Locks.grace ≤ now) : ∀ l ∈ (Locks.expire s now).held, l.client ≠ c :=
+  Locks.departed_locks_go s c t now hl hn
+
 end Byeol.Theorems

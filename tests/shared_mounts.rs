@@ -2052,3 +2052,259 @@ fn admin_force_release_turns_holder_read_only() {
         "{printed}"
     );
 }
+
+/// fcntl on `file`: F_SETLK, or F_SETLKW with `wait`, of `typ` on bytes `start..start + len`.
+/// The errno on failure.
+fn set_lock(file: &File, typ: i32, start: i64, len: i64, wait: bool) -> Result<(), i32> {
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = typ as i16;
+    lock.l_whence = libc::SEEK_SET as i16;
+    lock.l_start = start;
+    lock.l_len = len;
+    let command = if wait { libc::F_SETLKW } else { libc::F_SETLK };
+    match unsafe { libc::fcntl(file.as_raw_fd(), command, &lock) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+    }
+}
+
+/// fcntl F_GETLK on `file`: the type and pid of the lock in the way of a write lock on
+/// `start..start + len`.
+fn lock_in_the_way(file: &File, start: i64, len: i64) -> (i32, i32) {
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as i16;
+    lock.l_whence = libc::SEEK_SET as i16;
+    lock.l_start = start;
+    lock.l_len = len;
+    assert_eq!(
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) },
+        0
+    );
+
+    (i32::from(lock.l_type), lock.l_pid)
+}
+
+/// fcntl and flock locks taken on one mount exclude those of another: a conflicting lock is
+/// refused, F_GETLK shows it, a waiting lock gets it once it goes, a close gives locks up (a
+/// flock as the kernel releases the file, just after the close), and the locks of a mount that
+/// dies go within the grace.
+#[test]
+fn fcntl_lock_excludes_across_mounts() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    fs::write(first.path().join("db"), "data").unwrap();
+    eventually("the file on b", SEEN_WITHIN, || {
+        second.path().join("db").exists()
+    });
+    let open = |mount: &Mount| {
+        let path = mount.path().join("db");
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    };
+    let (on_a, on_b) = (open(&first), open(&second));
+
+    set_lock(&on_a, libc::F_WRLCK, 0, 10, false).unwrap();
+    assert_eq!(
+        set_lock(&on_b, libc::F_WRLCK, 5, 1, false),
+        Err(libc::EAGAIN)
+    );
+    assert_eq!(
+        set_lock(&on_b, libc::F_RDLCK, 9, 5, false),
+        Err(libc::EAGAIN)
+    );
+    assert_eq!(lock_in_the_way(&on_b, 0, 1), (libc::F_WRLCK, 0));
+    set_lock(&on_b, libc::F_RDLCK, 20, 10, false).unwrap();
+    let waited = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let started = Instant::now();
+            set_lock(&on_b, libc::F_WRLCK, 0, 10, true).unwrap();
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "the waiting lock did not wait");
+        set_lock(&on_a, libc::F_UNLCK, 0, 10, false).unwrap();
+
+        waiting.join().unwrap()
+    });
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    assert_eq!(
+        set_lock(&on_a, libc::F_RDLCK, 0, 1, false),
+        Err(libc::EAGAIN)
+    );
+    drop(on_b);
+    set_lock(&on_a, libc::F_WRLCK, 0, 0, false).unwrap();
+    set_lock(&on_a, libc::F_UNLCK, 0, 0, false).unwrap();
+
+    let flocked = open(&first);
+    assert_eq!(
+        unsafe { libc::flock(flocked.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
+    let other = open(&second);
+    let try_flock =
+        |file: &File| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(try_flock(&other), -1);
+    drop(flocked);
+    eventually("the flock to go with its file", SEEN_WITHIN, || {
+        try_flock(&other) == 0
+    });
+    drop(other);
+
+    eventually("the flock on b to go", SEEN_WITHIN, || {
+        set_lock(&on_a, libc::F_WRLCK, 0, 0, false).is_ok()
+    });
+    let on_b = open(&second);
+    assert_eq!(
+        set_lock(&on_b, libc::F_WRLCK, 0, 1, false),
+        Err(libc::EAGAIN)
+    );
+    first.kill();
+    drop(on_a);
+    let freed = eventually(
+        "the dead mount's lock to go",
+        Duration::from_secs(15),
+        || set_lock(&on_b, libc::F_WRLCK, 0, 1, false).is_ok(),
+    );
+    eprintln!("a dead mount's lock went after {freed:?} (grace 5 s)");
+    drop(on_b);
+    assert!(second.stop().0);
+}
+
+/// Runs `code` in python3 with sqlite3 and `args` in `sys.argv[1:]`; panics on failure, answers
+/// what it printed.
+fn sqlite(code: &str, args: &[&str]) -> String {
+    let output = Command::new("python3")
+        .args(["-I", "-c", code])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    String::from_utf8(output.stdout).unwrap()
+}
+
+const SQLITE_WRITER: &str = r#"
+import sqlite3, sys
+path, who, rows = sys.argv[1], sys.argv[2], int(sys.argv[3])
+con = sqlite3.connect(path, timeout=120, isolation_level=None)
+con.execute("pragma synchronous=full")
+for n in range(rows):
+    con.execute("begin immediate")
+    con.execute("insert into t values (?, ?)", (who, n))
+    con.execute("commit")
+con.close()
+"#;
+
+const SQLITE_CHECK: &str = r#"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1], timeout=120)
+print(con.execute("pragma integrity_check").fetchone()[0], con.execute("select count(*), count(distinct who || n) from t").fetchone())
+"#;
+
+/// Three mounts write one SQLite database at the same time in rollback-journal mode (journal
+/// deleted or truncated): every committed row is there and `integrity_check` says ok on every
+/// mount. SQLite's own fcntl locks, held across mounts by the server, keep the writers in
+/// turn. Mounts that write one file together run without the kernel's writeback cache, as for
+/// appends. WAL keeps its index in shared memory, which mounts do not share: WAL is for one
+/// mount at a time (`sqlite_wal_survives_remount_on_other_mount`).
+#[test]
+fn sqlite_on_three_mounts_at_once() {
+    const ROWS: usize = 40;
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let flags = ["--no-writeback-cache"];
+    let mounts: Vec<Mount> = (0..3)
+        .map(|_| Mount::start(&server.mounts, &server.token(), &flags).unwrap())
+        .collect();
+    for mode in ["delete", "truncate"] {
+        let db = format!("{mode}.db");
+        let first = mounts[0].path().join(&db);
+        let setup = format!(
+            "import sqlite3, sys\ncon = sqlite3.connect(sys.argv[1])\n\
+             con.execute('pragma journal_mode={mode}')\n\
+             con.execute('create table t (who text, n integer)')\ncon.commit()"
+        );
+        sqlite(&setup, &[first.to_str().unwrap()]);
+        for mount in &mounts {
+            eventually("the database on every mount", SEEN_WITHIN, || {
+                mount.path().join(&db).exists()
+            });
+        }
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for (index, mount) in mounts.iter().enumerate() {
+                let path = mount.path().join(&db);
+                let who = format!("m{index}");
+                scope.spawn(move || {
+                    let rows = ROWS.to_string();
+                    sqlite(SQLITE_WRITER, &[path.to_str().unwrap(), &who, &rows])
+                });
+            }
+        });
+        let took = started.elapsed();
+        let want = format!("ok ({0}, {0})\n", 3 * ROWS);
+        for mount in &mounts {
+            let path = mount.path().join(&db);
+            assert_eq!(
+                sqlite(SQLITE_CHECK, &[path.to_str().unwrap()]),
+                want,
+                "{mode}"
+            );
+        }
+        eprintln!(
+            "sqlite journal_mode={mode}: {} transactions from three mounts in {took:?}, \
+             integrity ok",
+            3 * ROWS
+        );
+    }
+    for mount in mounts {
+        assert!(mount.stop().0);
+    }
+}
+
+/// A WAL database left with frames not checkpointed by a writer that died opens on another
+/// mount after the first unmounted: SQLite recovers the WAL and every committed row is there.
+#[test]
+fn sqlite_wal_survives_remount_on_other_mount() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let db = first.path().join("state.db");
+    let writer = r#"
+import os, sqlite3, sys
+con = sqlite3.connect(sys.argv[1], isolation_level=None)
+con.execute("pragma journal_mode=wal")
+con.execute("pragma wal_autocheckpoint=0")
+con.execute("create table t (n integer)")
+for n in range(100):
+    con.execute("insert into t values (?)", (n,))
+assert os.path.getsize(sys.argv[1] + "-wal") > 0
+os._exit(0)
+"#;
+    sqlite(writer, &[db.to_str().unwrap()]);
+    assert!(first.stop().0);
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let db = second.path().join("state.db");
+    let check = r#"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+print(con.execute("pragma integrity_check").fetchone()[0], con.execute("select count(*) from t").fetchone()[0])
+"#;
+    assert_eq!(sqlite(check, &[db.to_str().unwrap()]), "ok 100\n");
+    assert!(second.stop().0);
+}

@@ -245,6 +245,25 @@ pub enum Request {
     Xattrs {
         ino: Ino,
     },
+    /// Sets, changes or (`F_UNLCK`) drops the lock of `owner` of this mount on `lock.start` to
+    /// `lock.end` of `ino`, as fcntl and flock do; with `test` only asks what is in the way.
+    /// Answered with `Lock`. Locks of all the disk's mounts exclude each other.
+    Lock {
+        ino: Ino,
+        owner: u64,
+        lock: FileLock,
+        test: bool,
+    },
+}
+
+/// A byte range lock: `start` to `end` inclusive, `typ` `F_RDLCK`, `F_WRLCK` or `F_UNLCK`, and
+/// the pid that holds it (0 for one on another mount).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct FileLock {
+    pub start: u64,
+    pub end: u64,
+    pub typ: i32,
+    pub pid: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -331,6 +350,13 @@ pub enum Response {
     /// Every extended attribute of an inode, by name.
     Xattrs {
         xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+    /// The lock in the way of a `Lock`, None when there is none: the lock was taken, or a test
+    /// found nothing. `head_seq` is the disk's seq when it was answered: a mount that took a
+    /// lock reads nothing older than that.
+    Lock {
+        head_seq: u64,
+        conflict: Option<FileLock>,
     },
 }
 

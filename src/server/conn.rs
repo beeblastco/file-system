@@ -8,11 +8,12 @@
 
 use super::admin::components;
 use super::disk::{ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation};
+use super::locks::Held;
 use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Server, is_disk_id};
 use crate::proto::{
-    Audience, Changed, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Node, Op,
-    ROOT_INO, Response, Usage, data_header, is_sub, parse_version, unix_now, verify_token,
+    Audience, Changed, Claims, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Node,
+    Op, ROOT_INO, Response, Usage, data_header, is_sub, parse_version, unix_now, verify_token,
 };
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
@@ -110,6 +111,12 @@ enum Incoming<'a> {
     },
     Xattrs {
         ino: Ino,
+    },
+    Lock {
+        ino: Ino,
+        owner: u64,
+        lock: FileLock,
+        test: bool,
     },
 }
 
@@ -661,6 +668,39 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             let xattrs = xattrs.ok_or_else(|| Refusal::new(libc::ENOENT, "no such inode"))?;
 
             Ok(Response::Xattrs { xattrs: xattrs })
+        }
+        Incoming::Lock {
+            ino,
+            owner,
+            lock,
+            test,
+        } => {
+            let ino = session.inbound(ino);
+            let (table, ..) = session.disk.tree();
+            if !session.reaches(&table, ino) || table.attr(ino).is_none() {
+                return Err(Refusal::new(libc::ENOENT, "no such inode"));
+            }
+            let held = Held {
+                client: session.client_id.clone(),
+                owner: owner,
+                start: lock.start,
+                end: lock.end.max(lock.start),
+                typ: lock.typ,
+                pid: lock.pid,
+            };
+            let (head_seq, conflict) = session.disk.file_lock(ino, held, test);
+            let client = &session.client_id;
+            let conflict = conflict.map(|held| FileLock {
+                start: held.start,
+                end: held.end,
+                typ: held.typ,
+                pid: if held.client == *client { held.pid } else { 0 },
+            });
+
+            Ok(Response::Lock {
+                head_seq: head_seq,
+                conflict: conflict,
+            })
         }
         Incoming::Usage => {
             let (bytes, inodes) = session.disk.usage();
@@ -1704,6 +1744,23 @@ mod tests {
             decode(&reader).unwrap(),
             Incoming::Reader { token, client_id } if token == "t" && client_id == "c"
         ));
+        let lock = FileLock {
+            start: 1,
+            end: 2,
+            typ: 1,
+            pid: 3,
+        };
+        let locked = bincode::serialize(&Request::Lock {
+            ino: 7,
+            owner: 8,
+            lock: lock,
+            test: true,
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&locked).unwrap(),
+            Incoming::Lock { ino: 7, owner: 8, lock: found, test: true } if found == lock
+        ));
         let xattrs = bincode::serialize(&Request::Xattrs { ino: 7 }).unwrap();
         assert!(matches!(
             decode(&xattrs).unwrap(),
@@ -1732,7 +1789,8 @@ mod tests {
                 | Request::Usage
                 | Request::RevokeSelf { .. }
                 | Request::Reader { .. }
-                | Request::Xattrs { .. } => {}
+                | Request::Xattrs { .. }
+                | Request::Lock { .. } => {}
             }
         }
     }

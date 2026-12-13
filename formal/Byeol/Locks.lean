@@ -1,0 +1,179 @@
+/-!
+File locks across mounts (`Locks` in `src/server/locks.rs`). A lock is held by an owner of one
+mount (`client`, `owner`) on bytes `start` to `stop`, for reading or writing. The server grants
+a lock only when no lock of another owner overlaps it with either one writing; the owner's own
+locks there are cut away first, as fcntl replaces them. A mount's locks go when it says goodbye,
+and `grace` after it left otherwise; a mount that comes back in time keeps them.
+
+Not modelled: the data a lock makes the mount ship and pull, flock's whole-file locks (the code
+takes them as locks on every byte), the pid reported to F_GETLK.
+-/
+
+namespace Byeol.Locks
+
+def grace : Nat := 5
+
+structure Lock where
+  client : Nat
+  owner : Nat
+  start : Nat
+  stop : Nat
+  write : Bool
+  deriving DecidableEq, Repr
+
+def same (a b : Lock) : Bool := a.client == b.client && a.owner == b.owner
+
+def overlap (a b : Lock) : Bool := a.start ≤ b.stop && b.start ≤ a.stop
+
+/-- Two locks of different owners that overlap, one of them writing. -/
+def conflicts (a b : Lock) : Bool := !same a b && overlap a b && (a.write || b.write)
+
+structure State where
+  held : List Lock
+  /-- Mounts whose last connection ended without a goodbye, and when. -/
+  left : List (Nat × Nat)
+
+/-- Locks of mounts gone for the grace go. -/
+def expire (s : State) (now : Nat) : State :=
+  { s with held := s.held.filter (fun l => !s.left.any (fun p => p.1 == l.client && p.2 + grace ≤ now)) }
+
+/-- What stays of an owner's lock `l` when the same owner sets `req`: the parts outside it. -/
+def cut (req l : Lock) : List Lock :=
+  if same l req && overlap l req then
+    (if l.start < req.start then [{ l with stop := req.start - 1 }] else []) ++
+      (if req.stop < l.stop then [{ l with start := req.stop + 1 }] else [])
+  else [l]
+
+inductive Input where
+  | set (l : Lock) (unlock : Bool) (now : Nat)
+  | leave (client : Nat) (clean : Bool) (now : Nat)
+  | join (client : Nat)
+
+def step (s : State) : Input → State
+  | .set l unlock now =>
+    let e := expire s now
+    if !unlock && e.held.any (conflicts l) then e
+    else { e with held := e.held.flatMap (cut l) ++ (if unlock then [] else [l]) }
+  | .leave c clean now =>
+    if clean then { held := s.held.filter (·.client != c), left := s.left.filter (·.1 != c) }
+    else { s with left := (c, now) :: s.left.filter (·.1 != c) }
+  | .join c => { s with left := s.left.filter (·.1 != c) }
+
+def run (s : State) (inputs : List Input) : State := inputs.foldl step s
+
+/-- No two locks held conflict. -/
+def Exclusive (s : State) : Prop := ∀ a ∈ s.held, ∀ b ∈ s.held, conflicts a b = false
+
+theorem conflicts_comm (a b : Lock) : conflicts a b = conflicts b a := by
+  unfold conflicts same overlap
+  cases a; cases b
+  simp only [Bool.and_comm, Bool.or_comm, beq_iff_eq, eq_comm (a := (_ : Nat))]
+  grind
+
+/-- `p` is a part of `l`: same owner and mode, inside its bytes. -/
+def Within (p l : Lock) : Prop :=
+  p.client = l.client ∧ p.owner = l.owner ∧ p.write = l.write ∧ l.start ≤ p.start ∧ p.stop ≤ l.stop
+
+theorem conflicts_within (a a' b b' : Lock) (ha : Within a' a) (hb : Within b' b)
+    (h : conflicts a' b' = true) : conflicts a b = true := by
+  obtain ⟨c1, o1, w1, s1, e1⟩ := ha
+  obtain ⟨c2, o2, w2, s2, e2⟩ := hb
+  unfold conflicts same overlap at *
+  grind
+
+theorem cut_within (req l p : Lock) (h : p ∈ cut req l) : Within p l := by
+  unfold cut at h
+  unfold Within
+  split at h
+  · rename_i hs
+    unfold same overlap at hs
+    grind
+  · simp only [List.mem_singleton] at h; subst h
+    exact ⟨rfl, rfl, rfl, Nat.le_refl _, Nat.le_refl _⟩
+
+/-- A part of a lock of another owner than `req`'s is the lock itself. -/
+theorem cut_other (req l p : Lock) (h : p ∈ cut req l) (hs : same l req = false) : p = l := by
+  unfold cut at h
+  simp [hs] at h
+  exact h
+
+theorem cut_same (req l p : Lock) (h : p ∈ cut req l) : same p l = true := by
+  obtain ⟨c, o, -⟩ := cut_within req l p h
+  simp [same, c, o]
+
+theorem expire_sub (s : State) (now : Nat) : ∀ l ∈ (expire s now).held, l ∈ s.held := by
+  intro l hl
+  exact (List.mem_filter.mp hl).1
+
+theorem same_no_conflict (a b : Lock) (h : same a b = true) : conflicts a b = false := by
+  simp [conflicts, h]
+
+/-- Every step keeps the locks held exclusive. -/
+theorem step_exclusive (s : State) (i : Input) (h : Exclusive s) : Exclusive (step s i) := by
+  cases i with
+  | set l unlock now =>
+    have he : Exclusive (expire s now) := fun a ha b hb =>
+      h a (expire_sub s now a ha) b (expire_sub s now b hb)
+    have pieces : ∀ a ∈ (expire s now).held.flatMap (cut l),
+        ∀ b ∈ (expire s now).held.flatMap (cut l), conflicts a b = false := by
+      intro a ha b hb
+      obtain ⟨x, hx, ax⟩ := List.mem_flatMap.mp ha
+      obtain ⟨y, hy, bx⟩ := List.mem_flatMap.mp hb
+      cases hc : conflicts a b
+      · rfl
+      · have := conflicts_within x a y b (cut_within l x a ax) (cut_within l y b bx) hc
+        rw [he x hx y hy] at this
+        exact absurd this (by simp)
+    simp only [step]
+    split
+    · exact he
+    · rename_i hfree
+      intro a ha b hb
+      simp only [List.mem_append] at ha hb
+      have fresh : ∀ x ∈ (expire s now).held.flatMap (cut l), unlock = false →
+          conflicts x l = false := by
+        intro x hx hu
+        obtain ⟨y, hy, xy⟩ := List.mem_flatMap.mp hx
+        cases hsame : same y l
+        · rw [cut_other l y x xy hsame, conflicts_comm]
+          simp only [hu, Bool.not_false, Bool.true_and, Bool.not_eq_true, List.any_eq_false] at hfree
+          simpa using hfree y hy
+        · have hxl : same x l = true := by
+            have := cut_same l y x xy
+            simp [same] at this hsame ⊢
+            omega
+          exact same_no_conflict x l hxl
+      rcases ha with ha | ha <;> rcases hb with hb | hb
+      · exact pieces a ha b hb
+      · cases unlock <;> simp at hb
+        subst hb; exact fresh a ha rfl
+      · cases unlock <;> simp at ha
+        subst ha; rw [conflicts_comm]; exact fresh b hb rfl
+      · cases unlock <;> simp at ha hb
+        rw [ha, hb]; exact same_no_conflict l l (by simp [same])
+  | leave c clean now =>
+    simp only [step]
+    split
+    · intro a ha b hb
+      exact h a (List.mem_filter.mp ha).1 b (List.mem_filter.mp hb).1
+    · exact h
+  | join c => exact h
+
+/-- Whatever mounts lock, unlock, leave and come back, no two locks of different owners that
+overlap are held with one of them writing. -/
+theorem run_exclusive (s : State) (inputs : List Input) (h : Exclusive s) :
+    Exclusive (run s inputs) := by
+  induction inputs generalizing s with
+  | nil => exact h
+  | cons i rest ih => exact ih (step s i) (step_exclusive s i h)
+
+/-- The locks of a mount that left without a goodbye at `t` hold nothing from `t + grace` on. -/
+theorem departed_locks_go (s : State) (c t now : Nat) (hl : (c, t) ∈ s.left)
+    (hn : t + grace ≤ now) : ∀ l ∈ (expire s now).held, l.client ≠ c := by
+  intro l hl' hc
+  have := (List.mem_filter.mp hl').2
+  simp only [Bool.not_eq_true', List.any_eq_false] at this
+  have := this (c, t) hl
+  simp [hc, hn] at this
+
+end Byeol.Locks
