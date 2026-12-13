@@ -9,6 +9,14 @@ const FSYNC_BOUNDS: [f64; 10] = [
     0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0,
 ];
 
+/// One per-disk series: name, prometheus type, help text, and its value for a disk if any.
+type Series = (
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&DiskSample) -> Option<u64>,
+);
+
 /// What one open disk counts while it is open.
 #[derive(Default)]
 pub struct DiskCounters {
@@ -73,7 +81,7 @@ pub fn render(server: &ServerSample, disks: &[DiskSample]) -> String {
         "Free space in the data dir.",
         server.data_dir_free_bytes,
     );
-    let per_disk: [(&str, &str, &str, fn(&DiskSample) -> Option<u64>); 7] = [
+    let per_disk: [Series; 7] = [
         (
             "byeol_disk_bytes",
             "gauge",
