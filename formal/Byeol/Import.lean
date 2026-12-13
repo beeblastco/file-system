@@ -1,0 +1,275 @@
+/-!
+Import of an existing bucket into a managed disk (`src/server/import.rs`). One file of the
+listing: the object as listed (`orig`), what the bucket holds now, the copy in the store and the
+checksum recorded with it, and what the disk wrote over the imported bytes.
+
+Abstractions: an etag names one content of a key (A9), so "the object still has the etag listed"
+is `bucket = some orig`; a checksum is the content itself (SHA-256 has no collisions, as A3 for
+HMAC). The store returns what was put (A2) except under `damage`, which only the verify claims
+allow. A read fetches each byte on its own, from the copy or the bucket, as the code fetches each
+block; files never grow or shrink here.
+
+Claims:
+1. `read_is_original_or_written`: every byte a read answers is the disk's write at that place,
+   or else the listed object's byte: never a byte of another version of the object.
+2. `verify_means_copied`, `delete_only_when_verified`: the delete of the bucket objects goes
+   ahead only when every file has a copy that hashes to a checksum taken from the listed object,
+   so every copy is the listed object.
+3. `after_delete_reads_everything`: once the objects are deleted every byte still reads.
+-/
+
+namespace Byeol.Import
+
+/-- One file of an import. `over` holds the bytes the disk wrote, by place. -/
+structure File where
+  orig : List Nat
+  bucket : Option (List Nat)
+  copy : Option (List Nat)
+  sum : Option (List Nat)
+  over : List (Option Nat)
+  deriving Repr, DecidableEq
+
+def init (orig : List Nat) : File :=
+  { orig := orig, bucket := some orig, copy := none, sum := none, over := orig.map (fun _ => none) }
+
+inductive Input where
+  /-- The disk writes byte `b` at place `i`. -/
+  | write (i b : Nat)
+  /-- Another tool puts new content at the key. -/
+  | put (d : List Nat)
+  /-- Another tool deletes the key. -/
+  | remove
+  /-- The copier copies the object (`copy`): a GET on the condition of the etag listed. -/
+  | copy
+  /-- The store's copy is damaged. -/
+  | damage (c : List Nat)
+  deriving Repr, DecidableEq
+
+/-- Broken variants for the controls: the copier or a read without the etag condition, and a
+verify that does not compare the copy with its checksum. -/
+structure Broken where
+  copyAny : Bool := false
+  readAny : Bool := false
+  verifyNoSum : Bool := false
+
+def step (b : Broken) (f : File) : Input → File
+  | .write i x => { f with over := f.over.set i (some x) }
+  | .put d => { f with bucket := some d }
+  | .remove => { f with bucket := none }
+  | .copy =>
+    match f.bucket with
+    | some d => if b.copyAny || d == f.orig then { f with copy := some d, sum := some d } else f
+    | none => f
+  | .damage c => { f with copy := some c }
+
+def run (b : Broken) (f : File) (inputs : List Input) : File := inputs.foldl (step b) f
+
+/-- What byte `i` of the file is: the disk's write there, else the listed object's. -/
+def visible (f : File) (i : Nat) : Option Nat :=
+  match f.over[i]? with
+  | some (some x) => some x
+  | _ => f.orig[i]?
+
+/-- A read of byte `i`, from the copy when `fromCopy`, else from the bucket on the condition of
+the etag listed, falling back on the copy when that fails (`import::read`). -/
+def readByte (b : Broken) (f : File) (i : Nat) (fromCopy : Bool) : Option Nat :=
+  match f.over[i]? with
+  | some (some x) => some x
+  | _ =>
+    let copied := f.copy.bind (·[i]?)
+    if fromCopy then copied
+    else match f.bucket with
+      | some d => if b.readAny || d == f.orig then d[i]? else copied
+      | none => copied
+
+/-- A read of several bytes, each fetched on its own: it answers only when every byte does. -/
+def read (b : Broken) (f : File) : List (Nat × Bool) → Option (List Nat)
+  | [] => some []
+  | (i, c) :: rest =>
+    match readByte b f i c, read b f rest with
+    | some x, some xs => some (x :: xs)
+    | _, _ => none
+
+/-- Every file has a checksum and a copy that matches it, and its key still holds the object as
+listed, or, once a delete started (`deleting`), nothing. -/
+def verifyOk (b : Broken) (deleting : Bool) (fs : List File) : Bool :=
+  fs.all fun f =>
+    match f.sum, f.copy with
+    | some h, some c => (b.verifyNoSum || c == h) && (f.bucket == some f.orig || (deleting && f.bucket == none))
+    | _, _ => false
+
+/-- `delete_source`: the objects go only when `verify` passes; None is a refusal. -/
+def deleteSource (b : Broken) (deleting : Bool) (fs : List File) : Option (List File) :=
+  if verifyOk b deleting fs then some (fs.map fun f => { f with bucket := none }) else none
+
+/-- The copy, if any, is the listed object. -/
+def CopyGood (f : File) : Prop := f.copy = none ∨ f.copy = some f.orig
+
+/-- The checksum, if any, is the listed object's. -/
+def SumGood (f : File) : Prop := f.sum = none ∨ f.sum = some f.orig
+
+theorem step_orig (b : Broken) (f : File) (i : Input) : (step b f i).orig = f.orig := by
+  cases i <;> simp only [step] <;> (try split) <;> (try split) <;> rfl
+
+theorem sum_step (f : File) (h : SumGood f) (i : Input) : SumGood (step {} f i) := by
+  cases i with
+  | copy =>
+    simp only [step]
+    split
+    · rename_i d _
+      split
+      · rename_i hd
+        simp only [Bool.false_or, beq_iff_eq] at hd
+        subst hd
+        exact Or.inr rfl
+      · exact h
+    · exact h
+  | write => exact h
+  | put => exact h
+  | remove => exact h
+  | damage => exact h
+
+theorem copy_step (f : File) (h : CopyGood f) (i : Input) (nd : ∀ c, i ≠ .damage c) :
+    CopyGood (step {} f i) := by
+  cases i with
+  | copy =>
+    simp only [step]
+    split
+    · split
+      · rename_i hd
+        simp only [Bool.false_or, beq_iff_eq] at hd
+        subst hd
+        exact Or.inr rfl
+      · exact h
+    · exact h
+  | write => exact h
+  | put => exact h
+  | remove => exact h
+  | damage c => exact absurd rfl (nd c)
+
+theorem sum_run (f : File) (h : SumGood f) (inputs : List Input) : SumGood (run {} f inputs) := by
+  induction inputs generalizing f with
+  | nil => exact h
+  | cons i rest ih => exact ih _ (sum_step f h i)
+
+theorem copy_run (f : File) (h : CopyGood f) (inputs : List Input) (nd : ∀ c, .damage c ∉ inputs) :
+    CopyGood (run {} f inputs) := by
+  induction inputs generalizing f with
+  | nil => exact h
+  | cons i rest ih =>
+    refine ih _ (copy_step f h i (fun c he => nd c (he ▸ List.mem_cons_self))) ?_
+    intro c hc
+    exact nd c (List.mem_cons_of_mem _ hc)
+
+theorem readByte_good (f : File) (h : CopyGood f) (i : Nat) (c : Bool) (x : Nat)
+    (r : readByte {} f i c = some x) : visible f i = some x := by
+  have copied : f.copy.bind (·[i]?) = some x → f.orig[i]? = some x := by
+    intro hc
+    rcases h with hc0 | hc0 <;> simp [hc0] at hc
+    exact hc
+  have fetched : (if c = true then f.copy.bind (·[i]?) else
+      match f.bucket with
+      | some d => if (({} : Broken).readAny || d == f.orig) = true then d[i]? else f.copy.bind (·[i]?)
+      | none => f.copy.bind (·[i]?)) = some x → f.orig[i]? = some x := by
+    intro hr
+    cases c
+    · simp only [Bool.false_eq_true, ite_false] at hr
+      cases hb : f.bucket with
+      | none => simp only [hb] at hr; exact copied hr
+      | some d =>
+        simp only [hb] at hr
+        by_cases he : d = f.orig
+        · subst he; simpa using hr
+        · simp only [Bool.false_or, beq_iff_eq, he, ite_false] at hr
+          exact copied hr
+    · exact copied (by simpa using hr)
+  unfold readByte at r
+  unfold visible
+  rcases ho : f.over[i]? with _ | _ | y
+  · simp only [ho] at r ⊢; exact fetched r
+  · simp only [ho] at r ⊢; exact fetched r
+  · simp only [ho] at r ⊢; exact r
+
+/-- Claim 1: whatever happened to the bucket, whatever the copier did, and whichever source each
+byte came from, a read answers the disk's writes over the listed object: never a byte of a
+version the bucket got later, so never a mix of two versions. -/
+theorem read_is_original_or_written (orig : List Nat) (inputs : List Input)
+    (nd : ∀ c, .damage c ∉ inputs) (places : List (Nat × Bool)) (r : List Nat)
+    (h : read {} (run {} (init orig) inputs) places = some r) :
+    r.map some = places.map (fun p => visible (run {} (init orig) inputs) p.1) := by
+  have good := copy_run (init orig) (Or.inl rfl) inputs nd
+  generalize run {} (init orig) inputs = f at good h ⊢
+  induction places generalizing r with
+  | nil => simp only [read, Option.some.injEq] at h; subst h; rfl
+  | cons p rest ih =>
+    obtain ⟨i, c⟩ := p
+    simp only [read] at h
+    split at h
+    · rename_i x xs hx hxs
+      simp only [Option.some.injEq] at h
+      subst h
+      simp only [List.map_cons, List.cons.injEq]
+      exact ⟨(readByte_good f good i c x hx).symm, ih xs hxs⟩
+    · cases h
+
+theorem run_orig (f : File) (inputs : List Input) : (run {} f inputs).orig = f.orig := by
+  induction inputs generalizing f with
+  | nil => rfl
+  | cons i rest ih => exact (ih _).trans (step_orig {} f i)
+
+/-- Claim 2: when `verify` passes, every file's copy is its listed object, even if the store
+damaged copies on the way: the checksum was taken from the listed object only. -/
+theorem verify_means_copied (files : List (List Nat × List Input)) (deleting : Bool)
+    (h : verifyOk {} deleting (files.map fun p => run {} (init p.1) p.2) = true) :
+    ∀ f ∈ files.map (fun p => run {} (init p.1) p.2), f.copy = some f.orig := by
+  intro f hf
+  obtain ⟨⟨orig, inputs⟩, _, rfl⟩ := List.mem_map.1 hf
+  have hs := sum_run (init orig) (Or.inl rfl) inputs
+  have hv := List.all_eq_true.1 h _ hf
+  generalize run {} (init orig) inputs = g at hs hv ⊢
+  revert hv
+  rcases hs with hs | hs <;> simp only [hs]
+  · intro hv; cases hv
+  · split
+    · rename_i h c he hc
+      simp only [Option.some.injEq] at he
+      subst he
+      simp only [Bool.false_or, Bool.and_eq_true, beq_iff_eq]
+      rintro ⟨rfl, _⟩
+      exact hc
+    · intro hv; cases hv
+
+/-- Claim 2, the delete: it deletes only when every file's copy is its listed object, and
+otherwise it refuses and leaves every object in place. -/
+theorem delete_only_when_verified (files : List (List Nat × List Input)) (deleting : Bool)
+    (after : List File)
+    (h : deleteSource {} deleting (files.map fun p => run {} (init p.1) p.2) = some after) :
+    ∀ f ∈ files.map (fun p => run {} (init p.1) p.2), f.copy = some f.orig := by
+  unfold deleteSource at h
+  split at h
+  · rename_i hv
+    exact verify_means_copied files deleting hv
+  · cases h
+
+/-- Claim 3: after a delete every byte of every file reads, from its copy, whatever source the
+read tries first: the disk no longer needs the bucket. -/
+theorem after_delete_reads_everything (fs after : List File) (deleting : Bool)
+    (h : deleteSource {} deleting fs = some after) (copied : ∀ f ∈ fs, f.copy = some f.orig) :
+    ∀ g ∈ after, ∀ i < g.orig.length, ∀ c, readByte {} g i c = visible g i ∧
+      (visible g i).isSome := by
+  unfold deleteSource at h
+  split at h
+  · simp only [Option.some.injEq] at h
+    subst h
+    intro g hg i hi c
+    obtain ⟨f, hf, rfl⟩ := List.mem_map.1 hg
+    have hc := copied f hf
+    have ho : f.orig[i]? = some f.orig[i] := List.getElem?_eq_getElem hi
+    unfold readByte visible
+    split
+    · simp
+    · simp only [hc, Option.bind_some, ho]
+      cases c <;> simp
+  · cases h
+
+end Byeol.Import

@@ -35,6 +35,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `Snapshot`                          | `disk.rs`                | Snapshots, restore (one record, with or without `save_as`), branches as separate disks.                                                                                             |
 | `Orphans`                           | `orphans.rs`             | Removed files kept readable while a mount may hold them.                                                                                                                            |
 | `Plain`                             | `plain.rs`, `exclude.rs` | The exclude check, mirror rounds against exclude changes, exclude add/remove, a listing's choice between a local change and a bucket object, one key during a multipart upload.     |
+| `Import`                            | `import.rs`              | One file of an import: the object as listed, the bucket changing under it, the copier's conditional GET, writes over the imported bytes, a read fetching each byte from the copy or the bucket, verify and the delete of the bucket objects. |
 | `Stale`                             | `disk.rs`                | `Writers::stale`, which decides whether a writer that comes back gets its lease back.                                                                                               |
 | `Security`                          | `disk.rs`, `admin.rs`, `proto.rs`, `mod.rs` | Session revocation (`sub`), a token revoking its own session only, and pruning sessions revoked longer ago than the longest token life, delete into the trash (revokes every token issued so far), the quota check, key ids for secret rotation, the plaintext bind check. |
 | `Confine`                           | `conn.rs`, `table.rs`    | A token confined to a directory (`Claims::root`): the check each op of such a session passes, and what an op the table applies may change. |
@@ -59,6 +60,7 @@ The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` ha
 - A plain disk never writes or deletes a key under a prefix excluded at that moment; its exclude check examines every op; exclude changes compose, so two callers adding at once both land.
 - A listing replaces a locally changed file only with an object stamped no earlier, and never with this server's own unsettled upload.
 - A key a large file goes up to in parts never shows a part: only what it held or the whole content of an upload. A crash or a failure mid-upload leaves the object it had. Controls: completing early, and parts written in place.
+- An importing disk never answers a byte of another version of an object: whatever the bucket and the copier did and whichever source each byte came from, a read answers the disk's writes over the object as listed. The delete of an import's bucket objects goes ahead only when every copy is the listed object, damaged copies included, and every byte then still reads. Controls: a read or a copier without the etag condition (a mix of two versions), a verify that does not hash the copy.
 - `Writers::stale` answers what its doc says.
 - A mount that loads its table lazily never misses a change: every key it holds is the server's at a seq between its table's seq and the newest answer it took, and after a pull computed once the answers before it were, it holds exactly what the eager table holds at that seq. A key a pull named without its value is dropped, not kept stale. A fetch never changes what the table holds. Pages of one listing that carry the same directory version are the directory at one seq.
 - Appends from any number of mounts never overwrite each other: each commit's appended bytes sit whole after everything the server took before it, and nothing is lost.
@@ -90,6 +92,7 @@ Seven scenarios: file API, `if_version` across inodes, snapshots and restore, to
 - A6: one clock serves token `exp` (Unix seconds) and connection deadlines (monotonic `Instant`); a wall clock that jumps is not modelled.
 - A7: a plain disk's bucket stamps `last_modified` with a clock in step with the server's. With the bucket ahead, an older outside write can replace a newer acknowledged local one.
 - A8: after a restart the clock knows the times of replayed records only; records a checkpoint covers count through the ctimes they stamped.
+- A9: an object's etag changes whenever its content does, and a GET or a ranged GET on the condition of an etag answers that content or fails. SHA-256 has no collisions.
 
 ## GAPS
 
@@ -103,4 +106,5 @@ Seven scenarios: file API, `if_version` across inodes, snapshots and restore, to
 - The S3 key rules are proved but not replayed against the binary; `tests/s3.rs` checks the binary's answers to the same cases (wrong disk, read-only, revoked, expired, trashed).
 - `Confine` checks one op against a fixed `inside`; the code checks a commit's ops in turn against the table before it plus the inodes the commit made. That `Table::inside` (a directory's parents, a file's `links`) is closed under names is tested (`inside_follows_every_link`), not proved. Reads, listings and pulls answer only what `inside` holds; that is code, not model. A confined mount cannot read a removed file it still holds open: the server no longer knows where it was.
 - Trace hooks inside `src/` (phase 2) are not done.
+- `Import` is proved, not replayed; `tests/plain.rs` (`import_*`) checks the binary on `file://`, MinIO and S3. It models one file of fixed size per run (files are independent in the code) and leaves out truncates, a branch reading through its origin, and the race between a verification and the delete, which the README names.
 - Multipart uploads are proved, not replayed: the model is the store's multipart rule plus the code completing only after the last part. `tests/plain.rs` `crash_mid_multipart_upload_keeps_the_previous_object` crashes the binary after one part and checks the bucket.
