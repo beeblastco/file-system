@@ -4,7 +4,7 @@
 //! and the close of a file with data not shipped yet.
 
 use crate::client::shared::Shared;
-use crate::client::table::{Change, Errno, Found, NOT_LISTED, NewInode, Table, now_ns};
+use crate::client::table::{Change, Errno, Found, Located, NOT_LISTED, NewInode, Table, now_ns};
 use crate::proto::{Attr, Ino, Kind, Usage};
 use fuser::consts::{
     FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_NO_OPEN_SUPPORT, FUSE_PARALLEL_DIROPS,
@@ -172,6 +172,25 @@ impl ByeolFs {
     /// Runs `run` on a worker thread.
     fn later(&self, run: impl FnOnce(&Shared) + Send + 'static) {
         let _ = self.jobs.send(Job::Run(Box::new(run)));
+    }
+
+    /// Answers a read on a worker that asks the server for what the cache lacks.
+    fn read_through(&self, ino: Ino, offset: u64, size: u32, reply: ReplyData) {
+        self.shared
+            .stats
+            .cache_misses
+            .fetch_add(1, Ordering::Relaxed);
+        let job = Job::Read {
+            ino: ino,
+            offset: offset,
+            size: size,
+            reply: reply,
+        };
+        if let Err(failed) = self.jobs.send(job)
+            && let Job::Read { reply, .. } = failed.0
+        {
+            reply.error(libc::EIO);
+        }
     }
 
     /// Makes a directory, symlink or file for the requests that answer with an entry.
@@ -535,62 +554,30 @@ impl Filesystem for ByeolFs {
 
             (located, table.data_epoch(), ahead)
         };
-        if let Ok(Some(located)) = &located
-            && size >= HANDOFF_BYTES
-        {
-            self.shared.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
-            let (located, offset) = (located.clone(), offset as u64);
-            self.later(move |shared| {
-                let data = match located.read() {
-                    Ok(data) if shared.table().data_epoch() == epoch => Ok(data),
-                    Ok(_) => shared.read(ino, offset, size),
-                    Err(code) => Err(code),
-                };
-                match data {
-                    Ok(data) => reply.data(&data),
-                    Err(code) => reply.error(code),
-                }
-            });
-            if let Some((start, end)) = ahead {
-                self.later(move |shared| shared.read_ahead(ino, start, end));
-            }
-            return;
-        }
-        let local = match located {
-            Ok(Some(located)) => match located.read() {
-                Ok(data) if self.shared.table().data_epoch() == epoch => Ok(Some(data)),
-                Ok(_) => Ok(None),
-                Err(code) => Err(code),
-            },
-            Ok(None) => Ok(None),
-            Err(code) => Err(code),
-        };
-        match local {
-            Ok(Some(data)) => {
+        let offset = offset as u64;
+        match located {
+            Ok(Some(located)) if size >= HANDOFF_BYTES => {
                 self.shared.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
-                reply.data(&data);
-                if let Some((start, end)) = ahead {
-                    self.later(move |shared| shared.read_ahead(ino, start, end));
-                }
+                self.later(move |shared| {
+                    if let Some(reply) = reply_cached(shared, &located, epoch, reply) {
+                        match shared.read(ino, offset, size) {
+                            Ok(data) => reply.data(&data),
+                            Err(code) => reply.error(code),
+                        }
+                    }
+                });
             }
-            Ok(None) => {
-                self.shared
-                    .stats
-                    .cache_misses
-                    .fetch_add(1, Ordering::Relaxed);
-                let job = Job::Read {
-                    ino: ino,
-                    offset: offset as u64,
-                    size: size,
-                    reply: reply,
-                };
-                if let Err(failed) = self.jobs.send(job)
-                    && let Job::Read { reply, .. } = failed.0
-                {
-                    reply.error(libc::EIO);
+            Ok(Some(located)) => match reply_cached(&self.shared, &located, epoch, reply) {
+                None => {
+                    self.shared.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                 }
-            }
-            Err(code) => reply.error(code),
+                Some(reply) => return self.read_through(ino, offset, size, reply),
+            },
+            Ok(None) => return self.read_through(ino, offset, size, reply),
+            Err(code) => return reply.error(code),
+        }
+        if let Some((start, end)) = ahead {
+            self.later(move |shared| shared.read_ahead(ino, start, end));
         }
     }
 
@@ -902,6 +889,33 @@ fn reply_lookup(shared: &Shared, result: Result<Found, Errno>, reply: ReplyEntry
         }
         result => reply_entry(shared, result, reply),
     }
+}
+
+/// Answers a read from cached bytes read without holding the table. The answer goes out under
+/// the table, and only while no cached data was dropped since `epoch`: a drop that comes after
+/// it then tells the kernel to forget the answer, never the other way round. Hands the reply
+/// back when the bytes may be stale.
+fn reply_cached(
+    shared: &Shared,
+    located: &Located,
+    epoch: u64,
+    reply: ReplyData,
+) -> Option<ReplyData> {
+    let data = match located.read() {
+        Ok(data) => data,
+        Err(code) => {
+            reply.error(code);
+            return None;
+        }
+    };
+    let table = shared.table();
+    if table.data_epoch() != epoch {
+        return Some(reply);
+    }
+    reply.data(&data);
+    drop(table);
+
+    None
 }
 
 fn reply_entry(shared: &Shared, result: Result<Found, Errno>, reply: ReplyEntry) {

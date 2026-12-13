@@ -531,7 +531,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
         }
         Incoming::Read { ino, offset, len } => {
             let ino = session.inbound(ino);
-            if !session.reaches(&session.disk.head().0, ino) {
+            if session.root.is_some() && !session.reaches(&session.disk.head().0, ino) {
                 return Err(outside());
             }
 
