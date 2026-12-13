@@ -28,9 +28,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Chunks one read-ahead exchange asks for: enough that the server reads the next while the
-/// mount takes the last in, few enough that a read that catches up waits for little.
-const AHEAD_CHUNKS: usize = 8;
+/// Chunks one read-ahead exchange brings, so reads that miss meanwhile wait for little.
+const AHEAD_CHUNKS: usize = 2;
 /// A commit is sent once it holds this much, so a read never waits long behind one.
 const COMMIT_BYTES: usize = 16 << 20;
 const COMMIT_OPS: usize = 20_000;
