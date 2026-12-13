@@ -479,9 +479,9 @@ impl Shared {
         })
     }
 
-    /// Uses `token` from now on, for `byeol update-token`. It must be for this disk. With a
-    /// read-only token the mount ships what it kept back, gives up its lease and turns
-    /// read-only; a mount that is read-only stays so.
+    /// Uses `token` from now on, for `byeol update-token`. It must be for this disk. A writable
+    /// mount first ships what it kept back, as the switch gives its lease up. With a read-only
+    /// token it turns read-only; a mount that is read-only stays so.
     pub fn update_token(&self, token: String) -> anyhow::Result<()> {
         let claims = read_claims(&token).context("that is no byeol token")?;
         let disk = lock(&self.link).welcome().disk.clone();
@@ -495,9 +495,11 @@ impl Shared {
             bail!("the token has expired");
         }
         let mut backlog = lock(&self.backlog);
+        if !self.read_only() {
+            self.ship_all(&mut backlog, true)?;
+        }
         let to_read_only = !claims.write && !self.read_only();
         if to_read_only {
-            self.ship_all(&mut backlog, true)?;
             let mut table = self.table();
             table.set_shared(true);
             table.forget_delegations();

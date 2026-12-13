@@ -107,8 +107,7 @@ pub struct Disk {
     pub counters: super::metrics::DiskCounters,
     /// Mount connections to this disk now, notification connections included.
     connections: Arc<AtomicUsize>,
-    /// The request connections of mounts, by connection number.
-    mounts: Arc<Mutex<HashMap<u64, Mount>>>,
+    mounts: Mounts,
     flush_kick: Notify,
     /// What the operator calls the disk. Kept in the store.
     label: Mutex<Option<String>>,
@@ -145,8 +144,11 @@ pub struct Disk {
 /// back when it is dropped.
 pub struct Connected {
     count: Arc<AtomicUsize>,
-    mount: Option<(u64, Arc<Mutex<HashMap<u64, Mount>>>)>,
+    mount: Option<(u64, Mounts)>,
 }
+
+/// The request connections of a disk's mounts, by connection number.
+type Mounts = Arc<Mutex<HashMap<u64, Mount>>>;
 
 impl Drop for Connected {
     fn drop(&mut self) {
