@@ -10,6 +10,7 @@ import Byeol.Snapshot
 import Byeol.Orphans
 import Byeol.Plain
 import Byeol.Stale
+import Byeol.Lazy
 import Byeol.Security
 import Byeol.Controls
 import Byeol.Theorems

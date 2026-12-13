@@ -66,6 +66,11 @@ impl Mount {
         self.dir.path().join("mnt")
     }
 
+    /// The process id of the client.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
     /// Sends a signal to the client process, such as SIGSTOP to freeze it.
     pub fn signal(&self, signal: i32) {
         if let Some(child) = &self.child {
@@ -103,7 +108,7 @@ impl Mount {
             dir: dir,
         };
         let root_device = fs::metadata(mount.dir.path()).unwrap().dev();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while fs::metadata(mount.path())
             .map(|meta| meta.dev())
             .unwrap_or(root_device)

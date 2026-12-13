@@ -33,7 +33,11 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const HELLO_BYTES: usize = 64 << 10;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const KEPT_BUFFER_BYTES: usize = MAX_COMMIT_BYTES + (1 << 20);
+/// Entries in one page of a listing: a name is at most 255 bytes, so a page stays a few MiB.
+const LIST_PAGE: usize = 10_000;
 const MAX_CLIENT_ID_BYTES: usize = 128;
+/// Inodes one `Nodes` request may ask for.
+const MAX_NODES: usize = 50_000;
 const MAX_READ_BYTES: u32 = MAX_COMMIT_BYTES as u32;
 /// The largest frame a client may send after Hello: a full commit and room for its ops. The
 /// client keeps every commit below `MAX_COMMIT_BYTES` (client/shared.rs).
@@ -87,6 +91,13 @@ enum Incoming<'a> {
     Watch {
         token: String,
         client_id: String,
+    },
+    Nodes {
+        inos: Vec<(Ino, bool)>,
+    },
+    List {
+        dir: Ino,
+        after: Option<Vec<u8>>,
     },
 }
 
@@ -381,6 +392,37 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 head_seq: head_seq,
                 restored: restored,
                 nodes: block_in_place(|| table.nodes()),
+            })
+        }
+        Incoming::Nodes { inos } if inos.len() > MAX_NODES => {
+            Err(Refusal::new(libc::E2BIG, "too many inodes in one request"))
+        }
+        Incoming::Nodes { inos } => {
+            let (table, head_seq, restored) = session.disk.tree();
+            let nodes = block_in_place(|| {
+                let nodes = inos.iter();
+
+                nodes
+                    .map(|(ino, entries)| table.node(*ino, *entries))
+                    .collect()
+            });
+
+            Ok(Response::Nodes {
+                head_seq: head_seq,
+                restored: restored,
+                nodes: nodes,
+            })
+        }
+        Incoming::List { dir, after } => {
+            let (table, head_seq, restored) = session.disk.tree();
+            let page = block_in_place(|| table.page(dir, after.as_deref(), LIST_PAGE))?;
+
+            Ok(Response::Listed {
+                head_seq: head_seq,
+                restored: restored,
+                dir: page.dir,
+                entries: page.entries,
+                next: page.next,
             })
         }
     }
@@ -997,6 +1039,23 @@ mod tests {
             decode(&watch).unwrap(),
             Incoming::Watch { token, client_id } if token == "t" && client_id == "c"
         ));
+        let nodes = bincode::serialize(&Request::Nodes {
+            inos: vec![(3, true)],
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&nodes).unwrap(),
+            Incoming::Nodes { inos } if inos == [(3, true)]
+        ));
+        let list = bincode::serialize(&Request::List {
+            dir: 4,
+            after: Some(b"a".to_vec()),
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&list).unwrap(),
+            Incoming::List { dir: 4, after } if after.as_deref() == Some(b"a".as_slice())
+        ));
         for request in [
             Request::Hello {
                 token: String::new(),
@@ -1014,7 +1073,9 @@ mod tests {
                 | Request::Commit { .. }
                 | Request::Pull { .. }
                 | Request::Bye
-                | Request::Watch { .. } => {}
+                | Request::Watch { .. }
+                | Request::Nodes { .. }
+                | Request::List { .. } => {}
             }
         }
     }

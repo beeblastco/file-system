@@ -178,6 +178,18 @@ pub enum Request {
         token: String,
         client_id: String,
     },
+    /// The nodes of `inos` as they are now, in order: a directory with its entries when its
+    /// flag is set. A mount fetches its root with it when it starts, and everything it holds
+    /// when it has to load again.
+    Nodes {
+        inos: Vec<(Ino, bool)>,
+    },
+    /// One page of directory `dir`: its entries in name order after `after`, each with its
+    /// node, directories without their entries. A mount lists a directory when it first uses it.
+    List {
+        dir: Ino,
+        after: Option<Vec<u8>>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -234,6 +246,22 @@ pub enum Response {
     /// server waits for this mount, because its whole lease or a delegation is recalled or a
     /// snapshot asked it to flush. A mount whose tree stands before `head_seq`, or that is wanted, pulls now.
     Notify { head_seq: u64, wanted: bool },
+    /// `head_seq` is the seq the nodes were read at, None stands for an inode that is gone.
+    Nodes {
+        head_seq: u64,
+        restored: Option<Restored>,
+        nodes: Vec<Option<Node>>,
+    },
+    /// One page of a listing, read at `head_seq`. `dir` is the directory's attributes then:
+    /// every change of its entries gives it a new ctime, so pages that carry the same `dir`
+    /// list it as it was at one seq. `next` is where the next page starts, None on the last.
+    Listed {
+        head_seq: u64,
+        restored: Option<Restored>,
+        dir: Attr,
+        entries: Vec<(Vec<u8>, Node)>,
+        next: Option<Vec<u8>>,
+    },
 }
 
 /// The latest restore of a disk: its seq, and its commit time, which is the ctime it gave every

@@ -1,4 +1,4 @@
-AUDIT PASSED: 2087 declarations, 882 theorems, standard axioms only
+AUDIT PASSED: 2204 declarations, 940 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -150,6 +150,24 @@ Byeol.Controls.K_delete_at_now_admits_its_second
   Byeol.Security.refuses (Byeol.Security.revoke { before := 0, subs := [] } (some 10) none) 10 none = false ∧
   Byeol.Security.refuses (Byeol.Security.delete { before := 0, subs := [] } 10) 10 none = true
 
+Byeol.Controls.K_lazy_unchecked_fetch_misses_a_change
+  have c := Byeol.Lazy.run Byeol.Controls.lazyS false (Byeol.Lazy.start 0) Byeol.Controls.lazyAnswers;
+Byeol.Lazy.AllSound Byeol.Controls.lazyS false (Byeol.Lazy.start 0) Byeol.Controls.lazyAnswers ∧
+  Byeol.Lazy.Sound Byeol.Controls.lazyS c (Byeol.Lazy.Answer.pull 1 fun x => false) ∧
+    c.last ≤ 1 ∧
+      (Byeol.Lazy.take Byeol.Controls.lazyS false c (Byeol.Lazy.Answer.pull 1 fun x => false)).table 0 = some 0 ∧
+        Byeol.Controls.lazyS 1 0 = 1 ∧
+          (Byeol.Lazy.take Byeol.Controls.lazyS true
+                  (Byeol.Lazy.run Byeol.Controls.lazyS true (Byeol.Lazy.start 0) Byeol.Controls.lazyAnswers)
+                  (Byeol.Lazy.Answer.pull 1 fun x => false)).table
+              0 =
+            none
+
+Byeol.Controls.K_listing_without_version_check
+  have pages := [(0, fun n => n == 0), (1, fun n => n == 1)];
+Byeol.Lazy.Stamped Byeol.Controls.renamedDir id ∧
+  id 0 ≠ id 1 ∧ ∀ (s : Nat), ∃ n, Byeol.Lazy.assemble Byeol.Controls.renamedDir pages n ≠ Byeol.Controls.renamedDir s n
+
 Byeol.Controls.K_quota_one_late_breaks_the_limit
   Byeol.Controls.usageLate 10 0 [11] > 10 ∧ Byeol.Security.usageAfter (some 10) 0 [11] ≤ 10
 
@@ -274,6 +292,35 @@ Byeol.Theorems.if_version_refuses_after_change
           Byeol.version b.table names = some v →
             ∃ x,
               a.table.resolve names = Except.ok x ∧ b.table.resolve names = Except.ok x ∧ b.table.get x = a.table.get x
+
+Byeol.Theorems.lazy_equals_eager_after_pull
+  ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)) (h : Nat)
+  (named : K → Bool),
+  Byeol.Lazy.AllSound S true (Byeol.Lazy.start s) answers →
+    Byeol.Lazy.Sound S (Byeol.Lazy.run S true (Byeol.Lazy.start s) answers) (Byeol.Lazy.Answer.pull h named) →
+      (Byeol.Lazy.run S true (Byeol.Lazy.start s) answers).last ≤ h →
+        ∀ (k : K) (v : V),
+          (Byeol.Lazy.take S true (Byeol.Lazy.run S true (Byeol.Lazy.start s) answers)
+                    (Byeol.Lazy.Answer.pull h named)).table
+                k =
+              some v →
+            v = S h k
+
+Byeol.Theorems.lazy_fetch_keeps_what_it_holds
+  ∀ {K V : Type} (S : Byeol.Lazy.History K V) (c : Byeol.Lazy.Client K V) (t : Nat) (keys : K → Bool) (k : K) (v : V),
+  c.table k = some v → (Byeol.Lazy.take S true c (Byeol.Lazy.Answer.fetch t keys)).table k = some v
+
+Byeol.Theorems.lazy_never_misses_a_change
+  ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)),
+  Byeol.Lazy.AllSound S true (Byeol.Lazy.start s) answers →
+    Byeol.Lazy.Inv S (Byeol.Lazy.run S true (Byeol.Lazy.start s) answers)
+
+Byeol.Theorems.listing_pages_are_one_seq
+  ∀ (D : Nat → Nat → Option Nat) (ver : Nat → Nat),
+  Byeol.Lazy.Stamped D ver →
+    ∀ (t0 : Nat) (pages : List (Nat × (Nat → Bool))),
+      (∀ (p : Nat × (Nat → Bool)), p ∈ pages → t0 ≤ p.fst ∧ ver p.fst = ver t0) →
+        (∀ (n : Nat), ∃ p, p ∈ pages ∧ p.snd n = true) → ∀ (n : Nat), Byeol.Lazy.assemble D pages n = D t0 n
 
 Byeol.Theorems.live_connection_bounded
   ∀ (c : Byeol.Token.Claims) (now before : Nat) (inputs : List Byeol.Token.Input) (k : Byeol.Token.Kind) (t : Nat),

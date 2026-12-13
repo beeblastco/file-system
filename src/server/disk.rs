@@ -1028,7 +1028,7 @@ impl Disk {
         let changes = changes.map(|changed| {
             let changed = changed.into_iter().map(|(ino, data)| Changed {
                 ino: ino,
-                node: table.node(ino),
+                node: table.node(ino, true),
                 data: data,
             });
 

@@ -2,10 +2,12 @@
 //! `cargo test --release --test bench -- --ignored --nocapture --test-threads 1`.
 
 mod common;
+mod support;
 
 use byeol::proto::{Kind, Op, ROOT_INO, Request, Response};
 use common::{Harness, create, write};
 use std::time::{Duration, Instant};
+use support::Mount;
 
 fn percentile(sorted: &[Duration], percent: usize) -> Duration {
     sorted[(sorted.len() * percent / 100).min(sorted.len() - 1)]
@@ -234,4 +236,77 @@ fn cold_read(after_checkpoint: bool) {
 fn cold_read_of_five_megabytes() {
     cold_read(false);
     cold_read(true);
+}
+
+/// Mount time, the mount's memory and its first look into one directory, for a disk of `dirs`
+/// directories of 1,000 empty files each. Needs /dev/fuse and fusermount3.
+fn mount_of(dirs: u64) {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/wide", None).0, 201);
+    let mut client = server
+        .connect(&server.token("wide", true), "bench")
+        .unwrap();
+    let started = Instant::now();
+    for first in (0..dirs).step_by(20) {
+        let mut ops = Vec::new();
+        for batch in first..(first + 20).min(dirs) {
+            let dir = 2 + batch * 1001;
+            let mut mkdir = create(ROOT_INO, &format!("dir-{batch}"), dir, Kind::Dir);
+            if let Op::Create { mode, .. } = &mut mkdir {
+                *mode = 0o755;
+            }
+            ops.push(mkdir);
+            for file in 1..=1000u64 {
+                ops.push(create(dir, &format!("file-{file}"), dir + file, Kind::File));
+            }
+        }
+        client.commit(ops, false);
+    }
+    client.bye();
+    println!("{} files made in {:?}", dirs * 1000, started.elapsed());
+    let started = Instant::now();
+    let mount = Mount::start(&server.mounts_address(), &server.token("wide", true), &[])
+        .expect("needs /dev/fuse");
+    let mounted = started.elapsed();
+    let after_mount = memory_kib(mount.pid(), "VmRSS");
+    let started = Instant::now();
+    let listed = std::fs::read_dir(mount.path().join(format!("dir-{}", dirs / 2)))
+        .unwrap()
+        .count();
+    let first_listing = started.elapsed();
+    assert_eq!(listed, 1000);
+    let started = Instant::now();
+    let found = std::fs::metadata(mount.path().join("dir-3/file-7")).unwrap();
+    let first_stat = started.elapsed();
+    assert!(found.is_file());
+    let peak = memory_kib(mount.pid(), "VmHWM");
+    let (clean, printed) = mount.stop();
+    assert!(clean, "{printed}");
+    println!(
+        "mount of {} files: up in {mounted:?}, {} MiB after mount, first listing of 1,000 {first_listing:?}, \
+         first stat in another directory {first_stat:?}, peak {} MiB",
+        dirs * 1000,
+        after_mount / 1024,
+        peak / 1024
+    );
+}
+
+/// A `VmRSS` or `VmHWM` line of /proc/<pid>/status, in KiB.
+fn memory_kib(pid: u32, field: &str) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status.lines().find(|line| line.starts_with(field)).unwrap();
+
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
+#[ignore]
+fn mount_of_a_hundred_thousand_files() {
+    mount_of(100);
+}
+
+#[test]
+#[ignore]
+fn mount_of_a_million_files() {
+    mount_of(1000);
 }

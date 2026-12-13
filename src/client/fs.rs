@@ -1,9 +1,10 @@
 //! The FUSE side of a mount. Metadata is answered from the table on the FUSE thread. Anything
-//! that may wait on the server goes to a worker thread: a read the cache lacks, an fsync, and
-//! in shared mode every namespace change and the close of a file with data not shipped yet.
+//! that may wait on the server goes to a worker thread: a read the cache lacks, an fsync, a
+//! call in a directory the table has not listed yet, and in shared mode every namespace change
+//! and the close of a file with data not shipped yet.
 
 use crate::client::shared::Shared;
-use crate::client::table::{Change, Errno, Found, NewInode, Table, now_ns};
+use crate::client::table::{Change, Errno, Found, NOT_LISTED, NewInode, Table, now_ns};
 use crate::proto::{Attr, Ino, Kind};
 use fuser::consts::{
     FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_NO_OPEN_SUPPORT, FUSE_PARALLEL_DIROPS,
@@ -85,9 +86,12 @@ struct New {
     target: Option<Vec<u8>>,
 }
 
+/// The listing each open directory handle reads from.
+type DirHandles = Arc<Mutex<HashMap<u64, Vec<(Ino, Kind, Vec<u8>)>>>>;
+
 pub struct ByeolFs {
     banner: Banner,
-    dir_handles: HashMap<u64, Vec<(Ino, Kind, Vec<u8>)>>,
+    dir_handles: DirHandles,
     jobs: Sender<Job>,
     next_dir_handle: u64,
     /// The kernel opens files without asking, which saves two round trips per file.
@@ -104,8 +108,8 @@ pub struct ByeolFs {
 
 /// Work that may wait on the server.
 enum Job {
-    /// A namespace change in shared mode.
-    Change(Box<dyn FnOnce(&Shared) + Send>),
+    /// A namespace change in shared mode, or a call that lists a directory first.
+    Run(Box<dyn FnOnce(&Shared) + Send>),
     Read {
         ino: Ino,
         offset: u64,
@@ -130,7 +134,7 @@ impl ByeolFs {
 
         ByeolFs {
             banner: banner,
-            dir_handles: HashMap::new(),
+            dir_handles: Arc::default(),
             jobs: jobs,
             next_dir_handle: 1,
             no_open: false,
@@ -142,17 +146,29 @@ impl ByeolFs {
 
     /// Runs a namespace change: right here under the whole lease, or in shared mode when
     /// `local` says it stays inside this mount's delegations, where it only touches the table;
-    /// on a worker otherwise, where it waits for the server.
+    /// on a worker otherwise, where it waits for the server, and when one of `dirs` is not
+    /// listed yet.
     fn change(
         &self,
+        dirs: &[Ino],
         local: impl FnOnce(&Table) -> bool,
         run: impl FnOnce(&Shared) + Send + 'static,
     ) {
-        if self.shared.works_ahead() || local(&self.shared.table()) {
+        let here = {
+            let table = self.shared.table();
+            let listed = dirs.iter().all(|dir| table.is_listed(*dir) == Ok(true));
+            listed && (self.shared.works_ahead() || local(&table))
+        };
+        if here {
             run(&self.shared);
         } else {
-            let _ = self.jobs.send(Job::Change(Box::new(run)));
+            self.later(run);
         }
+    }
+
+    /// Runs `run` on a worker thread.
+    fn later(&self, run: impl FnOnce(&Shared) + Send + 'static) {
+        let _ = self.jobs.send(Job::Run(Box::new(run)));
     }
 
     /// Makes a directory, symlink or file for the requests that answer with an entry.
@@ -160,7 +176,7 @@ impl ByeolFs {
         let (uid, gid) = (request.uid(), request.gid());
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
-        self.change(local, move |shared| {
+        self.change(&[parent], local, move |shared| {
             let new = NewInode {
                 gid: gid,
                 kind: new.kind,
@@ -274,7 +290,7 @@ impl Filesystem for ByeolFs {
         let (uid, gid) = (request.uid(), request.gid());
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
-        self.change(local, move |shared| {
+        self.change(&[parent], local, move |shared| {
             let new = NewInode {
                 gid: gid,
                 kind: Kind::File,
@@ -390,7 +406,7 @@ impl Filesystem for ByeolFs {
         let _timed = self.ops.time(6);
         let new_name = new_name.as_bytes().to_vec();
         let local = |table: &Table| table.owns(new_parent) && table.owns(ino);
-        self.change(local, move |shared| {
+        self.change(&[new_parent], local, move |shared| {
             reply_entry(shared, shared.link(ino, new_parent, &new_name), reply);
         });
     }
@@ -399,10 +415,16 @@ impl Filesystem for ByeolFs {
         let _timed = self.ops.time(7);
         let result = self.shared.table().lookup(parent, name.as_bytes());
         match result {
-            Err(libc::ENOENT) if self.shared.works_ahead() => {
-                reply.entry(&LEASE_TTL, &file_attr(&no_inode()), 0)
+            Err(NOT_LISTED) => {
+                let name = name.as_bytes().to_vec();
+                self.later(move |shared| {
+                    let found = shared
+                        .list(parent)
+                        .and_then(|()| shared.table().lookup(parent, &name));
+                    reply_lookup(shared, found, reply);
+                });
             }
-            result => reply_entry(&self.shared, result, reply),
+            result => reply_lookup(&self.shared, result, reply),
         }
     }
 
@@ -460,12 +482,24 @@ impl Filesystem for ByeolFs {
 
     fn opendir(&mut self, _request: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
         let _timed = self.ops.time(11);
+        let handle = self.next_dir_handle;
+        self.next_dir_handle += 1;
         let entries = self.shared.table().entries(ino);
         match entries {
+            Err(NOT_LISTED) => {
+                let handles = Arc::clone(&self.dir_handles);
+                self.later(move |shared| {
+                    match shared.list(ino).and_then(|()| shared.table().entries(ino)) {
+                        Ok(entries) => {
+                            lock(&handles).insert(handle, entries);
+                            reply.opened(handle, 0);
+                        }
+                        Err(code) => reply.error(code),
+                    }
+                });
+            }
             Ok(entries) => {
-                let handle = self.next_dir_handle;
-                self.next_dir_handle += 1;
-                self.dir_handles.insert(handle, entries);
+                lock(&self.dir_handles).insert(handle, entries);
                 reply.opened(handle, 0);
             }
             Err(code) => reply.error(code),
@@ -520,7 +554,8 @@ impl Filesystem for ByeolFs {
         mut reply: ReplyDirectory,
     ) {
         let _timed = self.ops.time(13);
-        let Some(entries) = self.dir_handles.get(&handle) else {
+        let handles = lock(&self.dir_handles);
+        let Some(entries) = handles.get(&handle) else {
             reply.error(libc::EBADF);
             return;
         };
@@ -554,7 +589,7 @@ impl Filesystem for ByeolFs {
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(15);
-        self.dir_handles.remove(&handle);
+        lock(&self.dir_handles).remove(&handle);
         reply.ok();
     }
 
@@ -575,7 +610,7 @@ impl Filesystem for ByeolFs {
         }
         let (name, new_name) = (name.as_bytes().to_vec(), new_name.as_bytes().to_vec());
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
-        self.change(local, move |shared| {
+        self.change(&[parent, new_parent], local, move |shared| {
             let no_replace = flags & RENAME_NOREPLACE != 0;
             let result = shared.rename(parent, &name, new_parent, &new_name, no_replace);
             reply_empty(result, reply);
@@ -586,7 +621,7 @@ impl Filesystem for ByeolFs {
         let _timed = self.ops.time(17);
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.owns(parent);
-        self.change(local, move |shared| {
+        self.change(&[parent], local, move |shared| {
             reply_empty(shared.unlink(parent, &name, true), reply)
         });
     }
@@ -629,7 +664,7 @@ impl Filesystem for ByeolFs {
             reply_attr(&self.shared, self.shared.set_attr(ino, change), reply);
         } else {
             let server = |_: &Table| false;
-            self.change(server, move |shared| {
+            self.change(&[], server, move |shared| {
                 reply_attr(shared, shared.set_attr(ino, change), reply)
             });
         }
@@ -667,7 +702,7 @@ impl Filesystem for ByeolFs {
         let _timed = self.ops.time(21);
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.owns(parent);
-        self.change(local, move |shared| {
+        self.change(&[parent], local, move |shared| {
             reply_empty(shared.unlink(parent, &name, false), reply)
         });
     }
@@ -759,6 +794,13 @@ fn no_inode() -> Attr {
     }
 }
 
+/// Locks a mutex, also one a panicked thread held.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn reply_attr(shared: &Shared, result: Result<Attr, Errno>, reply: ReplyAttr) {
     match result {
         Ok(attr) => reply.attr(&ttl(shared), &file_attr(&attr)),
@@ -770,6 +812,16 @@ fn reply_empty(result: Result<(), Errno>, reply: ReplyEmpty) {
     match result {
         Ok(()) => reply.ok(),
         Err(code) => reply.error(code),
+    }
+}
+
+/// Answers a lookup. Under the whole lease the kernel may keep a missing name as missing.
+fn reply_lookup(shared: &Shared, result: Result<Found, Errno>, reply: ReplyEntry) {
+    match result {
+        Err(libc::ENOENT) if shared.works_ahead() => {
+            reply.entry(&LEASE_TTL, &file_attr(&no_inode()), 0)
+        }
+        result => reply_entry(shared, result, reply),
     }
 }
 
@@ -797,12 +849,9 @@ fn ttl(shared: &Shared) -> Duration {
 
 fn work(shared: &Shared, queue: &Mutex<Receiver<Job>>) {
     loop {
-        let job = queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .recv();
+        let job = lock(queue).recv();
         match job {
-            Ok(Job::Change(run)) => run(shared),
+            Ok(Job::Run(run)) => run(shared),
             Ok(Job::Read {
                 ino,
                 offset,

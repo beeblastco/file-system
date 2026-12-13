@@ -1,7 +1,7 @@
-//! `byeol mount`: a FUSE client that works on an in-memory copy of the disk and a local data
-//! cache. A lone writer ships what changed about once a second; several writers share the disk
-//! and see each other's changes as soon as they reach the server, which tells every mount when
-//! to pull.
+//! `byeol mount`: a FUSE client that works on an in-memory copy of the part of the disk it uses,
+//! fetched a directory at a time as it goes, and a local data cache. A lone writer ships what
+//! changed about once a second; several writers share the disk and see each other's changes as
+//! soon as they reach the server, which tells every mount when to pull.
 //!
 //! What several writers get: a namespace change (create, mkdir, rename, unlink, chmod, link)
 //! is applied by the server before the call returns, so O_EXCL and EEXIST hold across mounts,
@@ -40,7 +40,7 @@ mod ranges;
 mod shared;
 mod table;
 
-use crate::proto::{Lease, Request, Response};
+use crate::proto::{Lease, ROOT_INO};
 use anyhow::{Context, bail};
 use fs::{Banner, ByeolFs, OpStats};
 use fuser::{MountOption, Notifier, Session};
@@ -106,25 +106,21 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     };
     let watch_target = target.clone();
     let mut link = Link::connect(target, Arc::clone(&stats), Arc::clone(&closing))?;
-    let nodes = match link.call(&Request::Tree, None)? {
-        Response::Tree {
-            head_seq, nodes, ..
-        } => {
-            link.saw(head_seq);
-            nodes
-        }
-        Response::Error { code, message } => {
-            bail!("the server refused Tree: {message} (errno {code})")
-        }
-        _ => bail!("the server answered Tree with something else"),
-    };
+    let (head_seq, _, root) = shared::fetch_nodes(&mut link, &[(ROOT_INO, false)])
+        .context("the server did not send the root of the disk")?;
+    link.saw(head_seq);
     let disk = link.welcome().disk.clone();
     let lease = link.welcome().lease;
     let read_only = options.read_only || lease == Lease::ReadOnly;
     let cache_dir = options.cache_dir.join(format!("byeol-{client_id}"));
     let next_ino = link.welcome().next_ino;
-    let table = Table::load(nodes, next_ino, cache_dir.clone(), lease != Lease::Whole)
-        .with_context(|| format!("preparing the cache in {}", cache_dir.display()))?;
+    let table = Table::load(
+        root.into_iter().flatten().collect(),
+        next_ino,
+        cache_dir.clone(),
+        lease != Lease::Whole,
+    )
+    .with_context(|| format!("preparing the cache in {}", cache_dir.display()))?;
     let (notices, stale) = channel();
     let shared = Arc::new(Shared::new(
         table,

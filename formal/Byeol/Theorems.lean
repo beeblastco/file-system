@@ -239,6 +239,47 @@ theorem localize_writes_only_unchanged_file {a b : Head} (r : Reach a b)
     (hn' : b.table.get x = some n') (guard : n'.ctime = n.ctime) : n' = n :=
   same_ctime_same_inode r inv hn hn' guard
 
+/-! ## Lazy loading of a mount's table (`Lazy.lean`) -/
+
+/-- A mount that loads its table lazily never misses a change. Whatever fetches and sound pulls
+it takes, refusing a fetch older than its table, every key it holds is the server's at some seq
+between the seq its table stands at and the newest answer it took, so the next pull brings it
+up to date. `Controls.K_lazy_unchecked_fetch_misses_a_change` shows a change missed for good
+without the refusal. -/
+theorem lazy_never_misses_a_change {K V : Type} (S : Lazy.History K V) (s : Nat)
+    (answers : List (Lazy.Answer K)) (hs : Lazy.AllSound S true (Lazy.start s) answers) :
+    Lazy.Inv S (Lazy.run S true (Lazy.start s) answers) :=
+  Lazy.run_inv S answers (Lazy.start s) (Lazy.start_inv S s) hs
+
+/-- The lazy table equals the eager one at every seq a pull brings it to: after a pull computed
+once every answer it took before was (answers on one connection are computed in order), every
+key it holds is what the server held at the pull's seq, which is what an eager table holds. -/
+theorem lazy_equals_eager_after_pull {K V : Type} (S : Lazy.History K V) (s : Nat)
+    (answers : List (Lazy.Answer K)) (h : Nat) (named : K → Bool)
+    (hs : Lazy.AllSound S true (Lazy.start s) answers)
+    (hp : Lazy.Sound S (Lazy.run S true (Lazy.start s) answers) (.pull h named))
+    (ordered : (Lazy.run S true (Lazy.start s) answers).last ≤ h) :
+    ∀ k v, (Lazy.take S true (Lazy.run S true (Lazy.start s) answers) (.pull h named)).table k = some v →
+      v = S h k :=
+  Lazy.pull_exact S _ h named (lazy_never_misses_a_change S s answers hs) hp ordered
+
+/-- A fetch only fills keys the table lacks, so under the whole lease or a delegation, where the
+table is ahead of the server, a fetch never undoes a change the server has not seen. -/
+theorem lazy_fetch_keeps_what_it_holds {K V : Type} (S : Lazy.History K V) (c : Lazy.Client K V)
+    (t : Nat) (keys : K → Bool) (k : K) (v : V) (hk : c.table k = some v) :
+    (Lazy.take S true c (.fetch t keys)).table k = some v :=
+  Lazy.fetch_keeps_what_it_holds S true c t keys k v hk
+
+/-- Pages of one directory listing that all carry the first page's version are the directory at
+the first page's seq, whatever happened to it between the pages.
+`Controls.K_listing_without_version_check` shows a rename between pages naming a file twice. -/
+theorem listing_pages_are_one_seq (D : Nat → Nat → Option Nat) (ver : Nat → Nat)
+    (hs : Lazy.Stamped D ver) (t0 : Nat) (pages : List (Nat × (Nat → Bool)))
+    (agree : ∀ p ∈ pages, t0 ≤ p.1 ∧ ver p.1 = ver t0)
+    (covered : ∀ n, ∃ p ∈ pages, p.2 n = true) :
+    ∀ n, Lazy.assemble D pages n = D t0 n :=
+  Lazy.listing_one_seq D ver hs t0 pages agree covered
+
 /-! ## Staleness on reconnect (`Stale.lean`) -/
 
 /-- `Writers::stale`, keeping one more seq (the F6 fix), answers what its doc says. -/

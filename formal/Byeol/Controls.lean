@@ -7,6 +7,7 @@ import Byeol.Orphans
 import Byeol.Plain
 import Byeol.Stale
 import Byeol.Security
+import Byeol.Lazy
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -313,5 +314,46 @@ def usageLate (max usage : Nat) : List Nat → Nat
 theorem K_quota_one_late_breaks_the_limit :
     usageLate 10 0 [11] > 10 ∧ Security.usageAfter (some 10) 0 [11] ≤ 10 := by
   decide
+
+/-! ### Lazy loading of a mount's table -/
+
+/-- Every key changes from 0 to 1 at seq 1. -/
+def lazyS : Lazy.History Nat Nat := fun s _ => if 1 ≤ s then 1 else 0
+
+/-- A pull to seq 1 that the mount takes first, then a fetch of key 0 that the server computed at
+seq 0, before that pull: what a mount that took answers out of order would see. -/
+def lazyAnswers : List (Lazy.Answer Nat) := [.pull 1 (fun _ => true), .fetch 0 (fun k => k == 0)]
+
+/-- K: taking a fetch older than the table. Key 0 changed at seq 1, the pull to 1 skipped it
+because the mount did not hold it yet, and the late fetch brings it in as it was at 0. Every
+answer is sound and the last pull is computed after all of them, yet key 0 stays at 0 while the
+server holds 1: no later pull names it again. The rule refuses the fetch. -/
+theorem K_lazy_unchecked_fetch_misses_a_change :
+    let c := Lazy.run lazyS false (Lazy.start 0) lazyAnswers
+    Lazy.AllSound lazyS false (Lazy.start 0) lazyAnswers ∧
+      Lazy.Sound lazyS c (.pull 1 (fun _ => false)) ∧ c.last ≤ 1 ∧
+      (Lazy.take lazyS false c (.pull 1 (fun _ => false))).table 0 = some 0 ∧ lazyS 1 0 = 1 ∧
+      (Lazy.take lazyS true (Lazy.run lazyS true (Lazy.start 0) lazyAnswers)
+        (.pull 1 (fun _ => false))).table 0 = none := by
+  refine ⟨⟨⟨by decide, fun _ _ _ _ _ => rfl⟩, trivial, trivial⟩, ⟨by decide, fun _ s h1 h2 _ => ?_⟩,
+    by decide, rfl, rfl, rfl⟩
+  exact absurd h2 (by simp [Lazy.run, Lazy.take, lazyAnswers, Lazy.start] at h1 ⊢; omega)
+
+/-- A directory whose only entry, inode 5, is renamed from name 0 to name 1 at seq 1. -/
+def renamedDir (s : Nat) (n : Nat) : Option Nat :=
+  if s = 0 then (if n = 0 then some 5 else none) else (if n = 1 then some 5 else none)
+
+/-- K: pages taken without the version check. The page for name 0 is read at seq 0 and the
+page for name 1 at seq 1: the listing names inode 5 twice, which the directory never did at any
+seq. With the check the versions differ (the rename stamped a new one) and the listing is not
+taken. -/
+theorem K_listing_without_version_check :
+    let pages : List (Nat × (Nat → Bool)) := [(0, fun n => n == 0), (1, fun n => n == 1)]
+    Lazy.Stamped renamedDir id ∧ id 0 ≠ id 1 ∧
+      ∀ s, ∃ n, Lazy.assemble renamedDir pages n ≠ renamedDir s n := by
+  refine ⟨fun s => ⟨by simp, fun _ => by simp⟩, by decide, fun s => ?_⟩
+  by_cases hs : s = 0
+  · exact ⟨1, by subst hs; decide⟩
+  · exact ⟨0, by simp [Lazy.assemble, renamedDir, hs]⟩
 
 end Byeol.Controls

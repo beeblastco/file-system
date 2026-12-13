@@ -10,9 +10,9 @@
 
 use crate::client::link::{Link, Stats};
 use crate::client::table::{
-    Change, Errno, Found, Item, NewInode, Stale, Table, cache_path, now_ns, slab_path,
+    Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, cache_path, now_ns, slab_path,
 };
-use crate::proto::{Attr, Ino, Lease, MAX_COMMIT_BYTES, Op, Request, Response};
+use crate::proto::{Attr, Ino, Lease, MAX_COMMIT_BYTES, Node, Op, Request, Response, Restored};
 use anyhow::{anyhow, bail};
 use fuser::ReplyWrite;
 use std::collections::{HashSet, VecDeque};
@@ -30,6 +30,8 @@ const COMMIT_OPS: usize = 20_000;
 /// How many lost changes a mount that lost its lease lists one by one.
 const LOST_LINES: usize = 200;
 const META_BYTES: usize = 96;
+/// Inodes asked for in one `Nodes` request; the server takes up to 50,000.
+const NODES_PER_REQUEST: usize = 20_000;
 /// How long a mount waits between pulls while a `Notify` only says that others keep
 /// committing, so a busy writer elsewhere does not turn every commit into a pull here.
 const CATCH_UP_GAP: Duration = Duration::from_millis(20);
@@ -121,6 +123,17 @@ enum Failed {
     Refused(i32, String),
 }
 
+/// What the pages of one listing came to.
+enum Listing {
+    /// Every page showed the directory as it was at one seq, not older than the table.
+    Agreed(Vec<(Vec<u8>, Node)>),
+    /// The directory changed between two pages: list it again.
+    Changed,
+    /// The server answered from before the table's seq, or after a restore the table has not
+    /// taken in: pull first.
+    Behind,
+}
+
 /// What is left when the last ship fails.
 pub struct Unshipped {
     pub bytes: u64,
@@ -188,7 +201,7 @@ impl Shared {
     ) -> Result<Found, Errno> {
         let local = |table: &Table| table.may_create(parent);
         let ahead = |table: &mut Table| table.create(parent, name, new, None);
-        let mut backlog = match self.turn(local, ahead) {
+        let mut backlog = match self.turn(&[parent], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -249,7 +262,7 @@ impl Shared {
         self.table().attr(ino)?;
         let local = |table: &Table| table.owns(parent) && table.owns(ino);
         let ahead = |table: &mut Table| table.link(ino, parent, name, true);
-        let mut backlog = match self.turn(local, ahead) {
+        let mut backlog = match self.turn(&[parent], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -263,6 +276,36 @@ impl Shared {
         self.catch_up(&mut backlog);
 
         linked
+    }
+
+    /// Lists directory `dir` unless the table has it listed. The pages are taken in while this
+    /// mount holds the connection, so no pull's answer comes in between, and only when they
+    /// all show the directory as it was at one seq not older than the table's: a pull later
+    /// than that names every change the table has not taken in (Lean: `Byeol.Lazy`).
+    pub fn list(&self, dir: Ino) -> Result<(), Errno> {
+        let give_up = Instant::now() + READ_TIMEOUT;
+        loop {
+            let mut link = lock(&self.link);
+            if self.table().is_listed(dir)? {
+                return Ok(());
+            }
+            match read_listing(&mut link, dir, give_up)? {
+                Listing::Agreed(listing) => {
+                    let stale = self.table().take_listing(dir, listing)?;
+                    drop(link);
+                    self.notice(stale);
+                    return Ok(());
+                }
+                Listing::Changed => drop(link),
+                Listing::Behind => {
+                    drop(link);
+                    self.pull(&mut lock(&self.backlog), false);
+                }
+            }
+            if Instant::now() >= give_up {
+                return Err(libc::EIO);
+            }
+        }
     }
 
     /// True when the lease was lost while changes had not reached the server.
@@ -360,7 +403,7 @@ impl Shared {
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
         let ahead =
             |table: &mut Table| table.rename(parent, name, new_parent, new_name, no_replace, true);
-        let mut backlog = match self.turn(local, ahead) {
+        let mut backlog = match self.turn(&[parent, new_parent], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -434,7 +477,7 @@ impl Shared {
         change.mtime_ns = change.mtime_ns.or(change.size.map(|_| now_ns()));
         let change = &change;
         let ahead = |table: &mut Table| table.set_attr(ino, change, false);
-        let mut backlog = match self.turn(|_| false, ahead) {
+        let mut backlog = match self.turn(&[], |_| false, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -493,7 +536,7 @@ impl Shared {
     pub fn unlink(&self, parent: Ino, name: &[u8], dir: bool) -> Result<(), Errno> {
         let local = |table: &Table| table.owns(parent);
         let ahead = |table: &mut Table| table.unlink(parent, name, dir, true);
-        let mut backlog = match self.turn(local, ahead) {
+        let mut backlog = match self.turn(&[parent], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -694,6 +737,25 @@ impl Shared {
         }
     }
 
+    /// Fetches the nodes that listed directories name and the table lacks, as `(directory,
+    /// inode)`, and fills them in. The caller holds the connection, so the answer is not older
+    /// than the table unless the server went back, and then the table waits for a reload.
+    fn fill(&self, link: &mut Link, missing: Vec<(Ino, Ino)>) {
+        if missing.is_empty() {
+            return;
+        }
+        let wanted: Vec<(Ino, bool)> = missing.iter().map(|(_, ino)| (*ino, false)).collect();
+        let Some((head_seq, _, nodes)) = fetch_nodes(link, &wanted) else {
+            return;
+        };
+        if head_seq < link.seen() {
+            return;
+        }
+        let named = missing.into_iter().zip(nodes);
+        let named = named.filter_map(|((dir, _), node)| Some((dir, node?)));
+        self.table().take_named(named.collect());
+    }
+
     /// Acts on the lease the server says this mount has. The caller holds the backlog.
     fn follow_lease(&self, backlog: &mut Backlog, lease: Lease, recall: bool, next_ino: Ino) {
         let mine = lock(&self.link).lease();
@@ -827,27 +889,23 @@ impl Shared {
             false => Vec::new(),
         };
         let holding = self.table().holding();
-        let response = {
-            let mut link = lock(&self.link);
-            let request = Request::Pull {
-                since: link.seen(),
-                release: release,
-                flushed: backlog.flushed,
-                released: released.clone(),
-                holding: holding,
-            };
-            let response = link.call(&request, Some(Instant::now() + PULL_TIMEOUT));
-            if response.is_ok() && !released.is_empty() {
-                let held = link
-                    .delegated()
-                    .iter()
-                    .filter(|dir| !released.contains(dir));
-                let held = held.copied().collect();
-                link.set_delegated(held);
-            }
-
-            response
+        let mut link = lock(&self.link);
+        let request = Request::Pull {
+            since: link.seen(),
+            release: release,
+            flushed: backlog.flushed,
+            released: released.clone(),
+            holding: holding,
         };
+        let response = link.call(&request, Some(Instant::now() + PULL_TIMEOUT));
+        if response.is_ok() && !released.is_empty() {
+            let held = link
+                .delegated()
+                .iter()
+                .filter(|dir| !released.contains(dir));
+            let held = held.copied().collect();
+            link.set_delegated(held);
+        }
         let Ok(Response::Pulled {
             head_seq,
             lease,
@@ -858,30 +916,36 @@ impl Shared {
             recalled,
         }) = response
         else {
+            drop(link);
             backlog.releasing.extend(released);
             return restored;
         };
-        let mine = lock(&self.link).lease();
         let lost = !self.read_only()
             && matches!(
-                (mine, lease),
+                (link.lease(), lease),
                 (_, Lease::ReadOnly) | (Lease::Whole, Lease::Shared)
             );
         if lost {
+            drop(link);
             self.lose_lease(backlog);
             return restored;
         }
         match changes {
             Some(changes) => {
-                let (stale, complete) = self.table().adopt(changes);
+                let (stale, missing) = self.table().adopt(changes);
                 self.notice(stale);
-                lock(&self.link).saw(head_seq);
-                if !complete {
-                    restored |= self.reload(backlog);
-                }
+                link.saw(head_seq);
+                self.fill(&mut link, missing);
+                drop(link);
             }
-            None if self.works_ahead() => lock(&self.link).saw(head_seq),
-            None => restored |= self.reload(backlog),
+            None if self.works_ahead() => {
+                link.saw(head_seq);
+                drop(link);
+            }
+            None => {
+                drop(link);
+                restored |= self.reload(backlog);
+            }
         }
         if !release {
             self.follow_lease(backlog, lease, recall, next_ino);
@@ -915,27 +979,25 @@ impl Shared {
         }
     }
 
-    /// Loads the whole tree again, when the server cannot say what changed since the last
-    /// pull or the table no longer adds up. Returns true when the tree comes from a restore
-    /// this mount had not seen; what it kept back for the files the restore replaced is then
-    /// dropped. The caller holds the backlog.
+    /// Loads everything the table holds again, when the server cannot say what changed since
+    /// the last pull or the table no longer adds up. Returns true when that comes from a
+    /// restore this mount had not seen; what it kept back for the files the restore replaced
+    /// is then dropped. The caller holds the backlog. The answers are taken in while this
+    /// mount holds the connection, and the table then stands at the seq of the first one.
     fn reload(&self, backlog: &mut Backlog) -> bool {
         let held = self.table().delegations();
         if !held.is_empty() && !self.give_up(backlog, &held) {
             self.reload_wanted.store(true, Ordering::Relaxed);
             return false;
         }
-        let seen = lock(&self.link).seen();
-        let response = lock(&self.link).call(&Request::Tree, Some(Instant::now() + READ_TIMEOUT));
-        let Ok(Response::Tree {
-            head_seq,
-            restored,
-            nodes,
-        }) = response
-        else {
+        let mut link = lock(&self.link);
+        let seen = link.seen();
+        let wanted = self.table().loaded();
+        let Some((head_seq, restored, nodes)) = fetch_nodes(&mut link, &wanted) else {
             self.reload_wanted.store(true, Ordering::Relaxed);
             return false;
         };
+        let nodes = nodes.into_iter().flatten().collect();
         let restored = restored.filter(|restored| restored.seq > seen);
         let stale = match restored {
             Some(restored) => {
@@ -951,7 +1013,12 @@ impl Shared {
             None => self.table().resync(nodes),
         };
         self.notice(stale);
-        lock(&self.link).saw(head_seq);
+        link.saw(head_seq);
+        let missing = {
+            let table = self.table();
+            table.missing_in(&table.listed_dirs())
+        };
+        self.fill(&mut link, missing);
 
         restored.is_some()
     }
@@ -1172,32 +1239,45 @@ impl Shared {
         self.closing.load(Ordering::Relaxed)
     }
 
-    /// Decides who makes a namespace change. Under the whole lease, and in shared mode where
-    /// `local` says the change stays inside this mount's delegations, the table does, with
-    /// `ahead`, and Err holds the result. Otherwise Ok holds the backlog, with everything kept
-    /// back in it: the caller sends the change to the server under it, after or with that, so
-    /// the server sees the changes of this mount in the order they were made.
+    /// Decides who makes a namespace change, once the directories in `dirs` are listed. Under
+    /// the whole lease, and in shared mode where `local` says the change stays inside this
+    /// mount's delegations, the table does, with `ahead`, and Err holds the result. Otherwise
+    /// Ok holds the backlog, with everything kept back in it: the caller sends the change to
+    /// the server under it, after or with that, so the server sees the changes of this mount
+    /// in the order they were made. A directory `ahead` stops at is listed and it runs again.
     fn turn<T>(
         &self,
+        dirs: &[Ino],
         local: impl Fn(&Table) -> bool,
         ahead: impl Fn(&mut Table) -> Result<T, Errno>,
     ) -> Result<MutexGuard<'_, Backlog>, Result<T, Errno>> {
         if self.read_only() {
             return Err(Err(libc::EROFS));
         }
+        for dir in dirs {
+            self.list(*dir).map_err(Err)?;
+        }
         let here = |table: &mut Table| (!table.is_shared() || local(table)).then(|| ahead(table));
-        let done = here(&mut self.table());
-        if let Some(done) = done {
-            return Err(done);
+        loop {
+            let first = here(&mut self.table());
+            let done = match first {
+                Some(done) => done,
+                None => {
+                    let mut backlog = lock(&self.backlog);
+                    let second = here(&mut self.table());
+                    let Some(done) = second else {
+                        self.gather(&mut backlog);
+                        return Ok(backlog);
+                    };
+                    done
+                }
+            };
+            if done.as_ref().err() != Some(&NOT_LISTED) {
+                return Err(done);
+            }
+            let lacking = self.table().lacking();
+            self.list(lacking.ok_or(Err(libc::EIO))?).map_err(Err)?;
         }
-        let mut backlog = lock(&self.backlog);
-        let done = here(&mut self.table());
-        if let Some(done) = done {
-            return Err(done);
-        }
-        self.gather(&mut backlog);
-
-        Ok(backlog)
     }
 
     /// Goes back to working ahead of the server: the other writers left and the server gave
@@ -1228,10 +1308,81 @@ fn named_ino(op: &Op) -> Option<Ino> {
     }
 }
 
+/// Asks for the nodes in `wanted`, `NODES_PER_REQUEST` at a time: the seq and latest restore
+/// of the first answer, and every node in order, None for one that is gone. None when the
+/// server did not answer.
+pub fn fetch_nodes(
+    link: &mut Link,
+    wanted: &[(Ino, bool)],
+) -> Option<(u64, Option<Restored>, Vec<Option<Node>>)> {
+    let deadline = Some(Instant::now() + READ_TIMEOUT);
+    let mut first = None;
+    let mut nodes = Vec::with_capacity(wanted.len());
+    for chunk in wanted.chunks(NODES_PER_REQUEST) {
+        let request = Request::Nodes {
+            inos: chunk.to_vec(),
+        };
+        let Ok(Response::Nodes {
+            head_seq,
+            restored,
+            nodes: answered,
+        }) = link.call(&request, deadline)
+        else {
+            return None;
+        };
+        first.get_or_insert((head_seq, restored));
+        nodes.extend(answered);
+    }
+    let (head_seq, restored) = first?;
+
+    Some((head_seq, restored, nodes))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reads every page of directory `dir` for `Shared::list`, while the caller holds the
+/// connection, until a page shows the directory changed or the server behind the table.
+fn read_listing(link: &mut Link, dir: Ino, give_up: Instant) -> Result<Listing, Errno> {
+    let seen = link.seen();
+    let mut listing = Vec::new();
+    let mut version = None;
+    let mut after = None;
+    loop {
+        let request = Request::List {
+            dir: dir,
+            after: after.take(),
+        };
+        let response = link.call(&request, Some(give_up)).map_err(|error| {
+            eprintln!("byeol: listing inode {dir} failed: {error:#}");
+            libc::EIO
+        })?;
+        let (head_seq, restored, attr, entries, next) = match response {
+            Response::Listed {
+                head_seq,
+                restored,
+                dir,
+                entries,
+                next,
+            } => (head_seq, restored, dir, entries, next),
+            Response::Error { code, .. } => return Err(code),
+            _ => return Err(libc::EIO),
+        };
+        if head_seq < seen || restored.is_some_and(|restored| restored.seq > seen) {
+            return Ok(Listing::Behind);
+        }
+        if *version.get_or_insert(attr.ctime_ns) != attr.ctime_ns {
+            return Ok(Listing::Changed);
+        }
+        listing.extend(entries);
+        match next {
+            Some(next) => after = Some(next),
+            None => return Ok(Listing::Agreed(listing)),
+        }
+    }
 }
 
 /// Reads `start..end` of a cache file. Shorter when the file was cut since; a hole reads as zeros.

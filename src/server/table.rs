@@ -8,6 +8,7 @@ use imbl::{OrdMap, Vector};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 
 pub const MAX_DIFF_ENTRIES: usize = 100_000;
 pub const MAX_NAME_BYTES: usize = 255;
@@ -137,6 +138,13 @@ pub struct Source {
 pub struct Stored {
     pub etag: Option<String>,
     pub tag: Option<u64>,
+}
+
+/// One page of a directory listing, from `Table::page`.
+pub struct Page {
+    pub dir: Attr,
+    pub entries: Vec<(Vec<u8>, Node)>,
+    pub next: Option<Vec<u8>>,
 }
 
 /// All inodes of a disk. `disks` names every disk whose segments the extents point into; the
@@ -334,11 +342,12 @@ impl Table {
         ctimes.max().unwrap_or(0)
     }
 
-    /// One inode the way `Tree` lists it. None when there is no such inode.
-    pub fn node(&self, ino: Ino) -> Option<Node> {
+    /// One inode the way `Tree` lists it, a directory with its entries only `with_entries`.
+    /// None when there is no such inode.
+    pub fn node(&self, ino: Ino, with_entries: bool) -> Option<Node> {
         let attr = self.attr(ino)?;
         let (entries, target) = match &self.inodes.get(&ino)?.body {
-            Body::Dir { entries, .. } => (
+            Body::Dir { entries, .. } if with_entries => (
                 Some(
                     entries
                         .iter()
@@ -347,7 +356,7 @@ impl Table {
                 ),
                 None,
             ),
-            Body::File { .. } => (None, None),
+            Body::Dir { .. } | Body::File { .. } => (None, None),
             Body::Symlink { target } => (None, Some(target.clone())),
         };
 
@@ -393,6 +402,39 @@ impl Table {
     /// Index into `disks` of the disk this table belongs to.
     pub fn own_disk(&self) -> u32 {
         (self.disks.len() - 1) as u32
+    }
+
+    /// One page of a directory for `Request::List`: its attributes, at most `limit` entries in
+    /// name order after `after`, each with its node without entries, and the name to go on
+    /// after when there are more.
+    pub fn page(&self, dir: Ino, after: Option<&[u8]>, limit: usize) -> Result<Page, Refusal> {
+        let entries = self.dir(dir)?;
+        let attr = self
+            .attr(dir)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such inode"))?;
+        let rest = match after {
+            Some(after) => entries.range::<_, [u8]>((Bound::Excluded(after), Bound::Unbounded)),
+            None => entries.range::<_, [u8]>(..),
+        };
+        let mut listed = Vec::new();
+        let mut next = None;
+        for (name, child) in rest {
+            if listed.len() == limit {
+                next = listed
+                    .last()
+                    .map(|(name, _): &(Vec<u8>, Node)| name.clone());
+                break;
+            }
+            if let Some(node) = self.node(*child, false) {
+                listed.push((name.clone(), node));
+            }
+        }
+
+        Ok(Page {
+            dir: attr,
+            entries: listed,
+            next: next,
+        })
     }
 
     /// The directory above directory `ino`. None for the root and for anything else.
@@ -1124,6 +1166,39 @@ mod tests {
         assert_eq!(nodes[1].attr.nlink, 2);
         assert_eq!(nodes[0].entries.as_ref().unwrap().len(), 3);
         assert_eq!(table.attr(1).unwrap(), nodes[0].attr);
+    }
+
+    #[test]
+    fn pages_list_a_directory_in_name_order() {
+        let mut table = table();
+        for (name, ino) in [("c", 2), ("a", 3), ("b", 4)] {
+            table
+                .apply(&create(1, name, ino, Kind::Dir), &PLACE)
+                .unwrap();
+        }
+        table
+            .apply(&create(3, "inner", 5, Kind::File), &PLACE)
+            .unwrap();
+
+        let first = table.page(1, None, 2).unwrap();
+        let names: Vec<&[u8]> = first
+            .entries
+            .iter()
+            .map(|(name, _)| name.as_slice())
+            .collect();
+        assert_eq!(names, [b"a".as_slice(), b"b"]);
+        assert_eq!(first.next.as_deref(), Some(b"b".as_slice()));
+        assert_eq!(first.entries[0].1.entries, None);
+        assert_eq!(first.entries[0].1.attr.nlink, 2);
+        assert_eq!(first.dir, table.attr(1).unwrap());
+        let rest = table.page(1, first.next.as_deref(), 2).unwrap();
+        assert_eq!(rest.entries.len(), 1);
+        assert_eq!(rest.entries[0].0, b"c");
+        assert_eq!(rest.next, None);
+        assert_eq!(
+            table.page(5, None, 2).err().map(|refusal| refusal.code),
+            Some(libc::ENOTDIR)
+        );
     }
 
     #[test]

@@ -1,4 +1,7 @@
-//! The in-memory copy of a disk: every inode, the changes not shipped yet, and the data cache.
+//! The in-memory copy of the part of a disk a mount uses: the inodes it has looked at, the
+//! changes not shipped yet, and the data cache. A directory's entries come from the server the
+//! first time they are needed (`take_listing`); until then the directory is not listed, and
+//! a call that needs its entries answers `NOT_LISTED`. A listed directory holds every child.
 //! Under the whole lease this table is the truth and the server only hears about it later.
 //! In shared mode the server is the truth: a namespace change is made here after the server
 //! took it, only file data and file times are kept back, and what other clients did is taken
@@ -7,6 +10,7 @@
 
 use crate::client::ranges::Ranges;
 use crate::proto::{Attr, Changed, Ino, Kind, Node, Op, Overwrite, ROOT_INO};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -32,6 +36,10 @@ const MAX_OPEN_CACHE_FILES: usize = 512;
 
 /// A Linux errno.
 pub type Errno = i32;
+
+/// Not an errno: the call needs the entries of a directory this table has not listed yet,
+/// which `lacking` names. It never reaches the kernel: `Shared` lists it and calls again.
+pub const NOT_LISTED: Errno = -1;
 
 /// One step of a ship, in the order the server must apply it.
 #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +106,8 @@ pub struct Table {
     /// Inodes made since the last `take`.
     fresh: Vec<Ino>,
     inodes: HashMap<Ino, Inode>,
+    /// The directory the latest `NOT_LISTED` answer was about.
+    lacking: Cell<Option<Ino>>,
     /// With the writeback cache the kernel keeps file times and sends them with `setattr`.
     kernel_keeps_times: bool,
     next_ino: Ino,
@@ -119,8 +129,10 @@ pub struct Table {
 }
 
 enum Body {
+    /// `entries` are known only once `listed`; before that they are empty.
     Dir {
         entries: BTreeMap<Vec<u8>, Ino>,
+        listed: bool,
         parent: Ino,
     },
     File(FileState),
@@ -157,8 +169,9 @@ struct Inode {
 }
 
 impl Table {
-    /// Builds the table from a `Tree` answer. `cache_dir` must be empty and private to this
-    /// mount. `shared` is false only for the holder of the whole lease.
+    /// Builds the table from nodes the server sent, at least the root: a directory sent with
+    /// its entries is listed. `cache_dir` must be empty and private to this mount. `shared` is
+    /// false only for the holder of the whole lease.
     pub fn load(
         nodes: Vec<Node>,
         next_ino: Ino,
@@ -174,6 +187,7 @@ impl Table {
             fresh: Vec::new(),
             inodes: HashMap::with_capacity(nodes.len()),
             kernel_keeps_times: false,
+            lacking: Cell::new(None),
             next_ino: next_ino,
             open_files: HashMap::new(),
             pending: Vec::new(),
@@ -198,25 +212,44 @@ impl Table {
         Ok(table)
     }
 
-    /// Takes in what other clients changed: each inode as the server has it now. Returns what
-    /// the kernel must forget, and false when the table no longer adds up and must be reloaded.
-    pub fn adopt(&mut self, changes: Vec<Changed>) -> (Vec<Stale>, bool) {
+    /// Takes in what other clients changed: each inode as the server has it now. Only what the
+    /// table holds is changed, and what a listed directory names now is added; the rest is
+    /// fetched when it is used. Returns what the kernel must forget, and the `(directory,
+    /// inode)` names of a listed directory that point at inodes the answer did not bring,
+    /// which the caller fetches (`take_named`).
+    pub fn adopt(&mut self, changes: Vec<Changed>) -> (Vec<Stale>, Vec<(Ino, Ino)>) {
         let mut stale = Vec::new();
-        let mut dirs = Vec::new();
+        let listed: HashSet<Ino> = changes
+            .iter()
+            .filter(|change| self.is_listed(change.ino) == Ok(true))
+            .map(|change| change.ino)
+            .collect();
+        let named: HashSet<Ino> = changes
+            .iter()
+            .filter(|change| listed.contains(&change.ino) && !self.owns(change.ino))
+            .filter_map(|change| change.node.as_ref()?.entries.as_ref())
+            .flat_map(|entries| entries.iter().map(|(_, child)| *child))
+            .collect();
         for change in changes {
             match change.node {
-                Some(node) => {
-                    if node.attr.kind == Kind::Dir {
-                        dirs.push(node.attr.ino);
+                Some(mut node)
+                    if self.inodes.contains_key(&change.ino) || named.contains(&change.ino) =>
+                {
+                    if !self.inodes.contains_key(&change.ino) {
+                        node.entries = None;
                     }
                     self.adopt_node(node, change.data, &mut stale);
                 }
+                Some(_) => {}
                 None => self.lose(change.ino, &mut stale),
             }
         }
-        let complete = dirs.into_iter().all(|dir| self.adopt_children(dir));
+        let listed: Vec<Ino> = listed.into_iter().collect();
+        for dir in &listed {
+            self.adopt_children(*dir);
+        }
 
-        (stale, complete)
+        (stale, self.missing_in(&listed))
     }
 
     pub fn attr(&self, ino: Ino) -> Result<Attr, Errno> {
@@ -267,6 +300,7 @@ impl Table {
         let body = match new.kind {
             Kind::Dir => Body::Dir {
                 entries: BTreeMap::new(),
+                listed: true,
                 parent: parent,
             },
             Kind::File => Body::File(FileState {
@@ -388,7 +422,8 @@ impl Table {
 
     /// The entries of a directory with `.` and `..` first, for one `opendir`.
     pub fn entries(&self, ino: Ino) -> Result<Vec<(Ino, Kind, Vec<u8>)>, Errno> {
-        let Body::Dir { entries, parent } = &self.inodes.get(&ino).ok_or(libc::ENOENT)?.body else {
+        let entries = self.dir(ino)?;
+        let Some(Body::Dir { parent, .. }) = self.inodes.get(&ino).map(|inode| &inode.body) else {
             return Err(libc::ENOTDIR);
         };
         let mut listing = vec![
@@ -492,9 +527,22 @@ impl Table {
         self.inodes.len() as u64
     }
 
+    /// True for a directory whose entries the table has.
+    pub fn is_listed(&self, ino: Ino) -> Result<bool, Errno> {
+        match &self.inodes.get(&ino).ok_or(libc::ENOENT)?.body {
+            Body::Dir { listed, .. } => Ok(*listed),
+            _ => Err(libc::ENOTDIR),
+        }
+    }
+
     /// True in shared mode and on read-only mounts: namespace changes go to the server first.
     pub fn is_shared(&self) -> bool {
         self.shared
+    }
+
+    /// The directory the latest `NOT_LISTED` answer was about.
+    pub fn lacking(&self) -> Option<Ino> {
+        self.lacking.take()
     }
 
     /// Adds a hard link and counts one kernel reference. With `ahead` it is kept back.
@@ -536,6 +584,26 @@ impl Table {
         Ok(found)
     }
 
+    /// Every listed directory.
+    pub fn listed_dirs(&self) -> Vec<Ino> {
+        let listed = self
+            .inodes
+            .iter()
+            .filter(|(_, inode)| matches!(inode.body, Body::Dir { listed: true, .. }));
+
+        listed.map(|(ino, _)| *ino).collect()
+    }
+
+    /// Every inode the table holds, removed ones the kernel still holds too, and whether it is
+    /// a listed directory: what a reload asks the server for again.
+    pub fn loaded(&self) -> Vec<(Ino, bool)> {
+        let inodes = self.inodes.iter();
+
+        inodes
+            .map(|(ino, inode)| (*ino, matches!(inode.body, Body::Dir { listed: true, .. })))
+            .collect()
+    }
+
     /// Finds a name and counts one kernel reference on what it points to.
     pub fn lookup(&mut self, parent: Ino, name: &[u8]) -> Result<Found, Errno> {
         let ino = *self.dir(parent)?.get(name).ok_or(libc::ENOENT)?;
@@ -553,6 +621,27 @@ impl Table {
     /// pool has numbers left.
     pub fn may_create(&self, parent: Ino) -> bool {
         self.pool.0 < self.pool.1 && self.owns(parent)
+    }
+
+    /// The names in directories `dirs` that point at inodes the table does not hold, as
+    /// `(directory, inode)`. Empty for a table that adds up.
+    pub fn missing_in(&self, dirs: &[Ino]) -> Vec<(Ino, Ino)> {
+        let mut missing = Vec::new();
+        for dir in dirs {
+            if let Some(Body::Dir {
+                entries,
+                listed: true,
+                ..
+            }) = self.inodes.get(dir).map(|inode| &inode.body)
+            {
+                let absent = entries
+                    .values()
+                    .filter(|child| !self.inodes.contains_key(child));
+                missing.extend(absent.map(|child| (*dir, *child)));
+            }
+        }
+
+        missing
     }
 
     /// True when directory `parent` has an entry `name`.
@@ -676,13 +765,14 @@ impl Table {
         }
     }
 
-    /// Takes in the tree after a restore this mount had not seen; `restored_ns` is the ctime
-    /// the restore gave every inode it changed. A file or symlink that the restore changed or
-    /// removed, or brought back under a number this mount knew as removed, is replaced: what
-    /// was kept back for it is dropped, the kernel drops the bytes it cached, and it gets a
-    /// new generation for it and keeps getting ESTALE for its old inode until a lookup. Unlike
-    /// a removal, a restore does not keep the old file readable. Directories keep who they
-    /// are. Returns what the kernel must forget and the replaced inodes.
+    /// Takes in what a reload brought after a restore this mount had not seen: every inode of
+    /// `loaded` that still exists. `restored_ns` is the ctime the restore gave every inode it
+    /// changed. A file or symlink that the restore changed or removed, or brought back under a
+    /// number this mount knew as removed, is replaced: what was kept back for it is dropped,
+    /// the kernel drops the bytes it cached, and it gets a new generation for it and keeps
+    /// getting ESTALE for its old inode until a lookup. Unlike a removal, a restore does not
+    /// keep the old file readable. Directories keep who they are. Returns what the kernel must
+    /// forget and the replaced inodes.
     pub fn restore(&mut self, nodes: Vec<Node>, restored_ns: i64) -> (Vec<Stale>, HashSet<Ino>) {
         let after: HashMap<Ino, i64> = nodes
             .iter()
@@ -718,9 +808,9 @@ impl Table {
         (stale, replaced)
     }
 
-    /// Takes in a full `Tree` answer, for a mount that fell too far behind to be told what
-    /// changed. File data and file times that are not shipped yet stay. Returns what the
-    /// kernel must forget.
+    /// Takes in what a reload brought, for a mount that fell too far behind to be told what
+    /// changed: every inode of `loaded` that still exists, as the server has it now. File data
+    /// and file times that are not shipped yet stay. Returns what the kernel must forget.
     pub fn resync(&mut self, nodes: Vec<Node>) -> Vec<Stale> {
         let mut stale = Vec::new();
         let mut dirs = Vec::new();
@@ -782,7 +872,7 @@ impl Table {
             }
             match self.inodes.get(&replaced).map(|inode| &inode.body) {
                 Some(Body::Dir { .. }) if !is_dir && ahead => return Err(libc::EISDIR),
-                Some(Body::Dir { entries, .. }) if !entries.is_empty() && ahead => {
+                Some(Body::Dir { .. }) if ahead && !self.dir(replaced)?.is_empty() => {
                     return Err(libc::ENOTEMPTY);
                 }
                 Some(Body::Dir { .. }) => self.touch_dir(new_parent, -1, ahead),
@@ -900,6 +990,67 @@ impl Table {
         (items, std::mem::take(&mut self.unshipped_bytes))
     }
 
+    /// Lists a directory with the entries the server sent: name and node of each, as one seq
+    /// saw them. A child the table holds already stays as it is; a number it last knew as a
+    /// removed inode, or as one of another kind, is taken over as `adopt` does. Returns what
+    /// the kernel must forget about such numbers.
+    pub fn take_listing(
+        &mut self,
+        dir: Ino,
+        listing: Vec<(Vec<u8>, Node)>,
+    ) -> Result<Vec<Stale>, Errno> {
+        if self.is_listed(dir)? {
+            return Ok(Vec::new());
+        }
+        let mut stale = Vec::new();
+        let mut entries = BTreeMap::new();
+        let mut fresh = Vec::new();
+        for (name, node) in listing {
+            let ino = node.attr.ino;
+            entries.insert(name, ino);
+            let outdated = self
+                .inodes
+                .get(&ino)
+                .is_some_and(|inode| inode.attr.nlink == 0 || inode.attr.kind != node.attr.kind);
+            if outdated {
+                self.adopt_node(node, Overwrite::Nothing, &mut stale);
+            } else if !self.inodes.contains_key(&ino) {
+                fresh.push((dir, node));
+            }
+        }
+        self.take_named(fresh);
+        if let Some(Body::Dir {
+            entries: known,
+            listed,
+            ..
+        }) = self.inodes.get_mut(&dir).map(|inode| &mut inode.body)
+        {
+            *known = entries;
+            *listed = true;
+        }
+        self.adopt_children(dir);
+
+        Ok(stale)
+    }
+
+    /// Fills in nodes the table lacks, each with the directory that names it. A directory
+    /// comes in unlisted. What the table holds already stays as it is.
+    pub fn take_named(&mut self, named: Vec<(Ino, Node)>) {
+        for (dir, mut node) in named {
+            let ino = node.attr.ino;
+            if self.inodes.contains_key(&ino) {
+                continue;
+            }
+            node.entries = None;
+            self.inodes.extend(build_inodes(vec![node]));
+            match self.inodes.get_mut(&ino).map(|inode| &mut inode.body) {
+                Some(Body::Dir { parent, .. }) => *parent = dir,
+                Some(Body::File(file)) => file.home = dir,
+                _ => {}
+            }
+        }
+    }
+
     /// Removes a name. `dir` tells `rmdir` from `unlink`. With `ahead` the table checks it and
     /// keeps it back.
     pub fn unlink(
@@ -912,7 +1063,7 @@ impl Table {
         let ino = *self.dir(parent)?.get(name).ok_or(libc::ENOENT)?;
         match &self.inodes.get(&ino).ok_or(libc::ENOENT)?.body {
             _ if !ahead => {}
-            Body::Dir { entries, .. } if dir && !entries.is_empty() => return Err(libc::ENOTEMPTY),
+            Body::Dir { .. } if dir && !self.dir(ino)?.is_empty() => return Err(libc::ENOTEMPTY),
             Body::Dir { .. } if !dir => return Err(libc::EISDIR),
             Body::File(_) | Body::Symlink(_) if dir => return Err(libc::ENOTDIR),
             _ => {}
@@ -1045,7 +1196,14 @@ impl Table {
                 attr.nlink = inode.attr.nlink;
                 stale.push(Stale::Attr(ino));
             }
-            (Body::Dir { entries, .. }, Some(listed)) => {
+            (
+                Body::Dir {
+                    entries,
+                    listed: true,
+                    ..
+                },
+                Some(listed),
+            ) => {
                 let listed: BTreeMap<Vec<u8>, Ino> = listed.into_iter().collect();
                 let moved = entries
                     .iter()
@@ -1117,14 +1275,25 @@ impl Table {
         cache_path(&self.cache_dir, ino)
     }
 
+    /// The entries of a listed directory. `NOT_LISTED`, and noted in `lacking`, when the
+    /// table does not have them yet.
     fn dir(&self, ino: Ino) -> Result<&BTreeMap<Vec<u8>, Ino>, Errno> {
         match &self.inodes.get(&ino).ok_or(libc::ENOENT)?.body {
-            Body::Dir { entries, .. } => Ok(entries),
+            Body::Dir {
+                entries,
+                listed: true,
+                ..
+            } => Ok(entries),
+            Body::Dir { .. } => {
+                self.lacking.set(Some(ino));
+                Err(NOT_LISTED)
+            }
             _ => Err(libc::ENOTDIR),
         }
     }
 
     fn dir_mut(&mut self, ino: Ino) -> Result<&mut BTreeMap<Vec<u8>, Ino>, Errno> {
+        self.dir(ino)?;
         match &mut self.inodes.get_mut(&ino).ok_or(libc::ENOENT)?.body {
             Body::Dir { entries, .. } => Ok(entries),
             _ => Err(libc::ENOTDIR),
@@ -1266,8 +1435,9 @@ impl Table {
         let mut budget = NEIGHBOUR_BYTES;
         let mut steps = NEIGHBOUR_STEPS;
         let (mut after, mut dir) = (ino, home);
-        while let Some(Body::Dir { entries, parent }) =
-            self.inodes.get(&dir).map(|inode| &inode.body)
+        while let Some(Body::Dir {
+            entries, parent, ..
+        }) = self.inodes.get(&dir).map(|inode| &inode.body)
         {
             for child in entries
                 .values()
@@ -1421,6 +1591,7 @@ fn build_inodes(nodes: Vec<Node>) -> HashMap<Ino, Inode> {
         let ino = node.attr.ino;
         let body = match node.attr.kind {
             Kind::Dir => {
+                let listed = node.entries.is_some();
                 let entries: BTreeMap<Vec<u8>, Ino> =
                     node.entries.unwrap_or_default().into_iter().collect();
                 for child in entries.values() {
@@ -1428,6 +1599,7 @@ fn build_inodes(nodes: Vec<Node>) -> HashMap<Ino, Inode> {
                 }
                 Body::Dir {
                     entries: entries,
+                    listed: listed,
                     parent: ROOT_INO,
                 }
             }
@@ -1563,7 +1735,7 @@ mod tests {
             data: data,
         };
         let listed = Some(vec![("mine", mine.ino), ("theirs", 7)]);
-        let (stale, complete) = table.adopt(vec![
+        let (stale, missing) = table.adopt(vec![
             changed(node(ROOT_INO, Kind::Dir, 0, listed), Overwrite::Nothing),
             changed(
                 node(mine.ino, Kind::File, 50, None),
@@ -1571,7 +1743,7 @@ mod tests {
             ),
             changed(node(7, Kind::File, 5, None), Overwrite::Nothing),
         ]);
-        assert!(complete);
+        assert!(missing.is_empty());
         assert!(stale.iter().any(
             |entry| matches!(entry, Stale::Entry(ROOT_INO, name) if name.as_slice() == b"theirs")
         ));
@@ -1613,8 +1785,8 @@ mod tests {
         };
         let listed = Some(vec![("theirs", 7), ("unknown", 99)]);
         let root = changed(node(ROOT_INO, Kind::Dir, 0, listed), Overwrite::Nothing);
-        let (stale, complete) = table.adopt(vec![root, gone]);
-        assert!(!complete);
+        let (stale, missing) = table.adopt(vec![root, gone]);
+        assert_eq!(missing, vec![(ROOT_INO, 99)]);
         assert!(
             !stale
                 .iter()
@@ -1641,6 +1813,90 @@ mod tests {
 
     /// Another mount overwrote the bytes of a file, and the times it ended with are this
     /// mount's own: the kernel must still drop the bytes it holds.
+    #[test]
+    fn lazy_table_lists_on_demand_and_takes_in_only_what_it_holds() {
+        let node = |ino, kind, entries: Option<Vec<(&str, Ino)>>| Node {
+            attr: Attr {
+                ino: ino,
+                kind: kind,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                nlink: if kind == Kind::Dir { 2 } else { 1 },
+                mtime_ns: 3,
+                ctime_ns: 3,
+            },
+            entries: entries.map(|entries| {
+                let named = entries.into_iter();
+                named
+                    .map(|(name, ino)| (name.as_bytes().to_vec(), ino))
+                    .collect()
+            }),
+            target: None,
+        };
+        let cache_dir =
+            std::env::temp_dir().join(format!("byeol-table-{}-lazy", std::process::id()));
+        let mut table =
+            Table::load(vec![node(ROOT_INO, Kind::Dir, None)], 9, cache_dir, true).unwrap();
+        assert_eq!(table.lookup(ROOT_INO, b"d"), Err(NOT_LISTED));
+        assert_eq!(table.lacking(), Some(ROOT_INO));
+        let listing = vec![
+            (b"d".to_vec(), node(2, Kind::Dir, None)),
+            (b"f".to_vec(), node(3, Kind::File, None)),
+        ];
+        assert!(table.take_listing(ROOT_INO, listing).unwrap().is_empty());
+        assert_eq!(table.lookup(ROOT_INO, b"f").unwrap().attr.ino, 3);
+        assert_eq!(table.entries(2), Err(NOT_LISTED));
+        assert_eq!(table.path(3), "/f");
+        assert_eq!(table.inode_count(), 3);
+
+        let changed = |node: Node| Changed {
+            ino: node.attr.ino,
+            node: Some(node),
+            data: Overwrite::Nothing,
+        };
+        let (_, missing) = table.adopt(vec![
+            changed(node(2, Kind::Dir, Some(vec![("inner", 5)]))),
+            changed(node(5, Kind::File, None)),
+            changed(node(
+                ROOT_INO,
+                Kind::Dir,
+                Some(vec![("d", 2), ("f", 3), ("g", 6), ("h", 7)]),
+            )),
+            changed(node(6, Kind::File, None)),
+            changed(node(8, Kind::File, None)),
+        ]);
+        assert_eq!(
+            table.entries(2),
+            Err(NOT_LISTED),
+            "a pull lists no directory"
+        );
+        assert_eq!(
+            table.attr(5),
+            Err(libc::ENOENT),
+            "nor takes in what nothing listed names"
+        );
+        assert_eq!(table.attr(8), Err(libc::ENOENT));
+        assert_eq!(table.lookup(ROOT_INO, b"g").unwrap().attr.ino, 6);
+        assert_eq!(missing, vec![(ROOT_INO, 7)]);
+        table.take_named(vec![(ROOT_INO, node(7, Kind::Dir, Some(Vec::new())))]);
+        assert_eq!(table.is_listed(7), Ok(false));
+        assert_eq!(table.path(7), "/h");
+        let mut loaded = table.loaded();
+        loaded.sort();
+        assert_eq!(
+            loaded,
+            vec![
+                (ROOT_INO, true),
+                (2, false),
+                (3, false),
+                (6, false),
+                (7, false)
+            ]
+        );
+    }
+
     #[test]
     fn bytes_overwritten_elsewhere_are_dropped_even_when_size_and_times_agree() {
         let mut table = table("overwritten");
