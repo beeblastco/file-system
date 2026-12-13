@@ -1,5 +1,5 @@
-//! Commands to a running mount: `byeol status`, `delegations`, `update-token`, `invalidate`
-//! and `speed-test`. A mount answers on a Unix socket only its own user can reach, one JSON
+//! Commands to a running mount: `byeol status`, `delegations`, `update-token`, `invalidate`,
+//! `speed-test` and `prefetch`. A mount answers on a Unix socket only its own user can reach, one JSON
 //! line in and one out, found from the mountpoint's path.
 
 use crate::client::shared::Shared;
@@ -14,12 +14,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// How long a command waits for the mount's answer: an invalidate may reload a large table.
+/// A prefetch waits as long as it takes.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest request line a mount reads: a token is far shorter.
 const MAX_REQUEST_BYTES: u64 = 64 << 10;
 const SPEED_TEST_ROUNDS: usize = 20;
 const USAGE: &str = "usage: byeol status|delegations|invalidate|speed-test <mountpoint>\n\
-                     or: byeol update-token <mountpoint> < token";
+                     or: byeol update-token <mountpoint> < token\n\
+                     or: byeol prefetch <mountpoint> [<path on the disk>]";
 
 /// What a mount says about itself next to what `Shared::status` reports.
 pub struct Mounted {
@@ -32,14 +34,18 @@ pub struct Mounted {
 struct Ask {
     command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
 }
 
 /// Runs one command against the mount at the path in `args`, prints its answer as JSON and
 /// fails when the mount says the command failed.
 pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
-    let [mountpoint] = args else {
-        bail!("{USAGE}");
+    let (mountpoint, on_disk) = match (command, args) {
+        (_, [mountpoint]) => (mountpoint, None),
+        ("prefetch", [mountpoint, on_disk]) => (mountpoint, Some(on_disk.clone())),
+        _ => bail!("{USAGE}"),
     };
     let mountpoint = Path::new(mountpoint);
     let token = match command {
@@ -56,9 +62,11 @@ pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
     let path = socket_path(mountpoint)?;
     let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("no byeol mount answers for {}", mountpoint.display()))?;
-    stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
+    let waits = (command != "prefetch").then_some(ANSWER_TIMEOUT);
+    stream.set_read_timeout(waits)?;
     let ask = Ask {
         command: command.to_string(),
+        path: on_disk,
         token: token,
     };
     stream.write_all(format!("{}\n", serde_json::to_string(&ask)?).as_bytes())?;
@@ -111,7 +119,7 @@ fn answer(stream: &UnixStream, shared: &Shared, mounted: &Mounted) -> serde_json
         Ok(Ok(ask)) => ask,
         _ => return serde_json::json!({ "error": "bad request" }),
     };
-    let done = match (ask.command.as_str(), ask.token) {
+    let done = match (ask.command.as_str(), ask.token.clone()) {
         ("status", _) => {
             let mut status = shared.status();
             status["version"] = env!("CARGO_PKG_VERSION").into();
@@ -140,6 +148,12 @@ fn answer(stream: &UnixStream, shared: &Shared, mounted: &Mounted) -> serde_json
                 "max_ms": ms(times.len() - 1),
             })
         }),
+        ("prefetch", _) => {
+            let path = ask.path.as_deref().unwrap_or("/");
+            shared.prefetch(path).map(|(files, bytes)| {
+                serde_json::json!({ "prefetched": path, "files": files, "bytes": bytes })
+            })
+        }
         ("update-token", Some(token)) => shared
             .update_token(token)
             .map(|()| serde_json::json!({ "updated": true, "read_only": shared.read_only() })),

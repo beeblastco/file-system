@@ -12,10 +12,11 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some(
-            command @ ("status" | "delegations" | "update-token" | "invalidate" | "speed-test"),
+            command @ ("status" | "delegations" | "update-token" | "invalidate" | "speed-test"
+            | "prefetch"),
         ) => byeol::client::control::main(command, &args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: byeol serve|mount|token|status|delegations|update-token|invalidate|speed-test|--version [options]"
+            "usage: byeol serve|mount|token|status|delegations|update-token|invalidate|speed-test|prefetch|--version [options]"
         )),
     };
     match result {

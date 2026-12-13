@@ -852,3 +852,80 @@ fn update_token_to_read_only_turns_mount_read_only() {
     }
     assert!(mount.stop().0);
 }
+
+/// Bytes the files under `dir` take on disk.
+fn disk_usage(dir: &Path) -> u64 {
+    let mut used = 0;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let meta = entry.metadata().unwrap();
+        used += match meta.is_dir() {
+            true => disk_usage(&entry.path()),
+            false => std::os::unix::fs::MetadataExt::blocks(&meta) * 512,
+        };
+    }
+
+    used
+}
+
+/// Reading 512 MiB through a mount with a 64 MiB cache keeps the cache under 64 MiB, and every
+/// byte reads back right.
+#[test]
+fn cache_stays_under_its_cap() {
+    let server = Server::start(false);
+    let cap = 64u64 << 20;
+    let body = |index: u8| -> Vec<u8> {
+        (0..32u32 << 20)
+            .map(|at| (at % 251) as u8 ^ index)
+            .collect()
+    };
+    for index in 0..16u8 {
+        assert!(server.put(&format!("/big-{index}"), &body(index)));
+    }
+    let cap_flag = cap.to_string();
+    let Some(mount) = Mount::start(
+        &server.mounts,
+        &server.token(),
+        &["--max-cache-bytes", &cap_flag],
+    ) else {
+        return;
+    };
+    let cache = mount.path().parent().unwrap().join("cache");
+    let mut largest = 0;
+    for index in 0..16u8 {
+        let read = fs::read(mount.path().join(format!("big-{index}"))).unwrap();
+        assert!(read == body(index), "big-{index} read back wrong");
+        largest = largest.max(disk_usage(&cache));
+    }
+    assert!(largest <= cap + (1 << 20), "the cache took {largest} bytes");
+    assert!(largest >= cap / 2, "the cache took only {largest} bytes");
+    mount.stop();
+}
+
+/// `byeol prefetch` brings a directory into the cache: its files then read with the server down.
+#[test]
+fn prefetch_then_server_down_still_serves() {
+    let server = Server::start(false);
+    let files = [
+        ("/data/a", vec![1u8; 3 << 20]),
+        ("/data/sub/b", vec![2u8; 9 << 20]),
+        ("/other", vec![3u8; 10]),
+    ];
+    for (path, body) in &files {
+        assert!(server.put(path, body));
+    }
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let mountpoint = mount.path();
+    let (done, printed) = byeol(&["prefetch", mountpoint.to_str().unwrap(), "/data"], "");
+    assert!(done, "{printed}");
+    let answer: serde_json::Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(
+        (answer["files"].as_u64(), answer["bytes"].as_u64()),
+        (Some(2), Some(12 << 20))
+    );
+    drop(server);
+    assert_eq!(fs::read(mountpoint.join("data/a")).unwrap(), files[0].1);
+    assert_eq!(fs::read(mountpoint.join("data/sub/b")).unwrap(), files[1].1);
+    mount.kill();
+}

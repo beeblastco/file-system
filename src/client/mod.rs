@@ -57,19 +57,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
-use table::{Stale, Table};
+use table::{DEFAULT_READ_AHEAD, Stale, Table};
 
 const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
+/// `statfs` type of ramfs, from linux/magic.h; libc does not name it.
+const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
-                     [--read-only] [--max-dirty-bytes <n>] [--op-stats] <mountpoint>\n\
+                     [--read-only] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--op-stats] <mountpoint>\n\
                      or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect";
 
 struct Options {
     ca: Option<PathBuf>,
     cache_dir: PathBuf,
+    max_cache_bytes: Option<u64>,
     max_dirty_bytes: u64,
     mountpoint: PathBuf,
     op_stats: bool,
+    read_ahead: u64,
     read_only: bool,
     server: String,
     tls: bool,
@@ -121,13 +125,17 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let read_only = reason.is_some();
     let cache_dir = options.cache_dir.join(format!("byeol-{client_id}"));
     let next_ino = link.welcome().next_ino;
-    let table = Table::load(
+    let mut table = Table::load(
         root.into_iter().flatten().collect(),
         next_ino,
         cache_dir.clone(),
         lease != Lease::Whole,
     )
     .with_context(|| format!("preparing the cache in {}", cache_dir.display()))?;
+    let cache_limit = options
+        .max_cache_bytes
+        .unwrap_or_else(|| default_cache_limit(&cache_dir));
+    table.set_cache(cache_limit, options.read_ahead);
     let (notices, stale) = channel();
     let shared = Arc::new(Shared::new(
         table,
@@ -248,9 +256,11 @@ fn mount_options(read_only: bool) -> Vec<MountOption> {
 fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut ca = None;
     let mut cache_dir = None;
+    let mut max_cache_bytes = None;
     let mut max_dirty_bytes = DEFAULT_MAX_DIRTY_BYTES;
     let mut mountpoint = None;
     let mut op_stats = false;
+    let mut read_ahead = DEFAULT_READ_AHEAD;
     let mut read_only = false;
     let mut server = None;
     let mut tls = false;
@@ -264,10 +274,14 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         match arg.as_str() {
             "--ca" => ca = Some(PathBuf::from(value()?)),
             "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--max-cache-bytes" => {
+                max_cache_bytes = Some(value()?.parse().context("bad --max-cache-bytes")?)
+            }
             "--max-dirty-bytes" => {
                 max_dirty_bytes = value()?.parse().context("bad --max-dirty-bytes")?
             }
             "--op-stats" => op_stats = true,
+            "--read-ahead" => read_ahead = value()?.parse().context("bad --read-ahead")?,
             "--read-only" => read_only = true,
             "--server" => server = Some(value()?.clone()),
             "--tls" => tls = true,
@@ -292,14 +306,37 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     Ok(Options {
         ca: ca,
         cache_dir: cache_dir.context(USAGE)?,
+        max_cache_bytes: max_cache_bytes,
         max_dirty_bytes: max_dirty_bytes,
         mountpoint: mountpoint,
         op_stats: op_stats,
+        read_ahead: read_ahead,
         read_only: read_only,
         server: server.context(USAGE)?,
         tls: tls,
         token_file: token_file,
     })
+}
+
+/// Without `--max-cache-bytes` the cache keeps at most half the free space of `cache_dir`'s
+/// filesystem. On tmpfs or ramfs, whose pages count as the container's memory, also at most a
+/// quarter of the cgroup's memory limit.
+fn default_cache_limit(cache_dir: &std::path::Path) -> u64 {
+    let Ok(name) = std::ffi::CString::new(cache_dir.as_os_str().as_bytes()) else {
+        return u64::MAX;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(name.as_ptr(), &mut stat) } != 0 {
+        return u64::MAX;
+    }
+    let free = (stat.f_bavail as u64).saturating_mul(stat.f_bsize as u64) / 2;
+    let in_memory = [libc::TMPFS_MAGIC, RAMFS_MAGIC].contains(&stat.f_type);
+    let memory = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
+    let memory = memory.and_then(|limit| limit.trim().parse::<u64>().ok());
+    match (in_memory, memory) {
+        (true, Some(memory)) => free.min(memory / 4),
+        _ => free,
+    }
 }
 
 /// Tells the kernel what to forget, entry by entry, until the mount goes away. It runs on its

@@ -13,8 +13,8 @@ use crate::client::table::{
     Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, cache_path, now_ns, slab_path,
 };
 use crate::proto::{
-    Attr, Ino, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response, Restored, Usage,
-    read_claims, unix_now,
+    Attr, Ino, Kind, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response, Restored,
+    Usage, read_claims, unix_now,
 };
 use anyhow::{Context, anyhow, bail};
 use fuser::ReplyWrite;
@@ -51,6 +51,8 @@ const RECALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// How often a read-only mount pulls when no `Notify` asked it to, in case one was lost.
 const READER_PULL_INTERVAL: Duration = Duration::from_secs(5);
 const SHIP_INTERVAL: Duration = Duration::from_secs(1);
+/// How much one read of `prefetch` asks for.
+const PREFETCH_BYTES: u32 = 4 << 20;
 const TICK: Duration = Duration::from_millis(200);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_OP_BYTES: u64 = 4 << 20;
@@ -425,6 +427,7 @@ impl Shared {
                     _ => {}
                 }
             }
+            table.trim_cache((ino, offset, offset + size as u64));
         }
     }
 
@@ -443,6 +446,50 @@ impl Shared {
         }
 
         Ok(times)
+    }
+
+    /// Brings every file under `path`, a path on the disk, into the cache, for `byeol
+    /// prefetch`: afterwards they read without the server, while the cache keeps them. Returns
+    /// how many files and bytes it went through.
+    pub fn prefetch(&self, path: &str) -> anyhow::Result<(u64, u64)> {
+        let mut at = ROOT_INO;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            self.list(at).map_err(errno_error)?;
+            at = self
+                .table()
+                .child(at, name.as_bytes())
+                .map_err(errno_error)?;
+        }
+        let (mut files, mut bytes) = (0, 0);
+        let mut queue = VecDeque::from([at]);
+        while let Some(ino) = queue.pop_front() {
+            let attr = self.table().attr(ino).map_err(errno_error)?;
+            match attr.kind {
+                Kind::Dir => {
+                    self.list(ino).map_err(errno_error)?;
+                    let entries = self.table().entries(ino).map_err(errno_error)?;
+                    let children = entries.into_iter().skip(2);
+                    queue.extend(children.map(|(child, _, _)| child));
+                }
+                Kind::File => {
+                    let mut offset = 0;
+                    while offset < attr.size {
+                        let read = self
+                            .read(ino, offset, PREFETCH_BYTES)
+                            .map_err(errno_error)?;
+                        if read.is_empty() {
+                            break;
+                        }
+                        offset += read.len() as u64;
+                    }
+                    files += 1;
+                    bytes += offset;
+                }
+                Kind::Symlink => {}
+            }
+        }
+
+        Ok((files, bytes))
     }
 
     /// What the disk holds and the most it may hold, for `statfs`. None when the server did
@@ -1498,6 +1545,10 @@ pub fn lease_name(lease: Lease) -> &'static str {
         Lease::Shared => "shared",
         Lease::ReadOnly => "read-only",
     }
+}
+
+fn errno_error(errno: Errno) -> anyhow::Error {
+    std::io::Error::from_raw_os_error(errno).into()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

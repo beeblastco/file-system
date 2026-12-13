@@ -26,8 +26,8 @@ const NEIGHBOUR_FILES: usize = 64;
 const NEIGHBOUR_MAX_BYTES: u64 = 256 << 10;
 /// How many tree entries one read plan may look at.
 const NEIGHBOUR_STEPS: usize = 1024;
-/// How many chunks one exchange brings once a big file is read in order.
-const READ_AHEAD_CHUNKS: usize = 4;
+/// How far ahead a big file read in order is fetched, unless the mount says otherwise.
+pub const DEFAULT_READ_AHEAD: u64 = 4 * FETCH_BYTES;
 /// Past this much the slab takes no new files, so files deleted from it cannot waste more.
 const SLAB_LIMIT_BYTES: u64 = 4 << 30;
 /// A new file written in one piece up to this size goes into the slab.
@@ -94,6 +94,11 @@ pub struct NewInode<'a> {
 
 pub struct Table {
     cache_dir: PathBuf,
+    /// The most bytes of shipped file data the cache keeps; the least recently used go first.
+    cache_limit: u64,
+    /// At least the shipped file data in the cache: what `trim_cache` counted, and what came in
+    /// since.
+    cached: u64,
     /// Counts up whenever cached file data is dropped, so a read that was on its way to the
     /// server meanwhile does not store what it brings back.
     data_epoch: u64,
@@ -126,6 +131,9 @@ pub struct Table {
     unlinked: BTreeSet<Ino>,
     /// Dirty bytes that `take` has not handed to the shipper yet.
     unshipped_bytes: u64,
+    read_ahead: u64,
+    /// Counts reads, so the cache can tell which file was used last.
+    tick: u64,
 }
 
 enum Body {
@@ -150,6 +158,8 @@ struct FileState {
     slab_at: Option<u64>,
     /// The smallest size since the last `take`, when the file was cut.
     truncated_to: Option<u64>,
+    /// The table's `tick` when the file was last read or filled.
+    used: u64,
 }
 
 struct Inode {
@@ -180,6 +190,8 @@ impl Table {
     ) -> anyhow::Result<Table> {
         let mut table = Table {
             cache_dir: cache_dir,
+            cache_limit: u64::MAX,
+            cached: 0,
             data_epoch: 0,
             delegations: HashSet::new(),
             dirty: BTreeSet::new(),
@@ -197,6 +209,8 @@ impl Table {
             slab_end: 0,
             unlinked: BTreeSet::new(),
             unshipped_bytes: 0,
+            read_ahead: DEFAULT_READ_AHEAD,
+            tick: 0,
         };
         for bucket in 0..256 {
             std::fs::create_dir_all(table.cache_dir.join(format!("{bucket:02x}")))?;
@@ -410,6 +424,12 @@ impl Table {
         }
     }
 
+    /// The inode `name` names in directory `dir`, without a kernel reference. `NOT_LISTED`
+    /// while the directory is not listed.
+    pub fn child(&self, dir: Ino, name: &[u8]) -> Result<Ino, Errno> {
+        self.dir(dir)?.get(name).copied().ok_or(libc::ENOENT)
+    }
+
     /// Counts up whenever cached file data was dropped.
     pub fn data_epoch(&self) -> u64 {
         self.data_epoch
@@ -466,12 +486,13 @@ impl Table {
             return Ok(plan);
         }
         let mut start = gap_start.max(missing / FETCH_ALIGN * FETCH_ALIGN);
-        if missing != gap_start || missing == 0 {
+        if missing != gap_start || missing == 0 || self.read_ahead == 0 {
             let stop = gap_end.min(end.div_ceil(FETCH_ALIGN) * FETCH_ALIGN);
             return Ok(vec![(ino, start, (stop - start) as u32)]);
         }
+        let ahead = start.saturating_add(self.read_ahead.max(FETCH_BYTES));
         let mut plan = Vec::new();
-        while plan.len() < READ_AHEAD_CHUNKS && start < gap_end {
+        while start < gap_end.min(ahead) {
             let stop = gap_end.min(start + FETCH_BYTES);
             plan.push((ino, start, (stop - start) as u32));
             start = stop;
@@ -494,8 +515,10 @@ impl Table {
                     .write_all_at(&data[from..to], start)
                     .map_err(errno)?;
             }
-            self.file(ino)?.present.insert(start, stop);
+            self.cached += self.file(ino)?.present.insert(start, stop);
         }
+        self.tick += 1;
+        self.file(ino)?.used = self.tick;
 
         Ok(())
     }
@@ -525,6 +548,50 @@ impl Table {
         self.data_epoch += 1;
 
         inos.into_iter().map(Stale::Data).collect()
+    }
+
+    /// Sets the most shipped file data the cache keeps and how far a file read in order is
+    /// fetched ahead, 0 for only what a read touches.
+    pub fn set_cache(&mut self, limit: u64, read_ahead: u64) {
+        self.cache_limit = limit;
+        self.read_ahead = read_ahead;
+    }
+
+    /// Drops the shipped bytes of the least recently used files until the cache holds at most
+    /// its limit. Bytes not shipped yet and files in the slab stay, and so do `keep`'s bytes
+    /// `start..end`, which a read is about to answer from. Returns how many bytes it dropped.
+    pub fn trim_cache(&mut self, keep: (Ino, u64, u64)) -> u64 {
+        if self.cached <= self.cache_limit {
+            return 0;
+        }
+        let mut files: Vec<(u64, Ino, u64)> = self
+            .inodes
+            .iter()
+            .filter_map(|(ino, inode)| match &inode.body {
+                Body::File(file) if file.slab_at.is_none() => {
+                    let clean = file.present.total().saturating_sub(file.dirty.total());
+                    (clean > 0).then_some((file.used, *ino, clean))
+                }
+                _ => None,
+            })
+            .collect();
+        self.cached = files.iter().map(|(_, _, clean)| clean).sum();
+        files.sort_unstable();
+        let mut dropped = 0;
+        for (_, ino, _) in files {
+            if self.cached <= self.cache_limit {
+                break;
+            }
+            let window = match keep.0 == ino {
+                true => (keep.1, keep.2),
+                false => (0, 0),
+            };
+            let freed = self.drop_clean(ino, window);
+            self.cached -= freed;
+            dropped += freed;
+        }
+
+        dropped
     }
 
     /// Drops every delegation and the inode numbers set aside, when the server no longer
@@ -754,6 +821,12 @@ impl Table {
         if !file.present.contains(offset, end) {
             return Ok(None);
         }
+        self.tick += 1;
+        self.file(ino)?.used = self.tick;
+        let file = match &self.live(ino)?.body {
+            Body::File(file) => file,
+            _ => return Err(libc::EISDIR),
+        };
         let mut data = vec![0u8; (end - offset) as usize];
         if let Some(at) = file.slab_at {
             let slab = self.slab.as_ref().ok_or(libc::EIO)?;
@@ -1138,7 +1211,9 @@ impl Table {
         }
         let nlink = inode.attr.nlink;
         let file = self.file(ino)?;
-        file.present.insert(size.min(offset), end);
+        let added = file.present.insert(size.min(offset), end);
+        self.cached += added;
+        let file = self.file(ino)?;
         if nlink > 0 {
             let added = file.dirty.insert(offset, end);
             self.unshipped_bytes += added;
@@ -1328,6 +1403,44 @@ impl Table {
             Body::Dir { entries, .. } => Ok(entries),
             _ => Err(libc::ENOTDIR),
         }
+    }
+
+    /// Takes the shipped bytes of file `ino` out of the cache, except those in `keep`, and gives
+    /// their space back. Returns how many bytes it took out.
+    fn drop_clean(&mut self, ino: Ino, keep: (u64, u64)) -> u64 {
+        let Ok(file) = self.file(ino) else {
+            return 0;
+        };
+        let mut clean = Vec::new();
+        for (start, end) in file.present.spans() {
+            for (from, to) in file.dirty.gaps(*start, *end) {
+                if from < keep.0 {
+                    clean.push((from, to.min(keep.0)));
+                }
+                if to > keep.1 {
+                    clean.push((from.max(keep.1), to));
+                }
+            }
+        }
+        let whole = file.dirty.is_empty() && keep.0 >= keep.1;
+        let mut freed = 0;
+        for (from, to) in clean.iter().filter(|(from, to)| from < to) {
+            file.present.remove(*from, *to);
+            freed += to - from;
+        }
+        if whole {
+            file.has_cache_file = false;
+            self.open_files.remove(&ino);
+            let _ = std::fs::remove_file(self.cache_path(ino));
+        } else if let Ok(cache) = self.cache_file(ino) {
+            for (from, to) in clean.iter().filter(|(from, to)| from < to) {
+                let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+                let fd = std::os::fd::AsRawFd::as_raw_fd(cache);
+                unsafe { libc::fallocate(fd, mode, *from as i64, (to - from) as i64) };
+            }
+        }
+
+        freed
     }
 
     /// Takes one name away from an inode. Returns true when the server never has to hear of the

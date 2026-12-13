@@ -95,6 +95,11 @@ impl Ranges {
         std::mem::take(&mut self.0)
     }
 
+    /// The ranges in order.
+    pub fn spans(&self) -> &[(u64, u64)] {
+        &self.0
+    }
+
     pub fn total(&self) -> u64 {
         self.0.iter().map(|range| range.1 - range.0).sum()
     }
