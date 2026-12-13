@@ -842,7 +842,7 @@ fn hostile_clients_are_refused() {
             client_id: String::new(),
             resume_at: None,
             delegated: Vec::new(),
-            read_only: false,
+            mode: byeol::proto::WriteMode::Auto,
         }),
         Response::Error {
             code: libc::EPROTO,
@@ -901,7 +901,7 @@ fn hostile_clients_are_refused() {
             client_id: "mount-c".to_string(),
             resume_at: None,
             delegated: Vec::new(),
-            read_only: false,
+            mode: byeol::proto::WriteMode::Auto,
         },
     )
     .unwrap();
@@ -3558,7 +3558,7 @@ fn old_client_is_refused_with_upgrade_message() {
             client_id: "versioned".to_string(),
             resume_at: None,
             delegated: Vec::new(),
-            read_only: false,
+            mode: byeol::proto::WriteMode::Auto,
         };
         match version {
             Some(version) => write_frame(&mut stream, &(&request, version)).unwrap(),
@@ -3592,7 +3592,7 @@ fn deprecated_client_is_warned() {
             client_id: format!("client-{}", version.replace('.', "-")),
             resume_at: None,
             delegated: Vec::new(),
-            read_only: false,
+            mode: byeol::proto::WriteMode::Auto,
         };
         write_frame(&mut stream, &(&request, version)).unwrap();
         read_frame_and::<Response, String>(&mut stream).unwrap()

@@ -26,7 +26,7 @@ use super::segment::{self, Body, Header, Writer};
 use super::store;
 use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table};
 use crate::proto::{
-    Changed, Ino, Lease, MAX_COMMIT_BYTES, Op, ROOT_INO, Response, Restored, unix_now,
+    Changed, Ino, Lease, MAX_COMMIT_BYTES, Op, ROOT_INO, Response, Restored, WriteMode, unix_now,
 };
 use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt};
@@ -223,6 +223,9 @@ pub struct ClientStatus {
 #[derive(Serialize)]
 pub struct LeaseStatus {
     pub delegations: Vec<DelegationStatus>,
+    /// The holder of the whole lease when it holds the disk exclusively.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusive: Option<String>,
     pub whole: Option<String>,
     pub writers: Vec<WriterStatus>,
 }
@@ -979,6 +982,7 @@ impl Disk {
                     recalled: recalled,
                 })
                 .collect(),
+            exclusive: state.leases.exclusive().map(str::to_string),
             whole: state.leases.whole().map(str::to_string),
             writers: state
                 .leases
@@ -1004,6 +1008,48 @@ impl Disk {
         }
 
         released
+    }
+
+    /// The client that holds this disk exclusively.
+    pub fn exclusive(&self) -> Option<String> {
+        self.lock().leases.exclusive().map(str::to_string)
+    }
+
+    /// Takes the delegation on `dir` back at an operator's word: its holder is asked to ship
+    /// what it made inside and give it up, as for a change from another writer, and this waits
+    /// until it has or was passed over after the grace. With `force` the holder loses its
+    /// place at once, as with `release`. False when nobody holds a delegation on `dir`.
+    pub async fn release_delegation(&self, dir: Ino, force: bool) -> Result<bool, Refusal> {
+        let give_up = Instant::now() + JOIN_TIMEOUT;
+        let mut found = false;
+        loop {
+            let waiting = {
+                let mut state = self.lock();
+                let Some(holder) = state.leases.delegation_holder(dir).map(str::to_string) else {
+                    return Ok(found);
+                };
+                found = true;
+                if force {
+                    drop(state);
+                    self.release(&holder);
+                    return Ok(true);
+                }
+                state
+                    .leases
+                    .recall_delegations(HashSet::from([dir]), Instant::now())
+            };
+            self.watchers.send_replace(());
+            if !waiting {
+                continue;
+            }
+            if Instant::now() >= give_up {
+                return Err(Refusal::new(
+                    libc::EAGAIN,
+                    "the holder has not given the delegation up yet, try again",
+                ));
+            }
+            tokio::time::sleep(RECALL_POLL).await;
+        }
     }
 
     /// Takes, changes or drops a file lock of a mount, or with `test` only looks. Answers the
@@ -1050,6 +1096,7 @@ impl Disk {
         connection: u64,
         resume_at: Option<u64>,
         delegated: &[Ino],
+        mode: WriteMode,
     ) -> Result<Lease, Refusal> {
         let resume = match (resume_at, delegated.is_empty()) {
             (None, _) => Resume::Nothing,
@@ -1073,8 +1120,12 @@ impl Disk {
                 let stale = not_dirs
                     || resume_at.is_some_and(|seq| state.head.writers.stale(seq, client_id))
                     || state.leases.nests(client_id, delegated, &state.head.table);
-                match state.leases.join(client_id, connection, resume, stale, now) {
+                match state
+                    .leases
+                    .join(client_id, connection, resume, stale, mode, now)
+                {
                     Join::Lease(lease) => return Ok(lease),
+                    Join::Busy => return Err(exclusive_refusal()),
                     Join::Wait(until) => until,
                 }
             };
@@ -1786,13 +1837,22 @@ impl Disk {
 
     /// Makes room for a write that does not come from a mount: asks the holder of the whole
     /// lease to share it and waits until it has, or until it has been silent for the grace.
+    /// Refused while a mount holds the disk exclusively.
     pub async fn share(&self) -> Result<(), Refusal> {
         let give_up = Instant::now() + JOIN_TIMEOUT;
         loop {
             let changed = self.lease_kick.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let Some(until) = self.lock().leases.recall(Instant::now()) else {
+            let recalled = {
+                let mut state = self.lock();
+                state.leases.tick(Instant::now());
+                if state.leases.exclusive().is_some() {
+                    return Err(exclusive_refusal());
+                }
+                state.leases.recall(Instant::now())
+            };
+            let Some(until) = recalled else {
                 return Ok(());
             };
             self.watchers.send_replace(());
@@ -3850,6 +3910,14 @@ fn split_bucket_piece(piece: Piece) -> Vec<Piece> {
 }
 
 /// Why a disk another server took over refuses commits.
+fn exclusive_refusal() -> Refusal {
+    Refusal::new(
+        libc::EBUSY,
+        "a mount holds this disk exclusively, or another mount writes to it: wait for it to \
+         leave, or release it (POST /v1/disks/{id}/leases/release, byeol mount --force)",
+    )
+}
+
 fn taken_over() -> Refusal {
     Refusal::new(libc::ESTALE, "another server took over this disk")
 }

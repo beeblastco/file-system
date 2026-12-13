@@ -97,6 +97,14 @@ struct ArchiveQuery {
     prefix: Option<String>,
 }
 
+/// The directory whose delegation an operator takes back; `force=1` takes its holder's place
+/// at once instead of asking it to give the delegation up.
+#[derive(Deserialize)]
+struct DelegationQuery {
+    path: String,
+    force: Option<u8>,
+}
+
 /// Flags of a disk delete: `purge=1` deletes it now instead of moving it to the trash.
 #[derive(Deserialize)]
 struct DeleteQuery {
@@ -1171,6 +1179,20 @@ async fn list_leases(State(server): App, Path(id): Path<String>) -> Api<Json<dis
     Ok(Json(disk.leases()))
 }
 
+/// The directories that mounts change alone, with their holder and path, and the mount that
+/// holds the disk exclusively.
+async fn list_delegations(
+    State(server): App,
+    Path(id): Path<String>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    let leases = disk.leases();
+
+    Ok(Json(
+        json!({ "delegations": leases.delegations, "exclusive": leases.exclusive }),
+    ))
+}
+
 async fn list_snapshots(
     State(server): App,
     Path(id): Path<String>,
@@ -1314,6 +1336,25 @@ async fn release_leases(
     Ok(Json(json!({ "released": body.client })))
 }
 
+/// Takes the delegation on a directory back: its holder ships what it made inside and gives it
+/// up, or with `force=1` loses its place at once, as `leases/release` does. 404 when nobody
+/// holds a delegation on that directory.
+async fn release_delegation(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<DelegationQuery>,
+) -> Api<StatusCode> {
+    let disk = existing(&server, &id).await?;
+    let dir = disk.head().0.resolve(&components(&query.path)?)?;
+    match disk.release_delegation(dir, query.force == Some(1)).await? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(refuse(
+            StatusCode::NOT_FOUND,
+            "nobody holds a delegation on that directory",
+        )),
+    }
+}
+
 async fn restore_snapshot(
     State(server): App,
     Path((id, name)): Path<(String, String)>,
@@ -1374,6 +1415,10 @@ fn router(server: Arc<Server>) -> Router {
         .route("/v1/disks/{id}/archive", get(archive_disk))
         .route("/v1/disks/{id}/branches", post(create_branch))
         .route("/v1/disks/{id}/clients", get(list_clients))
+        .route(
+            "/v1/disks/{id}/delegations",
+            get(list_delegations).delete(release_delegation),
+        )
         .route("/v1/disks/{id}/leases", get(list_leases))
         .route("/v1/disks/{id}/leases/release", post(release_leases))
         .route("/v1/disks/{id}/credentials", put(set_credentials))

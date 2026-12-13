@@ -2088,6 +2088,7 @@ mod tests {
         let target = Target {
             ca: None,
             client_id: "c".to_string(),
+            mode: crate::proto::WriteMode::Auto,
             server: losing_server(),
             tls: false,
             token: TokenSource::Fixed(mint_token(b"secret", &claims)),

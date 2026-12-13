@@ -2,8 +2,8 @@
 //! breaks; and one on which the server tells the mount when to pull.
 
 use crate::proto::{
-    Ino, Lease, Request, Response, VERSION, read_claims, read_frame, read_frame_and, read_response,
-    unix_now, write_frame,
+    Ino, Lease, Request, Response, VERSION, WriteMode, read_claims, read_frame, read_frame_and,
+    read_response, unix_now, write_frame,
 };
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
@@ -49,6 +49,8 @@ pub struct Target {
     /// A PEM file of certificates to trust for TLS instead of the public web roots.
     pub ca: Option<PathBuf>,
     pub client_id: String,
+    /// How the mount asks to write when it first says `Hello`. A reconnect never forces.
+    pub mode: WriteMode,
     pub server: String,
     pub tls: bool,
     pub token: TokenSource,
@@ -72,6 +74,8 @@ pub struct Welcome {
     pub last_commit: u64,
     pub lease: Lease,
     pub next_ino: Ino,
+    /// What the server said besides, such as why a writable mount got no write lease.
+    pub warning: Option<String>,
 }
 
 pub struct Link {
@@ -135,7 +139,7 @@ impl Link {
     ) -> anyhow::Result<Link> {
         let token = target.read_token()?;
         let mut stream = open(&target)?;
-        let welcome = hello(&mut stream, &target, &token, None, &[], reader, false)?;
+        let welcome = hello(&mut stream, &target, &token, None, &[], reader, target.mode)?;
 
         Ok(Link {
             closing: closing,
@@ -338,7 +342,11 @@ impl Link {
             resume_at,
             &self.delegated,
             self.reader,
-            self.lease == Lease::ReadOnly,
+            match (self.lease, self.target.mode) {
+                (Lease::ReadOnly, _) => WriteMode::ReadOnly,
+                (_, WriteMode::Force) => WriteMode::Exclusive,
+                (_, mode) => mode,
+            },
         )
         .map_err(Failure::Retry)?;
         if welcome.disk != self.welcome.disk {
@@ -539,7 +547,7 @@ fn exchange(stream: &mut Box<dyn Stream>, requests: &[Request]) -> anyhow::Resul
 }
 
 /// Says `Hello`, or `Reader` with `reader`. `resume_at` asks for the whole lease, or the delegations in `delegated`,
-/// back after a lost connection. `read_only` joins as a reader with a token that may write.
+/// back after a lost connection. `mode` is how it asks to write.
 fn hello(
     stream: &mut Box<dyn Stream>,
     target: &Target,
@@ -547,7 +555,7 @@ fn hello(
     resume_at: Option<u64>,
     delegated: &[Ino],
     reader: bool,
-    read_only: bool,
+    mode: WriteMode,
 ) -> anyhow::Result<Welcome> {
     let request = match reader {
         true => Request::Reader {
@@ -559,12 +567,12 @@ fn hello(
             client_id: target.client_id.clone(),
             resume_at: resume_at,
             delegated: delegated.to_vec(),
-            read_only: read_only,
+            mode: mode,
         },
     };
     write_frame(stream, &(&request, VERSION))?;
     let (answer, warning) = read_frame_and::<Response, String>(stream)?;
-    if let Some(warning) = warning {
+    if let Some(warning) = &warning {
         eprintln!("byeol: warning: {warning}");
     }
     match answer {
@@ -579,6 +587,7 @@ fn hello(
             last_commit: last_commit,
             lease: lease,
             next_ino: next_ino,
+            warning: warning,
         }),
         Response::Error { code, message } => {
             bail!("the server refused the mount: {message} (errno {code})")

@@ -601,4 +601,21 @@ theorem store_ack_standby_takes_over (inputs : List StoreAck.Input) (j : Nat) :
           (.open j)).log[p.1]? = some p.2 :=
   StoreAck.fresh_server_has_every_ack inputs j
 
+/-! ## Exclusive mounts (`Exclusive.lean`) -/
+
+/-- While a mount holds the disk exclusively, after any joins, leaves and releases, it is the
+only writer. `Controls.EX_join_ignoring_the_holder_*` breaks it. -/
+theorem exclusive_mount_writes_alone (inputs : List Exclusive.Input) (h : Nat)
+    (hh : (Exclusive.run true inputs).exclusive = some h) :
+    ∀ w ∈ (Exclusive.run true inputs).writers, w = h :=
+  Exclusive.exclusive_holder_writes_alone inputs h hh
+
+/-- And an API write is refused, and another writable mount joins read-only. -/
+theorem exclusive_mount_keeps_others_out (inputs : List Exclusive.Input) (h c : Nat) (hc : c ≠ h)
+    (hh : (Exclusive.run true inputs).exclusive = some h) :
+    Exclusive.api (Exclusive.run true inputs) = false ∧
+      (Exclusive.join true (Exclusive.run true inputs) c .auto).1 = .readOnly :=
+  ⟨Exclusive.exclusive_refuses_api inputs h hh,
+    Exclusive.join_while_exclusive_is_read_only inputs h c hc hh⟩
+
 end Byeol.Theorems

@@ -17,6 +17,7 @@ import Byeol.Locks
 import Byeol.S3
 import Byeol.Access
 import Byeol.StoreAck
+import Byeol.Exclusive
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -775,6 +776,15 @@ theorem SA_unconditional_put_overwrites_an_acked_record :
       .put 0]
     (StoreAck.run { blind := true } StoreAck.init inputs).acked = [(0, 2)] ∧
       (StoreAck.run { blind := true } StoreAck.init inputs).log = [1] := by
+  decide
+
+/-! ### Exclusive mounts: a join that ignores the holder -/
+
+/-- A join that does not look for an exclusive holder lets a second writer in next to it. -/
+theorem EX_join_ignoring_the_holder_lets_a_second_writer_in :
+    let inputs := [Exclusive.Input.join 1 .exclusive, .join 2 .auto]
+    (Exclusive.run false inputs).exclusive = some 1 ∧ (Exclusive.run false inputs).writers = [2, 1] ∧
+      (Exclusive.run true inputs).writers = [1] := by
   decide
 
 end Byeol.Controls

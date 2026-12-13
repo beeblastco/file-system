@@ -2308,3 +2308,187 @@ print(con.execute("pragma integrity_check").fetchone()[0], con.execute("select c
     assert_eq!(sqlite(check, &[db.to_str().unwrap()]), "ok 100\n");
     assert!(second.stop().0);
 }
+
+/// What `byeol status <mountpoint>` answers, as JSON.
+fn mount_status(mountpoint: &Path) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .arg("status")
+        .arg(mountpoint)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "byeol status failed");
+
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Runs a `byeol mount` that must fail to start, and returns what it printed.
+fn mount_refused(server: &Server, extra: &[&str]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("mnt")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .args(["mount", "--server", &server.mounts, "--cache-dir"])
+        .arg(dir.path().join("cache"))
+        .args(extra)
+        .arg(dir.path().join("mnt"))
+        .env("BYEOL_TOKEN", server.token())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "the mount started");
+
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A mount with `--exclusive` holds the disk alone: a writable mount made then joins read-only
+/// and says why, an API write and a second exclusive mount are refused, and readers see what
+/// it writes. Once it is gone others write again, and an exclusive mount is refused while
+/// they do.
+#[test]
+fn exclusive_mount_makes_others_read_only() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let holder = Mount::start(&server.mounts, &server.token(), &["--exclusive"]).unwrap();
+    let other = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let (a, b) = (holder.path(), other.path());
+    let leases: serde_json::Value = serde_json::from_slice(
+        &server
+            .api("GET", "/v1/disks/main/delegations", None)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(leases["exclusive"].is_string(), "{leases}");
+    let status = mount_status(&b);
+    assert_eq!(status["read_only"], true, "{status}");
+    let reason = status["read_only_reason"].as_str().unwrap();
+    assert!(reason.contains("exclusively"), "{reason}");
+    let refused = fs::write(b.join("from-b.txt"), "no").unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EROFS));
+    assert!(!server.put("/from-api.txt", b"no"));
+    let printed = mount_refused(&server, &["--exclusive"]);
+    assert!(printed.contains("exclusively"), "{printed}");
+
+    let mut file = File::create(a.join("from-a.txt")).unwrap();
+    file.write_all(b"written alone").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    eventually("the exclusive mount's file on b", SEEN_WITHIN, || {
+        fs::read(b.join("from-a.txt")).is_ok_and(|bytes| bytes == b"written alone")
+    });
+    assert!(holder.stop().0);
+    drop(other);
+
+    let writer = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    fs::write(writer.path().join("after.txt"), "shared again").unwrap();
+    assert!(server.put("/from-api.txt", b"yes"));
+    let printed = mount_refused(&server, &["--exclusive"]);
+    assert!(printed.contains("--force"), "{printed}");
+}
+
+/// `--exclusive --force` takes the disk from the mount that holds it while that one is frozen
+/// with a change it never shipped: the new mount writes, and the old one, thawed, says it lost
+/// the change, turns read-only and answers EIO to every fsync.
+#[test]
+fn force_takes_over_and_old_holder_gets_eio() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let old = Mount::start(&server.mounts, &server.token(), &["--exclusive"]).unwrap();
+    let root = old.path();
+    let mut round = 0;
+    loop {
+        round += 1;
+        let name = format!("stuck-{round}.txt");
+        fs::write(root.join(&name), "never shipped").unwrap();
+        old.signal(libc::SIGSTOP);
+        std::thread::sleep(Duration::from_millis(300));
+        if server.read(&format!("/{name}")).is_none() {
+            break;
+        }
+        assert!(round < 5, "the change was shipped every time");
+        old.signal(libc::SIGCONT);
+    }
+    let new = Mount::start(&server.mounts, &server.token(), &["--exclusive", "--force"]).unwrap();
+    let mut taken = File::create(new.path().join("taken.txt")).unwrap();
+    taken.write_all(b"the new holder").unwrap();
+    taken.sync_all().unwrap();
+    drop(taken);
+    old.signal(libc::SIGCONT);
+    let status = eventually_status(&root, |status| status["lost"] == true);
+    assert_eq!(status["read_only"], true, "{status}");
+    let failed = File::open(&root).unwrap().sync_all().unwrap_err();
+    assert_eq!(failed.raw_os_error(), Some(libc::EIO));
+    assert_eq!(server.read("/taken.txt"), Some(b"the new holder".to_vec()));
+    assert_eq!(server.read(&format!("/stuck-{round}.txt")), None);
+    let leases: serde_json::Value =
+        serde_json::from_slice(&server.api("GET", "/v1/disks/main/leases", None).unwrap()).unwrap();
+    assert_eq!(leases["writers"].as_array().unwrap().len(), 1, "{leases}");
+    assert!(new.stop().0);
+}
+
+/// The status of a mount once `done` holds for it, within 10 s.
+fn eventually_status(
+    mountpoint: &Path,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = mount_status(mountpoint);
+        if done(&status) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// An operator takes a delegation back: `GET /v1/disks/main/delegations` lists it with its
+/// path, `DELETE` with that path has the holder ship what it made inside and give it up, and
+/// the files are on the server and the other mount at once.
+#[test]
+fn admin_releases_a_delegation() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let holder = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let other = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let (a, b) = (holder.path(), other.path());
+    fs::create_dir(a.join("work")).unwrap();
+    let listed = || -> serde_json::Value {
+        let body = server
+            .api("GET", "/v1/disks/main/delegations", None)
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    let delegations = listed()["delegations"].clone();
+    assert_eq!(delegations.as_array().unwrap().len(), 1, "{delegations}");
+    assert_eq!(delegations[0]["path"], "/work");
+    for index in 0..20 {
+        fs::write(
+            a.join(format!("work/part-{index}")),
+            format!("part {index}"),
+        )
+        .unwrap();
+    }
+    let released = server.api("DELETE", "/v1/disks/main/delegations", Some("/work"));
+    assert_eq!(released, Some(Vec::new()));
+    assert_eq!(listed()["delegations"], serde_json::json!([]));
+    for index in 0..20 {
+        let path = format!("/work/part-{index}");
+        assert_eq!(
+            server.read(&path),
+            Some(format!("part {index}").into_bytes())
+        );
+    }
+    eventually("the parts on b", SEEN_WITHIN, || {
+        b.join("work/part-19").exists()
+    });
+    assert_eq!(
+        server.api("DELETE", "/v1/disks/main/delegations", Some("/work")),
+        None
+    );
+    fs::write(b.join("work/from-b.txt"), "b writes there now").unwrap();
+    assert_eq!(mount_status(&a)["read_only"], false);
+}

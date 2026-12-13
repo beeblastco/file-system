@@ -146,7 +146,7 @@ fn mount_and_admin_over_tls() {
             client_id: "tls-mount".to_string(),
             resume_at: None,
             delegated: Vec::new(),
-            read_only: false,
+            mode: byeol::proto::WriteMode::Auto,
         },
     )
     .unwrap();
@@ -229,7 +229,7 @@ fn mount_and_admin_over_tls() {
             client_id: "plain".to_string(),
             resume_at: None,
             delegated: Vec::new(),
-            read_only: false,
+            mode: byeol::proto::WriteMode::Auto,
         },
     )
     .unwrap();

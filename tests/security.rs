@@ -186,7 +186,7 @@ fn hello(
         client_id: client_id.to_string(),
         resume_at: None,
         delegated: Vec::new(),
-        read_only: false,
+        mode: byeol::proto::WriteMode::Auto,
     };
     byeol::proto::write_frame(&mut stream, &hello).unwrap();
     let answer = byeol::proto::read_frame(&mut stream).unwrap();

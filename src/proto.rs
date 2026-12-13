@@ -161,6 +161,20 @@ pub enum Op {
     RemoveXattr { ino: Ino, name: Vec<u8> },
 }
 
+/// How a mount with a token that may write asks to write. `Auto` shares the disk with other
+/// writers through leases and delegations. `ReadOnly` joins as a reader: `--read-only`, and a
+/// mount that lost its lease with changes dropped. `Exclusive` holds the whole disk alone
+/// while connected and within the grace after: other writable mounts join read-only, API
+/// writes are refused, and it is refused while another mount writes. `Force` is `Exclusive`
+/// that first takes the disk from every other writer, as an operator's release does.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum WriteMode {
+    Auto,
+    ReadOnly,
+    Exclusive,
+    Force,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Request {
     /// Must be the first frame. `client_id` is stable across reconnects of one mount. A writer
@@ -168,14 +182,13 @@ pub enum Request {
     /// `resume_at` is sent by a client that reconnects while it holds the whole lease, or the
     /// delegations in `delegated`: the seq its copy of the disk stands at. It gets back what it
     /// held when the server still knows it as that writer or nobody else changed the disk since,
-    /// and `Lease::ReadOnly` otherwise. `read_only` joins as a reader whatever the token allows:
-    /// a mount that lost its lease with changes dropped stays out of the writers.
+    /// and `Lease::ReadOnly` otherwise. `mode` is how it asks to write.
     Hello {
         token: String,
         client_id: String,
         resume_at: Option<u64>,
         delegated: Vec<Ino>,
-        read_only: bool,
+        mode: WriteMode,
     },
     /// Full metadata of the disk.
     Tree,

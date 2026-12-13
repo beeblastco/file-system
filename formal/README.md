@@ -45,6 +45,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `S3`                                | `s3.rs`                  | S3 access keys: the kid lookup, then `admits` (own disk, not expired, not revoked by session or issue time, writes only with a read-write key); a client signs only with keys it holds. |
 | `Xattr`                             | `table.rs`, `conn.rs`    | Extended attributes on the commit path: setxattr's create and replace flags, commits all or nothing, the log of applied commits and its replay. |
 | `StoreAck`                          | `disk.rs`                | `Ack::Store` across any number of servers on one store: opening a disk claims it, a segment is put on the condition its name is free, the owner record is read after the put, checkpoints by any server, garbage collection that frees names, and losing a data dir. |
+| `Exclusive`                         | `lease.rs`, `disk.rs`    | Exclusive mounts: a join with `WriteMode` while another mount holds the disk exclusively, `force` taking every writer's place, leaving and release, API writes refused. |
 | `Locks`                             | `locks.rs`               | File locks across mounts: the conflict check, an owner's locks cut as fcntl replaces them, unlock, goodbye, and the grace after a mount left. |
 
 ## What is proved
@@ -78,6 +79,8 @@ The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` ha
 - An S3 key whose session or issue time is revoked never reads or writes, and a disk delete ends every key made up to it; a client holding keys of other disks never reaches this one; a client holding only read-only keys never writes, whatever key id it claims; an expired key is refused; revoking one key keeps the others; every held, live, unrevoked key gets in on its own disk in its mode.
 
 - With `ack: store`, every acknowledged commit is in the history a server recovers from the store alone, whatever any number of servers on the store do, losing their data dirs included; two servers never both acknowledge a commit at one seq; a standby that opens the disk starts past every acknowledged commit. Controls: the local ack, the owner read before the put (a put under a name garbage collection freed), a put without its condition.
+
+- While a mount holds the disk exclusively it is the only writer, whatever mounts join, leave or are released; another writable mount joins read-only and an API write is refused. Control: a join that ignores the holder.
 
 Each main theorem has a control in `Controls.lean` that breaks it. The `F*_was` controls are the code before each fix.
 
@@ -118,6 +121,7 @@ Seven scenarios: file API, `if_version` across inodes, snapshots and restore, to
 - `Op::Exchange` (`RENAME_EXCHANGE`) is not in the `Table` model. The server checks it as a rename both ways: both parents must be inside a confined root, and both names are targets of the exclude check. `tests/server.rs` (`subdir_token_cannot_reach_parent`) and `table.rs` (`exchange_swaps_entries_and_guards_directories`) check the binary. FIFOs and sockets are inodes without bytes; the model's `Kind` leaves them out.
 - `Locks` is proved, not replayed; `tests/shared_mounts.rs` (`fcntl_lock_excludes_across_mounts`, `sqlite_on_three_mounts_at_once`) and the unit test in `locks.rs` check the binary. What a lock makes a mount ship and pull is not modelled.
 - `StoreAck` is proved, not replayed; `tests/server.rs` (`store_ack_*`) checks the binary on `file://`, MinIO and S3. It models a put as one step that lands or not; a put that answers an error after it landed, and the retry that finds its own segment, are left out. The history is a list of records; a checkpoint's content is a prefix of it.
+- `Exclusive` is proved, not replayed; `tests/shared_mounts.rs` (`exclusive_mount_makes_others_read_only`, `force_takes_over_and_old_holder_gets_eio`) checks the binary. It keeps only who writes and who holds the disk; the waits and recalls of a newcomer are `Lease`'s.
 - Trace hooks inside `src/` (phase 2) are not done.
 - `Import` is proved, not replayed; `tests/plain.rs` (`import_*`) checks the binary on `file://`, MinIO and S3. It models one file of fixed size per run (files are independent in the code) and leaves out truncates, a branch reading through its origin, and the race between a verification and the delete, which the README names.
 - Multipart uploads are proved, not replayed: the model is the store's multipart rule plus the code completing only after the last part. `tests/plain.rs` `crash_mid_multipart_upload_keeps_the_previous_object` crashes the binary after one part and checks the bucket.

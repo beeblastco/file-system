@@ -25,7 +25,7 @@ fn hello_resuming(
         client_id: client_id.to_string(),
         resume_at: Some(resume_at),
         delegated: delegated,
-        read_only: false,
+        mode: byeol::proto::WriteMode::Auto,
     };
     write_frame(&mut stream, &hello).unwrap();
     match read_frame(&mut stream).unwrap() {

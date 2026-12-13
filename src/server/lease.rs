@@ -5,9 +5,13 @@
 //! In shared mode a writer that makes a directory gets a delegation on it: it changes the
 //! namespace inside alone and ships later, as the holder of the whole lease does. Whoever else
 //! changes a name inside first recalls it. Delegations never overlap between writers.
+//!
+//! A mount that asks for the disk exclusively holds the whole lease and is never recalled:
+//! other writable mounts join read-only and API writes are refused until it leaves or has been
+//! gone for the grace.
 
 use super::table::{LogOp, Table};
-use crate::proto::{Ino, Kind, Lease, Op};
+use crate::proto::{Ino, Kind, Lease, Op, WriteMode};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -41,6 +45,8 @@ pub enum Resume<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Join {
     Lease(Lease),
+    /// An exclusive join while another mount writes or holds the disk exclusively.
+    Busy,
     /// The holder of the whole lease was told to share. Ask again when the lease table changes,
     /// and at the latest at this time, when a silent holder has lost its place.
     Wait(Instant),
@@ -51,6 +57,8 @@ pub enum Join {
 #[derive(Debug, Default)]
 pub struct LeaseTable {
     delegations: HashMap<Ino, Delegation>,
+    /// The holder of the whole lease when it holds the disk exclusively.
+    exclusive: Option<String>,
     flushes: u64,
     /// Set when no writer may work ahead of the server: there is no whole lease and no
     /// delegation, so every namespace change reaches the server before it is answered.
@@ -201,6 +209,13 @@ impl LeaseTable {
         self.delegations.len()
     }
 
+    /// The client that holds the delegation on `dir`.
+    pub fn delegation_holder(&self, dir: Ino) -> Option<&str> {
+        self.delegations
+            .get(&dir)
+            .map(|delegation| delegation.holder.as_str())
+    }
+
     /// Every delegation as `(directory, holder, recalled)`, by directory.
     pub fn delegation_list(&self) -> Vec<(Ino, String, bool)> {
         let mut list: Vec<(Ino, String, bool)> = self
@@ -277,15 +292,45 @@ impl LeaseTable {
     /// reconnects gets back what it held or nothing: the whole lease when nobody else writes
     /// and the disk is not `stale` for it, and its delegations when the server still knows it
     /// as their holder or, after losing its place, when the disk is not `stale` for it.
+    /// While another mount holds the disk exclusively, an `Auto` mount joins read-only. An
+    /// `Exclusive` mount gets the whole lease only when no other mount writes; `Force` takes
+    /// everything every other writer holds first.
     pub fn join(
         &mut self,
         client_id: &str,
         connection: u64,
         resume: Resume,
         stale: bool,
+        mode: WriteMode,
         now: Instant,
     ) -> Join {
         self.expire(now);
+        let exclusive_other = self
+            .exclusive
+            .as_deref()
+            .is_some_and(|holder| holder != client_id);
+        let others: Vec<String> = self
+            .writers
+            .keys()
+            .filter(|id| *id != client_id)
+            .cloned()
+            .collect();
+        match mode {
+            WriteMode::Auto | WriteMode::ReadOnly if exclusive_other => {
+                return Join::Lease(Lease::ReadOnly);
+            }
+            WriteMode::Exclusive
+                if exclusive_other || (!others.is_empty() && matches!(resume, Resume::Nothing)) =>
+            {
+                return Join::Busy;
+            }
+            WriteMode::Force => {
+                for other in &others {
+                    self.remove(other, now);
+                }
+            }
+            _ => {}
+        }
         let held_by_other = self
             .whole
             .as_deref()
@@ -338,8 +383,16 @@ impl LeaseTable {
             return Join::Lease(Lease::Shared);
         }
         self.whole = Some(client_id.to_string());
+        if matches!(mode, WriteMode::Exclusive | WriteMode::Force) {
+            self.exclusive = Some(client_id.to_string());
+        }
 
         Join::Lease(Lease::Whole)
+    }
+
+    /// The client that holds the disk exclusively.
+    pub fn exclusive(&self) -> Option<&str> {
+        self.exclusive.as_deref()
     }
 
     /// The flush this connection still owes, for its `Pulled`.
@@ -427,7 +480,8 @@ impl LeaseTable {
     /// Asks the holder of the whole lease to share it, for someone else who wants to write.
     /// None when nobody holds it (any more): the caller may write. A holder that has been
     /// silent for the grace, or has not given the lease up by the recall's deadline, loses its
-    /// place here.
+    /// place here. A holder of the disk exclusively is never asked: the caller checks
+    /// `exclusive` first.
     pub fn recall(&mut self, now: Instant) -> Option<Instant> {
         self.expire(now);
         let silent_at = self
@@ -626,7 +680,7 @@ impl LeaseTable {
 
     /// Recalls the delegations on `dirs`. A holder silent for the grace loses its place, and
     /// with it every delegation it held. True while one of them is still held.
-    fn recall_delegations(&mut self, dirs: HashSet<Ino>, now: Instant) -> bool {
+    pub fn recall_delegations(&mut self, dirs: HashSet<Ino>, now: Instant) -> bool {
         self.expire(now);
         let mut waiting = false;
         for dir in dirs {
@@ -656,6 +710,7 @@ impl LeaseTable {
             .retain(|_, delegation| delegation.holder != client_id);
         if self.whole.as_deref() == Some(client_id) {
             self.whole = None;
+            self.exclusive = None;
             self.recalled = false;
             self.recall_deadline = None;
         } else {
@@ -704,9 +759,9 @@ mod tests {
             .unwrap();
         table.apply(&create(2, "d3", 3, Kind::Dir), &place).unwrap();
         let mut leases = LeaseTable::default();
-        leases.join("a", 1, Resume::Nothing, false, start);
+        leases.join("a", 1, Resume::Nothing, false, WriteMode::Auto, start);
         leases.share("a", 1, start);
-        leases.join("b", 2, Resume::Nothing, false, start);
+        leases.join("b", 2, Resume::Nothing, false, WriteMode::Auto, start);
 
         (leases, table)
     }
@@ -772,7 +827,7 @@ mod tests {
         leases.leave("a", 1, false, start + SECOND);
         let back = Resume::Delegations(&[2]);
         assert_eq!(
-            leases.join("a", 3, back, true, start + 2 * SECOND),
+            leases.join("a", 3, back, true, WriteMode::Auto, start + 2 * SECOND),
             Join::Lease(Lease::Shared)
         );
         assert_eq!(leases.delegations(), 1);
@@ -781,12 +836,26 @@ mod tests {
         leases.busy(start + 2 * SECOND + GRACE);
         assert_eq!(leases.delegations(), 0);
         assert_eq!(
-            leases.join("a", 4, back, true, start + 3 * SECOND + GRACE),
+            leases.join(
+                "a",
+                4,
+                back,
+                true,
+                WriteMode::Auto,
+                start + 3 * SECOND + GRACE
+            ),
             Join::Lease(Lease::ReadOnly)
         );
         assert!(!leases.writes("a", 4));
         assert_eq!(
-            leases.join("a", 5, back, false, start + 3 * SECOND + GRACE),
+            leases.join(
+                "a",
+                5,
+                back,
+                false,
+                WriteMode::Auto,
+                start + 3 * SECOND + GRACE
+            ),
             Join::Lease(Lease::Shared)
         );
         assert_eq!(leases.recalled("a"), Vec::<Ino>::new());
@@ -798,26 +867,54 @@ mod tests {
         let start = Instant::now();
         let mut leases = LeaseTable::default();
         assert_eq!(
-            leases.join("a", 1, Resume::Nothing, false, start),
+            leases.join("a", 1, Resume::Nothing, false, WriteMode::Auto, start),
             Join::Lease(Lease::Whole)
         );
         leases.leave("a", 1, false, start + SECOND);
         assert!(!leases.writes("a", 1));
         assert_eq!(
-            leases.join("b", 2, Resume::Nothing, false, start + 2 * SECOND),
+            leases.join(
+                "b",
+                2,
+                Resume::Nothing,
+                false,
+                WriteMode::Auto,
+                start + 2 * SECOND
+            ),
             Join::Wait(start + SECOND + GRACE)
         );
         assert_eq!(
-            leases.join("a", 3, Resume::Whole, false, start + 3 * SECOND),
+            leases.join(
+                "a",
+                3,
+                Resume::Whole,
+                false,
+                WriteMode::Auto,
+                start + 3 * SECOND
+            ),
             Join::Lease(Lease::Whole)
         );
         leases.leave("a", 3, false, start + 3 * SECOND);
         assert_eq!(
-            leases.join("b", 4, Resume::Nothing, false, start + 3 * SECOND + GRACE),
+            leases.join(
+                "b",
+                4,
+                Resume::Nothing,
+                false,
+                WriteMode::Auto,
+                start + 3 * SECOND + GRACE
+            ),
             Join::Lease(Lease::Whole)
         );
         assert_eq!(
-            leases.join("a", 5, Resume::Whole, false, start + 4 * SECOND + GRACE),
+            leases.join(
+                "a",
+                5,
+                Resume::Whole,
+                false,
+                WriteMode::Auto,
+                start + 4 * SECOND + GRACE
+            ),
             Join::Lease(Lease::ReadOnly)
         );
         assert!(!leases.writes("a", 5));
@@ -829,12 +926,19 @@ mod tests {
         let start = Instant::now();
         let mut leases = LeaseTable::default();
         assert_eq!(
-            leases.join("a", 1, Resume::Nothing, false, start),
+            leases.join("a", 1, Resume::Nothing, false, WriteMode::Auto, start),
             Join::Lease(Lease::Whole)
         );
         assert_eq!(leases.poll("a", 1, start + SECOND), (Lease::Whole, false));
         assert_eq!(
-            leases.join("b", 2, Resume::Nothing, false, start + SECOND),
+            leases.join(
+                "b",
+                2,
+                Resume::Nothing,
+                false,
+                WriteMode::Auto,
+                start + SECOND
+            ),
             Join::Wait(start + SECOND + GRACE)
         );
         assert_eq!(leases.poll("a", 1, start + SECOND), (Lease::Whole, true));
@@ -846,7 +950,14 @@ mod tests {
         leases.share("a", 1, start + SECOND);
         assert!(!leases.wanted("a"));
         assert_eq!(
-            leases.join("b", 2, Resume::Nothing, false, start + SECOND),
+            leases.join(
+                "b",
+                2,
+                Resume::Nothing,
+                false,
+                WriteMode::Auto,
+                start + SECOND
+            ),
             Join::Lease(Lease::Shared)
         );
         assert_eq!(
@@ -871,23 +982,37 @@ mod tests {
     fn flush_waits_for_every_writer_and_passes_over_a_silent_one() {
         let start = Instant::now();
         let mut leases = LeaseTable::default();
-        leases.join("a", 1, Resume::Nothing, false, start);
+        leases.join("a", 1, Resume::Nothing, false, WriteMode::Auto, start);
         leases.share("a", 1, start);
         assert_eq!(
-            leases.join("b", 2, Resume::Nothing, false, start),
+            leases.join("b", 2, Resume::Nothing, false, WriteMode::Auto, start),
             Join::Lease(Lease::Shared)
         );
         let flush = leases.ask_flush();
         assert!(leases.wanted("a") && leases.wanted("b"));
         assert_eq!(leases.flush_due("a", 1), Some(flush));
         assert_eq!(leases.flush_due("a", 9), None);
-        leases.join("c", 3, Resume::Nothing, false, start + SECOND);
+        leases.join(
+            "c",
+            3,
+            Resume::Nothing,
+            false,
+            WriteMode::Auto,
+            start + SECOND,
+        );
         assert_eq!(leases.flush_due("c", 3), None);
         assert_eq!(leases.unflushed(flush, start + SECOND), Some(start + GRACE));
 
         leases.flushed("a", 1, flush);
         leases.leave("b", 2, false, start + SECOND);
-        leases.join("b", 4, Resume::Nothing, false, start + 2 * SECOND);
+        leases.join(
+            "b",
+            4,
+            Resume::Nothing,
+            false,
+            WriteMode::Auto,
+            start + 2 * SECOND,
+        );
         assert_eq!(leases.flush_due("b", 4), Some(flush));
         assert_eq!(
             leases.unflushed(flush, start + 2 * SECOND),
@@ -915,7 +1040,7 @@ mod tests {
         let start = Instant::now();
         let mut leases = LeaseTable::default();
         assert_eq!(
-            leases.join("a", 1, Resume::Nothing, false, start),
+            leases.join("a", 1, Resume::Nothing, false, WriteMode::Auto, start),
             Join::Lease(Lease::Whole)
         );
         assert_eq!(leases.recall(start + SECOND), Some(start + GRACE));
@@ -934,7 +1059,7 @@ mod tests {
     fn recalled_holder_has_a_deadline() {
         let start = Instant::now();
         let mut leases = LeaseTable::default();
-        leases.join("a", 1, Resume::Nothing, false, start);
+        leases.join("a", 1, Resume::Nothing, false, WriteMode::Auto, start);
         leases.touch("a", 1, start + SECOND);
         assert_eq!(leases.recall(start + SECOND), Some(start + SECOND + GRACE));
         leases.touch("a", 1, start + 4 * SECOND);
@@ -947,7 +1072,7 @@ mod tests {
         assert_eq!(leases.poll("a", 1, start + 7 * SECOND).0, Lease::ReadOnly);
 
         let mut leases = LeaseTable::default();
-        leases.join("b", 2, Resume::Nothing, false, start);
+        leases.join("b", 2, Resume::Nothing, false, WriteMode::Auto, start);
         leases.recall(start);
         for second in 1..60 {
             let now = start + second * SECOND;
@@ -957,5 +1082,49 @@ mod tests {
             let kept = leases.writes("b", 2);
             assert_eq!(kept, now < start + SHIP_LIMIT, "at {second} s");
         }
+    }
+
+    #[test]
+    fn exclusive_holder_keeps_others_out_until_forced_or_gone() {
+        let start = Instant::now();
+        let mut leases = LeaseTable::default();
+        let join = |leases: &mut LeaseTable, client: &str, connection, mode, at| {
+            leases.join(client, connection, Resume::Nothing, false, mode, at)
+        };
+        assert_eq!(
+            join(&mut leases, "a", 1, WriteMode::Exclusive, start),
+            Join::Lease(Lease::Whole)
+        );
+        assert_eq!(leases.exclusive(), Some("a"));
+        assert_eq!(
+            join(&mut leases, "b", 2, WriteMode::Auto, start),
+            Join::Lease(Lease::ReadOnly)
+        );
+        assert!(!leases.knows("b"));
+        assert_eq!(
+            join(&mut leases, "c", 3, WriteMode::Exclusive, start),
+            Join::Busy
+        );
+        assert_eq!(
+            leases.join("a", 4, Resume::Whole, false, WriteMode::Exclusive, start),
+            Join::Lease(Lease::Whole)
+        );
+        assert_eq!(
+            join(&mut leases, "c", 5, WriteMode::Force, start),
+            Join::Lease(Lease::Whole)
+        );
+        assert_eq!((leases.exclusive(), leases.writers()), (Some("c"), 1));
+        leases.leave("c", 5, false, start);
+        assert_eq!(leases.exclusive(), Some("c"));
+        leases.tick(start + GRACE);
+        assert_eq!(leases.exclusive(), None);
+        assert_eq!(
+            join(&mut leases, "b", 6, WriteMode::Auto, start + GRACE),
+            Join::Lease(Lease::Whole)
+        );
+        assert_eq!(
+            join(&mut leases, "a", 7, WriteMode::Exclusive, start + GRACE),
+            Join::Busy
+        );
     }
 }

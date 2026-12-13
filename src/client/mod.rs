@@ -44,7 +44,7 @@ mod ranges;
 mod shared;
 mod table;
 
-use crate::proto::{Lease, ROOT_INO};
+use crate::proto::{Lease, ROOT_INO, WriteMode};
 use anyhow::{Context, bail};
 use fs::{Banner, ByeolFs, OpStats};
 use fuser::{MountOption, Notifier, Session};
@@ -68,7 +68,7 @@ const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
 const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const MAX_CONNECTIONS: usize = 16;
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
-                     [--read-only] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] [--xattrs] <mountpoint>\n\
+                     [--read-only | --exclusive [--force]] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] [--xattrs] <mountpoint>\n\
                      or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect";
 
 struct Options {
@@ -76,6 +76,10 @@ struct Options {
     cache_dir: PathBuf,
     /// Connections to the server: the mount's own, and the rest only read file data.
     connections: usize,
+    /// Holds the disk alone while mounted: other writable mounts join read-only.
+    exclusive: bool,
+    /// With `exclusive`: takes the disk from every other writer first.
+    force: bool,
     max_cache_bytes: Option<u64>,
     max_dirty_bytes: u64,
     mountpoint: PathBuf,
@@ -113,9 +117,16 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let client_id = random_id()?;
     let stats = Arc::new(Stats::default());
     let closing = Arc::new(AtomicBool::new(false));
+    let mode = match (options.read_only, options.exclusive, options.force) {
+        (true, _, _) => WriteMode::ReadOnly,
+        (_, _, true) => WriteMode::Force,
+        (_, true, _) => WriteMode::Exclusive,
+        _ => WriteMode::Auto,
+    };
     let target = Target {
         ca: options.ca.clone(),
         client_id: client_id.clone(),
+        mode: mode,
         server: options.server.clone(),
         tls: options.tls,
         token: token,
@@ -140,7 +151,12 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let lease = link.welcome().lease;
     let reason = match (options.read_only, lease) {
         (true, _) => Some("mounted with --read-only".to_string()),
-        (false, Lease::ReadOnly) => Some("the token is read-only".to_string()),
+        (false, Lease::ReadOnly) => Some(
+            link.welcome()
+                .warning
+                .clone()
+                .unwrap_or_else(|| "the token is read-only".to_string()),
+        ),
         (false, _) => None,
     };
     let read_only = reason.is_some();
@@ -286,6 +302,8 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut ca = None;
     let mut cache_dir = None;
     let mut connections = 1;
+    let mut exclusive = false;
+    let mut force = false;
     let mut max_cache_bytes = None;
     let mut max_dirty_bytes = DEFAULT_MAX_DIRTY_BYTES;
     let mut mountpoint = None;
@@ -307,6 +325,8 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
             "--ca" => ca = Some(PathBuf::from(value()?)),
             "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
             "--connections" => connections = value()?.parse().context("bad --connections")?,
+            "--exclusive" => exclusive = true,
+            "--force" => force = true,
             "--max-cache-bytes" => {
                 max_cache_bytes = Some(value()?.parse().context("bad --max-cache-bytes")?)
             }
@@ -330,6 +350,12 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     if ca.is_some() && !tls {
         bail!("--ca only makes sense with --tls\n{USAGE}");
     }
+    if force && !exclusive {
+        bail!("--force goes with --exclusive\n{USAGE}");
+    }
+    if exclusive && read_only {
+        bail!("--exclusive is for a mount that writes, not with --read-only\n{USAGE}");
+    }
     if !(1..=MAX_CONNECTIONS).contains(&connections) {
         bail!("--connections is 1 to {MAX_CONNECTIONS}");
     }
@@ -345,6 +371,8 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         ca: ca,
         cache_dir: cache_dir.context(USAGE)?,
         connections: connections,
+        exclusive: exclusive,
+        force: force,
         max_cache_bytes: max_cache_bytes,
         max_dirty_bytes: max_dirty_bytes,
         mountpoint: mountpoint,
@@ -402,6 +430,7 @@ pub fn revoke_self(
     link::revoke_self(&Target {
         ca: ca,
         client_id: "revoke-self".to_string(),
+        mode: WriteMode::ReadOnly,
         server: server.to_string(),
         tls: tls,
         token: token,

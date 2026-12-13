@@ -13,7 +13,8 @@ use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Server, is_disk_id};
 use crate::proto::{
     Audience, Changed, Claims, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Node,
-    Op, ROOT_INO, Response, Usage, data_header, is_sub, parse_version, unix_now, verify_token,
+    Op, ROOT_INO, Response, Usage, WriteMode, data_header, is_sub, parse_version, unix_now,
+    verify_token,
 };
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
@@ -68,7 +69,7 @@ enum Incoming<'a> {
         client_id: String,
         resume_at: Option<u64>,
         delegated: Vec<Ino>,
-        read_only: bool,
+        mode: WriteMode,
     },
     Tree,
     Read {
@@ -208,6 +209,8 @@ struct Session {
     ends_at: Instant,
     io: Arc<Io>,
     lease: Lease,
+    /// What the mount is told with its `Welcome` besides the lease.
+    note: Option<String>,
     /// An extra connection of a mount that only reads (`Request::Reader`).
     reader: bool,
     /// The directory the token confines the mount to (`Claims::root`), which the mount sees as
@@ -743,21 +746,21 @@ async fn greet(
     peer: IpAddr,
 ) -> Result<Session, Refusal> {
     check_version(server, version)?;
-    let (token, client_id, resume_at, delegated, read_only) = match hello {
+    let (token, client_id, resume_at, delegated, mode) = match hello {
         Incoming::Hello {
             token,
             client_id,
             resume_at,
             delegated,
-            read_only,
-        } => (token, client_id, resume_at, delegated, read_only),
+            mode,
+        } => (token, client_id, resume_at, delegated, mode),
         Incoming::Reader { token, client_id } => {
             return greet_reader(server, &token, &client_id, peer).await;
         }
         _ => return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello")),
     };
     let (disk, mut claims) = admit(server, &token, &client_id, peer).await?;
-    claims.write &= !read_only;
+    claims.write &= mode != WriteMode::ReadOnly;
     let root = confined_root(&disk, &claims)?;
     let delegated: Vec<Ino> = delegated.iter().map(|ino| inbound(root, *ino)).collect();
     let connection = server.next_connection.fetch_add(1, Ordering::Relaxed);
@@ -783,17 +786,20 @@ async fn greet(
     let (lease, client_id) = match claims.write {
         true => {
             let lease = disk
-                .join(&client_id, connection, resume_at, &delegated)
+                .join(&client_id, connection, resume_at, &delegated, mode)
                 .await?;
             (lease, client_id)
         }
         false => (Lease::ReadOnly, format!("ro:{client_id}")),
     };
     disk.arrive(&client_id);
+    let note = (claims.write && lease == Lease::ReadOnly && disk.exclusive().is_some())
+        .then(|| "another mount holds this disk exclusively: this mount is read-only".to_string());
 
     Ok(Session {
         _slot: slot,
         clean: false,
+        note: note,
         io: io,
         client_id: client_id,
         connection: connection,
@@ -821,6 +827,7 @@ async fn greet_reader(
         .ok_or_else(|| Refusal::new(libc::EBUSY, "the disk has too many connections"))?;
 
     Ok(Session {
+        note: None,
         _slot: slot,
         clean: false,
         io: Arc::new(Io::default()),
@@ -1239,7 +1246,12 @@ async fn talk(
         head_seq: head_seq,
         last_commit: session.disk.last_commit(&session.client_id),
     };
-    let warning = deprecated(server, client_version(&frame).as_deref());
+    let warnings = [
+        session.note.clone(),
+        deprecated(server, client_version(&frame).as_deref()),
+    ];
+    let warnings: Vec<String> = warnings.into_iter().flatten().collect();
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
     let mut alive = match warning {
         Some(warning) => write_frame(&mut stream, &(&welcome, warning)).await.is_ok(),
         None => write_frame(&mut stream, &welcome).await.is_ok(),
@@ -1653,12 +1665,12 @@ mod tests {
             client_id: "c".to_string(),
             resume_at: Some(9),
             delegated: vec![3, 4],
-            read_only: false,
+            mode: WriteMode::Auto,
         })
         .unwrap();
         assert!(matches!(
             decode(&hello).unwrap(),
-            Incoming::Hello { token, client_id, resume_at: Some(9), delegated, read_only: false }
+            Incoming::Hello { token, client_id, resume_at: Some(9), delegated, mode: WriteMode::Auto }
                 if token == "t" && client_id == "c" && delegated == [3, 4]
         ));
         let pull = bincode::serialize(&Request::Pull {
@@ -1776,7 +1788,7 @@ mod tests {
                 client_id: String::new(),
                 resume_at: None,
                 delegated: Vec::new(),
-                read_only: false,
+                mode: WriteMode::Auto,
             },
             Request::Tree,
             Request::Bye,
