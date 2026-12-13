@@ -1,0 +1,738 @@
+//! The S3-compatible endpoint (`--s3-listen`) against the real server, signed with SigV4 as an
+//! AWS SDK signs: objects, listings, multipart, copies, keys per disk and how writes meet mounts,
+//! quotas, exclude prefixes and checkpoints. `tests/s3/aws-cli.sh` runs the AWS CLI and a FUSE
+//! mount against it.
+
+mod common;
+
+use byeol::proto::{Kind, ROOT_INO};
+use common::{Harness, free_address, write};
+use hmac::{Hmac, Mac};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::time::Duration;
+
+/// What the request is signed with: an access key id and its secret.
+struct Key {
+    id: String,
+    secret: String,
+}
+
+/// A started server with S3 on its own port.
+struct S3 {
+    server: Harness,
+    address: String,
+}
+
+/// An S3 answer: status, headers and body.
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+impl S3 {
+    fn start() -> S3 {
+        let address = free_address();
+        let server = Harness::start(&["--s3-listen", &address]);
+
+        S3 {
+            server: server,
+            address: address,
+        }
+    }
+
+    fn disk(&self, id: &str) {
+        let (status, body) = self.server.json("PUT", &format!("/v1/disks/{id}"), None);
+        assert_eq!(status, 201, "{body}");
+    }
+
+    fn key(&self, disk: &str, body: serde_json::Value) -> Key {
+        let (status, made) =
+            self.server
+                .json("POST", &format!("/v1/disks/{disk}/s3-keys"), Some(body));
+        assert_eq!(status, 200, "{made}");
+
+        Key {
+            id: made["access_key_id"].as_str().unwrap().to_string(),
+            secret: made["secret_access_key"].as_str().unwrap().to_string(),
+        }
+    }
+
+    /// One signed request. `path` is `/bucket/key`, already URI-encoded.
+    fn call(
+        &self,
+        key: &Key,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Answer {
+        let date = amz_date();
+        let payload = hex(&Sha256::digest(body));
+        let mut signed: Vec<(String, String)> = vec![
+            ("host".to_string(), self.address.clone()),
+            ("x-amz-content-sha256".to_string(), payload.clone()),
+            ("x-amz-date".to_string(), date.clone()),
+        ];
+        for (name, value) in headers {
+            signed.push((name.to_ascii_lowercase(), value.to_string()));
+        }
+        signed.sort();
+        let names: Vec<&str> = signed.iter().map(|(name, _)| name.as_str()).collect();
+        let canonical_headers: String = signed
+            .iter()
+            .map(|(name, value)| format!("{name}:{}\n", value.trim()))
+            .collect();
+        let canonical = format!(
+            "{method}\n{path}\n{}\n{canonical_headers}\n{}\n{payload}",
+            canonical_query(query),
+            names.join(";")
+        );
+        let scope = format!("{}/us-east-1/s3/aws4_request", &date[..8]);
+        let signature = sign(&key.secret, &date, &canonical);
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={}, Signature={signature}",
+            key.id,
+            names.join(";")
+        );
+        let mut url = format!("http://{}{path}", self.address);
+        if !query.is_empty() {
+            url = format!("{url}?{}", canonical_query(query));
+        }
+        let mut request = ureq::request(method, &url)
+            .set("Authorization", &authorization)
+            .set("x-amz-content-sha256", &payload)
+            .set("x-amz-date", &date);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+
+        answer(request.send_bytes(body))
+    }
+
+    /// A presigned URL for `method` on `path`, valid for `expires` seconds.
+    fn presign(&self, key: &Key, method: &str, path: &str, expires: u64) -> String {
+        let date = amz_date();
+        let credential = format!("{}/{}/us-east-1/s3/aws4_request", key.id, &date[..8]);
+        let expires = expires.to_string();
+        let query = [
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            ("X-Amz-Credential", credential.as_str()),
+            ("X-Amz-Date", date.as_str()),
+            ("X-Amz-Expires", expires.as_str()),
+            ("X-Amz-SignedHeaders", "host"),
+        ];
+        let canonical = format!(
+            "{method}\n{path}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
+            canonical_query(&query),
+            self.address
+        );
+        let signature = sign(&key.secret, &date, &canonical);
+
+        format!(
+            "http://{}{path}?{}&X-Amz-Signature={signature}",
+            self.address,
+            canonical_query(&query)
+        )
+    }
+
+    fn get(&self, key: &Key, path: &str) -> Answer {
+        self.call(key, "GET", path, &[], &[], b"")
+    }
+
+    fn put(&self, key: &Key, path: &str, body: &[u8]) -> Answer {
+        self.call(key, "PUT", path, &[], &[], body)
+    }
+}
+
+#[test]
+fn objects_round_trip_with_ranges_conditions_and_copies() {
+    let s3 = S3::start();
+    s3.disk("one");
+    let key = s3.key("one", json!({}));
+    let put = s3.call(
+        &key,
+        "PUT",
+        "/one/docs/a.txt",
+        &[],
+        &[("x-byeol-mode", "600"), ("x-byeol-uid", "1000")],
+        b"hello world",
+    );
+    assert_eq!(put.status, 200, "{}", put.text());
+    let etag = put.header("etag").unwrap().to_string();
+    let (_, listing) = s3.server.json("GET", "/v1/disks/one/files?path=docs", None);
+    assert_eq!(listing["files"][0]["mode"], 0o600);
+    assert_eq!(listing["files"][0]["uid"], 1000);
+    let got = s3.get(&key, "/one/docs/a.txt");
+    assert_eq!((got.status, got.text()), (200, "hello world".to_string()));
+    assert_eq!(got.header("etag"), Some(etag.as_str()));
+    assert_eq!(got.header("content-type"), Some("text/plain"));
+    let range = s3.call(
+        &key,
+        "GET",
+        "/one/docs/a.txt",
+        &[],
+        &[("range", "bytes=6-")],
+        b"",
+    );
+    assert_eq!((range.status, range.text()), (206, "world".to_string()));
+    assert_eq!(range.header("content-range"), Some("bytes 6-10/11"));
+    let past = s3.call(
+        &key,
+        "GET",
+        "/one/docs/a.txt",
+        &[],
+        &[("range", "bytes=50-")],
+        b"",
+    );
+    assert_eq!(past.status, 416);
+    let same = s3.call(
+        &key,
+        "GET",
+        "/one/docs/a.txt",
+        &[],
+        &[("if-none-match", &etag)],
+        b"",
+    );
+    assert_eq!(same.status, 304);
+    let other = s3.call(
+        &key,
+        "GET",
+        "/one/docs/a.txt",
+        &[],
+        &[("if-match", "\"1-1\"")],
+        b"",
+    );
+    assert_eq!(other.status, 412);
+    let head = s3.call(&key, "HEAD", "/one/docs/a.txt", &[], &[], b"");
+    assert_eq!(
+        (head.status, head.header("content-length")),
+        (200, Some("11"))
+    );
+    let create_only = s3.call(
+        &key,
+        "PUT",
+        "/one/docs/a.txt",
+        &[],
+        &[("if-none-match", "*")],
+        b"x",
+    );
+    assert_eq!(create_only.status, 412);
+    let missing = s3.get(&key, "/one/docs/nope.txt");
+    assert!(missing.status == 404 && missing.text().contains("NoSuchKey"));
+
+    let copied = s3.call(
+        &key,
+        "PUT",
+        "/one/copy/b.txt",
+        &[],
+        &[("x-amz-copy-source", "/one/docs/a.txt")],
+        b"",
+    );
+    assert_eq!(copied.status, 200, "{}", copied.text());
+    assert_eq!(s3.get(&key, "/one/copy/b.txt").text(), "hello world");
+    assert_eq!(s3.put(&key, "/one/empty/", b"").status, 200);
+    assert_eq!(
+        s3.get(&key, "/one/empty/").header("content-type"),
+        Some("application/x-directory")
+    );
+    assert_eq!(s3.put(&key, "/one/.byeol/x", b"no").status, 403);
+    assert_eq!(s3.put(&key, "/one/a//b", b"no").status, 400);
+
+    let deleted = s3.call(&key, "DELETE", "/one/copy/b.txt", &[], &[], b"");
+    assert_eq!(deleted.status, 204);
+    assert_eq!(
+        s3.call(&key, "DELETE", "/one/copy/b.txt", &[], &[], b"")
+            .status,
+        204
+    );
+    assert_eq!(s3.get(&key, "/one/copy/b.txt").status, 404);
+    assert_eq!(
+        s3.call(&key, "DELETE", "/one/docs/", &[], &[], b"").status,
+        400
+    );
+    assert_eq!(
+        s3.call(&key, "DELETE", "/one/empty/", &[], &[], b"").status,
+        204
+    );
+}
+
+#[test]
+fn listings_page_in_key_order_with_prefix_and_delimiter() {
+    let s3 = S3::start();
+    s3.disk("d1");
+    let key = s3.key("d1", json!({}));
+    for path in ["a-b", "a/x", "a/y/z", "b", "c d+e"] {
+        let encoded = path.replace(' ', "%20").replace('+', "%2B");
+        assert_eq!(
+            s3.put(&key, &format!("/d1/{encoded}"), path.as_bytes())
+                .status,
+            200
+        );
+    }
+    assert_eq!(s3.put(&key, "/d1/gone/f", b"f").status, 200);
+    assert_eq!(
+        s3.call(&key, "DELETE", "/d1/gone/f", &[], &[], b"").status,
+        204
+    );
+    let list = |query: &[(&str, &str)]| {
+        let answer = s3.call(&key, "GET", "/d1", query, &[], b"");
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        answer.text()
+    };
+    let all = list(&[("list-type", "2")]);
+    assert_eq!(
+        tags(&all, "Key"),
+        vec!["a-b", "a/x", "a/y/z", "b", "c d+e"],
+        "{all}"
+    );
+    let top = list(&[("list-type", "2"), ("delimiter", "/")]);
+    assert_eq!(tags(&top, "Key"), vec!["a-b", "b", "c d+e"]);
+    assert_eq!(common_prefixes(&top), vec!["a/"]);
+    let under = list(&[("list-type", "2"), ("delimiter", "/"), ("prefix", "a/")]);
+    assert_eq!(tags(&under, "Key"), vec!["a/x"]);
+    assert_eq!(common_prefixes(&under), vec!["a/y/"]);
+    let mut keys = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut query = vec![("list-type", "2"), ("max-keys", "2")];
+        if let Some(token) = &token {
+            query.push(("continuation-token", token.as_str()));
+        }
+        let page = list(&query);
+        keys.extend(tags(&page, "Key"));
+        match tags(&page, "NextContinuationToken").first() {
+            Some(next) => token = Some(next.clone()),
+            None => break,
+        }
+    }
+    assert_eq!(keys, vec!["a-b", "a/x", "a/y/z", "b", "c d+e"]);
+    let encoded = list(&[
+        ("list-type", "2"),
+        ("encoding-type", "url"),
+        ("prefix", "c"),
+    ]);
+    assert_eq!(tags(&encoded, "Key"), vec!["c%20d%2Be"]);
+    let removed = s3.call(
+        &key,
+        "POST",
+        "/d1",
+        &[("delete", "")],
+        &[],
+        b"<Delete><Object><Key>a-b</Key></Object><Object><Key>nope</Key></Object><Object><Key>a/</Key></Object></Delete>",
+    );
+    assert_eq!(removed.status, 200, "{}", removed.text());
+    assert_eq!(tags(&removed.text(), "Key"), vec!["a-b", "nope", "a/"]);
+    assert_eq!(tags(&removed.text(), "Code"), vec!["InvalidRequest"]);
+}
+
+#[test]
+fn multipart_and_large_puts_land_whole() {
+    let s3 = S3::start();
+    s3.disk("d1");
+    let key = s3.key("d1", json!({}));
+    let created = s3.call(
+        &key,
+        "POST",
+        "/d1/big/m.bin",
+        &[("uploads", "")],
+        &[("x-byeol-mode", "640")],
+        b"",
+    );
+    assert_eq!(created.status, 200, "{}", created.text());
+    let upload = tags(&created.text(), "UploadId").remove(0);
+    let first: Vec<u8> = (0..5 << 20).map(|i: u32| (i % 251) as u8).collect();
+    let mut etags = Vec::new();
+    for (number, body) in [("1", &first[..]), ("2", b"tail".as_slice())] {
+        let part = s3.call(
+            &key,
+            "PUT",
+            "/d1/big/m.bin",
+            &[("partNumber", number), ("uploadId", &upload)],
+            &[],
+            body,
+        );
+        assert_eq!(part.status, 200, "{}", part.text());
+        etags.push(part.header("etag").unwrap().to_string());
+    }
+    let parts = s3.call(
+        &key,
+        "GET",
+        "/d1/big/m.bin",
+        &[("uploadId", &upload)],
+        &[],
+        b"",
+    );
+    assert_eq!(tags(&parts.text(), "PartNumber"), vec!["1", "2"]);
+    let uploads = s3.call(&key, "GET", "/d1", &[("uploads", "")], &[], b"");
+    assert_eq!(tags(&uploads.text(), "UploadId"), vec![upload.clone()]);
+    let listed = s3.call(&key, "GET", "/d1", &[("list-type", "2")], &[], b"");
+    assert!(!listed.text().contains(".byeol"), "{}", listed.text());
+    let complete = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+        etags[0], etags[1]
+    );
+    let done = s3.call(
+        &key,
+        "POST",
+        "/d1/big/m.bin",
+        &[("uploadId", &upload)],
+        &[],
+        complete.as_bytes(),
+    );
+    assert_eq!(done.status, 200, "{}", done.text());
+    let got = s3.get(&key, "/d1/big/m.bin");
+    assert_eq!(got.body.len(), first.len() + 4);
+    assert!(got.body.starts_with(&first) && got.body.ends_with(b"tail"));
+    let (_, listing) = s3.server.json("GET", "/v1/disks/d1/files?path=big", None);
+    assert_eq!(listing["files"][0]["mode"], 0o640);
+    let again = s3.call(
+        &key,
+        "POST",
+        "/d1/big/m.bin",
+        &[("uploadId", &upload)],
+        &[],
+        complete.as_bytes(),
+    );
+    assert!(again.text().contains("NoSuchUpload"), "{}", again.text());
+
+    let small = s3.call(&key, "POST", "/d1/s.bin", &[("uploads", "")], &[], b"");
+    let small_id = tags(&small.text(), "UploadId").remove(0);
+    let mut small_etags = Vec::new();
+    for number in ["1", "2"] {
+        let part = s3.call(
+            &key,
+            "PUT",
+            "/d1/s.bin",
+            &[("partNumber", number), ("uploadId", &small_id)],
+            &[],
+            b"tiny",
+        );
+        small_etags.push(part.header("etag").unwrap().to_string());
+    }
+    let too_small = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+        small_etags[0], small_etags[1]
+    );
+    let refused = s3.call(
+        &key,
+        "POST",
+        "/d1/s.bin",
+        &[("uploadId", &small_id)],
+        &[],
+        too_small.as_bytes(),
+    );
+    assert!(
+        refused.text().contains("EntityTooSmall"),
+        "{}",
+        refused.text()
+    );
+    let aborted = s3.call(
+        &key,
+        "DELETE",
+        "/d1/s.bin",
+        &[("uploadId", &small_id)],
+        &[],
+        b"",
+    );
+    assert_eq!(aborted.status, 204);
+    let none = s3.call(&key, "GET", "/d1", &[("uploads", "")], &[], b"");
+    assert!(tags(&none.text(), "UploadId").is_empty());
+
+    let large: Vec<u8> = (0..(16 << 20) + 12345)
+        .map(|i: u32| (i % 241) as u8)
+        .collect();
+    assert_eq!(s3.put(&key, "/d1/large.bin", &large).status, 200);
+    assert_eq!(s3.get(&key, "/d1/large.bin").body, large);
+    let bad_md5 = s3.call(
+        &key,
+        "PUT",
+        "/d1/md5.txt",
+        &[],
+        &[("content-md5", "AAAAAAAAAAAAAAAAAAAAAA==")],
+        b"x",
+    );
+    assert!(bad_md5.text().contains("BadDigest"), "{}", bad_md5.text());
+    assert_eq!(s3.get(&key, "/d1/md5.txt").status, 404);
+}
+
+#[test]
+fn keys_reach_one_disk_and_stop_when_revoked_expired_or_trashed() {
+    let s3 = S3::start();
+    s3.disk("d1");
+    s3.disk("d2");
+    let key = s3.key("d1", json!({}));
+    assert_eq!(s3.put(&key, "/d1/f", b"one").status, 200);
+    let other = s3.call(&key, "GET", "/d2", &[("list-type", "2")], &[], b"");
+    assert!(
+        other.status == 403 && other.text().contains("another disk"),
+        "{}",
+        other.text()
+    );
+    assert_eq!(s3.put(&key, "/d2/f", b"no").status, 403);
+    let buckets = s3.get(&key, "/");
+    assert_eq!(tags(&buckets.text(), "Name"), vec!["d1"]);
+
+    let reader = s3.key("d1", json!({ "read_only": true }));
+    assert_eq!(s3.get(&reader, "/d1/f").text(), "one");
+    assert_eq!(s3.put(&reader, "/d1/g", b"no").status, 403);
+    assert_eq!(
+        s3.call(&reader, "DELETE", "/d1/f", &[], &[], b"").status,
+        403
+    );
+    let forged = Key {
+        id: reader.id.replace(".r.", ".w."),
+        secret: reader.secret.clone(),
+    };
+    assert_eq!(s3.put(&forged, "/d1/g", b"no").status, 403);
+    let wrong = Key {
+        id: key.id.clone(),
+        secret: "not-the-secret".to_string(),
+    };
+    assert_eq!(s3.get(&wrong, "/d1/f").status, 403);
+
+    let url = s3.presign(&key, "GET", "/d1/f", 60);
+    let presigned = answer(ureq::get(&url).call());
+    assert_eq!(
+        (presigned.status, presigned.text()),
+        (200, "one".to_string())
+    );
+    let tampered = answer(ureq::get(&url.replace("/d1/f", "/d1/g")).call());
+    assert_eq!(tampered.status, 403);
+
+    let revoked = s3.key("d1", json!({}));
+    assert_eq!(s3.get(&revoked, "/d1/f").status, 200);
+    let (status, _) = s3.server.http(
+        "DELETE",
+        &format!("/v1/disks/d1/s3-keys/{}", revoked.id),
+        None,
+        &[],
+    );
+    assert_eq!(status, 204);
+    let refused = s3.get(&revoked, "/d1/f");
+    assert!(
+        refused.status == 403 && refused.text().contains("revoked"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(s3.get(&key, "/d1/f").status, 200);
+    let (status, _) = s3.server.http(
+        "DELETE",
+        &format!("/v1/disks/d2/s3-keys/{}", key.id),
+        None,
+        &[],
+    );
+    assert_eq!(status, 404);
+
+    let short = s3.key("d1", json!({ "ttl_secs": 1 }));
+    std::thread::sleep(Duration::from_millis(2100));
+    let expired = s3.get(&short, "/d1/f");
+    assert!(
+        expired.status == 403 && expired.text().contains("expired"),
+        "{}",
+        expired.text()
+    );
+    assert_eq!(
+        s3.server
+            .json(
+                "POST",
+                "/v1/disks/d1/s3-keys",
+                Some(json!({ "ttl_secs": 0 }))
+            )
+            .0,
+        400
+    );
+    assert_eq!(
+        s3.server
+            .json("POST", "/v1/disks/nope/s3-keys", Some(json!({})))
+            .0,
+        404
+    );
+
+    assert_eq!(s3.server.json("DELETE", "/v1/disks/d1", None).0, 204);
+    assert_eq!(s3.get(&key, "/d1/f").status, 403);
+    assert_eq!(s3.server.json("POST", "/v1/disks/d1/undelete", None).0, 204);
+    assert_eq!(s3.get(&key, "/d1/f").status, 403);
+}
+
+#[test]
+fn writes_meet_mounts_quotas_excludes_and_checkpoints() {
+    let s3 = S3::start();
+    let limited = json!({ "limits": { "bytes": 100 } });
+    assert_eq!(s3.server.json("PUT", "/v1/disks/d1", Some(limited)).0, 201);
+    let key = s3.key("d1", json!({}));
+    assert_eq!(s3.put(&key, "/d1/from-s3.txt", b"over s3").status, 200);
+    let mut reader = s3
+        .server
+        .connect(&s3.server.token("d1", false), "reader")
+        .unwrap();
+    let names: Vec<Vec<u8>> = reader
+        .tree()
+        .into_iter()
+        .filter(|node| node.attr.ino == ROOT_INO)
+        .flat_map(|node| node.entries.unwrap_or_default())
+        .map(|(name, _)| name)
+        .collect();
+    assert!(names.contains(&b"from-s3.txt".to_vec()), "{names:?}");
+    let mut writer = s3
+        .server
+        .connect(&s3.server.token("d1", true), "writer")
+        .unwrap();
+    let ino = writer.commit_create(ROOT_INO, "from-mount.txt", Kind::File);
+    writer.commit(vec![write(ino, 0, b"over the mount")], true);
+    writer.bye();
+    assert_eq!(s3.get(&key, "/d1/from-mount.txt").text(), "over the mount");
+    let over = s3.put(&key, "/d1/big.bin", &[0u8; 200]);
+    assert_eq!(over.status, 507, "{}", over.text());
+
+    let (status, _) = s3.server.json(
+        "POST",
+        "/v1/disks/d1/snapshots",
+        Some(json!({ "name": "before" })),
+    );
+    assert_eq!(status, 201);
+    assert_eq!(s3.put(&key, "/d1/from-s3.txt", b"changed").status, 200);
+    let old = s3.call(
+        &key,
+        "GET",
+        "/d1/from-s3.txt",
+        &[("versionId", "before")],
+        &[],
+        b"",
+    );
+    assert_eq!((old.status, old.text()), (200, "over s3".to_string()));
+    assert_eq!(s3.get(&key, "/d1/from-s3.txt").text(), "changed");
+    let unknown = s3.call(
+        &key,
+        "GET",
+        "/d1/from-s3.txt",
+        &[("versionId", "nope")],
+        &[],
+        b"",
+    );
+    assert!(
+        unknown.text().contains("NoSuchVersion"),
+        "{}",
+        unknown.text()
+    );
+
+    let bucket = tempfile::tempdir().unwrap();
+    let plain = json!({ "plain": { "store": format!("file://{}", bucket.path().display()), "exclude": ["agent/"] } });
+    assert_eq!(s3.server.json("PUT", "/v1/disks/p1", Some(plain)).0, 201);
+    let plain_key = s3.key("p1", json!({}));
+    assert_eq!(s3.put(&plain_key, "/p1/top.txt", b"top").status, 200);
+    assert_eq!(s3.put(&plain_key, "/p1/agent/x.txt", b"no").status, 403);
+}
+
+fn amz_date() -> String {
+    let now = chrono::DateTime::from_timestamp(byeol::proto::unix_now() as i64, 0).unwrap();
+
+    now.format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+fn answer(result: Result<ureq::Response, ureq::Error>) -> Answer {
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{error}"),
+    };
+    let headers = response
+        .headers_names()
+        .into_iter()
+        .map(|name| {
+            let value = response.header(&name).unwrap_or_default().to_string();
+            (name, value)
+        })
+        .collect();
+    let status = response.status();
+    let mut body = Vec::new();
+    response.into_reader().read_to_end(&mut body).unwrap();
+
+    Answer {
+        status: status,
+        headers: headers,
+        body: body,
+    }
+}
+
+/// The query as SigV4 signs it: sorted, each name and value URI-encoded.
+fn canonical_query(query: &[(&str, &str)]) -> String {
+    let mut pairs: Vec<String> = query
+        .iter()
+        .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+        .collect();
+    pairs.sort();
+
+    pairs.join("&")
+}
+
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hmac(key: &[u8], data: &str) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(data.as_bytes());
+
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// The SigV4 signature of a canonical request made at `date`, in us-east-1.
+fn sign(secret: &str, date: &str, canonical: &str) -> String {
+    let scope = format!("{}/us-east-1/s3/aws4_request", &date[..8]);
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+        hex(&Sha256::digest(canonical.as_bytes()))
+    );
+    let mut signing = hmac(format!("AWS4{secret}").as_bytes(), &date[..8]);
+    for part in ["us-east-1", "s3", "aws4_request"] {
+        signing = hmac(&signing, part);
+    }
+
+    hex(&hmac(&signing, &to_sign))
+}
+
+/// The common prefixes of a listing, in order.
+fn common_prefixes(xml: &str) -> Vec<String> {
+    tags(xml, "CommonPrefixes")
+        .iter()
+        .flat_map(|block| tags(block, "Prefix"))
+        .collect()
+}
+
+/// The text of every `<name>` element in an XML answer, in order.
+fn tags(xml: &str, name: &str) -> Vec<String> {
+    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+
+    xml.split(&open)
+        .skip(1)
+        .filter_map(|rest| rest.split_once(&close).map(|(text, _)| text.to_string()))
+        .collect()
+}

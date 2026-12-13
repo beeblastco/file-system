@@ -7,6 +7,7 @@ import Byeol.Orphans
 import Byeol.Plain
 import Byeol.Stale
 import Byeol.Security
+import Byeol.S3
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -312,6 +313,47 @@ def usageLate (max usage : Nat) : List Nat → Nat
 
 theorem K_quota_one_late_breaks_the_limit :
     usageLate 10 0 [11] > 10 ∧ Security.usageAfter (some 10) 0 [11] ≤ 10 := by
+  decide
+
+/-! ### S3 keys: a check that forgets the key's mode, its disk, its session or its expiry -/
+
+def s3Key (write : Bool) : S3.Key :=
+  { disk := "d1", kid := 7, iat := 5, exp := some 100, write := write, session := "s3-a" }
+
+def admitsAnyMode (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S3.Key)
+    (q : S3.Request) : Bool :=
+  S3.admits kids r now { k with write := true } q
+
+def admitsAnyDisk (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S3.Key)
+    (q : S3.Request) : Bool :=
+  S3.admits kids r now k { q with bucket := none }
+
+def admitsUnrevoked (kids : List Nat) (now : Nat) (k : S3.Key) (q : S3.Request) : Bool :=
+  S3.admits kids ⟨0, []⟩ now k q
+
+def admitsUnexpiring (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S3.Key)
+    (q : S3.Request) : Bool :=
+  S3.admits kids r now { k with exp := none } q
+
+theorem K_S3_any_mode_lets_a_read_only_key_write :
+    admitsAnyMode [7] ⟨0, []⟩ 50 (s3Key false) ⟨some "d1", true⟩ = true ∧
+      S3.admits [7] ⟨0, []⟩ 50 (s3Key false) ⟨some "d1", true⟩ = false := by
+  decide
+
+theorem K_S3_any_disk_lets_a_key_reach_another_disk :
+    admitsAnyDisk [7] ⟨0, []⟩ 50 (s3Key true) ⟨some "d2", false⟩ = true ∧
+      S3.admits [7] ⟨0, []⟩ 50 (s3Key true) ⟨some "d2", false⟩ = false := by
+  decide
+
+theorem K_S3_unrevoked_lets_a_revoked_key_in :
+    admitsUnrevoked [7] 50 (s3Key true) ⟨some "d1", false⟩ = true ∧
+      S3.admits [7] (Security.revoke ⟨0, []⟩ none (some "s3-a")) 50 (s3Key true)
+        ⟨some "d1", false⟩ = false := by
+  decide
+
+theorem K_S3_unexpiring_lets_an_expired_key_in :
+    admitsUnexpiring [7] ⟨0, []⟩ 101 (s3Key true) ⟨some "d1", false⟩ = true ∧
+      S3.admits [7] ⟨0, []⟩ 101 (s3Key true) ⟨some "d1", false⟩ = false := by
   decide
 
 end Byeol.Controls

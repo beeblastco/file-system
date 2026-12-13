@@ -17,8 +17,9 @@ Only the latest release gets security fixes.
 - Deleting a disk moves it to the trash and revokes every token issued so far; an undelete keeps them revoked. The trash is purged after `--trash-days` (default 7).
 - A token can be read-only: the server refuses every write from that mount.
 - The admin API needs a bearer secret (`BYEOL_ADMIN_SECRET`) and belongs on a private port.
+- S3 access keys (`--s3-listen`) are made per disk through the admin API. A key reaches only its disk, a read-only key only reads, and a key can expire. Its secret is the HMAC of the key id under the token secret: answered once, never stored or logged. Revoking a key revokes its session on the disk; deleting a disk ends its keys.
 - Every secret is at least 32 bytes.
-- A bind to a non-loopback address needs TLS (`--tls-cert` and `--tls-key`) unless `--insecure` is passed.
+- A bind to a non-loopback address, the S3 port included, needs TLS (`--tls-cert` and `--tls-key`) unless `--insecure` is passed.
 - A plain disk only reaches public endpoints, checked at every connect, unless `--allow-private-endpoints` is passed. A `file://` bucket needs `--allow-file-plain`.
 - `/metrics` sits on the admin port behind the admin secret, and its only label is the disk id.
 - Test fault hooks (`BYEOL_FAULT`) exist only in builds with the `faults` cargo feature; release builds have none.

@@ -13,6 +13,7 @@ mod lease;
 mod metrics;
 mod orphans;
 mod plain;
+mod s3;
 mod segment;
 mod store;
 mod table;
@@ -56,7 +57,9 @@ const DEFAULT_MAX_DISK_CONNECTIONS: &str = "512";
 const DEFAULT_MAX_HANDSHAKES: &str = "256";
 const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
 const DEFAULT_TRASH_DAYS: &str = "7";
-const FLAGS: [&str; 23] = [
+const FLAGS: [&str; 25] = [
+    "s3-listen",
+    "s3-domain",
     "sse-kms-key",
     "trash-days",
     "evict-after-secs",
@@ -93,7 +96,7 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
 [--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--max-connections <n>] [--max-disk-connections <n>] \
-[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--sse-kms-key <kms key id or arn>] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
+[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--sse-kms-key <kms key id or arn>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
 secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
 
 /// Everything one server process holds: its secrets and the disks it has opened. `known` is
@@ -150,6 +153,8 @@ struct Config {
     listen: String,
     plain_quiet_secs: u64,
     plain_relist_secs: u64,
+    s3_domain: Option<String>,
+    s3_listen: Option<String>,
     sse_kms_key: Option<String>,
     store: String,
     tls: Option<(PathBuf, PathBuf)>,
@@ -548,6 +553,8 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             .unwrap_or(&DEFAULT_PLAIN_RELIST_SECS)
             .parse()
             .context("--plain-relist-secs is not a number")?,
+        s3_domain: values.get("s3-domain").map(|domain| domain.to_string()),
+        s3_listen: values.get("s3-listen").map(|address| address.to_string()),
         sse_kms_key: values.get("sse-kms-key").map(|key| key.to_string()),
         store: required("store")?.to_string(),
         tls: tls,
@@ -685,6 +692,7 @@ async fn run(
             "{address} is reachable from other hosts and would carry tokens, the admin secret and file data in the clear: give --tls-cert and --tls-key, or --insecure"
         );
     }
+    let s3 = s3::bind(config.s3_listen.as_deref(), tls.is_some(), config.insecure).await?;
     println!(
         "byeol: serving mounts on {} and the admin API on {}",
         mounts.local_addr()?,
@@ -693,6 +701,7 @@ async fn run(
 
     tokio::select! {
         result = conn::serve(server.clone(), mounts, tls.clone()) => result,
+        result = s3::serve(server.clone(), s3, config.s3_domain.clone(), tls.clone()) => result,
         result = admin::serve(server.clone(), admin, tls) => result,
         _ = shutdown_signal() => {
             server.flush_all().await;

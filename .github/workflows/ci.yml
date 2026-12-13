@@ -54,11 +54,16 @@ jobs:
       - run: tests/posix/apps.sh
       - run: sudo env "PATH=$PATH" tests/posix/run.sh
         if: success() || failure()
+      # The AWS CLI against the S3 endpoint, next to a FUSE mount of the same disk.
+      - run: tests/s3/aws-cli.sh
+        if: success() || failure()
       - uses: actions/upload-artifact@v4
         if: success() || failure()
         with:
           name: posix-results
-          path: posix-results.tsv
+          path: |
+            posix-results.tsv
+            s3-results.tsv
 
   # The CSI driver and the Helm chart: unit tests, lint, then the chart on a kind cluster.
   csi:

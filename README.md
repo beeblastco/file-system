@@ -58,6 +58,33 @@ Byeol does not encrypt data itself. It keeps data in three places, and each is e
 
 A plain disk writes to the customer's bucket with no encryption header, so that bucket's default encryption applies. When that default is an SSE-KMS key, the credentials given for the bucket need `kms:GenerateDataKey` and `kms:Decrypt` on it.
 
+### S3-compatible endpoint
+
+`--s3-listen <addr>` serves every disk as an S3 bucket named by its id, over the same TLS certificate as the other ports (plaintext only on loopback or with `--insecure`). Path-style requests always work; with `--s3-domain <name>`, `<disk>.<name>` is a virtual-hosted request for that disk. The protocol layer is the [s3s](https://github.com/s3s-project/s3s) crate (SigV4 headers, presigned URLs, aws-chunked bodies with checksum trailers), which needs rustc 1.92 or newer.
+
+Keys are per disk and made through the admin API:
+
+- `POST /v1/disks/{id}/s3-keys` with `{"read_only": true, "ttl_secs": 86400}` (both optional; no expiry by default, at most a year) answers `access_key_id` and `secret_access_key`. The secret is shown this once: the server stores no secret and derives it again from the key id, as the HMAC of the id under the token secret. A key made under a token secret stops working once that secret is neither `BYEOL_TOKEN_SECRET` nor `BYEOL_TOKEN_SECRET_PREVIOUS`.
+- `DELETE /v1/disks/{id}/s3-keys/{access_key_id}` revokes a key for good: its session (`session` in the create answer) joins the disk's revoked sessions. A `POST /v1/disks/{id}/revoke` with `before` also ends the keys made before then, and deleting a disk ends its keys, after an undelete too.
+- A key reaches only its own disk (`AccessDenied` otherwise). A read-only key may only call Get, Head and List operations.
+
+```sh
+aws s3 cp ./data s3://my-disk/data --recursive --endpoint-url https://byeol.internal:7072
+```
+
+How it behaves:
+
+- A key is a path without the leading `/`. A key ending in `/` is a directory: a PUT with no body makes it, a DELETE removes it when empty (400 otherwise), Head and Get answer it as `application/x-directory`. Keys with empty parts, `.` or `..` are refused.
+- Writes commit the way the file API's do: mounts see them at once, and a mount's write is readable over S3 right after its fsync. Quotas answer 507 `QuotaExceeded`, an excluded prefix of a plain disk 403, a mount that keeps a delegation past the recall deadline 503 `SlowDown`.
+- An object up to 16 MiB is one commit. A larger PUT, a copy and a multipart complete are written into `.byeol/tmp/` a chunk per commit and renamed into place in one commit, so a reader sees the old object or all of the new one. Uploads in progress live in `.byeol/uploads/<id>/`; mounts see `.byeol/`, S3 neither lists nor writes it.
+- PutObject up to 5 GiB, with `If-None-Match: *` and `If-Match`; Content-MD5 and `x-amz-checksum-*` (header or trailer) are checked. `x-byeol-mode` (octal, at most 777), `x-byeol-uid` and `x-byeol-gid` set the owner, as Archil's `x-archil-*` headers do; what is not named follows a file API PUT: a new file gets 0644 and its directory's owner, an overwrite keeps the file's.
+- GetObject with `Range`, `If-Match`, `If-None-Match` (304) and the `response-*` overrides. `versionId=<checkpoint name>` reads a checkpoint of a managed disk. The ETag is the file API version `<inode>-<ctime>`, not an MD5. Content-Type comes from the key's extension.
+- ListObjectsV2 with `prefix`, `delimiter` (`/` only), `max-keys` (at most 1000), `continuation-token`, `start-after` and `encoding-type=url`, in S3 key order. Directories are not objects, and a common prefix is listed only with an object below it, so a tree emptied over S3 lists as empty. Symbolic links list as zero-byte objects; Get, Head and Copy of one answer 501.
+- Multipart: create, upload part (1 to 10,000), complete (every part but the last at least 5 MiB), abort, list parts, list uploads. DeleteObject is idempotent; DeleteObjects takes up to 1,000 keys in one commit and answers per key. CopyObject stays within one disk, up to 5 GiB; its source can name a checkpoint as `versionId`. A disk id that is not a valid S3 bucket name (3 to 63 characters) cannot be a copy source, and SDKs use path-style for it.
+- Not served: ListObjects v1, UploadPartCopy, date conditions (501), versioning, ACLs, tags, lifecycle, bucket policies, CORS, bucket create and delete, append, share links.
+
+`tests/s3/aws-cli.sh` runs the AWS CLI (`ls`, `cp`, multipart, `sync`, `presign`, virtual-hosted style, `rm`) against the endpoint next to a FUSE mount of the same disk; CI runs it in the `posix` job.
+
 ### Kubernetes: the Helm chart
 
 `deploy/helm/byeol` installs the server and the CSI driver. The server runs as one replica with `strategy: Recreate`, its data dir on a PersistentVolumeClaim, TLS from a Secret, as a non-root user with a read-only root filesystem. The mount port has its own Service; the admin port has a ClusterIP Service of its own.
