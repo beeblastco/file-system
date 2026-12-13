@@ -17,9 +17,13 @@ pub const MAX_TARGET_BYTES: usize = 4095;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Body {
+    /// `subdirs` counts the entries that are directories, for the link count. It is not stored:
+    /// a table read back counts again (`TableFields`).
     Dir {
         entries: OrdMap<Vec<u8>, Ino>,
         parent: Ino,
+        #[serde(skip)]
+        subdirs: u32,
     },
     /// `source` is set on a plain disk once the file has bytes in the bucket.
     File {
@@ -153,12 +157,52 @@ pub struct Page {
 /// `uploads` are a plain disk's uploads that may have reached the bucket without their
 /// bookkeeping, by key, with the content tag each put there.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(from = "TableFields")]
 pub struct Table {
     pub disks: Vector<String>,
     pub inodes: OrdMap<Ino, Inode>,
     pub next_ino: Ino,
     pub objects: OrdMap<String, Stored>,
     pub uploads: OrdMap<String, u64>,
+}
+
+/// A table as stored, before its directories counted their subdirectories again.
+#[derive(Deserialize)]
+struct TableFields {
+    disks: Vector<String>,
+    inodes: OrdMap<Ino, Inode>,
+    next_ino: Ino,
+    objects: OrdMap<String, Stored>,
+    uploads: OrdMap<String, u64>,
+}
+
+impl From<TableFields> for Table {
+    fn from(fields: TableFields) -> Table {
+        let mut counts: HashMap<Ino, u32> = HashMap::new();
+        for (ino, inode) in &fields.inodes {
+            if let Body::Dir { parent, .. } = &inode.body
+                && parent != ino
+            {
+                *counts.entry(*parent).or_default() += 1;
+            }
+        }
+        let mut inodes = fields.inodes;
+        for (ino, count) in counts {
+            if let Some(Body::Dir { subdirs, .. }) =
+                inodes.get_mut(&ino).map(|inode| &mut inode.body)
+            {
+                *subdirs = count;
+            }
+        }
+
+        Table {
+            disks: fields.disks,
+            inodes: inodes,
+            next_ino: fields.next_ino,
+            objects: fields.objects,
+            uploads: fields.uploads,
+        }
+    }
 }
 
 impl LogOp {
@@ -255,15 +299,8 @@ impl Table {
     /// Attributes of one inode the way a client sees them.
     pub fn attr(&self, ino: Ino) -> Option<Attr> {
         let inode = self.inodes.get(&ino)?;
-        let subdirs = match &inode.body {
-            Body::Dir { entries, .. } => entries
-                .values()
-                .filter(|child| self.is_dir(**child))
-                .count() as u32,
-            _ => 0,
-        };
 
-        Some(attr_of(ino, inode, subdirs))
+        Some(attr_of(ino, inode))
     }
 
     /// The table a new branch starts from: same tree, extents still pointing at this disk.
@@ -319,6 +356,7 @@ impl Table {
             body: Body::Dir {
                 entries: OrdMap::new(),
                 parent: ROOT_INO,
+                subdirs: 0,
             },
             mode: root.mode & 0o7777,
             uid: root.uid,
@@ -358,12 +396,12 @@ impl Table {
         ctimes.max().unwrap_or(0)
     }
 
-    /// One inode the way `Tree` lists it, a directory with its entries only `with_entries`.
-    /// None when there is no such inode.
-    pub fn node(&self, ino: Ino, with_entries: bool) -> Option<Node> {
+    /// One inode the way `Tree` lists it. A directory comes with its entries only when there
+    /// is a `budget` and they fit in it, which they then use up. None when there is no such inode.
+    pub fn node(&self, ino: Ino, budget: Option<&mut usize>) -> Option<Node> {
         let attr = self.attr(ino)?;
         let (entries, target) = match &self.inodes.get(&ino)?.body {
-            Body::Dir { entries, .. } if with_entries => (
+            Body::Dir { entries, .. } if fits(budget, entries.len()) => (
                 Some(
                     entries
                         .iter()
@@ -385,19 +423,10 @@ impl Table {
 
     /// Full dump for `Request::Tree`.
     pub fn nodes(&self) -> Vec<Node> {
-        let mut subdirs: HashMap<Ino, u32> = HashMap::new();
-        for (ino, inode) in &self.inodes {
-            if let Body::Dir { parent, .. } = &inode.body {
-                if ino != parent {
-                    *subdirs.entry(*parent).or_default() += 1;
-                }
-            }
-        }
-
         self.inodes
             .iter()
             .map(|(ino, inode)| Node {
-                attr: attr_of(*ino, inode, subdirs.get(ino).copied().unwrap_or(0)),
+                attr: attr_of(*ino, inode),
                 entries: match &inode.body {
                     Body::Dir { entries, .. } => Some(
                         entries
@@ -441,7 +470,7 @@ impl Table {
                     .map(|(name, _): &(Vec<u8>, Node)| name.clone());
                 break;
             }
-            if let Some(node) = self.node(*child, false) {
+            if let Some(node) = self.node(*child, None) {
                 listed.push((name.clone(), node));
             }
         }
@@ -582,6 +611,7 @@ impl Table {
             (Kind::Dir, None) => Body::Dir {
                 entries: OrdMap::new(),
                 parent: parent,
+                subdirs: 0,
             },
             (Kind::File, None) => Body::File {
                 extents: ExtentMap::default(),
@@ -613,9 +643,21 @@ impl Table {
         };
         self.inodes.insert(ino, inode);
         self.entries_mut(parent, place)?.insert(name.to_vec(), ino);
+        if kind == Kind::Dir {
+            self.count_subdir(parent, 1);
+        }
         self.next_ino = self.next_ino.max(ino.saturating_add(1));
 
         Ok(())
+    }
+
+    /// Adds `delta` to the subdirectory count of directory `dir`.
+    fn count_subdir(&mut self, dir: Ino, delta: i32) {
+        if let Some(Body::Dir { subdirs, .. }) =
+            self.inodes.get_mut(&dir).map(|inode| &mut inode.body)
+        {
+            *subdirs = subdirs.saturating_add_signed(delta);
+        }
     }
 
     /// Takes one link away from an inode and removes it when none are left.
@@ -727,11 +769,18 @@ impl Table {
                 }
                 (false, Err(_)) => {}
             }
+            if moved_is_dir {
+                self.count_subdir(new_parent, -1);
+            }
             self.drop_link(replaced, place);
         }
         self.entries_mut(parent, place)?.remove(name);
         self.entries_mut(new_parent, place)?
             .insert(new_name.to_vec(), moved);
+        if moved_is_dir {
+            self.count_subdir(parent, -1);
+            self.count_subdir(new_parent, 1);
+        }
         if let Some(inode) = self.inodes.get_mut(&moved) {
             inode.ctime_ns = place.time_ns;
             if let Body::Dir { parent, .. } = &mut inode.body {
@@ -789,6 +838,9 @@ impl Table {
             return Err(Refusal::new(libc::ENOTEMPTY, "directory not empty"));
         }
         self.entries_mut(parent, place)?.remove(name);
+        if self.is_dir(ino) {
+            self.count_subdir(parent, -1);
+        }
         self.drop_link(ino, place);
 
         Ok(())
@@ -921,9 +973,9 @@ pub fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-fn attr_of(ino: Ino, inode: &Inode, subdirs: u32) -> Attr {
+fn attr_of(ino: Ino, inode: &Inode) -> Attr {
     let (size, nlink) = match &inode.body {
-        Body::Dir { .. } => (0, 2 + subdirs),
+        Body::Dir { subdirs, .. } => (0, subdirs.saturating_add(2)),
         Body::File { size, .. } => (*size, inode.nlink),
         Body::Symlink { target } => (target.len() as u64, inode.nlink),
     };
@@ -938,6 +990,17 @@ fn attr_of(ino: Ino, inode: &Inode, subdirs: u32) -> Attr {
         nlink: nlink,
         mtime_ns: inode.mtime_ns,
         ctime_ns: inode.ctime_ns,
+    }
+}
+
+/// True when `count` entries fit in what is left of `budget`, which they then take from it.
+fn fits(budget: Option<&mut usize>, count: usize) -> bool {
+    match budget {
+        Some(left) if *left >= count => {
+            *left -= count;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1182,6 +1245,27 @@ mod tests {
         assert_eq!(nodes[1].attr.nlink, 2);
         assert_eq!(nodes[0].entries.as_ref().unwrap().len(), 3);
         assert_eq!(table.attr(1).unwrap(), nodes[0].attr);
+    }
+
+    #[test]
+    fn subdirectory_counts_follow_every_op_and_a_reload() {
+        let mut table = table();
+        for (parent, name, ino) in [(1, "a", 2), (1, "b", 3), (2, "c", 4), (2, "d", 5)] {
+            table
+                .apply(&create(parent, name, ino, Kind::Dir), &PLACE)
+                .unwrap();
+        }
+        table.apply(&create(2, "f", 6, Kind::File), &PLACE).unwrap();
+        table.apply(&rename(2, "c", 3, "c"), &PLACE).unwrap();
+        table.apply(&rename(2, "d", 3, "c"), &PLACE).unwrap();
+        table.apply(&rename(3, "c", 3, "e"), &PLACE).unwrap();
+        table.apply(&create(1, "g", 7, Kind::Dir), &PLACE).unwrap();
+        table.apply(&unlink(1, "g"), &PLACE).unwrap();
+        let links: Vec<u32> = [1, 2, 3].map(|ino| table.attr(ino).unwrap().nlink).to_vec();
+        assert_eq!(links, [4, 2, 3]);
+
+        let loaded: Table = bincode::deserialize(&bincode::serialize(&table).unwrap()).unwrap();
+        assert_eq!(loaded, table);
     }
 
     #[test]

@@ -253,15 +253,17 @@ theorem lazy_never_misses_a_change {K V : Type} (S : Lazy.History K V) (s : Nat)
 
 /-- The lazy table equals the eager one at every seq a pull brings it to: after a pull computed
 once every answer it took before was (answers on one connection are computed in order), every
-key it holds is what the server held at the pull's seq, which is what an eager table holds. -/
+key it holds is what the server held at the pull's seq, which is what an eager table holds. A
+key the pull named without its value is no longer held: the mount fetches it again.
+`Controls.K_lazy_kept_unsent_key_goes_stale` shows a mount that kept such a key. -/
 theorem lazy_equals_eager_after_pull {K V : Type} (S : Lazy.History K V) (s : Nat)
-    (answers : List (Lazy.Answer K)) (h : Nat) (named : K → Bool)
+    (answers : List (Lazy.Answer K)) (h : Nat) (named sent : K → Bool)
     (hs : Lazy.AllSound S true (Lazy.start s) answers)
-    (hp : Lazy.Sound S (Lazy.run S true (Lazy.start s) answers) (.pull h named))
+    (hp : Lazy.Sound S (Lazy.run S true (Lazy.start s) answers) (.pull h named sent))
     (ordered : (Lazy.run S true (Lazy.start s) answers).last ≤ h) :
-    ∀ k v, (Lazy.take S true (Lazy.run S true (Lazy.start s) answers) (.pull h named)).table k = some v →
+    ∀ k v, (Lazy.take S true (Lazy.run S true (Lazy.start s) answers) (.pull h named sent)).table k = some v →
       v = S h k :=
-  Lazy.pull_exact S _ h named (lazy_never_misses_a_change S s answers hs) hp ordered
+  Lazy.pull_exact S _ h named sent (lazy_never_misses_a_change S s answers hs) hp ordered
 
 /-- A fetch only fills keys the table lacks, so under the whole lease or a delegation, where the
 table is ahead of the server, a fetch never undoes a change the server has not seen. -/

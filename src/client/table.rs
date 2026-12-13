@@ -1175,7 +1175,8 @@ impl Table {
     /// here and not shipped yet stay: they will go to the server later and win. A number that
     /// this mount last knew as a removed inode, or as one of another kind, now belongs to a new
     /// inode: a mount that lost its lease had given it to something the server never heard of.
-    /// The kernel is told a new generation for it.
+    /// The kernel is told a new generation for it. A listed directory that comes without its
+    /// entries, too many for one answer, is unlisted and listed again when it is next used.
     fn adopt_node(&mut self, node: Node, data: Overwrite, stale: &mut Vec<Stale>) {
         let ino = node.attr.ino;
         let outdated = self
@@ -1209,8 +1210,20 @@ impl Table {
         };
         let mut attr = node.attr;
         match (&mut inode.body, node.entries) {
-            (Body::Dir { .. }, Some(_)) if owned => {
+            (Body::Dir { .. }, _) if owned => {
                 attr.nlink = inode.attr.nlink;
+                stale.push(Stale::Attr(ino));
+            }
+            (
+                Body::Dir {
+                    entries,
+                    listed: listed @ true,
+                    ..
+                },
+                None,
+            ) => {
+                entries.clear();
+                *listed = false;
                 stale.push(Stale::Attr(ino));
             }
             (
@@ -1912,6 +1925,17 @@ mod tests {
                 (7, false)
             ]
         );
+
+        table.adopt(vec![changed(node(ROOT_INO, Kind::Dir, None))]);
+        assert_eq!(
+            table.lookup(ROOT_INO, b"g"),
+            Err(NOT_LISTED),
+            "a listed directory that comes without its entries is listed again"
+        );
+        let listing = vec![(b"g".to_vec(), node(6, Kind::File, None))];
+        table.take_listing(ROOT_INO, listing).unwrap();
+        assert_eq!(table.lookup(ROOT_INO, b"g").unwrap().attr.ino, 6);
+        assert_eq!(table.lookup(ROOT_INO, b"f"), Err(libc::ENOENT));
     }
 
     #[test]

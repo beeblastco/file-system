@@ -5,7 +5,7 @@
 
 use crate::client::shared::Shared;
 use crate::client::table::{Change, Errno, Found, NOT_LISTED, NewInode, Table, now_ns};
-use crate::proto::{Attr, Ino, Kind};
+use crate::proto::{Attr, Ino, Kind, Usage};
 use fuser::consts::{
     FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_NO_OPEN_SUPPORT, FUSE_PARALLEL_DIROPS,
     FUSE_WRITEBACK_CACHE,
@@ -670,15 +670,33 @@ impl Filesystem for ByeolFs {
         }
     }
 
+    /// The disk's totals and limits as the server has them. A disk without a limit shows
+    /// `STATFS_BLOCKS` blocks and `u32::MAX` inodes free; without an answer, nothing used.
     fn statfs(&mut self, _request: &Request, _ino: u64, reply: ReplyStatfs) {
         let _timed = self.ops.time(19);
-        let files = self.shared.table().inode_count();
+        let usage = self.shared.usage().unwrap_or(Usage {
+            bytes: 0,
+            inodes: 0,
+            max_bytes: None,
+            max_inodes: None,
+        });
+        let used = usage.bytes.div_ceil(BLOCK_BYTES as u64);
+        let blocks = usage
+            .max_bytes
+            .map_or(used.saturating_add(STATFS_BLOCKS), |max| {
+                max.div_ceil(BLOCK_BYTES as u64).max(used)
+            });
+        let files = usage
+            .max_inodes
+            .map_or(usage.inodes.saturating_add(u32::MAX as u64), |max| {
+                max.max(usage.inodes)
+            });
         reply.statfs(
-            STATFS_BLOCKS,
-            STATFS_BLOCKS,
-            STATFS_BLOCKS,
+            blocks,
+            blocks - used,
+            blocks - used,
             files,
-            u32::MAX as u64,
+            files - usage.inodes,
             BLOCK_BYTES,
             255,
             BLOCK_BYTES,

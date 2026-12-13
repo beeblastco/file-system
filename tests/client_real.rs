@@ -640,6 +640,48 @@ fn mounts_are_nosuid_and_nodev() {
     mount.stop();
 }
 
+/// `df` on a mount shows what the whole disk holds and its limits, not what the mount loaded.
+#[test]
+fn statfs_shows_the_disks_totals_and_limits() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let root = mount.path();
+    fs::create_dir(root.join("dir")).unwrap();
+    for name in ["a", "b", "dir/c"] {
+        write_synced(&root.join(name), &vec![1u8; 1 << 20]);
+    }
+    let statfs = || {
+        let path = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut stat) }, 0);
+
+        (
+            stat.f_blocks - stat.f_bfree,
+            stat.f_files - stat.f_ffree,
+            stat.f_blocks,
+            stat.f_files,
+        )
+    };
+    let (used_blocks, used_inodes, _, _) = statfs();
+    assert_eq!((used_blocks, used_inodes), (768, 5));
+
+    let limits = r#"{"limits": {"bytes": 10485760, "inodes": 100}}"#;
+    let set = Command::new("curl")
+        .args(["-sf", "-X", "PUT", "-H", "Content-Type: application/json"])
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {}", support::ADMIN_SECRET))
+        .args(["--data-binary", limits])
+        .arg(format!("http://{}/v1/disks/main", server.admin))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(set.success());
+    assert_eq!(statfs(), (768, 5, 2560, 100));
+    mount.stop();
+}
+
 /// Runs `byeol` with `args` and `stdin`: whether it exited 0, and what it printed on stdout.
 fn byeol(args: &[&str], stdin: &str) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_byeol"))

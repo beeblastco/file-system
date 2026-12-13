@@ -2662,3 +2662,63 @@ fn status_lists_clients_leases_and_io() {
     assert_eq!(lease, Lease::ReadOnly);
     assert_eq!(server.json("GET", "/v1/disks/missing/clients", None).0, 404);
 }
+
+#[test]
+fn pulls_carry_the_entries_of_listed_directories_only() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/lazy", None).0, 201);
+    let mut writer = server
+        .connect(&server.token("lazy", true), "writer")
+        .unwrap();
+    let mut ops = vec![
+        create(ROOT_INO, "small", 2, Kind::Dir),
+        create(ROOT_INO, "big", 3, Kind::Dir),
+    ];
+    ops.extend((0..50_001).map(|n| create(3, &format!("f{n}"), 10 + n, Kind::File)));
+    writer.commit(ops, false);
+    let reader_token = server.token("lazy", false);
+    let mut lazy = server.connect(&reader_token, "lazy").unwrap();
+    let mut eager = server.connect(&reader_token, "eager").unwrap();
+    let wanted = vec![(ROOT_INO, true), (2, true), (3, true)];
+    let Response::Nodes { nodes, .. } = lazy.request(&Request::Nodes { inos: wanted }) else {
+        panic!("nodes refused");
+    };
+    let sent: Vec<bool> = nodes
+        .iter()
+        .map(|node| node.as_ref().unwrap().entries.is_some())
+        .collect();
+    assert_eq!(sent, [true, true, false], "the big one is listed by pages");
+    let since = lazy.head_seq;
+    writer.commit(
+        vec![
+            create(ROOT_INO, "file", 100_000, Kind::File),
+            create(2, "inner", 100_001, Kind::File),
+            create(3, "more", 100_002, Kind::File),
+        ],
+        false,
+    );
+
+    let entries = |changes: Option<Vec<byeol::proto::Changed>>| -> Vec<(u64, bool)> {
+        let changed = changes.unwrap().into_iter().filter_map(|change| {
+            let node = change.node?;
+            (node.attr.kind == Kind::Dir).then_some((change.ino, node.entries.is_some()))
+        });
+
+        changed.collect()
+    };
+    let (_, _, changes) = lazy.pull(since, false);
+    assert_eq!(entries(changes), [(ROOT_INO, true), (2, true), (3, false)]);
+    let (_, _, changes) = eager.pull(since, false);
+    assert_eq!(
+        entries(changes),
+        [(ROOT_INO, true), (2, true), (3, true)],
+        "a mount that never listed gets every directory's entries, as before lazy mounts"
+    );
+    let mut other = server.connect(&reader_token, "other").unwrap();
+    other.request(&Request::List {
+        dir: 2,
+        after: None,
+    });
+    let (_, _, changes) = other.pull(since, false);
+    assert_eq!(entries(changes), [(ROOT_INO, false), (2, true), (3, false)]);
+}

@@ -36,7 +36,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `Plain`                             | `plain.rs`, `exclude.rs` | The exclude check, mirror rounds against exclude changes, exclude add/remove, a listing's choice between a local change and a bucket object.                                        |
 | `Stale`                             | `disk.rs`                | `Writers::stale`, which decides whether a writer that comes back gets its lease back.                                                                                               |
 | `Security`                          | `disk.rs`, `admin.rs`, `proto.rs`, `mod.rs` | Session revocation (`sub`), delete into the trash (revokes every token issued so far), the quota check, key ids for secret rotation, the plaintext bind check. |
-| `Lazy`                              | `client/shared.rs`, `client/table.rs` | A mount's lazily loaded table: fetches taken only when not older than the table, pulls that update only what it holds, the pages of one listing. |
+| `Lazy`                              | `client/shared.rs`, `client/table.rs` | A mount's lazily loaded table: fetches taken only when not older than the table, pulls that update only what it holds and drop a directory sent without its entries, the pages of one listing. |
 
 ## What is proved
 
@@ -54,7 +54,7 @@ The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` ha
 - A plain disk never writes or deletes a key under a prefix excluded at that moment; its exclude check examines every op; exclude changes compose, so two callers adding at once both land.
 - A listing replaces a locally changed file only with an object stamped no earlier, and never with this server's own unsettled upload.
 - `Writers::stale` answers what its doc says.
-- A mount that loads its table lazily never misses a change: every key it holds is the server's at a seq between its table's seq and the newest answer it took, and after a pull computed once the answers before it were, it holds exactly what the eager table holds at that seq. A fetch never changes what the table holds. Pages of one listing that carry the same directory version are the directory at one seq.
+- A mount that loads its table lazily never misses a change: every key it holds is the server's at a seq between its table's seq and the newest answer it took, and after a pull computed once the answers before it were, it holds exactly what the eager table holds at that seq. A key a pull named without its value is dropped, not kept stale. A fetch never changes what the table holds. Pages of one listing that carry the same directory version are the directory at one seq.
 - A revocation only grows; revoking one session refuses no other session's token; a delete refuses every token issued up to it, also after an undelete; a disk within its quota stays within it; a token is checked only against the current or previous secret its kid names; plaintext is served only on loopback or with `--insecure`.
 
 Each main theorem has a control in `Controls.lean` that breaks it. The `F*_was` controls are the code before each fix.

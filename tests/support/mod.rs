@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const ADMIN_SECRET: &str = "admin-secret-for-client-tests-32-bytes";
+pub const ADMIN_SECRET: &str = "admin-secret-for-client-tests-32-bytes";
 /// How many files `Server::digest_of` reads at once.
 const DIGEST_THREADS: usize = 16;
 const TOKEN_SECRET: &str = "token-secret-for-client-tests-32-bytes";

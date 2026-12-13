@@ -46,6 +46,9 @@ const CHECKPOINT_SEGMENTS: u32 = 64;
 const CHECKPOINTS_KEPT: usize = 2;
 const DUMP_BYTES_PER_INODE: usize = 160;
 const FETCHES_AT_ONCE: usize = 16;
+/// How many directory entries one `Pulled` or `Nodes` answer carries at most. A directory past
+/// what is left comes without them, and the mount lists it page by page.
+pub const ANSWER_ENTRIES: usize = 50_000;
 /// How long a reading of the data dir's free space is trusted.
 const FREE_SPACE_EVERY: Duration = Duration::from_secs(1);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -478,6 +481,9 @@ struct State {
     usage_bytes: u64,
     /// Per client: its live connections, and when the last one ended.
     connected: HashMap<String, (usize, Instant)>,
+    /// Per client that loads its table lazily: the directories it asked for the entries of. A
+    /// pull sends it the entries of those only. A client not in here gets every directory's.
+    listed: HashMap<String, HashSet<Ino>>,
     /// Where a plain disk's excluded prefixes sit in the head's tree, once a commit asked.
     placed: Option<Placed>,
     sealed: VecDeque<Sealed>,
@@ -496,6 +502,8 @@ impl State {
         let connected = &mut self.connected;
         connected
             .retain(|_, (count, left)| *count > 0 || now.saturating_duration_since(*left) < gone);
+        self.listed
+            .retain(|client_id, _| connected.contains_key(client_id));
         let writers = &self.leases;
         let keep = |client_id: &str| connected.contains_key(client_id) || writers.knows(client_id);
         self.head.writers.evict(covered, keep);
@@ -1125,6 +1133,7 @@ impl Disk {
                 orphans: Orphans::default(),
                 usage_bytes: usage_bytes,
                 connected: HashMap::new(),
+                listed: HashMap::new(),
                 placed: None,
                 sealed: sealed,
                 snapshots: recovered.snapshots,
@@ -1155,7 +1164,8 @@ impl Disk {
     /// now, and the lease of the asking connection. With `release` the caller gives up the
     /// whole lease first, and the delegations in `released`; `flushed` is the latest flush it
     /// answered; `holding` lists the removed files its kernel still holds. The last writer
-    /// left gets the whole lease back here, in the same answer that brings it up to date.
+    /// left gets the whole lease back here, in the same answer that brings it up to date. A
+    /// lazy client gets the entries of the directories it listed, while they fit the answer.
     pub fn pull(
         &self,
         client_id: &str,
@@ -1187,11 +1197,21 @@ impl Disk {
         let (lease, recall) = state.leases.poll(client_id, connection, now);
         let table = &state.head.table;
         let changes = state.changes.since(since, state.head.seq, client_id);
+        let held = state.listed.get(client_id);
+        let mut budget = ANSWER_ENTRIES;
+        let mut unlimited = usize::MAX;
         let changes = changes.map(|changed| {
-            let changed = changed.into_iter().map(|(ino, data)| Changed {
-                ino: ino,
-                node: table.node(ino, true),
-                data: data,
+            let changed = changed.into_iter().map(|(ino, data)| {
+                let budget = match held {
+                    Some(held) => held.contains(&ino).then_some(&mut budget),
+                    None => Some(&mut unlimited),
+                };
+
+                Changed {
+                    ino: ino,
+                    node: table.node(ino, budget),
+                    data: data,
+                }
             });
 
             changed.collect()
@@ -1550,6 +1570,20 @@ impl Disk {
         if shipping && state.leases.writes(client_id, connection) {
             state.leases.shipped(client_id, now);
         }
+    }
+
+    /// The sum of all file sizes and the number of inodes in the head's tree.
+    pub fn usage(&self) -> (u64, u64) {
+        let state = self.lock();
+
+        (state.usage_bytes, state.head.table.inodes.len() as u64)
+    }
+
+    /// Notes that `client_id` loads its table lazily and asked for the entries of `dirs`.
+    pub fn note_listed(&self, client_id: &str, dirs: impl Iterator<Item = Ino>) {
+        let mut state = self.lock();
+        let held = state.listed.entry(client_id.to_string()).or_default();
+        held.extend(dirs);
     }
 
     /// The table and seq right now, and the latest restore, for a `Tree` answer.

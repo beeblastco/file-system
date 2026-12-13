@@ -349,7 +349,8 @@ def lazyS : Lazy.History Nat Nat := fun s _ => if 1 ≤ s then 1 else 0
 
 /-- A pull to seq 1 that the mount takes first, then a fetch of key 0 that the server computed at
 seq 0, before that pull: what a mount that took answers out of order would see. -/
-def lazyAnswers : List (Lazy.Answer Nat) := [.pull 1 (fun _ => true), .fetch 0 (fun k => k == 0)]
+def lazyAnswers : List (Lazy.Answer Nat) :=
+  [.pull 1 (fun _ => true) (fun _ => true), .fetch 0 (fun k => k == 0)]
 
 /-- K: taking a fetch older than the table. Key 0 changed at seq 1, the pull to 1 skipped it
 because the mount did not hold it yet, and the late fetch brings it in as it was at 0. Every
@@ -358,13 +359,39 @@ server holds 1: no later pull names it again. The rule refuses the fetch. -/
 theorem K_lazy_unchecked_fetch_misses_a_change :
     let c := Lazy.run lazyS false (Lazy.start 0) lazyAnswers
     Lazy.AllSound lazyS false (Lazy.start 0) lazyAnswers ∧
-      Lazy.Sound lazyS c (.pull 1 (fun _ => false)) ∧ c.last ≤ 1 ∧
-      (Lazy.take lazyS false c (.pull 1 (fun _ => false))).table 0 = some 0 ∧ lazyS 1 0 = 1 ∧
+      Lazy.Sound lazyS c (.pull 1 (fun _ => false) (fun _ => true)) ∧ c.last ≤ 1 ∧
+      (Lazy.take lazyS false c (.pull 1 (fun _ => false) (fun _ => true))).table 0 = some 0 ∧
+      lazyS 1 0 = 1 ∧
       (Lazy.take lazyS true (Lazy.run lazyS true (Lazy.start 0) lazyAnswers)
-        (.pull 1 (fun _ => false))).table 0 = none := by
+        (.pull 1 (fun _ => false) (fun _ => true))).table 0 = none := by
   refine ⟨⟨⟨by decide, fun _ _ _ _ _ => rfl⟩, trivial, trivial⟩, ⟨by decide, fun _ s h1 h2 _ => ?_⟩,
     by decide, rfl, rfl, rfl⟩
   exact absurd h2 (by simp [Lazy.run, Lazy.take, lazyAnswers, Lazy.start] at h1 ⊢; omega)
+
+/-- A pull that names a key without its value, taken by a mount that keeps what it held for it
+instead of dropping it: what a mount that ignored a directory sent without its entries did. -/
+def keepUnsent {K V : Type} (S : Lazy.History K V) (c : Lazy.Client K V) (h : Nat)
+    (named sent : K → Bool) : Lazy.Client K V :=
+  { seen := h
+    last := max c.last h
+    table := fun k => match c.table k with
+      | some v => if named k && sent k then some (S h k) else some v
+      | none => none }
+
+/-- K: keeping a key a pull named without its value. The mount holds key 0 from seq 0, it
+changes at seq 1, and the pull to 1 names it without sending it (too many entries for the
+answer). Kept, it stays 0 while the table stands at 1 and the server holds 1, so `Inv` fails
+and no later pull names it again. Dropped, as `take` does, the table holds nothing stale. -/
+theorem K_lazy_kept_unsent_key_goes_stale :
+    let c : Lazy.Client Nat Nat := Lazy.take lazyS true (Lazy.start 0) (.fetch 0 (fun k => k == 0))
+    Lazy.Sound lazyS c (.pull 1 (fun _ => true) (fun _ => false)) ∧
+      ¬ Lazy.Inv lazyS (keepUnsent lazyS c 1 (fun _ => true) (fun _ => false)) ∧
+      (Lazy.take lazyS true c (.pull 1 (fun _ => true) (fun _ => false))).table 0 = none := by
+  refine ⟨⟨by decide, fun _ _ _ _ _ => rfl⟩, ?_, rfl⟩
+  intro ⟨_, held⟩
+  obtain ⟨t, h1, h2, h3⟩ := held 0 0 (by simp [keepUnsent, Lazy.take, Lazy.start, lazyS])
+  simp [keepUnsent, Lazy.take, Lazy.start, lazyS] at h1 h2 h3
+  omega
 
 /-- A directory whose only entry, inode 5, is renamed from name 0 to name 1 at seq 1. -/
 def renamedDir (s : Nat) (n : Nat) : Option Nat :=

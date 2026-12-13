@@ -13,7 +13,7 @@ use crate::client::table::{
     Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, cache_path, now_ns, slab_path,
 };
 use crate::proto::{
-    Attr, Ino, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response, Restored,
+    Attr, Ino, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response, Restored, Usage,
     read_claims, unix_now,
 };
 use anyhow::{Context, anyhow, bail};
@@ -52,6 +52,7 @@ const RECALL_TIMEOUT: Duration = Duration::from_secs(45);
 const READER_PULL_INTERVAL: Duration = Duration::from_secs(5);
 const SHIP_INTERVAL: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(200);
+const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_OP_BYTES: u64 = 4 << 20;
 
 const _: () =
@@ -442,6 +443,16 @@ impl Shared {
         }
 
         Ok(times)
+    }
+
+    /// What the disk holds and the most it may hold, for `statfs`. None when the server did
+    /// not answer in time.
+    pub fn usage(&self) -> Option<Usage> {
+        let mut link = lock(&self.link);
+        match link.call(&Request::Usage, Some(Instant::now() + USAGE_TIMEOUT)) {
+            Ok(Response::Usage(usage)) => Some(usage),
+            _ => None,
+        }
     }
 
     /// What the mount is doing, for `byeol status`.

@@ -190,6 +190,8 @@ pub enum Request {
         dir: Ino,
         after: Option<Vec<u8>>,
     },
+    /// What the disk holds and the most it may hold, for `statfs`.
+    Usage,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -241,11 +243,17 @@ pub enum Response {
     },
     /// `code` is a Linux errno. `EKEYEXPIRED` may come unasked: the token of the connection
     /// expired, and the server closes it.
-    Error { code: i32, message: String },
+    Error {
+        code: i32,
+        message: String,
+    },
     /// On a notification connection: the disk stands at `head_seq`, and with `wanted` the
     /// server waits for this mount, because its whole lease or a delegation is recalled or a
     /// snapshot asked it to flush. A mount whose tree stands before `head_seq`, or that is wanted, pulls now.
-    Notify { head_seq: u64, wanted: bool },
+    Notify {
+        head_seq: u64,
+        wanted: bool,
+    },
     /// `head_seq` is the seq the nodes were read at, None stands for an inode that is gone.
     Nodes {
         head_seq: u64,
@@ -262,6 +270,16 @@ pub enum Response {
         entries: Vec<(Vec<u8>, Node)>,
         next: Option<Vec<u8>>,
     },
+    Usage(Usage),
+}
+
+/// The sum of all file sizes and the number of inodes of a disk, with its limits when it has.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub bytes: u64,
+    pub inodes: u64,
+    pub max_bytes: Option<u64>,
+    pub max_inodes: Option<u64>,
 }
 
 /// The latest restore of a disk: its seq, and its commit time, which is the ctime it gave every

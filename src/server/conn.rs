@@ -6,12 +6,12 @@
 //! borrows write data from the frame, so the bytes of a commit go from the socket buffer to the
 //! log without another copy.
 
-use super::disk::{Change, Connected, Disk, Io, Mount, Revocation};
+use super::disk::{ANSWER_ENTRIES, Change, Connected, Disk, Io, Mount, Revocation};
 use super::table::{LogOp, Refusal};
 use super::{Server, is_disk_id};
 use crate::proto::{
-    Audience, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Op, Response, is_sub,
-    unix_now, verify_token,
+    Audience, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Op, Response, Usage,
+    is_sub, unix_now, verify_token,
 };
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,7 @@ enum Incoming<'a> {
         dir: Ino,
         after: Option<Vec<u8>>,
     },
+    Usage,
 }
 
 /// `proto::Op` as it is read off the wire, in the same order, with borrowed write data.
@@ -399,12 +400,16 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             Err(Refusal::new(libc::E2BIG, "too many inodes in one request"))
         }
         Incoming::Nodes { inos } => {
-            let (table, head_seq, restored) = session.disk.tree();
+            let listed = inos.iter().filter(|(_, entries)| *entries);
+            let disk = &session.disk;
+            disk.note_listed(&session.client_id, listed.map(|(ino, _)| *ino));
+            let (table, head_seq, restored) = disk.tree();
+            let mut budget = ANSWER_ENTRIES;
             let nodes = block_in_place(|| {
                 let nodes = inos.iter();
 
                 nodes
-                    .map(|(ino, entries)| table.node(*ino, *entries))
+                    .map(|(ino, entries)| table.node(*ino, entries.then_some(&mut budget)))
                     .collect()
             });
 
@@ -415,7 +420,9 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             })
         }
         Incoming::List { dir, after } => {
-            let (table, head_seq, restored) = session.disk.tree();
+            let disk = &session.disk;
+            disk.note_listed(&session.client_id, std::iter::once(dir));
+            let (table, head_seq, restored) = disk.tree();
             let page = block_in_place(|| table.page(dir, after.as_deref(), LIST_PAGE))?;
 
             Ok(Response::Listed {
@@ -425,6 +432,17 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 entries: page.entries,
                 next: page.next,
             })
+        }
+        Incoming::Usage => {
+            let (bytes, inodes) = session.disk.usage();
+            let limits = session.disk.limits();
+
+            Ok(Response::Usage(Usage {
+                bytes: bytes,
+                inodes: inodes,
+                max_bytes: limits.bytes,
+                max_inodes: limits.inodes,
+            }))
         }
     }
 }
@@ -1090,6 +1108,10 @@ mod tests {
             decode(&list).unwrap(),
             Incoming::List { dir: 4, after } if after.as_deref() == Some(b"a".as_slice())
         ));
+        assert!(matches!(
+            decode(&bincode::serialize(&Request::Usage).unwrap()).unwrap(),
+            Incoming::Usage
+        ));
         for request in [
             Request::Hello {
                 token: String::new(),
@@ -1109,7 +1131,8 @@ mod tests {
                 | Request::Bye
                 | Request::Watch { .. }
                 | Request::Nodes { .. }
-                | Request::List { .. } => {}
+                | Request::List { .. }
+                | Request::Usage => {}
             }
         }
     }

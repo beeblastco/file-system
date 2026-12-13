@@ -9,8 +9,11 @@ seq its table stands at (`seen`). The lazy mount holds some keys, and takes two 
 
 - a fetch, computed by the server at seq `t`: the keys asked for, at `t`. The mount takes it
   only when `t` is not older than `seen` (the rule), and only fills keys it does not hold.
-- a pull from `seen`, computed at `h`: every key that changed in `(seen, h]`, at `h`. The mount
-  updates the keys it holds and ignores the rest; its table then stands at `h`.
+- a pull from `seen`, computed at `h`: every key that changed in `(seen, h]`, at `h`, except
+  those it does not `send`: the entries of a directory the mount never listed, or too many for
+  one answer. The mount updates the keys it holds and ignores the rest, and drops a key it holds
+  that came without its value: it lists that directory again when it next needs it. Its table
+  then stands at `h`.
 
 `last` is the newest seq of any answer taken. Answers on one connection are computed in the
 order they are sent, so a mount that takes them in that order (`Shared` holds the connection
@@ -37,7 +40,7 @@ structure Client (K V : Type) where
 
 inductive Answer (K : Type) where
   | fetch (t : Nat) (keys : K → Bool)
-  | pull (h : Nat) (named : K → Bool)
+  | pull (h : Nat) (named : K → Bool) (sent : K → Bool)
 
 /-- A mount right after `Hello`: its table stands at the disk's seq then and holds nothing yet.
 The root's node it fetches at mount is its first fetch. -/
@@ -53,18 +56,18 @@ def take {K V : Type} (S : History K V) (checked : Bool) (c : Client K V) : Answ
         table := fun k => match c.table k with
           | some v => some v
           | none => if keys k then some (S t k) else none }
-  | .pull h named =>
+  | .pull h named sent =>
     { seen := h
       last := max c.last h
       table := fun k => match c.table k with
-        | some v => if named k then some (S h k) else some v
+        | some v => if named k then (if sent k then some (S h k) else none) else some v
         | none => none }
 
 /-- What the server promises about an answer: a pull from `seen` names every key that changed
 in `(seen, h]` (`Changes::since` keeps every touched inode). -/
 def Sound {K V : Type} (S : History K V) (c : Client K V) : Answer K → Prop
   | .fetch _ _ => True
-  | .pull h named => c.seen ≤ h ∧ ∀ k s, c.seen < s → s ≤ h → S s k ≠ S (s - 1) k → named k = true
+  | .pull h named _ => c.seen ≤ h ∧ ∀ k s, c.seen < s → s ≤ h → S s k ≠ S (s - 1) k → named k = true
 
 def run {K V : Type} (S : History K V) (checked : Bool) : Client K V → List (Answer K) → Client K V
   | c, [] => c
@@ -96,7 +99,7 @@ theorem steady {K V : Type} (S : History K V) (k : K) (a : Nat) :
 
 /-- A key a sound pull does not name held still over `(seen, h]`. -/
 theorem unnamed_steady {K V : Type} (S : History K V) (c : Client K V) (h : Nat) (named : K → Bool)
-    (hs : Sound S c (.pull h named)) (k : K) (hk : named k = false) (t : Nat)
+    (sent : K → Bool) (hs : Sound S c (.pull h named sent)) (k : K) (hk : named k = false) (t : Nat)
     (h1 : c.seen ≤ t) (h2 : t ≤ h) : S h k = S t k := by
   obtain ⟨_, cover⟩ := hs
   apply steady S k t h h2
@@ -130,7 +133,7 @@ theorem take_inv {K V : Type} (S : History K V) (c : Client K V) (a : Answer K)
           exact ⟨t, by omega, by omega, by injection hk with hk; exact hk.symm⟩
         · simp only [hkey, Bool.false_eq_true, ↓reduceIte] at hk
           exact absurd hk (by simp)
-  | pull h named =>
+  | pull h named sent =>
     have hseen : c.seen ≤ h := hs.1
     refine ⟨show h ≤ max c.last h by omega, fun k v hk => ?_⟩
     show ∃ t', h ≤ t' ∧ t' ≤ max c.last h ∧ v = S t' k
@@ -140,8 +143,11 @@ theorem take_inv {K V : Type} (S : History K V) (c : Client K V) (a : Answer K)
     | some w =>
       simp only [hc] at hk
       by_cases hn : named k = true
-      · simp only [hn, ↓reduceIte] at hk
-        exact ⟨h, Nat.le_refl h, by omega, by injection hk with hk; exact hk.symm⟩
+      · by_cases hd : sent k = true
+        · simp only [hn, hd, ↓reduceIte] at hk
+          exact ⟨h, Nat.le_refl h, by omega, by injection hk with hk; exact hk.symm⟩
+        · simp only [hn, hd, Bool.false_eq_true, ↓reduceIte] at hk
+          exact absurd hk (by simp)
       · have hn' : named k = false := by simpa using hn
         simp only [hn', Bool.false_eq_true, ↓reduceIte] at hk
         obtain ⟨t0, a1, a2, a3⟩ := held k w hc
@@ -149,13 +155,13 @@ theorem take_inv {K V : Type} (S : History K V) (c : Client K V) (a : Answer K)
         by_cases later : h ≤ t0
         · exact ⟨t0, later, by omega, hv⟩
         · refine ⟨h, Nat.le_refl h, by omega, ?_⟩
-          rw [hv, unnamed_steady S c h named hs k hn' t0 a1 (by omega)]
+          rw [hv, unnamed_steady S c h named sent hs k hn' t0 a1 (by omega)]
 
 /-- After a pull computed once every answer taken before it was, the lazy table holds exactly
 what the server held at the pull's seq, on every key it holds. -/
 theorem pull_exact {K V : Type} (S : History K V) (c : Client K V) (h : Nat) (named : K → Bool)
-    (hi : Inv S c) (hs : Sound S c (.pull h named)) (ordered : c.last ≤ h) :
-    ∀ k v, (take S true c (.pull h named)).table k = some v → v = S h k := by
+    (sent : K → Bool) (hi : Inv S c) (hs : Sound S c (.pull h named sent)) (ordered : c.last ≤ h) :
+    ∀ k v, (take S true c (.pull h named sent)).table k = some v → v = S h k := by
   intro k v hk
   simp only [take] at hk
   cases hc : c.table k with
@@ -163,12 +169,14 @@ theorem pull_exact {K V : Type} (S : History K V) (c : Client K V) (h : Nat) (na
   | some w =>
     simp only [hc] at hk
     by_cases hn : named k = true
-    · simp only [hn, ↓reduceIte] at hk; injection hk with hk; exact hk.symm
+    · by_cases hd : sent k = true
+      · simp only [hn, hd, ↓reduceIte] at hk; injection hk with hk; exact hk.symm
+      · simp only [hn, hd, Bool.false_eq_true, ↓reduceIte] at hk; exact absurd hk (by simp)
     · have hn' : named k = false := by simpa using hn
       simp only [hn', Bool.false_eq_true, ↓reduceIte] at hk
       obtain ⟨t0, a1, a2, a3⟩ := hi.2 k w hc
       injection hk with hk
-      rw [← hk, a3, unnamed_steady S c h named hs k hn' t0 a1 (by omega)]
+      rw [← hk, a3, unnamed_steady S c h named sent hs k hn' t0 a1 (by omega)]
 
 theorem start_inv {K V : Type} (S : History K V) (s : Nat) : Inv S (start s : Client K V) :=
   ⟨Nat.le_refl s, fun _ _ hk => by simp [start] at hk⟩
