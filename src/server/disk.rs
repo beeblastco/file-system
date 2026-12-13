@@ -3048,6 +3048,9 @@ impl FileView {
             }),
             Some(table::Body::Dir { .. }) => Err(Refusal::new(libc::EISDIR, "is a directory")),
             Some(table::Body::Symlink { .. }) => Err(Refusal::new(libc::EINVAL, "is a symlink")),
+            Some(table::Body::Fifo | table::Body::Socket) => {
+                Err(Refusal::new(libc::EINVAL, "is not a file"))
+            }
             None => Err(Refusal::new(libc::ENOENT, "no such inode")),
         }
     }

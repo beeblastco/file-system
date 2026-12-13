@@ -163,6 +163,12 @@ enum IncomingOp<'a> {
         #[serde(with = "serde_bytes")]
         data: &'a [u8],
     },
+    Exchange {
+        parent: Ino,
+        name: Vec<u8>,
+        new_parent: Ino,
+        new_name: Vec<u8>,
+    },
 }
 
 /// A client that said a valid `Hello`. `lease` is what its `Welcome` said; `claims` and
@@ -824,6 +830,9 @@ fn confine(root: Ino, table: &Table, ops: &mut [IncomingOp<'_>]) -> Result<(), R
             IncomingOp::Link { parent, ino, .. } => vec![parent, ino],
             IncomingOp::Rename {
                 parent, new_parent, ..
+            }
+            | IncomingOp::Exchange {
+                parent, new_parent, ..
             } => vec![parent, new_parent],
             IncomingOp::SetAttr { ino, .. }
             | IncomingOp::Accessed { ino, .. }
@@ -967,6 +976,17 @@ fn log_ops<'a>(
                 new_parent,
                 new_name,
             } => LogOp::Change(Op::Rename {
+                parent: parent,
+                name: name,
+                new_parent: new_parent,
+                new_name: new_name,
+            }),
+            IncomingOp::Exchange {
+                parent,
+                name,
+                new_parent,
+                new_name,
+            } => LogOp::Change(Op::Exchange {
                 parent: parent,
                 name: name,
                 new_parent: new_parent,
@@ -1444,6 +1464,12 @@ mod tests {
                 ino: 9,
                 data: b"tail".to_vec(),
             },
+            Op::Exchange {
+                parent: 1,
+                name: b"x".to_vec(),
+                new_parent: 2,
+                new_name: b"y".to_vec(),
+            },
         ];
         for op in &ops {
             match op {
@@ -1454,7 +1480,8 @@ mod tests {
                 | Op::Accessed { .. }
                 | Op::Unlink { .. }
                 | Op::Write { .. }
-                | Op::Append { .. } => {}
+                | Op::Append { .. }
+                | Op::Exchange { .. } => {}
             }
         }
 

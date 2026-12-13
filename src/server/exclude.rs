@@ -92,24 +92,23 @@ impl Placed {
     /// Refuses `op` on `table` when it makes a name at or below an excluded prefix; an empty
     /// directory at a prefix itself may be made, as a mount point.
     pub fn check(&self, table: &Table, op: &LogOp) -> Result<(), Refusal> {
-        let (Some((parent, name, empty_dir)), _) = names_changed(op) else {
-            return Ok(());
-        };
-        let mut at = Some(parent);
-        while let Some(dir) = at {
-            if self
-                .node_at(dir)
-                .is_some_and(|node| self.prefixes.nodes[node].terminal)
-            {
+        for (parent, name, empty_dir) in names_changed(op).0 {
+            let mut at = Some(parent);
+            while let Some(dir) = at {
+                if self
+                    .node_at(dir)
+                    .is_some_and(|node| self.prefixes.nodes[node].terminal)
+                {
+                    return Err(refused());
+                }
+                at = table.parent(dir);
+            }
+            let child = self
+                .node_at(parent)
+                .and_then(|node| self.prefixes.nodes[node].children.get(name).copied());
+            if child.is_some_and(|child| self.prefixes.nodes[child].terminal) && !empty_dir {
                 return Err(refused());
             }
-            at = table.parent(dir);
-        }
-        let child = self
-            .node_at(parent)
-            .and_then(|node| self.prefixes.nodes[node].children.get(name).copied());
-        if child.is_some_and(|child| self.prefixes.nodes[child].terminal) && !empty_dir {
-            return Err(refused());
         }
 
         Ok(())
@@ -196,17 +195,17 @@ fn dir_entry(table: &Table, dir: Ino, name: &[u8]) -> Option<Ino> {
 /// Where an op puts a name: the directory, the name, and whether it makes an empty directory.
 type Target<'a> = (Ino, &'a [u8], bool);
 
-/// Where an op puts a name, and every entry it changes.
-fn names_changed(op: &LogOp) -> (Option<Target<'_>>, Vec<(Ino, &[u8])>) {
+/// Where an op puts names, and every entry it changes.
+fn names_changed(op: &LogOp) -> (Vec<Target<'_>>, Vec<(Ino, &[u8])>) {
     match op {
         LogOp::Change(Op::Create {
             parent, name, kind, ..
         }) => (
-            Some((*parent, name, *kind == Kind::Dir)),
+            vec![(*parent, name, *kind == Kind::Dir)],
             vec![(*parent, name.as_slice())],
         ),
         LogOp::Change(Op::Link { parent, name, .. }) => (
-            Some((*parent, name, false)),
+            vec![(*parent, name, false)],
             vec![(*parent, name.as_slice())],
         ),
         LogOp::Change(Op::Rename {
@@ -215,14 +214,28 @@ fn names_changed(op: &LogOp) -> (Option<Target<'_>>, Vec<(Ino, &[u8])>) {
             new_parent,
             new_name,
         }) => (
-            Some((*new_parent, new_name, false)),
+            vec![(*new_parent, new_name, false)],
             vec![
                 (*parent, name.as_slice()),
                 (*new_parent, new_name.as_slice()),
             ],
         ),
-        LogOp::Change(Op::Unlink { parent, name }) => (None, vec![(*parent, name.as_slice())]),
-        _ => (None, Vec::new()),
+        LogOp::Change(Op::Exchange {
+            parent,
+            name,
+            new_parent,
+            new_name,
+        }) => (
+            vec![(*parent, name, false), (*new_parent, new_name, false)],
+            vec![
+                (*parent, name.as_slice()),
+                (*new_parent, new_name.as_slice()),
+            ],
+        ),
+        LogOp::Change(Op::Unlink { parent, name }) => {
+            (Vec::new(), vec![(*parent, name.as_slice())])
+        }
+        _ => (Vec::new(), Vec::new()),
     }
 }
 

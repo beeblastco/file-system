@@ -34,6 +34,9 @@ pub enum Body {
     Symlink {
         target: Vec<u8>,
     },
+    /// A FIFO or a Unix socket: a name and an owner, no bytes.
+    Fifo,
+    Socket,
 }
 
 /// One path that differs between two tables. `from` is where a renamed entry was; `old` and
@@ -295,6 +298,12 @@ impl Table {
                 new_parent,
                 new_name,
             }) => self.rename(*parent, name, *new_parent, new_name, place),
+            LogOp::Change(Op::Exchange {
+                parent,
+                name,
+                new_parent,
+                new_name,
+            }) => self.exchange(*parent, name, *new_parent, new_name, place),
             LogOp::Change(Op::SetAttr {
                 ino,
                 mode,
@@ -463,7 +472,7 @@ impl Table {
                 ),
                 None,
             ),
-            Body::Dir { .. } | Body::File { .. } => (None, None),
+            Body::Dir { .. } | Body::File { .. } | Body::Fifo | Body::Socket => (None, None),
             Body::Symlink { target } => (None, Some(target.clone())),
         };
 
@@ -678,6 +687,8 @@ impl Table {
                     target: target.to_vec(),
                 }
             }
+            (Kind::Fifo, None) => Body::Fifo,
+            (Kind::Socket, None) => Body::Socket,
             _ => {
                 return Err(Refusal::new(
                     libc::EINVAL,
@@ -844,19 +855,70 @@ impl Table {
             self.count_subdir(parent, -1);
             self.count_subdir(new_parent, 1);
         }
-        if let Some(inode) = self.inodes.get_mut(&moved) {
+        self.moved(moved, parent, new_parent, place);
+
+        Ok(())
+    }
+
+    /// Swaps the inodes of two existing entries. Neither may be a directory that holds the
+    /// other entry's parent.
+    fn exchange(
+        &mut self,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+        place: &Place,
+    ) -> Result<(), Refusal> {
+        let named = |table: &Table, dir: Ino, name: &[u8]| -> Result<Ino, Refusal> {
+            let entry = table.dir(dir)?.get(name).copied();
+
+            entry.ok_or_else(|| Refusal::new(libc::ENOENT, "no such entry"))
+        };
+        let (first, second) = (
+            named(self, parent, name)?,
+            named(self, new_parent, new_name)?,
+        );
+        if first == second {
+            return Ok(());
+        }
+        let (first_dir, second_dir) = (self.is_dir(first), self.is_dir(second));
+        if first_dir && self.is_inside(new_parent, first)
+            || second_dir && self.is_inside(parent, second)
+        {
+            return Err(Refusal::new(
+                libc::EINVAL,
+                "a directory cannot move into itself",
+            ));
+        }
+        self.entries_mut(parent, place)?
+            .insert(name.to_vec(), second);
+        self.entries_mut(new_parent, place)?
+            .insert(new_name.to_vec(), first);
+        let shift = i32::from(first_dir) - i32::from(second_dir);
+        if shift != 0 {
+            self.count_subdir(parent, -shift);
+            self.count_subdir(new_parent, shift);
+        }
+        self.moved(first, parent, new_parent, place);
+        self.moved(second, new_parent, parent, place);
+
+        Ok(())
+    }
+
+    /// Points an inode that moved from directory `from` to `to` at its new parent.
+    fn moved(&mut self, ino: Ino, from: Ino, to: Ino, place: &Place) {
+        if let Some(inode) = self.inodes.get_mut(&ino) {
             inode.ctime_ns = place.time_ns;
             match &mut inode.body {
-                Body::Dir { parent, .. } => *parent = new_parent,
+                Body::Dir { parent, .. } => *parent = to,
                 _ => {
-                    if let Some(link) = inode.links.iter_mut().find(|dir| **dir == parent) {
-                        *link = new_parent;
+                    if let Some(link) = inode.links.iter_mut().find(|dir| **dir == from) {
+                        *link = to;
                     }
                 }
             }
         }
-
-        Ok(())
     }
 
     fn set_attr(
@@ -882,8 +944,8 @@ impl Table {
                 Body::Dir { .. } => {
                     return Err(Refusal::new(libc::EISDIR, "a directory has no size to set"));
                 }
-                Body::Symlink { .. } => {
-                    return Err(Refusal::new(libc::EINVAL, "a symlink has no size to set"));
+                Body::Symlink { .. } | Body::Fifo | Body::Socket => {
+                    return Err(Refusal::new(libc::EINVAL, "only a file has a size to set"));
                 }
             }
             inode.mtime_ns = place.time_ns;
@@ -947,8 +1009,8 @@ impl Table {
             Body::Dir { .. } => {
                 return Err(Refusal::new(libc::EISDIR, "cannot write to a directory"));
             }
-            Body::Symlink { .. } => {
-                return Err(Refusal::new(libc::EINVAL, "cannot write to a symlink"));
+            Body::Symlink { .. } | Body::Fifo | Body::Socket => {
+                return Err(Refusal::new(libc::EINVAL, "only a file takes bytes"));
             }
         }
         inode.mtime_ns = place.time_ns;
@@ -1048,6 +1110,8 @@ pub fn kind_name(kind: Kind) -> &'static str {
         Kind::Dir => "dir",
         Kind::File => "file",
         Kind::Symlink => "symlink",
+        Kind::Fifo => "fifo",
+        Kind::Socket => "socket",
     }
 }
 
@@ -1056,6 +1120,7 @@ fn attr_of(ino: Ino, inode: &Inode) -> Attr {
         Body::Dir { subdirs, .. } => (0, subdirs.saturating_add(2)),
         Body::File { size, .. } => (*size, inode.nlink),
         Body::Symlink { target } => (target.len() as u64, inode.nlink),
+        Body::Fifo | Body::Socket => (0, inode.nlink),
     };
 
     Attr {
@@ -1095,7 +1160,7 @@ fn changed(old: Option<&Inode>, new: Option<&Inode>) -> Vec<&'static str> {
 
 fn entry_state(inode: &Inode) -> EntryState {
     let (size, target) = match &inode.body {
-        Body::Dir { .. } => (0, None),
+        Body::Dir { .. } | Body::Fifo | Body::Socket => (0, None),
         Body::File { size, .. } => (*size, None),
         Body::Symlink { target } => (
             target.len() as u64,
@@ -1168,6 +1233,8 @@ fn kind_of(inode: &Inode) -> Kind {
         Body::Dir { .. } => Kind::Dir,
         Body::File { .. } => Kind::File,
         Body::Symlink { .. } => Kind::Symlink,
+        Body::Fifo => Kind::Fifo,
+        Body::Socket => Kind::Socket,
     }
 }
 
@@ -1504,6 +1571,40 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn exchange_swaps_entries_and_guards_directories() {
+        let mut table = table();
+        table.apply(&create(1, "a", 2, Kind::Dir), &PLACE).unwrap();
+        table.apply(&create(2, "b", 3, Kind::Dir), &PLACE).unwrap();
+        table.apply(&create(1, "f", 4, Kind::File), &PLACE).unwrap();
+        let exchange = |parent: Ino, name: &str, new_parent: Ino, new_name: &str| {
+            LogOp::Change(Op::Exchange {
+                parent: parent,
+                name: name.as_bytes().to_vec(),
+                new_parent: new_parent,
+                new_name: new_name.as_bytes().to_vec(),
+            })
+        };
+
+        assert_eq!(
+            code(table.apply(&exchange(1, "a", 2, "b"), &PLACE)),
+            libc::EINVAL
+        );
+        assert_eq!(
+            code(table.apply(&exchange(1, "f", 1, "missing"), &PLACE)),
+            libc::ENOENT
+        );
+        table.apply(&exchange(1, "f", 2, "b"), &PLACE).unwrap();
+        assert_eq!(table.resolve(&[b"f".to_vec()]).unwrap(), 3);
+        assert_eq!(table.resolve(&[b"a".to_vec(), b"b".to_vec()]).unwrap(), 4);
+        assert_eq!(table.parent(3), Some(1));
+        assert_eq!(table.attr(1).unwrap().nlink, 4);
+        assert_eq!(table.attr(2).unwrap().nlink, 2);
+        assert!(table.inside(4, 2));
+        table.apply(&exchange(1, "f", 1, "f"), &PLACE).unwrap();
+        assert_eq!(table.resolve(&[b"f".to_vec()]).unwrap(), 3);
     }
 
     /// A file is inside a directory while a link to it is: links, renames and unlinks move

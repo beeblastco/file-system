@@ -336,7 +336,11 @@ impl Plain {
             matches!(
                 op,
                 LogOp::Change(
-                    Op::Create { .. } | Op::Link { .. } | Op::Rename { .. } | Op::Unlink { .. }
+                    Op::Create { .. }
+                        | Op::Link { .. }
+                        | Op::Rename { .. }
+                        | Op::Exchange { .. }
+                        | Op::Unlink { .. }
                 )
             )
         });
@@ -1625,7 +1629,7 @@ fn desired(
                     };
                     wants.insert(key, link);
                 }
-                None => {}
+                Some(Body::Fifo | Body::Socket) | None => {}
             }
         }
     }
@@ -2284,7 +2288,7 @@ fn uploading(key: &str, tag: Option<u64>) -> LogOp {
 }
 
 /// What the bucket should hold for inode `ino` when it sits at a key. None for a directory
-/// that is not empty.
+/// that is not empty, and for a FIFO or a socket, which stay out of the bucket.
 fn want_of(table: &Table, ino: Ino) -> Option<Want> {
     match &table.inodes.get(&ino)?.body {
         Body::File { .. } => Some(Want::File {
@@ -2296,7 +2300,7 @@ fn want_of(table: &Table, ino: Ino) -> Option<Want> {
             target: target.clone(),
         }),
         Body::Dir { entries, .. } if entries.is_empty() => Some(Want::Marker { ino: ino }),
-        Body::Dir { .. } => None,
+        Body::Dir { .. } | Body::Fifo | Body::Socket => None,
     }
 }
 

@@ -2990,8 +2990,8 @@ fn a_reader_connection_only_reads() {
 }
 
 /// A token confined to `/jail` reaches nothing outside it: the mount's root inode is `/jail`,
-/// the outside directory and its file are unknown by number, and no rename, link, create,
-/// unlink or write reaches out of the root. A root with `..`, a missing one and a file are
+/// the outside directory and its file are unknown by number, and no rename, exchange, link,
+/// create, unlink or write reaches out of the root. A root with `..`, a missing one and a file are
 /// refused at connect. Inside, everything works.
 #[test]
 fn subdir_token_cannot_reach_parent() {
@@ -3077,8 +3077,15 @@ fn subdir_token_cannot_reach_parent() {
         name: b"l".to_vec(),
         ino: ino,
     };
+    let swap_out = Op::Exchange {
+        parent: ROOT_INO,
+        name: b"in".to_vec(),
+        new_parent: 2,
+        new_name: b"secret".to_vec(),
+    };
     for op in [
         out(2, "in"),
+        swap_out,
         link(2, 5),
         link(ROOT_INO, 3),
         create(2, "new", 20, Kind::File),

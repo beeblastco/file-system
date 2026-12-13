@@ -24,12 +24,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BLOCK_BYTES: u32 = 4096;
 /// Under the whole lease nothing changes behind the kernel's back, so it may cache for long.
 const LEASE_TTL: Duration = Duration::from_secs(24 * 3600);
+const RENAME_EXCHANGE: u32 = 2;
 const RENAME_NOREPLACE: u32 = 1;
 /// When other clients may change the disk the kernel is told what changed, and on top of that
 /// it does not trust what it cached for longer than this.
 const SHARED_TTL: Duration = Duration::from_secs(1);
 const STATFS_BLOCKS: u64 = 1 << 32;
-const OP_NAMES: [&str; 23] = [
+const OP_NAMES: [&str; 24] = [
     "create",
     "flush",
     "forget",
@@ -53,6 +54,7 @@ const OP_NAMES: [&str; 23] = [
     "symlink",
     "unlink",
     "write",
+    "fallocate",
 ];
 /// A cached read of at least this much is copied and answered on a worker, so the kernel's
 /// read-ahead requests run side by side; a smaller one is answered at once.
@@ -195,10 +197,11 @@ impl ByeolFs {
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
         self.change(&[parent], local, move |shared| {
+            let (mode, gid) = inherit(shared, parent, new.kind, new.mode, gid);
             let new = NewInode {
                 gid: gid,
                 kind: new.kind,
-                mode: new.mode,
+                mode: mode,
                 mtime_ns: now_ns(),
                 target: new.target.as_deref(),
                 uid: uid,
@@ -307,6 +310,7 @@ impl Filesystem for ByeolFs {
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
         self.change(&[parent], local, move |shared| {
+            let (mode, gid) = inherit(shared, parent, Kind::File, mode, gid);
             let new = NewInode {
                 gid: gid,
                 kind: Kind::File,
@@ -336,6 +340,50 @@ impl Filesystem for ByeolFs {
                 }
                 Err(code) => reply.error(code),
             }
+        });
+    }
+
+    /// Mode 0 grows the file to `offset + length`, filled with zeros, and `KEEP_SIZE` leaves it
+    /// as it is: the store keeps no unwritten blocks, so there is nothing to reserve.
+    fn fallocate(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        offset: i64,
+        length: i64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.ops.time(23);
+        if mode & !libc::FALLOC_FL_KEEP_SIZE != 0 {
+            reply.error(libc::EOPNOTSUPP);
+            return;
+        }
+        let Some(end) = offset
+            .checked_add(length)
+            .filter(|_| offset >= 0 && length > 0)
+        else {
+            reply.error(libc::EINVAL);
+            return;
+        };
+        let attr = match self.shared.table().attr(ino) {
+            Ok(attr) if attr.kind == Kind::File => attr,
+            Ok(attr) if attr.kind == Kind::Dir => return reply.error(libc::EISDIR),
+            Ok(_) => return reply.error(libc::ENODEV),
+            Err(code) => return reply.error(code),
+        };
+        if mode & libc::FALLOC_FL_KEEP_SIZE != 0 || end as u64 <= attr.size {
+            reply.ok();
+            return;
+        }
+        let change = Change {
+            size: Some(end as u64),
+            ..Change::default()
+        };
+        let server = |_: &Table| false;
+        self.change(&[], server, move |shared| {
+            reply_empty(shared.set_attr(ino, change).map(|_| ()), reply)
         });
     }
 
@@ -474,17 +522,16 @@ impl Filesystem for ByeolFs {
         reply: ReplyEntry,
     ) {
         let _timed = self.ops.time(9);
-        if mode & libc::S_IFMT != libc::S_IFREG {
-            reply.error(libc::EPERM);
-            return;
-        }
-        self.make(
-            request,
-            parent,
-            name,
-            new_inode(Kind::File, mode, None),
-            reply,
-        );
+        let kind = match mode & libc::S_IFMT {
+            libc::S_IFREG => Kind::File,
+            libc::S_IFIFO => Kind::Fifo,
+            libc::S_IFSOCK => Kind::Socket,
+            _ => {
+                reply.error(libc::EPERM);
+                return;
+            }
+        };
+        self.make(request, parent, name, new_inode(kind, mode, None), reply);
     }
 
     /// ESTALE for a file another mount removed, reached by a name the kernel had cached: it
@@ -638,15 +685,22 @@ impl Filesystem for ByeolFs {
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(16);
-        if flags & !RENAME_NOREPLACE != 0 {
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0
+            || flags == RENAME_NOREPLACE | RENAME_EXCHANGE
+        {
             reply.error(libc::EINVAL);
             return;
         }
         let (name, new_name) = (name.as_bytes().to_vec(), new_name.as_bytes().to_vec());
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
         self.change(&[parent, new_parent], local, move |shared| {
-            let no_replace = flags & RENAME_NOREPLACE != 0;
-            let result = shared.rename(parent, &name, new_parent, &new_name, no_replace);
+            let result = match flags {
+                RENAME_EXCHANGE => shared.swap(parent, &name, new_parent, &new_name),
+                _ => {
+                    let no_replace = flags & RENAME_NOREPLACE != 0;
+                    shared.rename(parent, &name, new_parent, &new_name, no_replace)
+                }
+            };
             reply_empty(result, reply);
         });
     }
@@ -820,6 +874,8 @@ fn file_type(kind: Kind) -> FileType {
         Kind::Dir => FileType::Directory,
         Kind::File => FileType::RegularFile,
         Kind::Symlink => FileType::Symlink,
+        Kind::Fifo => FileType::NamedPipe,
+        Kind::Socket => FileType::Socket,
     }
 }
 
@@ -856,6 +912,18 @@ fn no_inode() -> Attr {
 }
 
 /// Locks a mutex, also one a panicked thread held.
+/// The mode and group of a new inode: in a setgid directory it takes the directory's group,
+/// and a new directory its setgid bit too, as Linux does.
+fn inherit(shared: &Shared, parent: Ino, kind: Kind, mode: u32, gid: u32) -> (u32, u32) {
+    match shared.table().attr(parent) {
+        Ok(dir) if dir.mode & libc::S_ISGID != 0 => match kind {
+            Kind::Dir => (mode | libc::S_ISGID, dir.gid),
+            _ => (mode, dir.gid),
+        },
+        _ => (mode, gid),
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()

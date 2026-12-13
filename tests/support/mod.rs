@@ -480,7 +480,8 @@ pub fn digest(root: &Path) -> BTreeMap<String, (u64, String)> {
 }
 
 /// One line per path, sorted: `d <mode> <path>`,
-/// `f <mode> <nlink> <size> <mtime_ns> <sha256> <path>`, `l <target> <path>`.
+/// `f <mode> <nlink> <size> <mtime_ns> <sha256> <path>`, `l <target> <path>`, and
+/// `o <mode> <path>` for a FIFO or a socket.
 pub fn manifest(root: &Path) -> String {
     try_manifest(root).unwrap()
 }
@@ -513,6 +514,8 @@ fn walk(path: &Path, shown: &str, lines: &mut Vec<String>) -> io::Result<()> {
             "l {} {shown}",
             fs::read_link(path)?.to_string_lossy()
         ));
+    } else if !meta.is_file() {
+        lines.push(format!("o {mode:o} {shown}"));
     } else {
         let hash: String = Sha256::digest(fs::read(path)?)
             .iter()

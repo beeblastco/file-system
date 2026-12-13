@@ -285,6 +285,14 @@ fn ops_json(ops: &[Op]) -> Value {
             "ino": ino, "offset": offset, "data": String::from_utf8_lossy(data) } }),
         Op::Append { ino, data } => json!({ "append": {
             "ino": ino, "data": String::from_utf8_lossy(data) } }),
+        Op::Exchange {
+            parent,
+            name,
+            new_parent,
+            new_name,
+        } => json!({ "exchange": {
+            "parent": parent, "name": String::from_utf8_lossy(name),
+            "new_parent": new_parent, "new_name": String::from_utf8_lossy(new_name) } }),
     };
 
     Value::Array(ops.iter().map(one).collect())

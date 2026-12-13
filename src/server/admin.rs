@@ -369,6 +369,8 @@ impl Walk {
                         .and_then(|node| node.target)
                         .unwrap_or_default();
                 }
+                Kind::Fifo => {}
+                Kind::Socket => continue,
             }
             let name = match attr.kind {
                 Kind::Dir => format!("{path}/"),
@@ -981,7 +983,8 @@ async fn diff(
         return Ok(Json(answer).into_response());
     }
     let mut text = String::new();
-    for change in page.iter().filter(|change| change.kind != "dir") {
+    let in_git = |kind: &str| kind == "file" || kind == "symlink";
+    for change in page.iter().filter(|change| in_git(&change.kind)) {
         let old_path = change.from.as_ref().unwrap_or(&change.path);
         let old = patch_side(&disk, &from, change.old_ino, old_path).await?;
         let new = patch_side(&disk, &to, change.new_ino, &change.path).await?;
@@ -1796,7 +1799,7 @@ fn refuse(status: StatusCode, message: &str) -> ApiError {
 
 /// True when two plain configs name the same bucket: store, region and endpoint.
 /// One side of a file in a patch, its bytes None when the file is over
-/// `patch::MAX_TEXT_BYTES`. None when `ino` is None.
+/// `patch::MAX_TEXT_BYTES`. None when `ino` is None or a FIFO or a socket, which git has not.
 async fn patch_side(
     disk: &Disk,
     table: &Table,
@@ -1806,6 +1809,9 @@ async fn patch_side(
     let Some((ino, attr)) = ino.and_then(|ino| Some((ino, table.attr(ino)?))) else {
         return Ok(None);
     };
+    if matches!(attr.kind, Kind::Fifo | Kind::Socket) {
+        return Ok(None);
+    }
     let symlink = attr.kind == Kind::Symlink;
     let bytes = match attr.kind {
         Kind::Symlink => table.node(ino, None).and_then(|node| node.target),

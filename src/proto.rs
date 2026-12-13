@@ -23,6 +23,10 @@ pub enum Kind {
     Dir,
     File,
     Symlink,
+    /// A named pipe: its bytes pass between processes on one host and are never stored.
+    Fifo,
+    /// A Unix socket's name: what binds to it lives on one host only.
+    Socket,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -134,6 +138,13 @@ pub enum Op {
         ino: Ino,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
+    },
+    /// Swaps the inodes two existing entries name: `renameat2` with `RENAME_EXCHANGE`.
+    Exchange {
+        parent: Ino,
+        name: Vec<u8>,
+        new_parent: Ino,
+        new_name: Vec<u8>,
     },
 }
 

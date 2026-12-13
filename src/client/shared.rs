@@ -493,7 +493,7 @@ impl Shared {
                     files += 1;
                     bytes += offset;
                 }
-                Kind::Symlink => {}
+                Kind::Symlink | Kind::Fifo | Kind::Socket => {}
             }
         }
 
@@ -592,6 +592,33 @@ impl Shared {
     /// True for a read-only mount and after the lease was lost.
     pub fn read_only(&self) -> bool {
         self.read_only.load(Ordering::Relaxed)
+    }
+
+    /// Swaps what two entries name (`RENAME_EXCHANGE`), on the server first in shared mode.
+    pub fn swap(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+    ) -> Result<(), Errno> {
+        let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
+        let ahead = |table: &mut Table| table.swap(parent, name, new_parent, new_name, true);
+        let mut backlog = match self.turn(&[parent, new_parent], local, ahead) {
+            Ok(backlog) => backlog,
+            Err(done) => return done,
+        };
+        let op = Op::Exchange {
+            parent: parent,
+            name: name.to_vec(),
+            new_parent: new_parent,
+            new_name: new_name.to_vec(),
+        };
+        self.settle(&mut backlog, op)?;
+        let _ = self.applied(self.table().swap(parent, name, new_parent, new_name, false));
+        self.catch_up(&mut backlog);
+
+        Ok(())
     }
 
     /// Moves an entry, replacing what is at the destination unless `no_replace` is set. In
@@ -1674,7 +1701,7 @@ fn named_ino(op: &Op) -> Option<Ino> {
         | Op::Accessed { ino, .. }
         | Op::Write { ino, .. }
         | Op::Append { ino, .. } => Some(*ino),
-        Op::Create { .. } | Op::Rename { .. } | Op::Unlink { .. } => None,
+        Op::Create { .. } | Op::Rename { .. } | Op::Exchange { .. } | Op::Unlink { .. } => None,
     }
 }
 

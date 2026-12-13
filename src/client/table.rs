@@ -194,6 +194,8 @@ enum Body {
     },
     File(FileState),
     Symlink(Vec<u8>),
+    /// A FIFO or a socket: no bytes.
+    Special,
 }
 
 #[derive(Default)]
@@ -384,6 +386,7 @@ impl Table {
                 ..FileState::default()
             }),
             Kind::Symlink => Body::Symlink(new.target.unwrap_or_default().to_vec()),
+            Kind::Fifo | Kind::Socket => Body::Special,
         };
         let mut created_at = None;
         if ahead {
@@ -483,6 +486,16 @@ impl Table {
             },
             Item::Meta(Op::Accessed { ino, .. }) => format!("atime of {}", self.path(*ino)),
             Item::Meta(Op::Unlink { parent, name }) => format!("remove {}", under(parent, name)),
+            Item::Meta(Op::Exchange {
+                parent,
+                name,
+                new_parent,
+                new_name,
+            }) => format!(
+                "exchange {} and {}",
+                under(parent, name),
+                under(new_parent, new_name)
+            ),
             Item::Meta(Op::Write { ino, .. } | Op::Append { ino, .. }) => {
                 format!("data of {}", self.path(*ino))
             }
@@ -1131,17 +1144,48 @@ impl Table {
         self.dir_mut(new_parent)?.insert(new_name.to_vec(), ino);
         self.touch_dir(parent, if is_dir { -1 } else { 0 }, ahead);
         self.touch_dir(new_parent, if is_dir { 1 } else { 0 }, ahead);
-        if let Some(inode) = self.inodes.get_mut(&ino) {
-            inode.attr.ctime_ns = now_ns();
-            inode.created_at = None;
-            match &mut inode.body {
-                Body::Dir { parent: up, .. } => *up = new_parent,
-                Body::File(file) => file.home = new_parent,
-                Body::Symlink(_) => {}
-            }
-        }
+        self.moved(ino, new_parent);
         if ahead {
             self.pending.push(Some(Op::Rename {
+                parent: parent,
+                name: name.to_vec(),
+                new_parent: new_parent,
+                new_name: new_name.to_vec(),
+            }));
+        }
+
+        Ok(())
+    }
+
+    /// Swaps the inodes two existing entries name. With `ahead` the change is kept back.
+    pub fn swap(
+        &mut self,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+        ahead: bool,
+    ) -> Result<(), Errno> {
+        let first = *self.dir(parent)?.get(name).ok_or(libc::ENOENT)?;
+        let second = *self.dir(new_parent)?.get(new_name).ok_or(libc::ENOENT)?;
+        if first == second {
+            return Ok(());
+        }
+        let is_dir = |table: &Table, ino: Ino| {
+            table
+                .inodes
+                .get(&ino)
+                .is_some_and(|inode| inode.attr.kind == Kind::Dir)
+        };
+        let shift = i32::from(is_dir(self, first)) - i32::from(is_dir(self, second));
+        self.dir_mut(parent)?.insert(name.to_vec(), second);
+        self.dir_mut(new_parent)?.insert(new_name.to_vec(), first);
+        self.touch_dir(parent, -shift, ahead);
+        self.touch_dir(new_parent, shift, ahead);
+        self.moved(first, new_parent);
+        self.moved(second, parent);
+        if ahead {
+            self.pending.push(Some(Op::Exchange {
                 parent: parent,
                 name: name.to_vec(),
                 new_parent: new_parent,
@@ -1347,7 +1391,7 @@ impl Table {
             _ if !ahead => {}
             Body::Dir { .. } if dir && !self.dir(ino)?.is_empty() => return Err(libc::ENOTEMPTY),
             Body::Dir { .. } if !dir => return Err(libc::EISDIR),
-            Body::File(_) | Body::Symlink(_) if dir => return Err(libc::ENOTDIR),
+            Body::File(_) | Body::Symlink(_) | Body::Special if dir => return Err(libc::ENOTDIR),
             _ => {}
         }
         self.dir_mut(parent)?.remove(name);
@@ -1466,7 +1510,7 @@ impl Table {
             match self.inodes.get_mut(&child).map(|inode| &mut inode.body) {
                 Some(Body::Dir { parent, .. }) => *parent = dir,
                 Some(Body::File(file)) => file.home = dir,
-                Some(Body::Symlink(_)) => {}
+                Some(Body::Symlink(_) | Body::Special) => {}
                 None => complete = false,
             }
         }
@@ -1722,7 +1766,7 @@ impl Table {
         match &mut self.inodes.get_mut(&ino).ok_or(libc::ENOENT)?.body {
             Body::File(file) => Ok(file),
             Body::Dir { .. } => Err(libc::EISDIR),
-            Body::Symlink(_) => Err(libc::EINVAL),
+            Body::Symlink(_) | Body::Special => Err(libc::EINVAL),
         }
     }
 
@@ -1937,6 +1981,19 @@ impl Table {
 
     /// Marks a directory as changed now and moves its link count by `links`. With `ahead` its
     /// new times are kept back to be shipped.
+    /// Points an inode that moved into directory `to` at it.
+    fn moved(&mut self, ino: Ino, to: Ino) {
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.attr.ctime_ns = now_ns();
+            inode.created_at = None;
+            match &mut inode.body {
+                Body::Dir { parent, .. } => *parent = to,
+                Body::File(file) => file.home = to,
+                Body::Symlink(_) | Body::Special => {}
+            }
+        }
+    }
+
     fn touch_dir(&mut self, ino: Ino, links: i32, ahead: bool) {
         if let Some(inode) = self.inodes.get_mut(&ino) {
             let now = now_ns();
@@ -1987,6 +2044,7 @@ fn build_inodes(nodes: Vec<Node>) -> HashMap<Ino, Inode> {
             }
             Kind::File => Body::File(FileState::default()),
             Kind::Symlink => Body::Symlink(node.target.unwrap_or_default()),
+            Kind::Fifo | Kind::Socket => Body::Special,
         };
         inodes.insert(
             ino,

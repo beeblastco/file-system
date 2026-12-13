@@ -139,12 +139,20 @@ impl LeaseTable {
                 LogOp::Change(Op::Unlink { parent, name }) => {
                     ([Some(*parent), None], [dir_at(parent, name), None])
                 }
-                LogOp::Change(Op::Rename {
-                    parent,
-                    name,
-                    new_parent,
-                    new_name,
-                }) => (
+                LogOp::Change(
+                    Op::Rename {
+                        parent,
+                        name,
+                        new_parent,
+                        new_name,
+                    }
+                    | Op::Exchange {
+                        parent,
+                        name,
+                        new_parent,
+                        new_name,
+                    },
+                ) => (
                     [Some(*parent), Some(*new_parent)],
                     [dir_at(parent, name), dir_at(new_parent, new_name)],
                 ),

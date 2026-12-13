@@ -136,12 +136,20 @@ impl Entry {
             LogOp::Change(Op::Create { parent, ino, .. } | Op::Link { parent, ino, .. }) => {
                 self.touched.extend([*parent, *ino]);
             }
-            LogOp::Change(Op::Rename {
-                parent,
-                name,
-                new_parent,
-                new_name,
-            }) => {
+            LogOp::Change(
+                Op::Rename {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                }
+                | Op::Exchange {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                },
+            ) => {
                 self.touched.extend([*parent, *new_parent]);
                 self.touched.extend(named(parent, name));
                 self.touched.extend(named(new_parent, new_name));

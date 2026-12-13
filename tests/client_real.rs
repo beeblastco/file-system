@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1112,4 +1112,194 @@ fn immutable_disk_turns_mounts_read_only() {
     assert_eq!(fs::read(mount.path().join("kept.txt")).unwrap(), b"kept");
     assert_eq!(server.read("/late.txt"), None);
     mount.stop();
+}
+
+/// A file made in a setgid directory takes the directory's group, and a directory made there
+/// the setgid bit too, as on a local filesystem.
+#[test]
+fn setgid_directory_passes_its_group() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let primary = unsafe { libc::getgid() };
+    let mut groups = vec![0 as libc::gid_t; 64];
+    let count = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
+    let Some(group) = groups[..count.max(0) as usize]
+        .iter()
+        .copied()
+        .find(|group| *group != primary)
+    else {
+        eprintln!("skipped: the test user has no second group");
+        return;
+    };
+    let shared = mount.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::chown(&shared, None, Some(group)).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o2775)).unwrap();
+    fs::write(shared.join("file"), "x").unwrap();
+    fs::create_dir(shared.join("sub")).unwrap();
+    let file = fs::metadata(shared.join("file")).unwrap();
+    let sub = fs::metadata(shared.join("sub")).unwrap();
+    assert_eq!((file.gid(), sub.gid()), (group, group));
+    assert_eq!(sub.mode() & 0o2000, 0o2000);
+    assert_eq!(file.mode() & 0o2000, 0);
+    let plain = mount.path().join("plain");
+    fs::write(&plain, "y").unwrap();
+    assert_eq!(fs::metadata(&plain).unwrap().gid(), primary);
+    assert!(mount.stop().0);
+}
+
+/// fallocate without flags grows a file with zeros, and with FALLOC_FL_KEEP_SIZE leaves its size.
+#[test]
+fn fallocate_extends_and_keep_size_does_not() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let path = mount.path().join("grown");
+    fs::write(&path, "abc").unwrap();
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+    assert_eq!(unsafe { libc::fallocate(fd, 0, 0, 4096) }, 0);
+    assert_eq!(file.metadata().unwrap().len(), 4096);
+    let keep = libc::FALLOC_FL_KEEP_SIZE;
+    assert_eq!(unsafe { libc::fallocate(fd, keep, 0, 1 << 20) }, 0);
+    assert_eq!(file.metadata().unwrap().len(), 4096);
+    let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    assert_eq!(unsafe { libc::fallocate(fd, punch, 0, 1) }, -1);
+    file.sync_all().unwrap();
+    drop(file);
+    let mut want = b"abc".to_vec();
+    want.resize(4096, 0);
+    assert_eq!(fs::read(&path).unwrap(), want);
+    assert_eq!(server.read("/grown"), Some(want));
+    assert!(mount.stop().0);
+}
+
+/// A FIFO passes bytes between two processes on the mount and a Unix socket binds and
+/// answers; both stay after a remount. Device nodes are refused on this nodev mount.
+#[test]
+fn mkfifo_and_unix_socket_bind_work() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let fifo = mount.path().join("pipe");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let reader = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || fs::read(fifo).unwrap())
+    };
+    fs::write(&fifo, "through the pipe").unwrap();
+    assert_eq!(reader.join().unwrap(), b"through the pipe");
+
+    let socket = mount.path().join("sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let answer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(b"hello").unwrap();
+    });
+    let mut read = String::new();
+    UnixStream::connect(&socket)
+        .unwrap()
+        .read_to_string(&mut read)
+        .unwrap();
+    answer.join().unwrap();
+    assert_eq!(read, "hello");
+
+    let device = std::ffi::CString::new(mount.path().join("null").to_str().unwrap()).unwrap();
+    let mode = libc::S_IFCHR | 0o666;
+    assert_eq!(
+        unsafe { libc::mknod(device.as_ptr(), mode, libc::makedev(1, 3)) },
+        -1
+    );
+    assert!(mount.stop().0);
+    let again = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let kinds = |name: &str| {
+        fs::symlink_metadata(again.path().join(name))
+            .unwrap()
+            .file_type()
+    };
+    assert!(kinds("pipe").is_fifo() && kinds("sock").is_socket());
+    assert!(again.stop().0);
+}
+
+/// renameat2 with RENAME_EXCHANGE swaps a file and a directory in two directories atomically,
+/// and the server and a second mount see the swap.
+#[test]
+fn rename_exchange_swaps_two_entries() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let root = mount.path();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b/dir")).unwrap();
+    fs::write(root.join("a/file"), "file").unwrap();
+    fs::write(root.join("b/dir/inner"), "inner").unwrap();
+    let path = |rel: &str| std::ffi::CString::new(root.join(rel).to_str().unwrap()).unwrap();
+    let exchange = |from: &str, to: &str, flags: u32| unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            path(from).as_ptr(),
+            libc::AT_FDCWD,
+            path(to).as_ptr(),
+            flags,
+        )
+    };
+    assert_eq!(exchange("a/file", "b/dir", libc::RENAME_EXCHANGE), 0);
+    assert_eq!(fs::read(root.join("b/dir")).unwrap(), b"file");
+    assert_eq!(fs::read(root.join("a/file/inner")).unwrap(), b"inner");
+    assert_eq!(fs::metadata(root.join("a")).unwrap().nlink(), 3);
+    assert_eq!(fs::metadata(root.join("b")).unwrap().nlink(), 2);
+    assert_eq!(exchange("a/file", "b/missing", libc::RENAME_EXCHANGE), -1);
+    let both = libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE;
+    assert_eq!(exchange("a/file", "b/dir", both), -1);
+    File::open(&root).unwrap().sync_all().unwrap();
+    assert_eq!(server.read("/b/dir").as_deref(), Some(&b"file"[..]));
+    assert_eq!(server.read("/a/file/inner").as_deref(), Some(&b"inner"[..]));
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    assert_eq!(manifest(&root), manifest(&second.path()));
+    assert_eq!(exchange("b/dir", "a/file", libc::RENAME_EXCHANGE), 0);
+    let started = std::time::Instant::now();
+    while fs::read(second.path().join("a/file")).ok().as_deref() != Some(&b"file"[..]) {
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "the second mount did not see the swap"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(second.stop().0 && mount.stop().0);
+}
+
+/// An O_DIRECT read that runs past the end of a file answers only the bytes before it.
+#[test]
+fn o_direct_read_stops_at_eof() {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let path = mount.path().join("direct");
+    let body: Vec<u8> = (0..6000u32).map(|index| (index % 251) as u8).collect();
+    fs::write(&path, &body).unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&path)
+        .unwrap();
+    let layout = std::alloc::Layout::from_size_align(8192, 4096).unwrap();
+    let buffer = unsafe { std::slice::from_raw_parts_mut(std::alloc::alloc_zeroed(layout), 8192) };
+    assert_eq!(file.read_at(buffer, 4096).unwrap(), 6000 - 4096);
+    assert_eq!(&buffer[..6000 - 4096], &body[4096..]);
+    assert_eq!(file.read_at(buffer, 8192).unwrap(), 0);
+    assert_eq!(file.read_at(buffer, 0).unwrap(), 6000);
+    assert_eq!(&buffer[..6000], &body[..]);
+    unsafe { std::alloc::dealloc(buffer.as_mut_ptr(), layout) };
+    drop(file);
+    assert!(mount.stop().0);
 }

@@ -1757,6 +1757,9 @@ fn walk(
         .filter_map(|(name, ino)| {
             let name = std::str::from_utf8(name).ok()?;
             let attr = table.attr(*ino)?;
+            if matches!(attr.kind, Kind::Fifo | Kind::Socket) {
+                return None;
+            }
             let key = match attr.kind {
                 Kind::Dir => format!("{path}{name}/"),
                 _ => format!("{path}{name}"),
