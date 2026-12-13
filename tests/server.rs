@@ -842,6 +842,7 @@ fn hostile_clients_are_refused() {
             client_id: String::new(),
             resume_at: None,
             delegated: Vec::new(),
+            read_only: false,
         }),
         Response::Error {
             code: libc::EPROTO,
@@ -900,6 +901,7 @@ fn hostile_clients_are_refused() {
             client_id: "mount-c".to_string(),
             resume_at: None,
             delegated: Vec::new(),
+            read_only: false,
         },
     )
     .unwrap();
@@ -3556,6 +3558,7 @@ fn old_client_is_refused_with_upgrade_message() {
             client_id: "versioned".to_string(),
             resume_at: None,
             delegated: Vec::new(),
+            read_only: false,
         };
         match version {
             Some(version) => write_frame(&mut stream, &(&request, version)).unwrap(),
@@ -3589,6 +3592,7 @@ fn deprecated_client_is_warned() {
             client_id: format!("client-{}", version.replace('.', "-")),
             resume_at: None,
             delegated: Vec::new(),
+            read_only: false,
         };
         write_frame(&mut stream, &(&request, version)).unwrap();
         read_frame_and::<Response, String>(&mut stream).unwrap()
@@ -3672,48 +3676,4 @@ fn xattrs_survive_restart_and_restore() {
     assert_eq!(xattrs(&server), [pair("user.a", b"1")]);
     server.restart();
     assert_eq!(xattrs(&server), [pair("user.a", b"1")]);
-}
-
-/// A store written by a server of checkpoint format 9, before inodes had extended attributes:
-/// the disk opens, its files and its snapshot read, and a restore of that snapshot goes through.
-#[test]
-fn format_9_store_still_opens() {
-    let mut server = Harness::start(&[]);
-    let Some(store) = server.store.strip_prefix("file://").map(Path::new) else {
-        return;
-    };
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format9/disks/main");
-    let disk = store.join("disks/main");
-    for dir in ["ckpt", "seg", "snap"] {
-        std::fs::create_dir_all(disk.join(dir)).unwrap();
-        for file in std::fs::read_dir(fixture.join(dir)).unwrap() {
-            let file = file.unwrap();
-            std::fs::copy(file.path(), disk.join(dir).join(file.file_name())).unwrap();
-        }
-    }
-    std::fs::copy(fixture.join("owner"), disk.join("owner")).unwrap();
-    let read = |server: &Harness, query: &str| {
-        let (status, body) = server.http("GET", &format!("/v1/disks/main/file?{query}"), None, &[]);
-        (status, String::from_utf8(body).unwrap())
-    };
-    assert_eq!(
-        read(&server, "path=/docs/a.txt"),
-        (200, "format nine".to_string())
-    );
-    assert_eq!(
-        read(&server, "path=/docs/b.txt"),
-        (200, "after".to_string())
-    );
-    assert_eq!(
-        read(&server, "path=/docs/a.txt&at=s1"),
-        (200, "format nine".to_string())
-    );
-    let restored = server.json("POST", "/v1/disks/main/snapshots/s1/restore", None);
-    assert_eq!(restored.0, 200);
-    assert_eq!(read(&server, "path=/docs/b.txt").0, 404);
-    server.restart();
-    assert_eq!(
-        read(&server, "path=/docs/a.txt"),
-        (200, "format nine".to_string())
-    );
 }

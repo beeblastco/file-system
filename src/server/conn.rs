@@ -68,6 +68,7 @@ enum Incoming<'a> {
         client_id: String,
         resume_at: Option<u64>,
         delegated: Vec<Ino>,
+        read_only: bool,
     },
     Tree,
     Read {
@@ -742,19 +743,21 @@ async fn greet(
     peer: IpAddr,
 ) -> Result<Session, Refusal> {
     check_version(server, version)?;
-    let (token, client_id, resume_at, delegated) = match hello {
+    let (token, client_id, resume_at, delegated, read_only) = match hello {
         Incoming::Hello {
             token,
             client_id,
             resume_at,
             delegated,
-        } => (token, client_id, resume_at, delegated),
+            read_only,
+        } => (token, client_id, resume_at, delegated, read_only),
         Incoming::Reader { token, client_id } => {
             return greet_reader(server, &token, &client_id, peer).await;
         }
         _ => return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello")),
     };
-    let (disk, claims) = admit(server, &token, &client_id, peer).await?;
+    let (disk, mut claims) = admit(server, &token, &client_id, peer).await?;
+    claims.write &= !read_only;
     let root = confined_root(&disk, &claims)?;
     let delegated: Vec<Ino> = delegated.iter().map(|ino| inbound(root, *ino)).collect();
     let connection = server.next_connection.fetch_add(1, Ordering::Relaxed);
@@ -1650,11 +1653,12 @@ mod tests {
             client_id: "c".to_string(),
             resume_at: Some(9),
             delegated: vec![3, 4],
+            read_only: false,
         })
         .unwrap();
         assert!(matches!(
             decode(&hello).unwrap(),
-            Incoming::Hello { token, client_id, resume_at: Some(9), delegated }
+            Incoming::Hello { token, client_id, resume_at: Some(9), delegated, read_only: false }
                 if token == "t" && client_id == "c" && delegated == [3, 4]
         ));
         let pull = bincode::serialize(&Request::Pull {
@@ -1772,6 +1776,7 @@ mod tests {
                 client_id: String::new(),
                 resume_at: None,
                 delegated: Vec::new(),
+                read_only: false,
             },
             Request::Tree,
             Request::Bye,

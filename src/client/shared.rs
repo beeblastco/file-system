@@ -646,10 +646,18 @@ impl Shared {
     }
 
     /// What the mount is doing, for `byeol status`.
+    /// The lease, `read_only`, its reason and `lost` change together under the link lock, so
+    /// they are read under it too.
     pub fn status(&self) -> serde_json::Value {
-        let (lease, seen) = {
+        let (lease, seen, read_only, reason, lost) = {
             let link = lock(&self.link);
-            (link.lease(), link.seen())
+            (
+                link.lease(),
+                link.seen(),
+                self.read_only(),
+                lock(&self.read_only_reason).clone(),
+                self.lost(),
+            )
         };
         let (loaded, unshipped, delegations) = {
             let table = self.table();
@@ -664,9 +672,9 @@ impl Shared {
 
         serde_json::json!({
             "lease": lease_name(lease),
-            "read_only": self.read_only(),
-            "read_only_reason": *lock(&self.read_only_reason),
-            "lost": self.lost(),
+            "read_only": read_only,
+            "read_only_reason": reason,
+            "lost": lost,
             "seen_seq": seen,
             "delegations": delegations,
             "loaded_inodes": loaded,
@@ -705,8 +713,6 @@ impl Shared {
             table.set_shared(true);
             table.forget_delegations();
             self.works_ahead.store(false, Ordering::Relaxed);
-            self.read_only.store(true, Ordering::Relaxed);
-            *lock(&self.read_only_reason) = Some("the token is read-only".to_string());
         }
         {
             let mut link = lock(&self.link);
@@ -714,6 +720,8 @@ impl Shared {
             if to_read_only {
                 link.set_lease(Lease::ReadOnly);
                 link.set_delegated(Vec::new());
+                self.read_only.store(true, Ordering::Relaxed);
+                *lock(&self.read_only_reason) = Some("the token is read-only".to_string());
             }
         }
         self.pull(&mut backlog, false);

@@ -5,7 +5,6 @@
 use super::extent::{BUCKET, Extent, ExtentMap};
 use crate::proto::{Attr, Ino, Kind, Node, Op, ROOT_INO};
 use imbl::{OrdMap, Vector};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,10 +18,6 @@ pub const MAX_TARGET_BYTES: usize = 4095;
 pub const MAX_XATTR_BYTES: usize = 64 << 10;
 const XATTR_CREATE: u32 = 1;
 const XATTR_REPLACE: u32 = 2;
-
-/// Leads every encoding of a table, outside checkpoints, written since inodes have extended
-/// attributes. One from before starts with a length, which is never this.
-const MARK: u64 = u64::MAX - 1;
 
 /// An inode's extended attributes by name.
 pub type Xattrs = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -219,77 +214,6 @@ struct TableFields {
     next_ino: Ino,
     objects: OrdMap<String, Stored>,
     uploads: OrdMap<String, u64>,
-}
-
-/// A table as format 9 checkpoints hold it, before extended attributes.
-#[derive(Deserialize)]
-pub struct TableV9 {
-    disks: Vector<String>,
-    inodes: OrdMap<Ino, InodeV9>,
-    next_ino: Ino,
-    objects: OrdMap<String, Stored>,
-    uploads: OrdMap<String, u64>,
-}
-
-#[derive(Clone, Deserialize)]
-struct InodeV9 {
-    body: Body,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    nlink: u32,
-    atime_ns: i64,
-    mtime_ns: i64,
-    ctime_ns: i64,
-    links: Vec<Ino>,
-}
-
-/// Writes `value`, which holds a table, after `MARK`.
-pub fn encode_marked<T: Serialize>(value: &T, bytes: &mut Vec<u8>) -> bincode::Result<()> {
-    bincode::serialize_into(&mut *bytes, &MARK)?;
-
-    bincode::serialize_into(bytes, value)
-}
-
-/// Reads what `encode_marked` wrote, or the same value as it was written before as `Old`.
-pub fn decode_marked<T, Old>(bytes: &[u8]) -> bincode::Result<T>
-where
-    T: DeserializeOwned,
-    Old: DeserializeOwned + Into<T>,
-{
-    match bytes.split_first_chunk::<8>() {
-        Some((mark, rest)) if u64::from_le_bytes(*mark) == MARK => bincode::deserialize(rest),
-        _ => Ok(bincode::deserialize::<Old>(bytes)?.into()),
-    }
-}
-
-impl From<TableV9> for Table {
-    fn from(old: TableV9) -> Table {
-        let inodes = old.inodes.iter().map(|(ino, inode)| {
-            let inode = Inode {
-                body: inode.body.clone(),
-                mode: inode.mode,
-                uid: inode.uid,
-                gid: inode.gid,
-                nlink: inode.nlink,
-                atime_ns: inode.atime_ns,
-                mtime_ns: inode.mtime_ns,
-                ctime_ns: inode.ctime_ns,
-                links: inode.links.clone(),
-                xattrs: None,
-            };
-
-            (*ino, inode)
-        });
-
-        Table::from(TableFields {
-            disks: old.disks,
-            inodes: inodes.collect(),
-            next_ino: old.next_ino,
-            objects: old.objects,
-            uploads: old.uploads,
-        })
-    }
 }
 
 impl From<TableFields> for Table {

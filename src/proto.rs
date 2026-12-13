@@ -168,12 +168,14 @@ pub enum Request {
     /// `resume_at` is sent by a client that reconnects while it holds the whole lease, or the
     /// delegations in `delegated`: the seq its copy of the disk stands at. It gets back what it
     /// held when the server still knows it as that writer or nobody else changed the disk since,
-    /// and `Lease::ReadOnly` otherwise.
+    /// and `Lease::ReadOnly` otherwise. `read_only` joins as a reader whatever the token allows:
+    /// a mount that lost its lease with changes dropped stays out of the writers.
     Hello {
         token: String,
         client_id: String,
         resume_at: Option<u64>,
         delegated: Vec<Ino>,
+        read_only: bool,
     },
     /// Full metadata of the disk.
     Tree,

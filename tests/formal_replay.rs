@@ -118,6 +118,7 @@ impl Trace {
                 client_id: conn.to_string(),
                 resume_at: None,
                 delegated: Vec::new(),
+                read_only: false,
             },
         )
         .unwrap();

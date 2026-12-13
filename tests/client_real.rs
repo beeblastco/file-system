@@ -726,13 +726,15 @@ fn version_prints_crate_version() {
 
 /// `byeol status` shows the lease and, once an operator released it while the mount held
 /// changes back, that the mount lost them and is read-only and why. The other commands answer.
+/// A connection cut after that joins again read-only: the server counts it as no writer.
 #[test]
 fn status_shows_lost_lease_and_read_only() {
     if !Path::new("/dev/fuse").exists() {
         return;
     }
     let server = Server::start(false);
-    let mount = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let proxy = Proxy::start(server.mounts.clone());
+    let mount = Mount::start(&proxy.address, &server.token(), &[]).unwrap();
     let root = mount.path();
     write_synced(&root.join("kept.txt"), b"shipped");
     let status = ask("status", &root);
@@ -801,6 +803,16 @@ fn status_shows_lost_lease_and_read_only() {
     assert_eq!(status["lease"], "read-only");
     let reason = status["read_only_reason"].as_str().unwrap();
     assert!(reason.contains("lease was lost"), "{reason}");
+    proxy.cut();
+    assert_eq!(ask("speed-test", &root)["round_trips"], 20);
+    assert!(ask("status", &root)["reconnects"].as_u64().unwrap() >= 1);
+    let leases: serde_json::Value =
+        serde_json::from_slice(&server.api("GET", "/v1/disks/main/leases", None).unwrap()).unwrap();
+    assert_eq!(
+        (&leases["whole"], &leases["writers"]),
+        (&serde_json::Value::Null, &serde_json::json!([])),
+        "{leases}"
+    );
     assert!(!mount.stop().0);
 }
 

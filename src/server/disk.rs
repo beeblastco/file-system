@@ -251,15 +251,6 @@ pub struct Dump {
     pub table: Table,
 }
 
-/// A `Dump` of format 9.
-#[derive(Deserialize)]
-struct DumpV9 {
-    _format: u32,
-    seq: u64,
-    writers: Writers,
-    table: table::TableV9,
-}
-
 /// The content of one file at one moment, for reading without holding the disk lock. `kept` is
 /// a local copy of the `source` object, which bucket bytes are then read from.
 #[derive(Clone)]
@@ -471,24 +462,6 @@ struct Seed {
     origin: String,
     seq: u64,
     table: Table,
-}
-
-/// A `Seed` as written before inodes had extended attributes.
-#[derive(Deserialize)]
-struct SeedV9 {
-    origin: String,
-    seq: u64,
-    table: table::TableV9,
-}
-
-impl From<SeedV9> for Seed {
-    fn from(old: SeedV9) -> Seed {
-        Seed {
-            origin: old.origin,
-            seq: old.seq,
-            table: Table::from(old.table),
-        }
-    }
 }
 
 /// The label of a disk as the store keeps it.
@@ -1966,7 +1939,7 @@ impl Disk {
                 if super::fault("restore-append") {
                     return Err(storage("injected fault"));
                 }
-                table::encode_marked(&table, &mut dump).map_err(storage)?;
+                bincode::serialize_into(&mut dump, &table).map_err(storage)?;
                 let body = match save_as {
                     Some(name) => Body::RestoreAs { name: name },
                     None => Body::Restore,
@@ -3233,23 +3206,13 @@ async fn claim(
     bail!("could not take ownership of disk {id}: the owner object keeps changing")
 }
 
-/// Reads a checkpoint or snapshot of `FORMAT`, or of format 9, whose inodes had no extended
-/// attributes.
+/// Reads a checkpoint or snapshot of `FORMAT`, the only one this server reads.
 fn decode_dump(bytes: &[u8]) -> anyhow::Result<Dump> {
     let format: u32 = bincode::deserialize(bytes)?;
     ensure!(
-        format == FORMAT || format == 9,
-        "format {format} is not supported, this server reads formats 9 and {FORMAT}"
+        format == FORMAT,
+        "format {format} is not supported, this server reads format {FORMAT}"
     );
-    if format == 9 {
-        let old: DumpV9 = bincode::deserialize(bytes)?;
-        return Ok(Dump {
-            format: FORMAT,
-            seq: old.seq,
-            writers: old.writers,
-            table: Table::from(old.table),
-        });
-    }
 
     Ok(bincode::deserialize(bytes)?)
 }
@@ -3589,7 +3552,7 @@ async fn read_revoked(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Revoc
 fn read_seed(shared: &Shared, id: &str) -> anyhow::Result<Option<Seed>> {
     match std::fs::read(seed_path(shared, id)) {
         Ok(bytes) => {
-            let seed = table::decode_marked::<_, SeedV9>(&bytes).context("bad seed file")?;
+            let seed = bincode::deserialize(&bytes).context("bad seed file")?;
             Ok(Some(seed))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -3702,11 +3665,9 @@ fn replay(mut recovered: Recovered, obj: u64, bytes: &[u8]) -> anyhow::Result<(R
             data_base: record.data_base,
         };
         let restored = match header.body {
-            Body::Restore | Body::RestoreAs { .. } => {
-                Some(table::decode_marked::<_, table::TableV9>(
-                    &bytes[record.data_base as usize..][..record.data_len as usize],
-                )?)
-            }
+            Body::Restore | Body::RestoreAs { .. } => Some(bincode::deserialize(
+                &bytes[record.data_base as usize..][..record.data_len as usize],
+            )?),
             Body::Ops(_) | Body::Snapshot { .. } | Body::DropSnapshot { .. } => None,
         };
         let table = next_table(&head.table, &header.body, &place, restored, None)
@@ -3856,7 +3817,7 @@ fn write_seed(shared: &Shared, id: &str, seed: &Seed) -> anyhow::Result<bool> {
     let partial = path.with_extension("part");
     let mut file = File::create(&partial)?;
     let mut bytes = Vec::with_capacity(seed.table.inodes.len() * DUMP_BYTES_PER_INODE);
-    table::encode_marked(seed, &mut bytes)?;
+    bincode::serialize_into(&mut bytes, seed)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     std::fs::rename(&partial, &path)?;

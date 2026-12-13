@@ -267,6 +267,7 @@ impl Harness {
                 client_id: client_id.to_string(),
                 resume_at: resume_at,
                 delegated: Vec::new(),
+                read_only: false,
             },
         )
         .unwrap();

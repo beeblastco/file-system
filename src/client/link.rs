@@ -86,7 +86,8 @@ pub struct Link {
     /// One of the mount's extra connections, which only read (`Request::Reader`).
     reader: bool,
     /// The lease this mount works under. A reconnect asks for the whole lease back only while
-    /// this says `Whole`, and sets it to `ReadOnly` when the server does not give it back.
+    /// this says `Whole`, and sets it to `ReadOnly` when the server does not give it back. While
+    /// it says `ReadOnly` a reconnect joins as a reader.
     lease: Lease,
     /// When to look in the token file for a token that replaces `token`. None for a fixed token.
     renew_at: Option<Instant>,
@@ -134,7 +135,7 @@ impl Link {
     ) -> anyhow::Result<Link> {
         let token = target.read_token()?;
         let mut stream = open(&target)?;
-        let welcome = hello(&mut stream, &target, &token, None, &[], reader)?;
+        let welcome = hello(&mut stream, &target, &token, None, &[], reader, false)?;
 
         Ok(Link {
             closing: closing,
@@ -337,6 +338,7 @@ impl Link {
             resume_at,
             &self.delegated,
             self.reader,
+            self.lease == Lease::ReadOnly,
         )
         .map_err(Failure::Retry)?;
         if welcome.disk != self.welcome.disk {
@@ -537,7 +539,7 @@ fn exchange(stream: &mut Box<dyn Stream>, requests: &[Request]) -> anyhow::Resul
 }
 
 /// Says `Hello`, or `Reader` with `reader`. `resume_at` asks for the whole lease, or the delegations in `delegated`,
-/// back after a lost connection.
+/// back after a lost connection. `read_only` joins as a reader with a token that may write.
 fn hello(
     stream: &mut Box<dyn Stream>,
     target: &Target,
@@ -545,6 +547,7 @@ fn hello(
     resume_at: Option<u64>,
     delegated: &[Ino],
     reader: bool,
+    read_only: bool,
 ) -> anyhow::Result<Welcome> {
     let request = match reader {
         true => Request::Reader {
@@ -556,6 +559,7 @@ fn hello(
             client_id: target.client_id.clone(),
             resume_at: resume_at,
             delegated: delegated.to_vec(),
+            read_only: read_only,
         },
     };
     write_frame(stream, &(&request, VERSION))?;
