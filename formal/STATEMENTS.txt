@@ -1,4 +1,4 @@
-AUDIT PASSED: 2680 declarations, 1183 theorems, standard axioms only
+AUDIT PASSED: 2871 declarations, 1279 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -94,6 +94,32 @@ first.snd = Byeol.Errno.EIO ∧
           (Byeol.Snap.step now.fst
                 (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) false)).snd =
             0
+
+Byeol.Controls.IM_copy_without_etag_passes_verify
+  have fs :=
+  [Byeol.Import.run { copyAny := true } (Byeol.Import.init [1])
+      [Byeol.Import.Input.put [9], Byeol.Import.Input.copy, Byeol.Import.Input.put [1]]];
+(Byeol.Import.deleteSource { } false fs).isSome = true ∧ List.map (fun x => x.copy) fs = [some [9]]
+
+Byeol.Controls.IM_copy_without_etag_shows_a_later_version
+  have f :=
+  Byeol.Import.run { copyAny := true } (Byeol.Import.init [1, 2])
+    [Byeol.Import.Input.put [9, 9], Byeol.Import.Input.copy];
+Byeol.Import.read { } f [(0, true), (1, true)] = some [9, 9] ∧ Byeol.Import.visible f 0 = some 1
+
+Byeol.Controls.IM_read_without_etag_mixes_two_versions
+  have f := Byeol.Import.run { } (Byeol.Import.init [1, 2]) [Byeol.Import.Input.copy, Byeol.Import.Input.put [9, 9]];
+Byeol.Import.read { readAny := true } f [(0, true), (1, false)] = some [1, 9] ∧
+  Byeol.Import.read { } f [(0, true), (1, false)] = some [1, 2]
+
+Byeol.Controls.IM_verify_without_checksum_deletes_over_a_damaged_copy
+  have fs := [Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.copy, Byeol.Import.Input.damage [5]]];
+(Byeol.Import.deleteSource { verifyNoSum := true } false fs).isSome = true ∧
+  List.map (fun x => x.copy) fs = [some [5]] ∧
+    Byeol.Import.deleteSource { } false fs = none ∧
+      Byeol.Import.deleteSource { } false
+          [Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.copy], Byeol.Import.init [2]] =
+        none
 
 Byeol.Controls.K1_ack_before_sync_loses_commit
   have w := Byeol.Wal.run { syncAtOpen := true, ackEarly := true } Byeol.Wal.empty [Byeol.Wal.Input.commit 7 true];
@@ -411,6 +437,33 @@ Byeol.Theorems.if_version_refuses_after_change
               a.table.resolve names = Except.ok x ∧
                 b.table.resolve names = Except.ok x ∧
                   Option.map Byeol.Inode.sansAtime (b.table.get x) = Option.map Byeol.Inode.sansAtime (a.table.get x)
+
+Byeol.Theorems.import_after_delete_reads_everything
+  ∀ (fs after : List Byeol.Import.File) (deleting : Bool),
+  Byeol.Import.deleteSource { } deleting fs = some after →
+    (∀ (f : Byeol.Import.File), f ∈ fs → f.copy = some f.orig) →
+      ∀ (g : Byeol.Import.File),
+        g ∈ after →
+          ∀ (i : Nat),
+            i < g.orig.length →
+              ∀ (c : Bool),
+                Byeol.Import.readByte { } g i c = Byeol.Import.visible g i ∧ (Byeol.Import.visible g i).isSome = true
+
+Byeol.Theorems.import_delete_only_when_verified
+  ∀ (files : List (List Nat × List Byeol.Import.Input)) (deleting : Bool) (after : List Byeol.Import.File),
+  Byeol.Import.deleteSource { } deleting
+        (List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files) =
+      some after →
+    ∀ (f : Byeol.Import.File),
+      f ∈ List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files → f.copy = some f.orig
+
+Byeol.Theorems.import_read_never_mixes
+  ∀ (orig : List Nat) (inputs : List Byeol.Import.Input),
+  (∀ (c : List Nat), ¬Byeol.Import.Input.damage c ∈ inputs) →
+    ∀ (places : List (Nat × Bool)) (r : List Nat),
+      Byeol.Import.read { } (Byeol.Import.run { } (Byeol.Import.init orig) inputs) places = some r →
+        List.map some r =
+          List.map (fun p => Byeol.Import.visible (Byeol.Import.run { } (Byeol.Import.init orig) inputs) p.fst) places
 
 Byeol.Theorems.lazy_equals_eager_after_pull
   ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)) (h : Nat)

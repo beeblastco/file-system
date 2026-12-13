@@ -704,7 +704,6 @@ async fn delete_snapshot(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Removes a file, symlink or empty directory. A directory with entries is refused with 409.
 /// Deletes the objects a complete, verified import copied from its bucket. 409 with the
 /// verification report when any file does not match.
 async fn delete_import_source(
@@ -722,6 +721,7 @@ async fn delete_import_source(
     }
 }
 
+/// Removes a file, symlink or empty directory. A directory with entries is refused with 409.
 async fn delete_file(
     State(server): App,
     Path(id): Path<String>,
