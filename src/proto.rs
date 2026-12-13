@@ -200,6 +200,12 @@ pub enum Request {
     },
     /// What the disk holds and the most it may hold, for `statfs`.
     Usage,
+    /// Sent instead of `Hello`: revokes the session (`sub`) of `token` and nothing else, so
+    /// whoever holds a mount token can end its own session without the admin secret. The
+    /// answer is `Revoked`, also when the session was revoked already.
+    RevokeSelf {
+        token: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -279,6 +285,10 @@ pub enum Response {
         next: Option<Vec<u8>>,
     },
     Usage(Usage),
+    /// The session a `RevokeSelf` revoked.
+    Revoked {
+        sub: String,
+    },
 }
 
 /// The sum of all file sizes and the number of inodes of a disk, with its limits when it has.

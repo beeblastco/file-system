@@ -282,6 +282,17 @@ theorem listing_pages_are_one_seq (D : Nat → Nat → Option Nat) (ver : Nat �
     ∀ n, Lazy.assemble D pages n = D t0 n :=
   Lazy.listing_one_seq D ver hs t0 pages agree covered
 
+/-! ## Revoking one's own session (`Security.lean`) -/
+
+/-- A mount token that revokes its own session (`RevokeSelf`) changes what is refused for that
+session only: every other session, and tokens without one, are refused exactly as before.
+`Controls.K_revoke_by_request_reaches_another_session` shows a request-named session reaching
+another. -/
+theorem token_never_revokes_another_session (r : Security.Revocation) (own : String) (iat : Nat)
+    (sub : Option String) (other : sub ≠ some own) :
+    Security.refuses (Security.revokeSelf r own) iat sub = Security.refuses r iat sub :=
+  Security.self_revoke_spares_others r own iat sub other
+
 /-! ## Pruning revoked sessions (`Security.lean`) -/
 
 /-- Dropping a revoked session once `--max-token-life` and the grace have passed since its

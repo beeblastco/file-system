@@ -100,6 +100,9 @@ enum Incoming<'a> {
         after: Option<Vec<u8>>,
     },
     Usage,
+    RevokeSelf {
+        token: String,
+    },
 }
 
 /// `proto::Op` as it is read off the wire, in the same order, with borrowed write data.
@@ -298,6 +301,33 @@ async fn admit(
     token: &str,
     client_id: &str,
 ) -> Result<(Arc<Disk>, Claims), Refusal> {
+    let (disk, claims) = verify(server, token, client_id).await?;
+    if revoked(&disk.revocations(), &claims) {
+        return Err(Refusal::new(libc::EACCES, "mount token was revoked"));
+    }
+
+    Ok((disk, claims))
+}
+
+/// Answers `RevokeSelf`: revokes the session of a valid mount token, its own and no other.
+/// Returns the session.
+async fn revoke_self(server: &Server, token: &str) -> Result<String, Refusal> {
+    let (disk, claims) = verify(server, token, "revoke-self").await?;
+    let sub = claims
+        .sub
+        .ok_or_else(|| Refusal::new(libc::EINVAL, "the token names no session"))?;
+    disk.revoke(None, Some(&sub)).await?;
+
+    Ok(sub)
+}
+
+/// Checks a mount token and a client id, and finds the disk the token names, whatever the
+/// disk revoked.
+async fn verify(
+    server: &Server,
+    token: &str,
+    client_id: &str,
+) -> Result<(Arc<Disk>, Claims), Refusal> {
     let secrets: Vec<&[u8]> = server
         .token_secrets
         .iter()
@@ -331,9 +361,6 @@ async fn admit(
         .disk(&claims.disk)
         .await?
         .ok_or_else(|| Refusal::new(libc::ENOENT, "no such disk"))?;
-    if revoked(&disk.revocations(), &claims) {
-        return Err(Refusal::new(libc::EACCES, "mount token was revoked"));
-    }
 
     Ok((disk, claims))
 }
@@ -341,9 +368,10 @@ async fn admit(
 /// Answers one request of a session.
 async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Refusal> {
     match request {
-        Incoming::Bye | Incoming::Hello { .. } | Incoming::Watch { .. } => {
-            Err(Refusal::new(libc::EPROTO, "unexpected frame"))
-        }
+        Incoming::Bye
+        | Incoming::Hello { .. }
+        | Incoming::Watch { .. }
+        | Incoming::RevokeSelf { .. } => Err(Refusal::new(libc::EPROTO, "unexpected frame")),
         Incoming::Commit { id: 0, .. } => Err(Refusal::new(libc::EINVAL, "commit ids start at 1")),
         Incoming::Commit { .. } if !session.write => {
             Err(Refusal::new(libc::EROFS, "this mount is read-only"))
@@ -740,6 +768,13 @@ async fn talk(
     let greeted = match decode(&frame) {
         Ok(Incoming::Watch { token, client_id }) => {
             return watch(server, stream, &token, &client_id, admission).await;
+        }
+        Ok(Incoming::RevokeSelf { token }) => {
+            let revoked = revoke_self(server, &token).await;
+            admission.greeted();
+            let answer = revoked.map_or_else(refused, |sub| Response::Revoked { sub: sub });
+            let _ = write_frame(&mut stream, &answer).await;
+            return;
         }
         Ok(hello) => greet(server, hello, admission.peer).await,
         Err(_) => Err(Refusal::new(libc::EPROTO, "bad frame")),
@@ -1183,6 +1218,14 @@ mod tests {
             decode(&bincode::serialize(&Request::Usage).unwrap()).unwrap(),
             Incoming::Usage
         ));
+        let revoke = bincode::serialize(&Request::RevokeSelf {
+            token: "t".to_string(),
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&revoke).unwrap(),
+            Incoming::RevokeSelf { token } if token == "t"
+        ));
         for request in [
             Request::Hello {
                 token: String::new(),
@@ -1203,7 +1246,8 @@ mod tests {
                 | Request::Watch { .. }
                 | Request::Nodes { .. }
                 | Request::List { .. }
-                | Request::Usage => {}
+                | Request::Usage
+                | Request::RevokeSelf { .. } => {}
             }
         }
     }

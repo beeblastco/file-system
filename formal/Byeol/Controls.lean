@@ -411,6 +411,17 @@ theorem K_listing_without_version_check :
   · exact ⟨1, by subst hs; decide⟩
   · exact ⟨0, by simp [Lazy.assemble, renamedDir, hs]⟩
 
+/-! ### Revoking one's own session -/
+
+/-- K: a self-revoke that takes the session from the request. A token of session `a` asks for
+`b`, and `b`'s tokens are refused from then on. Taking the session from the token's claims, as
+`revokeSelf` does, leaves `b` alone. -/
+theorem K_revoke_by_request_reaches_another_session :
+    let r : Security.Revocation := { before := 0, subs := [] }
+    Security.refuses (Security.revoke r none (some "b")) 5 (some "b") = true ∧
+      Security.refuses (Security.revokeSelf r "a") 5 (some "b") = false := by
+  decide
+
 /-! ### Pruning revoked sessions -/
 
 /-- K: pruning without capping token life at admission. Session `s` was revoked at 10 and

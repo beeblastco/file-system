@@ -594,6 +594,43 @@ fn token_life_is_capped_and_old_revocations_are_dropped() {
     );
 }
 
+/// `byeol revoke-self` with a mount token ends that token's session, without the admin secret,
+/// and no other; again is fine; a token without a session cannot use it.
+#[test]
+fn a_token_revokes_its_own_session_only() {
+    let server = common::Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/ses", None).0, 201);
+    let (one, two) = (session_token("ses", "sbx-1"), session_token("ses", "sbx-2"));
+    let revoke_self = |token: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+            .args(["revoke-self", "--server", &server.mounts_address()])
+            .env("BYEOL_TOKEN", token)
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+        let complained = String::from_utf8_lossy(&output.stderr).into_owned();
+
+        (output.status.success(), printed + &complained)
+    };
+    let (done, printed) = revoke_self(&one);
+    assert!(done, "{printed}");
+    assert!(printed.contains(r#"{"revoked":"sbx-1"}"#), "{printed}");
+    assert_eq!(server.connect(&one, "after").err(), Some(libc::EACCES));
+    assert!(
+        server.connect(&two, "after").is_ok(),
+        "another session goes on"
+    );
+    let status = server.json("GET", "/v1/disks/ses", None).1;
+    assert_eq!(status["revoked"]["subs"], serde_json::json!(["sbx-1"]));
+    assert!(
+        revoke_self(&one).0,
+        "a session revoked already answers the same"
+    );
+    let (done, printed) = revoke_self(&token("ses", true));
+    assert!(!done && printed.contains("names no session"), "{printed}");
+    assert!(server.connect(&two, "still").is_ok());
+}
+
 /// 7: once a checkpoint holds a client's last commit and the client has been gone for
 /// `--evict-after-secs`, its commit ids are forgotten; a client still connected is kept.
 #[test]

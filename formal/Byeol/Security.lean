@@ -126,6 +126,23 @@ theorem plaintext_only_on_loopback (tls loopback insecure : Bool)
     (h : refusesBind tls loopback insecure = false) : tls = true ∨ loopback = true ∨ insecure = true := by
   cases tls <;> cases loopback <;> cases insecure <;> simp_all [refusesBind]
 
+/-- `revoke_self` in `src/server/conn.rs`: a mount token revokes the session its own claims
+name, never one the request could name. -/
+def revokeSelf (r : Revocation) (own : String) : Revocation :=
+  revoke r none (some own)
+
+/-- A token that revokes itself leaves every other session, and every iat, as it was. -/
+theorem self_revoke_spares_others (r : Revocation) (own : String) (iat : Nat)
+    (sub : Option String) (other : sub ≠ some own) :
+    refuses (revokeSelf r own) iat sub = refuses r iat sub := by
+  unfold revokeSelf
+  cases h : refuses r iat sub with
+  | true => exact revoke_monotone r none (some own) iat sub h
+  | false =>
+    cases h' : refuses (revoke r none (some own)) iat sub with
+    | false => rfl
+    | true => rw [revoke_session_apart r own iat sub other h'] at h; exact h
+
 /-! ### Pruning revoked sessions (`Revocation::pruned`, `admit` in `src/server/conn.rs`) -/
 
 /-- A revocation that keeps, for each revoked session, when it was revoked. -/

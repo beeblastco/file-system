@@ -324,6 +324,45 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     })
 }
 
+/// `byeol revoke-self`: ends the session of the mount token in BYEOL_TOKEN or `--token-file`
+/// on its server, with no admin secret. `args` are the arguments after `revoke-self`.
+pub fn revoke_self_main(args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol revoke-self --server <host:port> [--tls [--ca <pem file>]] \
+                         or --token-file <path> instead of BYEOL_TOKEN";
+    let (mut ca, mut server, mut tls, mut token_file) = (None, None, false, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let mut value = || {
+            rest.next()
+                .with_context(|| format!("{arg} needs a value\n{USAGE}"))
+        };
+        match arg.as_str() {
+            "--ca" => ca = Some(PathBuf::from(value()?)),
+            "--server" => server = Some(value()?.clone()),
+            "--tls" => tls = true,
+            "--token-file" => token_file = Some(PathBuf::from(value()?)),
+            _ => bail!("{USAGE}"),
+        }
+    }
+    let token = match (std::env::var("BYEOL_TOKEN").ok(), token_file) {
+        (Some(token), None) => TokenSource::Fixed(token),
+        (None, Some(path)) => TokenSource::File(path),
+        _ => bail!("set BYEOL_TOKEN or --token-file, one of them\n{USAGE}"),
+    };
+    let target = Target {
+        ca: ca,
+        client_id: "revoke-self".to_string(),
+        server: server.context(USAGE)?,
+        tls: tls,
+        token: token,
+        given: Arc::default(),
+    };
+    let sub = link::revoke_self(&target)?;
+    println!("{}", serde_json::json!({ "revoked": sub }));
+
+    Ok(())
+}
+
 /// Without `--max-cache-bytes` the cache keeps at most half the free space of `cache_dir`'s
 /// filesystem. On tmpfs or ramfs, whose pages count as the container's memory, also at most a
 /// quarter of the cgroup's memory limit.

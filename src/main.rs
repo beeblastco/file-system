@@ -7,6 +7,7 @@ fn main() -> ExitCode {
         Some("serve") => byeol::server::main(&args[1..]),
         Some("mount") => byeol::client::main(&args[1..]),
         Some("token") => byeol::proto::token_main(&args[1..]),
+        Some("revoke-self") => byeol::client::revoke_self_main(&args[1..]),
         Some("--version" | "version") => {
             println!("byeol {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -16,7 +17,7 @@ fn main() -> ExitCode {
             | "prefetch"),
         ) => byeol::client::control::main(command, &args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: byeol serve|mount|token|status|delegations|update-token|invalidate|speed-test|prefetch|--version [options]"
+            "usage: byeol serve|mount|token|status|delegations|update-token|invalidate|speed-test|prefetch|revoke-self|--version [options]"
         )),
     };
     match result {

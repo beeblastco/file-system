@@ -1,4 +1,4 @@
-AUDIT PASSED: 2269 declarations, 973 theorems, standard axioms only
+AUDIT PASSED: 2273 declarations, 976 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -193,6 +193,11 @@ have pruned := Byeol.Security.prune 1 20 r;
 
 Byeol.Controls.K_quota_one_late_breaks_the_limit
   Byeol.Controls.usageLate 10 0 [11] > 10 ∧ Byeol.Security.usageAfter (some 10) 0 [11] ≤ 10
+
+Byeol.Controls.K_revoke_by_request_reaches_another_session
+  have r := { before := 0, subs := [] };
+Byeol.Security.refuses (Byeol.Security.revoke r none (some "b")) 5 (some "b") = true ∧
+  Byeol.Security.refuses (Byeol.Security.revokeSelf r "a") 5 (some "b") = false
 
 Byeol.Controls.K_revoke_forgets_breaks_monotone
   Byeol.Security.refuses { before := 0, subs := ["a"] } 5 (some "a") = true ∧
@@ -499,6 +504,10 @@ Byeol.Theorems.token_admission_sound
 Byeol.Theorems.token_kid_names_a_held_secret
   ∀ (current : Nat) (previous : Option Nat) (kid k : Nat),
   Byeol.Security.secretFor (current :: previous.toList) kid = some k → k = kid ∧ (kid = current ∨ previous = some kid)
+
+Byeol.Theorems.token_never_revokes_another_session
+  ∀ (r : Byeol.Security.Revocation) (own : String) (iat : Nat) (sub : Option String),
+  sub ≠ some own → Byeol.Security.refuses (Byeol.Security.revokeSelf r own) iat sub = Byeol.Security.refuses r iat sub
 
 Byeol.Theorems.whole_lease_single_writer
   ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h c conn : Nat},
