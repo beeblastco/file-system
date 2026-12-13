@@ -34,7 +34,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, watch};
@@ -107,6 +107,8 @@ pub struct Disk {
     pub counters: super::metrics::DiskCounters,
     /// Mount connections to this disk now, notification connections included.
     connections: Arc<AtomicUsize>,
+    /// The request connections of mounts, by connection number.
+    mounts: Arc<Mutex<HashMap<u64, Mount>>>,
     flush_kick: Notify,
     /// What the operator calls the disk. Kept in the store.
     label: Mutex<Option<String>>,
@@ -139,15 +141,82 @@ pub struct Disk {
     watchers: watch::Sender<()>,
 }
 
-/// A connection's place among a disk's connections, given back when it is dropped.
+/// A connection's place among a disk's connections, and a mount's among its mounts, given
+/// back when it is dropped.
 pub struct Connected {
     count: Arc<AtomicUsize>,
+    mount: Option<(u64, Arc<Mutex<HashMap<u64, Mount>>>)>,
 }
 
 impl Drop for Connected {
     fn drop(&mut self) {
         self.count.fetch_sub(1, Ordering::SeqCst);
+        if let Some((connection, mounts)) = &self.mount {
+            mounts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(connection);
+        }
     }
+}
+
+/// The request connection of one mount, as `GET /v1/disks/{id}/clients` shows it. `client`
+/// is its name among the writers (`ro:` before it for a read-only one).
+pub struct Mount {
+    pub address: String,
+    pub client: String,
+    pub connected_at: u64,
+    pub io: Arc<Io>,
+    pub sub: Option<String>,
+    pub write: bool,
+}
+
+/// What one connection asked for and moved, counted as it goes.
+#[derive(Default)]
+pub struct Io {
+    pub bytes_in: AtomicU64,
+    pub bytes_out: AtomicU64,
+    pub commits: AtomicU64,
+    pub requests: AtomicU64,
+}
+
+/// One mount in `Disk::clients`, with the lease it works under now.
+#[derive(Serialize)]
+pub struct ClientStatus {
+    pub address: String,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub client: String,
+    pub commits: u64,
+    pub connected_at: u64,
+    pub delegations: usize,
+    pub lease: &'static str,
+    pub requests: u64,
+    pub sub: Option<String>,
+    pub write: bool,
+}
+
+/// Who writes a disk now, for `GET /v1/disks/{id}/leases`.
+#[derive(Serialize)]
+pub struct LeaseStatus {
+    pub delegations: Vec<DelegationStatus>,
+    pub whole: Option<String>,
+    pub writers: Vec<WriterStatus>,
+}
+
+#[derive(Serialize)]
+pub struct DelegationStatus {
+    pub dir: Ino,
+    pub holder: String,
+    pub path: Option<String>,
+    pub recalled: bool,
+}
+
+/// A writer, `connected` false while its connection is gone and it is within the grace.
+#[derive(Serialize)]
+pub struct WriterStatus {
+    pub client: String,
+    pub connected: bool,
 }
 
 /// The table of a disk at `seq`: the body of a checkpoint or snapshot object. `writers` is
@@ -699,16 +768,106 @@ impl Disk {
         }
     }
 
-    /// A place for one more connection, or None when the disk has `max` already.
-    pub fn connect(&self, max: usize) -> Option<Connected> {
+    /// A place for one more connection, or None when the disk has `max` already. `mount` is
+    /// the request connection of a mount, by its connection number, listed until it ends.
+    pub fn connect(&self, max: usize, mount: Option<(u64, Mount)>) -> Option<Connected> {
         if self.connections.fetch_add(1, Ordering::SeqCst) >= max {
             self.connections.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
+        let mount = mount.map(|(connection, mount)| {
+            let mut mounts = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
+            mounts.insert(connection, mount);
+
+            (connection, self.mounts.clone())
+        });
 
         Some(Connected {
             count: self.connections.clone(),
+            mount: mount,
         })
+    }
+
+    /// The mounts connected now, oldest first, each with the lease it works under and what it
+    /// moved so far.
+    pub fn clients(&self) -> Vec<ClientStatus> {
+        let state = self.lock();
+        let delegations = state.leases.delegation_list();
+        let mounts = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut clients: Vec<(u64, ClientStatus)> = mounts
+            .iter()
+            .map(|(connection, mount)| {
+                let lease = match () {
+                    _ if state.leases.whole() == Some(mount.client.as_str()) => "whole",
+                    _ if state.leases.writes(&mount.client, *connection) => "shared",
+                    _ => "read-only",
+                };
+                let held = delegations
+                    .iter()
+                    .filter(|(_, holder, _)| *holder == mount.client);
+                let status = ClientStatus {
+                    address: mount.address.clone(),
+                    bytes_in: mount.io.bytes_in.load(Ordering::Relaxed),
+                    bytes_out: mount.io.bytes_out.load(Ordering::Relaxed),
+                    client: mount.client.clone(),
+                    commits: mount.io.commits.load(Ordering::Relaxed),
+                    connected_at: mount.connected_at,
+                    delegations: held.count(),
+                    lease: lease,
+                    requests: mount.io.requests.load(Ordering::Relaxed),
+                    sub: mount.sub.clone(),
+                    write: mount.write,
+                };
+
+                (*connection, status)
+            })
+            .collect();
+        clients.sort_by_key(|(connection, _)| *connection);
+
+        clients.into_iter().map(|(_, status)| status).collect()
+    }
+
+    /// Who holds the whole lease and which delegations, and every writer.
+    pub fn leases(&self) -> LeaseStatus {
+        let mut state = self.lock();
+        state.leases.busy(Instant::now());
+        let table = &state.head.table;
+        let delegations = state.leases.delegation_list().into_iter();
+
+        LeaseStatus {
+            delegations: delegations
+                .map(|(dir, holder, recalled)| DelegationStatus {
+                    dir: dir,
+                    holder: holder,
+                    path: table.dir_path(dir),
+                    recalled: recalled,
+                })
+                .collect(),
+            whole: state.leases.whole().map(str::to_string),
+            writers: state
+                .leases
+                .writer_list()
+                .into_iter()
+                .map(|(client, connected)| WriterStatus {
+                    client: client,
+                    connected: connected,
+                })
+                .collect(),
+        }
+    }
+
+    /// Takes the whole lease, the delegations and the place as a writer away from `client`,
+    /// at an operator's word. The mount learns it at its next pull: what it kept back is
+    /// dropped and listed, and it turns read-only; one that kept nothing back joins again.
+    /// False when `client` is not a writer of the disk.
+    pub fn release(&self, client: &str) -> bool {
+        let released = self.lock().leases.evict(client, Instant::now());
+        if released {
+            self.lease_kick.notify_waiters();
+            self.watchers.send_replace(());
+        }
+
+        released
     }
 
     /// How many connections the disk has now.
@@ -931,6 +1090,7 @@ impl Disk {
             commit_kick: Notify::new(),
             counters: Default::default(),
             connections: Arc::new(AtomicUsize::new(0)),
+            mounts: Arc::default(),
             flush_kick: Notify::new(),
             label: Mutex::new(label),
             last_used: Mutex::new(Instant::now()),

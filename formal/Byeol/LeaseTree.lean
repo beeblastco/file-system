@@ -175,6 +175,9 @@ theorem sub_step (parent : Nat → Option Nat) (s : Leases) (i : Input)
     · split <;> exact sub_same _ _ rfl
     · exact sub_refl _
   | tick now => exact Leases.sub_expire s now
+  | evict c now => simp only [step]; split
+                   · exact Leases.sub_remove s c now
+                   · exact sub_refl _
 
 theorem inside_succ {parent : Nat → Option Nat} {x a : Nat} :
     ∀ {f : Nat}, Leases.inside parent x a f = true → Leases.inside parent x a (f + 1) = true := by
@@ -557,6 +560,9 @@ theorem dl_step (parent : Nat → Option Nat) {s : Leases} (h : DlOk s.recallDea
   | guard on => exact h
   | shipped c now => exact dl_shipped h c now
   | tick now => exact dl_expire h now
+  | evict c now => simp only [step]; split
+                   · exact dl_remove h c now
+                   · exact h
 
 theorem dl_run (parent : Nat → Option Nat) (inputs : List Input) :
     DlOk (run parent inputs).recallDeadline := by

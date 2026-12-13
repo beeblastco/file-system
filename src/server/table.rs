@@ -297,6 +297,22 @@ impl Table {
         }
     }
 
+    /// The path of directory `ino`, `/` for the root. None when it is not a directory.
+    pub fn dir_path(&self, ino: Ino) -> Option<String> {
+        let mut names = Vec::new();
+        let mut at = ino;
+        while let Some(up) = self.parent(at) {
+            let entries = self.dir(up).ok()?;
+            let (name, _) = entries.iter().find(|(_, child)| **child == at)?;
+            names.push(String::from_utf8_lossy(name).into_owned());
+            at = up;
+        }
+        self.dir(ino).ok()?;
+        names.reverse();
+
+        Some(format!("/{}", names.join("/")))
+    }
+
     /// An empty disk: only the root directory.
     pub fn fresh(disk: &str, root: Owner, time_ns: i64) -> Table {
         let inode = Inode {

@@ -1,4 +1,4 @@
-AUDIT PASSED: 2204 declarations, 940 theorems, standard axioms only
+AUDIT PASSED: 2218 declarations, 949 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -149,6 +149,11 @@ Byeol.Controls.K_bucket_clock_ahead_loses_local_write
 Byeol.Controls.K_delete_at_now_admits_its_second
   Byeol.Security.refuses (Byeol.Security.revoke { before := 0, subs := [] } (some 10) none) 10 none = false ∧
   Byeol.Security.refuses (Byeol.Security.delete { before := 0, subs := [] } 10) 10 none = true
+
+Byeol.Controls.K_evict_keeps_the_whole_lease
+  Byeol.Controls.soleHolder.Inv ∧
+  ¬(Byeol.Controls.evictWriterOnly Byeol.Controls.soleHolder 1).Inv ∧
+    (Byeol.Lease.step (fun x => none) Byeol.Controls.soleHolder (Byeol.Lease.Input.evict 1 5)).Inv
 
 Byeol.Controls.K_lazy_unchecked_fetch_misses_a_change
   have c := Byeol.Lazy.run Byeol.Controls.lazyS false (Byeol.Lazy.start 0) Byeol.Controls.lazyAnswers;

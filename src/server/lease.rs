@@ -193,6 +193,30 @@ impl LeaseTable {
         self.delegations.len()
     }
 
+    /// Every delegation as `(directory, holder, recalled)`, by directory.
+    pub fn delegation_list(&self) -> Vec<(Ino, String, bool)> {
+        let mut list: Vec<(Ino, String, bool)> = self
+            .delegations
+            .iter()
+            .map(|(dir, delegation)| (*dir, delegation.holder.clone(), delegation.recalled))
+            .collect();
+        list.sort();
+
+        list
+    }
+
+    /// Takes away everything `client` holds, at an operator's word: its place as a writer, the
+    /// whole lease and its delegations, as if it had been silent for the grace. Its next commit
+    /// is refused and its next pull says read-only. False when it holds nothing.
+    pub fn evict(&mut self, client: &str, now: Instant) -> bool {
+        if !self.writers.contains_key(client) {
+            return false;
+        }
+        self.remove(client, now);
+
+        true
+    }
+
     /// What a commit of `client` hands out when it is a shared writer: the directories that
     /// its `Create` ops with `ino` 0 make outside its own delegations, which it will change
     /// alone, and inode numbers when it needs them. It needs them for its first delegation, and
@@ -552,6 +576,18 @@ impl LeaseTable {
     /// How many writable mounts the disk has.
     pub fn writers(&self) -> usize {
         self.writers.len()
+    }
+
+    /// Every writer as `(client, connected)`, by client.
+    pub fn writer_list(&self) -> Vec<(String, bool)> {
+        let mut list: Vec<(String, bool)> = self
+            .writers
+            .iter()
+            .map(|(client, writer)| (client.clone(), writer.connected))
+            .collect();
+        list.sort();
+
+        list
     }
 
     /// True when this connection may commit.

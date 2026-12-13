@@ -6,12 +6,12 @@
 //! borrows write data from the frame, so the bytes of a commit go from the socket buffer to the
 //! log without another copy.
 
-use super::disk::{Change, Connected, Disk, Revocation};
+use super::disk::{Change, Connected, Disk, Io, Mount, Revocation};
 use super::table::{LogOp, Refusal};
 use super::{Server, is_disk_id};
 use crate::proto::{
     Audience, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Op, Response, is_sub,
-    verify_token,
+    unix_now, verify_token,
 };
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
@@ -159,6 +159,7 @@ struct Session {
     connection: u64,
     disk: Arc<Disk>,
     ends_at: Instant,
+    io: Arc<Io>,
     lease: Lease,
     write: bool,
 }
@@ -446,7 +447,7 @@ async fn expire(stream: &mut (impl AsyncWrite + Unpin)) {
 /// Checks the `Hello` of a new connection and hands out its lease. A new writer waits here
 /// while the holder of the whole lease shares it. A read-only connection is known by its client
 /// id under `ro:`, so its pulls and goodbye never touch the removed files a writer holds.
-async fn greet(server: &Server, hello: Incoming<'_>) -> Result<Session, Refusal> {
+async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Session, Refusal> {
     let Incoming::Hello {
         token,
         client_id,
@@ -457,11 +458,26 @@ async fn greet(server: &Server, hello: Incoming<'_>) -> Result<Session, Refusal>
         return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello"));
     };
     let (disk, claims) = admit(server, &token, &client_id).await?;
-    let slot = disk
-        .connect(server.limits.max_disk_connections)
-        .ok_or_else(|| Refusal::new(libc::EBUSY, "the disk has too many connections"))?;
     let connection = server.next_connection.fetch_add(1, Ordering::Relaxed);
     let client_id = client_key(&claims, &client_id);
+    let io = Arc::new(Io::default());
+    let mount = Mount {
+        address: peer.to_string(),
+        client: match claims.write {
+            true => client_id.clone(),
+            false => format!("ro:{client_id}"),
+        },
+        connected_at: unix_now(),
+        io: io.clone(),
+        sub: claims.sub.clone(),
+        write: claims.write,
+    };
+    let slot = disk
+        .connect(
+            server.limits.max_disk_connections,
+            Some((connection, mount)),
+        )
+        .ok_or_else(|| Refusal::new(libc::EBUSY, "the disk has too many connections"))?;
     let (lease, client_id) = match claims.write {
         true => {
             let lease = disk
@@ -476,6 +492,7 @@ async fn greet(server: &Server, hello: Incoming<'_>) -> Result<Session, Refusal>
     Ok(Session {
         _slot: slot,
         clean: false,
+        io: io,
         client_id: client_id,
         connection: connection,
         disk: disk,
@@ -656,7 +673,7 @@ async fn talk(
         Ok(Incoming::Watch { token, client_id }) => {
             return watch(server, stream, &token, &client_id, admission).await;
         }
-        Ok(hello) => greet(server, hello).await,
+        Ok(hello) => greet(server, hello, admission.peer).await,
         Err(_) => Err(Refusal::new(libc::EPROTO, "bad frame")),
     };
     admission.greeted();
@@ -716,7 +733,15 @@ async fn talk(
             }
             Ok(None) => break,
             Ok(Some(request)) => {
+                let io = &session.io;
+                io.requests.fetch_add(1, Ordering::Relaxed);
+                io.bytes_in
+                    .fetch_add(frame.len() as u64 + 4, Ordering::Relaxed);
+                let commit = matches!(request, Incoming::Commit { .. });
                 let response = answer(&session, request).await.unwrap_or_else(refused);
+                if commit && matches!(response, Response::Committed { .. }) {
+                    io.commits.fetch_add(1, Ordering::Relaxed);
+                }
                 session.touch(false);
                 response
             }
@@ -737,7 +762,14 @@ async fn talk(
             )
             .await
             .is_ok(),
-            other => other.is_ok(),
+            other => other
+                .inspect(|sent| {
+                    session
+                        .io
+                        .bytes_out
+                        .fetch_add(*sent as u64, Ordering::Relaxed);
+                })
+                .is_ok(),
         };
         if frame.capacity() > KEPT_BUFFER_BYTES {
             frame = Vec::new();
@@ -788,7 +820,7 @@ async fn watch(
     admission.greeted();
     let slot = admitted.and_then(|(disk, claims)| {
         let slot = disk
-            .connect(server.limits.max_disk_connections)
+            .connect(server.limits.max_disk_connections, None)
             .ok_or_else(|| Refusal::new(libc::EBUSY, "the disk has too many connections"))?;
         Ok((disk, claims, slot))
     });
@@ -815,7 +847,7 @@ async fn watch(
             let sent = write_frame(&mut stream, &notice);
             if !matches!(
                 tokio::time::timeout(UNASKED_WRITE_TIMEOUT, sent).await,
-                Ok(Ok(()))
+                Ok(Ok(_))
             ) {
                 return;
             }
@@ -842,10 +874,11 @@ async fn watch(
     }
 }
 
+/// Sends one frame and returns its length.
 async fn write_frame<T: Serialize>(
     stream: &mut (impl AsyncWrite + Unpin),
     message: &T,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let mut frame = vec![0u8; 4];
     block_in_place(|| bincode::serialize_into(&mut frame, message))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -858,8 +891,9 @@ async fn write_frame<T: Serialize>(
     }
     frame[..4].copy_from_slice(&(length as u32).to_le_bytes());
     stream.write_all(&frame).await?;
+    stream.flush().await?;
 
-    stream.flush().await
+    Ok(frame.len())
 }
 
 #[cfg(test)]

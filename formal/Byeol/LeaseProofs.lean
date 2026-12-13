@@ -344,6 +344,9 @@ theorem inv_step (parent : Nat → Option Nat) {s : Leases} (inv : Inv s) (i : I
       · exact inv
     · exact inv
   | tick now => exact inv_expire inv now
+  | evict c now => simp only [step]; split
+                   · exact inv_remove inv c now
+                   · exact inv
 
 theorem inv_run (parent : Nat → Option Nat) (inputs : List Input) : Inv (run parent inputs) := by
   unfold run

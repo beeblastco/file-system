@@ -292,6 +292,8 @@ inductive Input where
   | shipped (c now : Nat)
   /-- The commit path's `tick`: the expiry every commit runs first. -/
   | tick (now : Nat)
+  /-- An operator takes everything `c` holds away (`LeaseTable::evict`, `POST .../leases/release`). -/
+  | evict (c now : Nat)
   deriving Repr
 
 def step (parent : Nat → Option Nat) (s : Leases) : Input → Leases
@@ -310,6 +312,7 @@ def step (parent : Nat → Option Nat) (s : Leases) : Input → Leases
   | .guard on => { s with guarded := on }
   | .shipped c now => s.shipped c now
   | .tick now => s.expire now
+  | .evict c now => if (s.find c).isSome then s.remove c now else s
 
 def run (parent : Nat → Option Nat) (inputs : List Input) : Leases :=
   inputs.foldl (step parent) empty

@@ -2566,3 +2566,99 @@ fn disk_labels_are_kept_and_listed() {
     assert_eq!(server.json("DELETE", "/v1/disks/lab?purge=1", None).0, 204);
     assert_eq!(server.json("GET", "/v1/disks", None).1["labels"], json!({}));
 }
+
+/// The admin API lists the mounts of a disk with their session, address, connect time, lease
+/// and what they moved, and who holds which lease; a mount that leaves drops out.
+#[test]
+fn status_lists_clients_leases_and_io() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/seen", None).0, 201);
+    let token = |sub: &str, write: bool| {
+        mint_token(
+            TOKEN_SECRET.as_bytes(),
+            &Claims {
+                aud: Audience::Mount,
+                disk: "seen".to_string(),
+                exp: unix_now() + 600,
+                iat: unix_now(),
+                write: write,
+                sub: Some(sub.to_string()),
+            },
+        )
+    };
+    let started = unix_now();
+    let mut writer = server.connect(&token("sandbox-a", true), "a").unwrap();
+    writer.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], true);
+    let mut reader = server.connect(&token("sandbox-b", false), "b").unwrap();
+    assert!(reader.read(2, 0, 10).is_empty());
+
+    let clients = |server: &Harness| {
+        let (status, body) = server.json("GET", "/v1/disks/seen/clients", None);
+        assert_eq!(status, 200, "{body}");
+        body["clients"].as_array().unwrap().clone()
+    };
+    let listed = clients(&server);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let (a, b) = (&listed[0], &listed[1]);
+    assert_eq!(a["client"], "sandbox-a/a");
+    assert_eq!(a["sub"], "sandbox-a");
+    assert_eq!(a["lease"], "whole");
+    assert_eq!(a["write"], true);
+    assert_eq!(a["commits"], 1);
+    assert_eq!(b["client"], "ro:sandbox-b/b");
+    assert_eq!(b["sub"], "sandbox-b");
+    assert_eq!(b["lease"], "read-only");
+    assert_eq!(b["write"], false);
+    for client in [a, b] {
+        assert_eq!(client["address"], "127.0.0.1");
+        let at = client["connected_at"].as_u64().unwrap();
+        assert!(at >= started && at <= unix_now(), "{client}");
+        assert!(client["bytes_in"].as_u64().unwrap() > 0, "{client}");
+        assert!(client["bytes_out"].as_u64().unwrap() > 0, "{client}");
+    }
+    let before = (
+        a["requests"].as_u64().unwrap(),
+        a["bytes_in"].as_u64().unwrap(),
+    );
+    writer.commit(vec![write(2, 0, &[7u8; 4096])], true);
+    let after = &clients(&server)[0];
+    assert_eq!(after["commits"], 2);
+    assert_eq!(after["requests"].as_u64().unwrap(), before.0 + 1);
+    assert!(after["bytes_in"].as_u64().unwrap() >= before.1 + 4096);
+
+    let (status, leases) = server.json("GET", "/v1/disks/seen/leases", None);
+    assert_eq!(status, 200);
+    assert_eq!(leases["whole"], "sandbox-a/a");
+    assert_eq!(
+        leases["writers"],
+        json!([{ "client": "sandbox-a/a", "connected": true }])
+    );
+    assert_eq!(leases["delegations"], json!([]));
+
+    reader.bye();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while clients(&server).len() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the closed mount is still listed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(clients(&server)[0]["client"], "sandbox-a/a");
+    let release = |client: &str| {
+        let body = json!({ "client": client });
+        server
+            .json("POST", "/v1/disks/seen/leases/release", Some(body))
+            .0
+    };
+    assert_eq!(release("nobody"), 404);
+    assert_eq!(release("sandbox-a/a"), 200);
+    assert_eq!(clients(&server)[0]["lease"], "read-only");
+    assert_eq!(
+        writer.commit_error(vec![write(2, 0, b"late")]),
+        libc::ESTALE
+    );
+    let (lease, _, _) = writer.pull(writer.head_seq, false);
+    assert_eq!(lease, Lease::ReadOnly);
+    assert_eq!(server.json("GET", "/v1/disks/missing/clients", None).0, 404);
+}

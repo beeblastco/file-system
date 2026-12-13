@@ -235,6 +235,33 @@ theorem K4_no_recall_breaks_whole_exclusivity :
     (by decide)
   exact absurd this (by decide)
 
+/-! ### An operator's eviction that leaves the whole lease behind -/
+
+/-- Client 1 writes alone and holds the whole lease. -/
+def soleHolder : Lease.Leases :=
+  { Lease.empty with
+    writers := [{ client := 1, conn := 1, connected := true, seen := 0, asked := 0, flushed := 0 }]
+    whole := some 1 }
+
+/-- An eviction that only drops the writer, as `LeaseTable::evict` would without `remove`. -/
+def evictWriterOnly (s : Lease.Leases) (c : Nat) : Lease.Leases :=
+  { s with writers := s.writers.filter (·.client != c) }
+
+/-- K: such an eviction leaves a holder of the whole lease that is no writer, which `Inv` rules
+out: no other mount could ever be let in. The real `evict` keeps `Inv`. -/
+theorem K_evict_keeps_the_whole_lease :
+    Lease.Leases.Inv soleHolder ∧ ¬ Lease.Leases.Inv (evictWriterOnly soleHolder 1) ∧
+      Lease.Leases.Inv (Lease.step (fun _ => none) soleHolder (.evict 1 5)) := by
+  refine ⟨fun h hh => ?_, fun h => ?_, Lease.Leases.inv_step _ (fun h hh => ?_) _⟩
+  · simp only [soleHolder, Lease.empty, Option.some.injEq] at hh
+    subst hh
+    exact ⟨fun w hw => by simp [soleHolder, Lease.empty] at hw; simp [hw], ⟨_, List.mem_cons_self, rfl⟩⟩
+  · obtain ⟨_, w, hw, _⟩ := h 1 rfl
+    simp [evictWriterOnly, soleHolder] at hw
+  · simp only [soleHolder, Lease.empty, Option.some.injEq] at hh
+    subst hh
+    exact ⟨fun w hw => by simp [soleHolder, Lease.empty] at hw; simp [hw], ⟨_, List.mem_cons_self, rfl⟩⟩
+
 /-! ### K5: a recall that never passes over a silent holder -/
 
 def recallForever (s : Lease.Leases) (now : Nat) : Lease.Leases × Option Nat :=

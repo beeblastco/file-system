@@ -173,6 +173,12 @@ struct RestoreQuery {
     save_as: Option<String>,
 }
 
+/// The writer whose leases an operator takes away, by the name `/clients` shows.
+#[derive(Deserialize)]
+struct ReleaseRequest {
+    client: String,
+}
+
 /// Tokens of a disk issued before `before`, in Unix seconds, are refused.
 #[derive(Deserialize)]
 struct RevokeRequest {
@@ -702,6 +708,14 @@ async fn change_exclude(
     Ok(Json(json!({ "exclude": exclude })))
 }
 
+/// The mounts connected to a disk now: session, address, when they connected, the lease they
+/// work under and what they moved.
+async fn list_clients(State(server): App, Path(id): Path<String>) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+
+    Ok(Json(json!({ "clients": disk.clients() })))
+}
+
 async fn list_files(
     State(server): App,
     Path(id): Path<String>,
@@ -716,6 +730,13 @@ async fn list_files(
         .collect();
 
     Ok(Json(json!({ "files": files })))
+}
+
+/// Who writes a disk: the holder of the whole lease, every writer and every delegation.
+async fn list_leases(State(server): App, Path(id): Path<String>) -> Api<Json<disk::LeaseStatus>> {
+    let disk = existing(&server, &id).await?;
+
+    Ok(Json(disk.leases()))
 }
 
 async fn list_snapshots(
@@ -831,6 +852,21 @@ async fn rename_file(
 
 /// Restores a snapshot. With `save_as` the head is saved as that snapshot first, with nothing
 /// committed between the two; a `save_as` that exists is refused before anything happens.
+/// Takes the whole lease, the delegations and the place as a writer away from one mount, for
+/// a holder that is stuck. 404 when it is not a writer of the disk.
+async fn release_leases(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(body): Json<ReleaseRequest>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    if !disk.release(&body.client) {
+        return Err(refuse(StatusCode::NOT_FOUND, "no such writer"));
+    }
+
+    Ok(Json(json!({ "released": body.client })))
+}
+
 async fn restore_snapshot(
     State(server): App,
     Path((id, name)): Path<(String, String)>,
@@ -886,6 +922,9 @@ fn router(server: Arc<Server>) -> Router {
             put(create_disk).get(get_disk).delete(delete_disk),
         )
         .route("/v1/disks/{id}/branches", post(create_branch))
+        .route("/v1/disks/{id}/clients", get(list_clients))
+        .route("/v1/disks/{id}/leases", get(list_leases))
+        .route("/v1/disks/{id}/leases/release", post(release_leases))
         .route("/v1/disks/{id}/credentials", put(set_credentials))
         .route("/v1/disks/{id}/diff", get(diff))
         .route("/v1/disks/{id}/exclude", post(change_exclude))

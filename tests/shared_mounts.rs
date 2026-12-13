@@ -1920,3 +1920,78 @@ fn whole_lease_returns_when_the_second_writer_leaves() {
         left.elapsed()
     );
 }
+
+/// An operator takes the lease away from a holder that is stuck with changes it never shipped:
+/// the API lists it, releases it, and the holder drops what it kept back, says so, and turns
+/// read-only while the disk stays writable for others.
+#[test]
+fn admin_force_release_turns_holder_read_only() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let holder = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let a = holder.path();
+    fs::write(a.join("kept.txt"), "shipped").unwrap();
+    File::open(a.join("kept.txt")).unwrap().sync_all().unwrap();
+    let clients: serde_json::Value =
+        serde_json::from_slice(&server.api("GET", "/v1/disks/main/clients", None).unwrap())
+            .unwrap();
+    let client = clients["clients"][0]["client"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(clients["clients"][0]["lease"], "whole");
+
+    // Freeze the holder right after a change it has not shipped. Again when its tick won.
+    let mut round = 0;
+    let stuck = loop {
+        round += 1;
+        let stuck = format!("stuck-{round}.txt");
+        fs::write(a.join(&stuck), "never shipped").unwrap();
+        holder.signal(libc::SIGSTOP);
+        std::thread::sleep(Duration::from_millis(300));
+        let shipped = server.api("GET", "/v1/disks/main/file", Some(&format!("/{stuck}")));
+        if shipped.is_none() {
+            break stuck;
+        }
+        assert!(round < 5, "the change was shipped every time");
+        holder.signal(libc::SIGCONT);
+    };
+    let released = server.post_json(
+        "/v1/disks/main/leases/release",
+        &serde_json::json!({ "client": client }),
+    );
+    assert!(released.is_some());
+    let leases: serde_json::Value =
+        serde_json::from_slice(&server.api("GET", "/v1/disks/main/leases", None).unwrap()).unwrap();
+    assert_eq!(leases["whole"], serde_json::Value::Null);
+    assert_eq!(leases["writers"], serde_json::json!([]));
+    holder.signal(libc::SIGCONT);
+    eventually(
+        "the holder to drop its change and turn read-only",
+        Duration::from_secs(10),
+        || {
+            let refused = fs::write(a.join("more.txt"), "x");
+            !a.join(&stuck).exists()
+                && refused.is_err_and(|error| error.kind() == ErrorKind::ReadOnlyFilesystem)
+        },
+    );
+    assert_eq!(read(a.join("kept.txt")), "shipped");
+    let other = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    fs::write(other.path().join("after.txt"), "the disk stays writable").unwrap();
+    File::open(other.path().join("after.txt"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    assert!(other.stop().0);
+    let (clean, printed) = holder.stop();
+    assert!(
+        !clean,
+        "a mount that dropped changes exits non-zero: {printed}"
+    );
+    assert!(
+        printed.contains("LEASE LOST") && printed.contains(&format!("create /{stuck}")),
+        "{printed}"
+    );
+}
