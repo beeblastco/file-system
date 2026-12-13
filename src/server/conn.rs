@@ -292,6 +292,9 @@ async fn admit(
     if !is_disk_id(&claims.disk)
         || client_id.is_empty()
         || client_id.len() > MAX_CLIENT_ID_BYTES
+        || !client_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || bad_sub
     {
         return Err(Refusal::new(
@@ -708,10 +711,13 @@ fn revoked(revocations: &watch::Receiver<Arc<Revocation>>, claims: &Claims) -> b
 }
 
 /// The name a connection of `client_id` is known by on its disk: the session and the client
-/// id, so no token takes over another session's writer, resend state or removed files. A
-/// session id holds no `/`, so the name says where one ends.
+/// id, so no token takes over another session's writer, resend state or removed files. Neither
+/// holds a `/` or `:`, so the name says where one ends; without a session it is the client id.
 fn client_key(claims: &Claims, client_id: &str) -> String {
-    format!("{}/{client_id}", claims.sub.as_deref().unwrap_or(""))
+    match claims.sub.as_deref() {
+        Some(sub) => format!("{sub}/{client_id}"),
+        None => client_id.to_string(),
+    }
 }
 
 /// When a connection whose token expires at `exp`, in Unix seconds, has to end.

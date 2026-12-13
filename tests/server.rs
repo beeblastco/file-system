@@ -204,7 +204,7 @@ fn core_path() {
             sub: None,
         },
     );
-    let tampered = server.token("main", false).replacen("v1.", "v1.A", 1);
+    let tampered = server.token("main", false).replacen("v2.", "v2.A", 1);
     for bad in [
         expired.as_str(),
         forged.as_str(),

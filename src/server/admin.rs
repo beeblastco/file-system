@@ -790,9 +790,12 @@ async fn revoke_tokens(
     let disk = existing(&server, &id).await?;
     let revocation = disk.revoke(body.before, body.sub.as_deref()).await?;
 
-    Ok(Json(
-        json!({ "before": revocation.before, "sub": body.sub }),
-    ))
+    let mut answer = json!({ "before": revocation.before });
+    if let Some(sub) = body.sub {
+        answer["sub"] = json!(sub);
+    }
+
+    Ok(Json(answer))
 }
 
 fn router(server: Arc<Server>) -> Router {
