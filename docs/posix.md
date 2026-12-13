@@ -6,7 +6,7 @@ Last run: 2026-12-13, Linux 7.0, pjdfstest commit `85a8aea`. The applications ra
 
 | Suite | Pass | Skip | Fail |
 | - | - | - | - |
-| pjdfstest, 238 test files | 109 | 129 | 0 |
+| pjdfstest, 238 test files | 134 | 104 | 0 |
 | Applications, 6 checks | 6 | 0 | 0 |
 
 ## Run it
@@ -34,13 +34,11 @@ All on one mount.
 
 ## pjdfstest known failures
 
-Every failure has one of three causes. The list of files is in `tests/posix/known-skips.tsv`.
+Every failure has one cause. The list of files is in `tests/posix/known-skips.tsv`.
 
 | Cause | Files | Fix |
 | - | - | - |
-| Byeol makes no FIFOs, device nodes or Unix sockets: `mknod` and `bind` get `EPERM`. Every later step on that file fails too. | 44 (all of `mkfifo/`, most of `mknod/`, and the file-type loops in `chmod`, `chown`, `link`, `open`, `rename`, `rmdir`, `symlink`, `unlink`) | Work item BS-19. Re-run with the special-file types taken out of pjdfstest's loops, these files show no other failure. |
-| A lookup of a name longer than 255 bytes answers `ENOENT` instead of `ENAMETOOLONG`. Creating such a name is already refused correctly. | 8 (`chmod/02`, `chown/02`, `ftruncate/02`, `link/02`, `rename/01`, `rmdir/02`, `truncate/02`, `unlink/02`) | A length check at the top of the mount's `lookup`. |
-| Byeol keeps no access time: `atime` reads as `mtime`, and `utimensat` does not set it. | 6 (`utimensat/00`, `02`, `04`, `05`, `08`, `09`) | An `atime_ns` in the inode attributes, set by `SetAttr`. |
+| Byeol makes no device nodes: `mknod` of a block or character device gets `EPERM`, as mounts are `nodev`. Every later step on that file fails too. FIFOs and Unix sockets work. | 33 (the block and character device loops in `chmod`, `chown`, `link`, `mkdir`, `mkfifo`, `mknod`, `open`, `rename`, `rmdir`, `symlink`, `unlink`, `utimensat`) | None planned: a device node on a shared disk would reach devices of whichever host mounts it. |
 
 The other 71 skips are files pjdfstest runs no checks for on Linux or on FUSE: `chflags`, NFSv4 ACLs, FreeBSD-only cases, birth time. `run.sh` marks a file so when its whole output is pjdfstest's one-line early exit.
 
