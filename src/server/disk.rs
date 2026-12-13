@@ -1,7 +1,8 @@
 //! One disk: its table in memory, its log on local disk, and its segments, checkpoints and
 //! snapshots in the object store.
 //!
-//! Everything a caller waits for is made durable on local disk only. A commit, a snapshot and a
+//! Everything a caller waits for is made durable on local disk only, unless the disk asks for
+//! `Ack::Store`: a durable commit then also waits for its segment in the store. A commit, a snapshot and a
 //! snapshot delete are records appended to the active log file under `wal/`; a new disk or
 //! branch is a `seed` file. The uploader then brings the store up to date in the background:
 //! it publishes the seed, puts sealed log files in the store as segment objects (keeping them
@@ -369,6 +370,8 @@ pub struct Status {
     pub import: Option<super::import::Status>,
     /// Which tokens the disk refuses, for anyone that checks tokens of this disk itself.
     pub revoked: Revocation,
+    /// When durable commits are acknowledged.
+    pub ack: Ack,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub immutable: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -470,11 +473,26 @@ struct TrashRecord {
     deleted_at: u64,
 }
 
+/// When a durable commit of a disk is acknowledged: once its log record is synced in the data
+/// dir (`local`, the default), or once the segment holding it is in the store (`store`), so
+/// losing the data dir loses no acknowledged write and another server can take the disk over
+/// from the store alone.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ack {
+    #[default]
+    Local,
+    Store,
+}
+
 /// Who may use a disk besides what its tokens say, as its store keeps it: `immutable` refuses
 /// every change; `allowed_ips`, when not empty, the networks mounts may come from (a token
 /// with `anywhere` mounts from any); `consumed` the one-use sessions that mounted, by session.
+/// `ack` is when its durable commits are acknowledged.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Access {
+    #[serde(default)]
+    pub ack: Ack,
     #[serde(default)]
     pub immutable: bool,
     #[serde(default)]
@@ -608,9 +626,11 @@ impl State {
 }
 
 /// `failed` once an fsync of the log failed: no later sync can tell what reached the disk.
+/// `stored_seq` is the latest seq whose segment is in the store.
 struct SyncState {
     failed: bool,
     leader: bool,
+    stored_seq: u64,
     synced_seq: u64,
 }
 
@@ -787,11 +807,15 @@ impl Disk {
     /// its bucket too. For shutdown and for deleting a plain disk, so removed files that mounts
     /// held go now: they do not outlive the process anyway.
     pub async fn flush(&self) -> Result<(), Refusal> {
-        {
-            let mut state = self.lock();
-            state.orphans = Orphans::default();
-            seal(&mut state);
-        }
+        self.lock().orphans = Orphans::default();
+
+        self.push().await
+    }
+
+    /// Pushes everything to the store now and waits for it, and for a plain disk every file to
+    /// its bucket too.
+    pub async fn push(&self) -> Result<(), Refusal> {
+        seal(&mut self.lock());
         self.flush_kick.notify_one();
         if let Some(plain) = &self.plain {
             plain.hurry();
@@ -1247,6 +1271,7 @@ impl Disk {
             sync: Mutex::new(SyncState {
                 failed: false,
                 leader: false,
+                stored_seq: uploaded_seq,
                 synced_seq: recovered.head.seq,
             }),
             state: Mutex::new(State {
@@ -1669,6 +1694,27 @@ impl Disk {
         Ok(())
     }
 
+    /// Sets when durable commits are acknowledged. A plain disk keeps its log in the data dir
+    /// alone, so it cannot wait for the store.
+    pub async fn set_ack(&self, ack: Ack) -> Result<(), Refusal> {
+        if ack == Ack::Store && self.plain.is_some() {
+            return Err(Refusal::new(
+                libc::EBUSY,
+                "a plain disk keeps its log in the data dir: ack store is for managed disks",
+            ));
+        }
+        self.change_access(|access| {
+            access.ack = ack;
+            Ok(())
+        })
+        .await?;
+        if ack == Ack::Store {
+            self.push().await?;
+        }
+
+        Ok(())
+    }
+
     /// True while the disk refuses every change.
     pub fn immutable(&self) -> bool {
         self.access.borrow().immutable
@@ -1882,6 +1928,7 @@ impl Disk {
                 plain: None,
                 import: self.import.as_ref().map(|import| import.status()),
                 revoked: (**self.revoked.borrow()).clone(),
+                ack: access.ack,
                 immutable: access.immutable,
                 allowed_ips: access.allowed_ips.clone(),
                 consumed: access.consumed.clone(),
@@ -2260,7 +2307,9 @@ impl Disk {
         if let Some(plain) = &self.plain {
             plain.changed();
         }
-        if durable {
+        if durable && self.access.borrow().ack == Ack::Store {
+            self.wait_stored(committed.seq)?;
+        } else if durable {
             self.wait_durable(committed.seq).map_err(storage)?;
         }
 
@@ -2275,6 +2324,7 @@ impl Disk {
             self.id, refusal.message
         );
         self.lock().fenced = Some(refusal);
+        self.synced.notify_all();
     }
 
     /// Bytes of one extent that no local file had. Reads behind a running download of the
@@ -2352,9 +2402,11 @@ impl Disk {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn mark_synced(&self, seq: u64) {
+    /// Notes that the store holds every commit up to `seq`, which makes them durable too.
+    fn mark_stored(&self, seq: u64) {
         let mut sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
         sync.synced_seq = sync.synced_seq.max(seq);
+        sync.stored_seq = sync.stored_seq.max(seq);
         self.synced.notify_all();
     }
 
@@ -2628,7 +2680,7 @@ impl Disk {
                 match self.upload(obj, file).await {
                     Ok(true) => {
                         self.lock().sealed.pop_front();
-                        self.mark_synced(point.seq);
+                        self.mark_stored(point.seq);
                         self.uploaded.send_replace(point.seq);
                         uploaded_point = Some(point);
                         since_checkpoint += 1;
@@ -2845,10 +2897,13 @@ impl Disk {
 
     /// Puts one sealed log file in the store and moves it into the read cache. A `file://`
     /// store on the same filesystem gets a hard link instead of a copy. False when another
-    /// server owns the disk now.
+    /// server owns the disk now. With `Ack::Store` the owner is checked after the put: a put
+    /// that landed before the check is in the history the next owner recovers, so its commits
+    /// may be acknowledged.
     async fn upload(&self, obj: u64, file: Arc<File>) -> anyhow::Result<bool> {
         let store = &self.store;
-        if !self.still_owner().await? {
+        let store_ack = self.access.borrow().ack == Ack::Store;
+        if !store_ack && !self.still_owner().await? {
             return Ok(false);
         }
         let path = self.shared.cache.wal_path(&self.id, obj);
@@ -2871,6 +2926,9 @@ impl Disk {
                 }
                 Err(error) => return Err(error.into()),
             }
+        }
+        if store_ack && !self.still_owner().await? {
+            return Ok(false);
         }
         tokio::fs::rename(&path, self.shared.cache.seg_path(&self.id, obj)).await?;
         self.shared
@@ -2934,6 +2992,42 @@ impl Disk {
                 ));
                 return Err(error);
             }
+        }
+    }
+
+    /// Blocks until commit `seq` is in a segment in the store, for a disk with `Ack::Store`.
+    /// The uploader puts what the log holds at once, so one put answers every commit that
+    /// queued behind it. Fails when the disk stops taking commits or the store takes longer
+    /// than `FLUSH_TIMEOUT`; the commit then still goes to the store later.
+    fn wait_stored(&self, seq: u64) -> Result<(), Refusal> {
+        self.flush_kick.notify_one();
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        loop {
+            {
+                let state = self.lock();
+                if let Some(refusal) = &state.fenced {
+                    return Err(refusal.clone());
+                }
+                if state.closed || self.retired.load(Ordering::SeqCst) {
+                    return Err(Refusal::new(
+                        libc::EIO,
+                        "the disk closed before the store took the commit",
+                    ));
+                }
+            }
+            let sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+            if sync.stored_seq >= seq {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Refusal::new(
+                    libc::EIO,
+                    "the store did not take the commit in time",
+                ));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(100));
+            drop(self.synced.wait_timeout(sync, wait));
         }
     }
 }

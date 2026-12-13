@@ -75,10 +75,12 @@ impl std::fmt::Display for ApiError {
     }
 }
 
-/// A change of a disk's settings: `immutable` refuses every change, or lets them in again.
+/// A change of a disk's settings: `immutable` refuses every change, or lets them in again;
+/// `ack` is when durable commits are acknowledged.
 #[derive(Deserialize)]
 struct DiskChange {
     immutable: Option<bool>,
+    ack: Option<disk::Ack>,
 }
 
 /// The networks mounts of a disk may come from: CIDRs or single addresses. Empty allows any.
@@ -117,13 +119,15 @@ struct BranchRequest {
 /// The optional body of a disk create. With `plain` the disk keeps its files as plain objects
 /// in that bucket instead of in the server's store. With `import` it is a managed disk that
 /// starts with the files of that bucket prefix and copies them in (`import.rs`). `label` names
-/// the disk for people; sent again it replaces the one there is.
+/// the disk for people; sent again it replaces the one there is. `ack: "store"` acknowledges
+/// durable commits once the store holds them.
 #[derive(Default, Deserialize)]
 struct CreateRequest {
     plain: Option<PlainRequest>,
     import: Option<PlainRequest>,
     label: Option<String>,
     limits: Option<disk::DiskLimits>,
+    ack: Option<disk::Ack>,
 }
 
 /// A change of a plain disk's exclude list: `add` goes in, then `remove` comes out.
@@ -538,6 +542,9 @@ async fn change_disk(
     if let Some(immutable) = body.immutable {
         disk.set_immutable(immutable).await?;
     }
+    if let Some(ack) = body.ack {
+        disk.set_ack(ack).await?;
+    }
 
     Ok(Json(disk.status()))
 }
@@ -655,6 +662,12 @@ async fn create_disk(
     if let Some(label) = &request.label {
         check_label(label)?;
     }
+    if request.ack == Some(disk::Ack::Store) && request.plain.is_some() {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "a plain disk keeps its log in the data dir: ack store is for managed disks",
+        ));
+    }
     let _lifecycle = server.lifecycle.lock().await;
     if server.trash().contains_key(&id) {
         return Err(refuse(
@@ -710,6 +723,9 @@ async fn create_disk(
             if let Some(limits) = request.limits {
                 disk.set_limits(limits).await?;
             }
+            if let Some(ack) = request.ack {
+                disk.set_ack(ack).await?;
+            }
             return Ok(Json(disk.status()).into_response());
         }
     }
@@ -747,6 +763,9 @@ async fn create_disk(
     }
     if let Some(limits) = request.limits {
         disk.set_limits(limits).await?;
+    }
+    if let Some(ack) = request.ack {
+        disk.set_ack(ack).await?;
     }
     if let (Some(plain), Some(asked)) = (&disk.plain, &request.plain) {
         if let Some(credentials) = &asked.credentials {

@@ -3677,3 +3677,90 @@ fn xattrs_survive_restart_and_restore() {
     server.restart();
     assert_eq!(xattrs(&server), [pair("user.a", b"1")]);
 }
+
+/// With `ack: store` a durable commit is answered once the store holds it: after the server and
+/// its whole data dir are gone, a fresh server on the same store has the file. A disk with the
+/// default local ack, whose upload is held back, loses it the same way.
+#[test]
+fn store_ack_survives_losing_the_data_dir() {
+    let mut server = Harness::start(&[]);
+    let created = server.json("PUT", "/v1/disks/main", Some(json!({ "ack": "store" })));
+    assert_eq!((created.0, &created.1["ack"]), (201, &json!("store")));
+    assert_eq!(server.json("PUT", "/v1/disks/local", None).0, 201);
+    server.wait_uploaded("local");
+    server.kill();
+    server.restart_with(&["--upload-delay-ms", "600000", "--checkpoint-secs", "600"]);
+    for disk in ["main", "local"] {
+        let path = format!("/v1/disks/{disk}/file?path=/kept.txt");
+        assert_eq!(server.http("PUT", &path, Some(b"acknowledged"), &[]).0, 200);
+    }
+    let (_, status) = server.json("GET", "/v1/disks/main", None);
+    assert_eq!(status["uploaded_seq"], status["head_seq"], "{status}");
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    assert_eq!(
+        server.http("GET", "/v1/disks/main/file?path=/kept.txt", None, &[]),
+        (200, b"acknowledged".to_vec())
+    );
+    assert_eq!(
+        server
+            .http("GET", "/v1/disks/local/file?path=/kept.txt", None, &[])
+            .0,
+        404
+    );
+}
+
+/// Two servers on one store: once the second opened a disk with `ack: store`, the first
+/// acknowledges no more commits of it, and a third server on the store alone has every
+/// commit that was acknowledged and none that was refused.
+#[test]
+fn store_ack_two_servers_never_both_commit() {
+    let mut first = Harness::start(&["--upload-delay-ms", "600000"]);
+    assert_eq!(
+        first
+            .json("PUT", "/v1/disks/main", Some(json!({ "ack": "store" })))
+            .0,
+        201
+    );
+    let put = |server: &Harness, name: &str| {
+        let path = format!("/v1/disks/main/file?path=/{name}");
+        server.http("PUT", &path, Some(name.as_bytes()), &[]).0
+    };
+    assert_eq!(put(&first, "one.txt"), 200);
+    let mut second = Harness::start_at(&first.store, &["--upload-delay-ms", "600000"], &[]);
+    assert_eq!(put(&second, "two.txt"), 200);
+    assert_ne!(put(&first, "refused.txt"), 200);
+    assert_eq!(put(&second, "three.txt"), 200);
+    first.kill();
+    second.kill();
+    let third = Harness::start_at(&first.store, &[], &[]);
+    let read = |name: &str| {
+        let path = format!("/v1/disks/main/file?path=/{name}");
+        third.http("GET", &path, None, &[])
+    };
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        assert_eq!(read(name), (200, name.as_bytes().to_vec()));
+    }
+    assert_eq!(read("refused.txt").0, 404);
+}
+
+/// A plain disk keeps its log in the data dir, so it refuses `ack: store`.
+#[test]
+fn store_ack_is_refused_for_plain_disks() {
+    let server = Harness::start(&[]);
+    let bucket = tempfile::tempdir().unwrap();
+    let body = json!({
+        "plain": { "store": format!("file://{}", bucket.path().display()) },
+        "ack": "store",
+    });
+    assert_eq!(server.json("PUT", "/v1/disks/p", Some(body)).0, 400);
+    let body = json!({ "plain": { "store": format!("file://{}", bucket.path().display()) } });
+    assert_eq!(server.json("PUT", "/v1/disks/p", Some(body)).0, 201);
+    let changed = server.json("PATCH", "/v1/disks/p", Some(json!({ "ack": "store" })));
+    assert_eq!(
+        (changed.0, &changed.1["ack"]),
+        (409, &serde_json::Value::Null)
+    );
+    assert_eq!(server.json("GET", "/v1/disks/p", None).1["ack"], "local");
+}

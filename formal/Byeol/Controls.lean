@@ -16,6 +16,7 @@ import Byeol.Xattr
 import Byeol.Locks
 import Byeol.S3
 import Byeol.Access
+import Byeol.StoreAck
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -744,6 +745,36 @@ theorem L_locks_of_a_dead_mount_kept_block_for_good :
       .set (lk 2 0 0 0 true) false 6]
     (inputs.foldl stepKeep ⟨[], []⟩).held = [lk 1 0 0 0 true] ∧
       (Locks.run ⟨[], []⟩ inputs).held = [lk 2 0 0 0 true] := by
+  decide
+
+/-! ### Store ack: the local ack, the owner read before the put, a put without its condition -/
+
+/-- The local ack: a commit acknowledged once the server's log holds it is gone with the data
+dir, where `Ack::Store` acknowledges nothing until the store has it. -/
+theorem SA_local_ack_loses_with_the_data_dir :
+    let inputs := [StoreAck.Input.open 0, .commit 0 7, .lose 0]
+    (StoreAck.run { storeAck := false } StoreAck.init inputs).acked = [(0, 7)] ∧
+      (StoreAck.run { storeAck := false } StoreAck.init inputs).log = [] ∧
+      (StoreAck.run StoreAck.code StoreAck.init inputs).acked = [] := by
+  decide
+
+/-- The owner read before the put: server 0 reads that it owns the disk, server 1 takes it
+over, commits, checkpoints and collects the segment, and server 0's put lands under the freed
+name, outside the history. Both acknowledged a record at seq 0. -/
+theorem SA_owner_read_first_acks_two_records_at_one_seq :
+    let inputs := [StoreAck.Input.open 0, .commit 0 1, .check 0, .open 1, .commit 1 2, .check 1,
+      .put 1, .checkpoint 1, .gc, .put 0]
+    (StoreAck.run { checkFirst := true } StoreAck.init inputs).acked = [(0, 2), (0, 1)] ∧
+      (StoreAck.run { checkFirst := true } StoreAck.init inputs).log = [2] := by
+  decide
+
+/-- A put without its condition: a server that lost the disk puts over the owner's segment and
+the history no longer holds what the owner acknowledged. -/
+theorem SA_unconditional_put_overwrites_an_acked_record :
+    let inputs := [StoreAck.Input.open 0, .open 1, .commit 1 2, .put 1, .check 1, .commit 0 1,
+      .put 0]
+    (StoreAck.run { blind := true } StoreAck.init inputs).acked = [(0, 2)] ∧
+      (StoreAck.run { blind := true } StoreAck.init inputs).log = [1] := by
   decide
 
 end Byeol.Controls

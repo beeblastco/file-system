@@ -145,6 +145,31 @@ fn disk_operations() {
     report("4 KiB durable commit over the wire", commits);
 }
 
+/// The 4 KiB durable commit over the wire on a disk of each ack mode: `local` answers once the
+/// log is synced in the data dir, `store` once the store holds the segment. Set
+/// `BYEOL_TEST_STORE` to measure against a real store.
+#[test]
+#[ignore]
+fn durable_commit_by_ack() {
+    let server = Harness::start(&[]);
+    let block = vec![0xabu8; 4096];
+    for ack in ["local", "store"] {
+        let body = serde_json::json!({ "ack": ack });
+        let (status, answer) = server.json("PUT", &format!("/v1/disks/{ack}"), Some(body));
+        assert_eq!(status, 201, "{answer}");
+        let mut client = server.connect(&token(ack, true), "bench").unwrap();
+        client.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], true);
+        let commits: Vec<Duration> = (0..200u64)
+            .map(|index| {
+                let started = Instant::now();
+                client.commit(vec![write(2, index * 4096, &block)], true);
+                started.elapsed()
+            })
+            .collect();
+        report(&format!("4 KiB durable commit, ack {ack}"), commits);
+    }
+}
+
 /// Through a real FUSE mount on one host: mount, 4 KiB cache-miss read, 4 KiB O_SYNC write,
 /// create+write+fsync+close, a second mount reading what the first just wrote, and 1 GiB
 /// sequential write and read. Skips without /dev/fuse.

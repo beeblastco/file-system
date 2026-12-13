@@ -575,4 +575,30 @@ theorem dead_mount_locks_go (s : Locks.State) (c t now : Nat) (hl : (c, t) ∈ s
     (hn : t + Locks.grace ≤ now) : ∀ l ∈ (Locks.expire s now).held, l.client ≠ c :=
   Locks.departed_locks_go s c t now hl hn
 
+/-! ## Store-durable acknowledgement (`StoreAck.lean`) -/
+
+/-- With `Ack::Store`, whatever any number of servers on one store do (open the disk, commit,
+put, read the owner, checkpoint, collect garbage, lose their data dir), every acknowledged
+commit is in the history a server recovers from the store alone, at its seq.
+`Controls.SA_local_ack_loses_with_the_data_dir` is the local ack. -/
+theorem store_ack_survives_losing_the_data_dir (inputs : List StoreAck.Input) :
+    StoreAck.AckedInLog (StoreAck.run StoreAck.code StoreAck.init inputs) :=
+  StoreAck.acked_in_store inputs
+
+/-- Two servers never both acknowledge a commit at one seq of a disk.
+`Controls.SA_owner_read_first_*` and `Controls.SA_unconditional_put_*` break it. -/
+theorem store_ack_two_servers_never_both_commit (inputs : List StoreAck.Input) (k a b : Nat)
+    (ha : (k, a) ∈ (StoreAck.run StoreAck.code StoreAck.init inputs).acked)
+    (hb : (k, b) ∈ (StoreAck.run StoreAck.code StoreAck.init inputs).acked) : a = b :=
+  StoreAck.one_ack_per_seq inputs k a b ha hb
+
+/-- A standby that opens the disk from the store starts past every acknowledged commit. -/
+theorem store_ack_standby_takes_over (inputs : List StoreAck.Input) (j : Nat) :
+    ∀ p ∈ (StoreAck.run StoreAck.code StoreAck.init inputs).acked,
+      p.1 < ((StoreAck.step StoreAck.code (StoreAck.run StoreAck.code StoreAck.init inputs)
+          (.open j)).srv j).base ∧
+        (StoreAck.step StoreAck.code (StoreAck.run StoreAck.code StoreAck.init inputs)
+          (.open j)).log[p.1]? = some p.2 :=
+  StoreAck.fresh_server_has_every_ack inputs j
+
 end Byeol.Theorems

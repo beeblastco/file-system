@@ -22,7 +22,7 @@ Measured 2026-12-13 on Byeol `0.1.0` at commit `97027e1`, on one 4-core, 15 GiB 
 | Disk size and inode quota          | set per disk by the operator, none by default                                                                            | not stated                                 | admin API `limits`                                                        |
 | Snapshot name, disk label          | 1 to 64 bytes; up to 255 bytes                                                                                           | branch names up to 100 chars               | `src/server/admin.rs`                                                     |
 | Deleted disk kept in the trash     | 7 days (`--trash-days`)                                                                                                  | not stated                                     |                                                                           |
-| Commit acknowledged                | durable in the server's data dir; in the store within `--upload-delay-ms` (200 ms)                                       | after replication across zones             | README                                                                    |
+| Commit acknowledged                | durable in the server's data dir; in the store within `--upload-delay-ms` (200 ms). Per disk `ack: store`: in the store | after replication across zones             | README                                                                    |
 
 ## Latency
 
@@ -43,6 +43,15 @@ Median of three runs of `cargo test --release --test bench -- --ignored --nocapt
 | 4 KiB read that misses the mount cache (one 128 KiB fetch) | 0.89 / 6.9 ms   | 0.50 / 0.75 ms (`--read-ahead 0`) | `4 KiB read that misses the mount cache` |
 | Open + 4 KiB read of a small file on a fresh mount         | 0.05 / 1.4 ms   | 0.54 ms p50 warm small-file read  | `open + 4 KiB read of a small file`      |
 | Second mount sees and reads a file the first just fsynced  | 20.9 / 31.1 ms  | 1.2 ms (open and read only)       | `second mount opens and reads`           |
+
+`durable_commit_by_ack` (200 commits each, 2026-12-13, this host) times the 4 KiB durable commit on a disk of each ack mode. With `ack: store` a durable commit is answered once its segment is in the store and the server read the owner record after the put: one PUT and one GET.
+
+| Store                                                           | `ack: local` p50 / p95 | `ack: store` p50 / p95            |
+| --------------------------------------------------------------- | ---------------------- | --------------------------------- |
+| MinIO in a container on this host                               | 0.57 / 0.72 ms         | 6.4 / 8.0 ms                      |
+| S3 eu-west-1 from this host (Netherlands, 17 ms ping), two runs | 0.60 / 1.18 ms         | 96.6 / 125.0 ms, 93.0 / 109.1 ms  |
+
+The PUT alone (owner read left out in a throwaway build) was 45.3 / 61.5 ms against S3 from here, so the owner read costs as much again. In the bucket's own region both round trips are shorter; that was not measured.
 
 What these show:
 
