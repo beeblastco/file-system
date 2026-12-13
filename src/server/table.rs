@@ -36,12 +36,26 @@ pub enum Body {
     },
 }
 
-/// One path that differs between two tables.
+/// One path that differs between two tables. `from` is where a renamed entry was; `old` and
+/// `new` are the entry before and after; `changed` says what of a changed or renamed entry
+/// changed: `data`, `metadata` or both. `old_ino` and `new_ino` name the inodes behind it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Change {
     pub path: String,
     pub change: ChangeKind,
     pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old: Option<EntryState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new: Option<EntryState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<&'static str>,
+    #[serde(skip)]
+    pub old_ino: Option<Ino>,
+    #[serde(skip)]
+    pub new_ino: Option<Ino>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -50,6 +64,16 @@ pub enum ChangeKind {
     Added,
     Changed,
     Removed,
+    Renamed,
+}
+
+/// What a diff shows of one side of an entry: its mode, size and, for a symlink, its target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EntryState {
+    pub mode: u32,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -950,13 +974,15 @@ pub fn check_name(name: &[u8]) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Lists the paths that differ between two tables of one disk family, sorted by path. The bool
-/// is true when the list was cut at `MAX_DIFF_ENTRIES`. Paths longer than `MAX_PATH_BYTES` are
-/// not descended into.
+/// Lists the paths that differ between two tables of one disk family, sorted by path. An
+/// inode removed at one path and added at another is one `renamed` entry. The bool is true
+/// when the list was cut at `MAX_DIFF_ENTRIES`. Paths longer than `MAX_PATH_BYTES` are not
+/// descended into.
 pub fn diff(from: &Table, to: &Table) -> (Vec<Change>, bool) {
     let mut changes = Vec::new();
+    let mut cut = false;
     let mut stack = vec![(String::new(), Some(ROOT_INO), Some(ROOT_INO))];
-    while let Some((prefix, old_dir, new_dir)) = stack.pop() {
+    'walk: while let Some((prefix, old_dir, new_dir)) = stack.pop() {
         let old_entries = old_dir.and_then(|ino| from.dir(ino).ok());
         let new_entries = new_dir.and_then(|ino| to.dir(ino).ok());
         let names: BTreeSet<&Vec<u8>> = old_entries
@@ -966,8 +992,8 @@ pub fn diff(from: &Table, to: &Table) -> (Vec<Change>, bool) {
             .collect();
         for name in names {
             if changes.len() >= MAX_DIFF_ENTRIES {
-                changes.sort_by(|a: &Change, b: &Change| a.path.cmp(&b.path));
-                return (changes, true);
+                cut = true;
+                break 'walk;
             }
             let path = format!("{prefix}/{}", String::from_utf8_lossy(name));
             let old_ino = old_entries.and_then(|entries| entries.get(name)).copied();
@@ -976,16 +1002,22 @@ pub fn diff(from: &Table, to: &Table) -> (Vec<Change>, bool) {
             let new = new_ino.and_then(|ino| to.inodes.get(&ino));
             let change = match (old, new) {
                 (Some(old), Some(new)) if same(old, new) => None,
-                (Some(_), Some(new)) => Some((ChangeKind::Changed, new)),
-                (Some(old), None) => Some((ChangeKind::Removed, old)),
-                (None, Some(new)) => Some((ChangeKind::Added, new)),
+                (Some(_), Some(_)) => Some(ChangeKind::Changed),
+                (Some(_), None) => Some(ChangeKind::Removed),
+                (None, Some(_)) => Some(ChangeKind::Added),
                 (None, None) => None,
             };
-            if let Some((change, inode)) = change {
+            if let (Some(change), Some(inode)) = (change, new.or(old)) {
                 changes.push(Change {
                     path: path.clone(),
                     change: change,
                     kind: kind_name(kind_of(inode)),
+                    from: None,
+                    old: old.map(entry_state),
+                    new: new.map(entry_state),
+                    changed: changed(old, new),
+                    old_ino: old.and(old_ino),
+                    new_ino: new.and(new_ino),
                 });
             }
             let old_child = old_ino.filter(|ino| from.is_dir(*ino));
@@ -995,9 +1027,10 @@ pub fn diff(from: &Table, to: &Table) -> (Vec<Change>, bool) {
             }
         }
     }
+    let mut changes = pair_renames(from, to, changes);
     changes.sort_by(|a, b| a.path.cmp(&b.path));
 
-    (changes, false)
+    (changes, cut)
 }
 
 /// A fingerprint of a file's content: the same extents, size and source give the same tag.
@@ -1039,6 +1072,44 @@ fn attr_of(ino: Ino, inode: &Inode) -> Attr {
     }
 }
 
+/// What changed of an entry at one path: `data` when its content or kind did, `metadata`
+/// when its mode or owner did, or its mtime alone. Empty for an entry on one side only.
+fn changed(old: Option<&Inode>, new: Option<&Inode>) -> Vec<&'static str> {
+    let (Some(old), Some(new)) = (old, new) else {
+        return Vec::new();
+    };
+    let dirs = matches!((&old.body, &new.body), (Body::Dir { .. }, Body::Dir { .. }));
+    let data = !dirs && old.body != new.body;
+    let owner = old.mode != new.mode || old.uid != new.uid || old.gid != new.gid;
+    let touched = !dirs && !data && old.mtime_ns != new.mtime_ns;
+    let mut changed = Vec::new();
+    if data {
+        changed.push("data");
+    }
+    if owner || touched {
+        changed.push("metadata");
+    }
+
+    changed
+}
+
+fn entry_state(inode: &Inode) -> EntryState {
+    let (size, target) = match &inode.body {
+        Body::Dir { .. } => (0, None),
+        Body::File { size, .. } => (*size, None),
+        Body::Symlink { target } => (
+            target.len() as u64,
+            Some(String::from_utf8_lossy(target).into_owned()),
+        ),
+    };
+
+    EntryState {
+        mode: inode.mode,
+        size: size,
+        target: target,
+    }
+}
+
 /// True when `count` entries fit in what is left of `budget`, which they then take from it.
 fn fits(budget: Option<&mut usize>, count: usize) -> bool {
     match budget {
@@ -1048,6 +1119,48 @@ fn fits(budget: Option<&mut usize>, count: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Turns an inode removed at exactly one path and added at exactly one other into one
+/// `renamed` entry at the new path.
+fn pair_renames(from: &Table, to: &Table, changes: Vec<Change>) -> Vec<Change> {
+    let mut removed: HashMap<Ino, Vec<usize>> = HashMap::new();
+    let mut added: HashMap<Ino, Vec<usize>> = HashMap::new();
+    for (index, change) in changes.iter().enumerate() {
+        match (change.change, change.old_ino, change.new_ino) {
+            (ChangeKind::Removed, Some(ino), _) => removed.entry(ino).or_default().push(index),
+            (ChangeKind::Added, _, Some(ino)) => added.entry(ino).or_default().push(index),
+            _ => {}
+        }
+    }
+    let mut moved: HashMap<usize, String> = HashMap::new();
+    for (ino, gone) in &removed {
+        if let ([gone], Some([came])) = (gone.as_slice(), added.get(ino).map(Vec::as_slice))
+            && changes[*gone].kind == changes[*came].kind
+        {
+            moved.insert(*came, changes[*gone].path.clone());
+        }
+    }
+    let left: HashSet<String> = moved.values().cloned().collect();
+    changes
+        .into_iter()
+        .enumerate()
+        .filter(|(_, change)| change.change != ChangeKind::Removed || !left.contains(&change.path))
+        .map(|(index, mut change)| {
+            if let Some(path) = moved.remove(&index) {
+                let ino = change.new_ino;
+                let old = ino.and_then(|ino| from.inodes.get(&ino));
+                let new = ino.and_then(|ino| to.inodes.get(&ino));
+                change.change = ChangeKind::Renamed;
+                change.from = Some(path);
+                change.old = old.map(entry_state);
+                change.changed = changed(old, new);
+                change.old_ino = ino;
+            }
+
+            change
+        })
+        .collect()
 }
 
 fn kind_of(inode: &Inode) -> Kind {

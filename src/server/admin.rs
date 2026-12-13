@@ -1,8 +1,10 @@
 //! The admin HTTP API: disks, snapshots, branches and files, as JSON, behind the
 //! `BYEOL_ADMIN_SECRET` bearer. Paths are resolved through the inode table only.
 
+use super::archive;
 use super::disk::{self, Change, Committed, Disk, FileView};
 use super::grep;
+use super::patch;
 use super::plain::{self, Credentials};
 use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
@@ -45,6 +47,10 @@ const MAX_PREFETCH_RANGES: usize = 1000;
 /// How many ranges of one prefetch are worked on at once.
 const PREFETCH_RANGES_AT_ONCE: usize = 4;
 const MAX_SNAPSHOT_NAME_BYTES: usize = 64;
+/// The most entries one page of a diff asks for with `max_keys`.
+const MAX_DIFF_PAGE: usize = 10_000;
+/// The header a patch page answers with when more pages follow: the cursor of the next one.
+const NEXT_CURSOR_HEADER: &str = "x-byeol-next-cursor";
 const STREAM_CHUNK: u64 = 4 << 20;
 /// The header a file read answers with: the file's version, `<inode>-<ctime>`, which changes with
 /// every change to its content or metadata and names the file, so a path that comes to name
@@ -64,6 +70,14 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.status, self.body)
     }
+}
+
+/// What an archive holds: the disk or the path `prefix` on it, as the head or the checkpoint `at`
+/// has it.
+#[derive(Deserialize)]
+struct ArchiveQuery {
+    at: Option<String>,
+    prefix: Option<String>,
 }
 
 /// Flags of a disk delete: `purge=1` deletes it now instead of moving it to the trash.
@@ -115,10 +129,17 @@ struct CredentialsRequest {
     credentials: Credentials,
 }
 
+/// A diff between two checkpoints (or `head`). `path` keeps what is at or under it; `cursor`
+/// (the last path of the page before) and `max_keys` page through the list; `format=patch`
+/// answers a patch for `git apply` instead of JSON.
 #[derive(Deserialize)]
 struct DiffQuery {
     from: String,
     to: Option<String>,
+    path: Option<String>,
+    cursor: Option<String>,
+    max_keys: Option<usize>,
+    format: Option<String>,
 }
 
 /// One directory entry in a file listing.
@@ -156,6 +177,13 @@ pub(super) struct Parent {
 #[derive(Deserialize)]
 struct PathQuery {
     path: String,
+}
+
+/// A path to read or list, and with `at` the checkpoint to read it from instead of the head.
+#[derive(Deserialize)]
+struct ReadQuery {
+    path: String,
+    at: Option<String>,
 }
 
 /// Where a plain disk's bucket is and the keys to reach it.
@@ -260,6 +288,99 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Where an archive stream is: the entries left, deepest last, and the file whose bytes are
+/// going out.
+struct Walk {
+    disk: Arc<Disk>,
+    table: Table,
+    left: Vec<(String, Ino)>,
+    file: Option<(FileView, u64)>,
+    ended: bool,
+}
+
+impl Walk {
+    /// The next bytes of the archive: a file's next chunk, else the next entry's header, else
+    /// the two zero blocks that end it. None once those went out.
+    async fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if let Some((view, at)) = self.file.take() {
+            let len = (view.size - at).min(STREAM_CHUNK);
+            let mut data = self
+                .disk
+                .read_view(&view, at, len)
+                .await
+                .map_err(|refusal| io::Error::other(refusal.message))?;
+            data.resize(len as usize, 0);
+            match at + len < view.size {
+                true => self.file = Some((view, at + len)),
+                false => data.resize(data.len() + archive::padding(view.size), 0),
+            }
+            return Ok(Some(data));
+        }
+        while let Some((path, ino)) = self.left.pop() {
+            let Some(attr) = self.table.attr(ino) else {
+                continue;
+            };
+            let mut target = Vec::new();
+            match attr.kind {
+                Kind::Dir => {
+                    let entries = self
+                        .table
+                        .dir(ino)
+                        .map_err(|refusal| io::Error::other(refusal.message))?;
+                    let children = entries.iter().rev().map(|(name, child)| {
+                        let name = String::from_utf8_lossy(name);
+                        match path.is_empty() {
+                            true => (name.into_owned(), *child),
+                            false => (format!("{path}/{name}"), *child),
+                        }
+                    });
+                    self.left.extend(children);
+                    if path.is_empty() {
+                        continue;
+                    }
+                }
+                Kind::File if attr.size > 0 => {
+                    let view = FileView::of(&self.table, ino)
+                        .map_err(|refusal| io::Error::other(refusal.message))?;
+                    self.file = Some((view, 0));
+                }
+                Kind::File => {}
+                Kind::Symlink => {
+                    target = self
+                        .table
+                        .node(ino, None)
+                        .and_then(|node| node.target)
+                        .unwrap_or_default();
+                }
+            }
+            let name = match attr.kind {
+                Kind::Dir => format!("{path}/"),
+                _ => path,
+            };
+            let entry = archive::Entry {
+                path: &name,
+                kind: attr.kind,
+                mode: attr.mode,
+                uid: attr.uid,
+                gid: attr.gid,
+                size: if attr.kind == Kind::File {
+                    attr.size
+                } else {
+                    0
+                },
+                mtime: attr.mtime_ns.div_euclid(1_000_000_000),
+                target: &target,
+            };
+            return Ok(Some(archive::header(&entry)));
+        }
+        if std::mem::replace(&mut self.ended, true) {
+            return Ok(None);
+        }
+
+        Ok(Some(vec![0u8; 2 * archive::BLOCK]))
+    }
+}
+
 impl axum::serve::Listener for TlsListener {
     type Addr = SocketAddr;
     type Io = TlsStream<TcpStream>;
@@ -335,6 +456,43 @@ async fn append_file(
         "size": size.load(Ordering::Relaxed),
         "version": version,
     })))
+}
+
+/// A tar stream of the disk, or of what is at `prefix`, as the head or the checkpoint `at` has
+/// it: directories, files with their bytes and symlinks, each with its mode, owner and mtime.
+/// Paths in it are relative to the disk's root. The table is taken once, so a live export is
+/// the disk at one seq.
+async fn archive_disk(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<ArchiveQuery>,
+) -> Api<Response> {
+    let disk = existing(&server, &id).await?;
+    let table = read_table(&disk, query.at.as_deref()).await?;
+    let names = components(query.prefix.as_deref().unwrap_or("/"))?;
+    let top = table.resolve(&names)?;
+    let path: Vec<String> = names
+        .iter()
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    let walk = Walk {
+        disk: disk,
+        table: table,
+        left: vec![(path.join("/"), top)],
+        file: None,
+        ended: false,
+    };
+    let blocks = futures_util::stream::try_unfold(walk, |mut walk| async move {
+        let next = walk.next().await?;
+
+        Ok::<_, io::Error>(next.map(|bytes| (Bytes::from(bytes), walk)))
+    });
+    let mut response = Response::new(Body::from_stream(blocks));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/x-tar"));
+
+    Ok(response)
 }
 
 async fn authorize(State(server): App, request: Request, next: Next) -> Response {
@@ -675,18 +833,70 @@ async fn delete_file(
     Ok(Json(json!({ "seq": committed.seq })))
 }
 
+/// The paths that differ between two tables, one page of them, as JSON or as a patch. The next
+/// page starts after `next_cursor` (in the JSON, or the `x-byeol-next-cursor` header).
 async fn diff(
     State(server): App,
     Path(id): Path<String>,
     Query(query): Query<DiffQuery>,
-) -> Api<Json<serde_json::Value>> {
+) -> Api<Response> {
     let disk = existing(&server, &id).await?;
     checkpoints(&disk)?;
+    let patch = match query.format.as_deref() {
+        None | Some("json") => false,
+        Some("patch") => true,
+        Some(_) => return Err(refuse(StatusCode::BAD_REQUEST, "format is json or patch")),
+    };
+    let keys = query.max_keys.unwrap_or(table::MAX_DIFF_ENTRIES);
+    if keys == 0 || (query.max_keys.is_some() && keys > MAX_DIFF_PAGE) {
+        return Err(refuse(StatusCode::BAD_REQUEST, "max_keys is 1 to 10000"));
+    }
+    let under = match &query.path {
+        Some(path) => components(path)?
+            .iter()
+            .map(|name| format!("/{}", String::from_utf8_lossy(name)))
+            .collect(),
+        None => String::new(),
+    };
     let from = table_at(&disk, &query.from).await?;
     let to = table_at(&disk, query.to.as_deref().unwrap_or("head")).await?;
     let (changes, truncated) = block_in_place(|| table::diff(&from, &to));
+    let inside =
+        |path: &str| under.is_empty() || path == under || path.starts_with(&format!("{under}/"));
+    let mut left = changes.into_iter().filter(|change| {
+        let after = query
+            .cursor
+            .as_ref()
+            .is_none_or(|cursor| change.path > *cursor);
+        after && (inside(&change.path) || change.from.as_deref().is_some_and(inside))
+    });
+    let page: Vec<table::Change> = left.by_ref().take(keys).collect();
+    let next_cursor = match left.next() {
+        Some(_) => page.last().map(|change| change.path.clone()),
+        None => None,
+    };
+    if !patch {
+        let answer = json!({ "changes": page, "truncated": truncated, "next_cursor": next_cursor });
+        return Ok(Json(answer).into_response());
+    }
+    let mut text = String::new();
+    for change in page.iter().filter(|change| change.kind != "dir") {
+        let old_path = change.from.as_ref().unwrap_or(&change.path);
+        let old = patch_side(&disk, &from, change.old_ino, old_path).await?;
+        let new = patch_side(&disk, &to, change.new_ino, &change.path).await?;
+        text.push_str(&patch::file_patch(old.as_ref(), new.as_ref()));
+    }
+    let mut response = text.into_response();
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/x-diff"));
+    if let Some(cursor) = next_cursor {
+        headers.insert(
+            NEXT_CURSOR_HEADER,
+            HeaderValue::from_str(&cursor).map_err(internal)?,
+        );
+    }
 
-    Ok(Json(json!({ "changes": changes, "truncated": truncated })))
+    Ok(response)
 }
 
 async fn get_disk(State(server): App, Path(id): Path<String>) -> Api<Json<disk::Status>> {
@@ -810,10 +1020,10 @@ async fn list_clients(State(server): App, Path(id): Path<String>) -> Api<Json<se
 async fn list_files(
     State(server): App,
     Path(id): Path<String>,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<ReadQuery>,
 ) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
-    let (table, _) = disk.head();
+    let table = read_table(&disk, query.at.as_deref()).await?;
     let entries = table.dir(table.resolve(&components(&query.path)?)?)?;
     let files: Vec<FileInfo> = entries
         .iter()
@@ -843,11 +1053,11 @@ async fn list_snapshots(
 async fn read_file(
     State(server): App,
     Path(id): Path<String>,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<ReadQuery>,
     headers: HeaderMap,
 ) -> Api<Response> {
     let disk = existing(&server, &id).await?;
-    let (table, _) = disk.head();
+    let table = read_table(&disk, query.at.as_deref()).await?;
     let names = components(&query.path)?;
     let view = FileView::of(&table, table.resolve(&names)?)?;
     let version = version(&table, &names).unwrap_or_default();
@@ -1012,6 +1222,7 @@ fn router(server: Arc<Server>) -> Router {
             "/v1/disks/{id}",
             put(create_disk).get(get_disk).delete(delete_disk),
         )
+        .route("/v1/disks/{id}/archive", get(archive_disk))
         .route("/v1/disks/{id}/branches", post(create_branch))
         .route("/v1/disks/{id}/clients", get(list_clients))
         .route("/v1/disks/{id}/leases", get(list_leases))
@@ -1402,6 +1613,45 @@ fn refuse(status: StatusCode, message: &str) -> ApiError {
 }
 
 /// True when two plain configs name the same bucket: store, region and endpoint.
+/// One side of a file in a patch, its bytes None when the file is over
+/// `patch::MAX_TEXT_BYTES`. None when `ino` is None.
+async fn patch_side(
+    disk: &Disk,
+    table: &Table,
+    ino: Option<Ino>,
+    path: &str,
+) -> Api<Option<patch::Side>> {
+    let Some((ino, attr)) = ino.and_then(|ino| Some((ino, table.attr(ino)?))) else {
+        return Ok(None);
+    };
+    let symlink = attr.kind == Kind::Symlink;
+    let bytes = match attr.kind {
+        Kind::Symlink => table.node(ino, None).and_then(|node| node.target),
+        _ if attr.size > patch::MAX_TEXT_BYTES => None,
+        _ => Some(
+            disk.read_view(&FileView::of(table, ino)?, 0, attr.size)
+                .await?,
+        ),
+    };
+
+    Ok(Some(patch::Side {
+        path: path.trim_start_matches('/').to_string(),
+        mode: patch::git_mode(symlink, attr.mode),
+        bytes: bytes,
+    }))
+}
+
+/// The table a file read looks at: the head, or the checkpoint `at` names (404 when there is
+/// no such checkpoint, 409 on a disk in its own bucket).
+async fn read_table(disk: &Disk, at: Option<&str>) -> Api<Table> {
+    let Some(at) = at else {
+        return Ok(disk.head().0);
+    };
+    checkpoints(disk)?;
+
+    table_at(disk, at).await
+}
+
 fn same_bucket(a: &plain::Config, b: &plain::Config) -> bool {
     a.store == b.store && a.region == b.region && a.endpoint == b.endpoint
 }

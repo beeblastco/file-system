@@ -3101,3 +3101,253 @@ fn subdir_token_cannot_reach_parent() {
     names.sort();
     assert_eq!(names, [b"file".to_vec(), b"moved".to_vec()]);
 }
+
+/// `at=<checkpoint>` reads and lists a file as the checkpoint holds it; an unknown checkpoint
+/// answers 404.
+#[test]
+fn read_at_checkpoint_sees_old_bytes() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let put = |body: &[u8]| server.http("PUT", "/v1/disks/main/file?path=/a.txt", Some(body), &[]);
+    assert_eq!(put(b"old bytes").0, 200);
+    let v1 = Some(json!({ "name": "v1" }));
+    assert_eq!(server.json("POST", "/v1/disks/main/snapshots", v1).0, 201);
+    assert_eq!(put(b"new, longer bytes").0, 200);
+
+    let read = |query: &str| {
+        server.http(
+            "GET",
+            &format!("/v1/disks/main/file?path=/a.txt{query}"),
+            None,
+            &[],
+        )
+    };
+    assert_eq!(read(""), (200, b"new, longer bytes".to_vec()));
+    assert_eq!(read("&at=v1"), (200, b"old bytes".to_vec()));
+    assert_eq!(read("&at=head"), (200, b"new, longer bytes".to_vec()));
+    assert_eq!(read("&at=nope").0, 404);
+    assert_eq!(read("&at=..").0, 400);
+    let (status, listing) = server.json("GET", "/v1/disks/main/files?path=/&at=v1", None);
+    assert_eq!(status, 200);
+    assert_eq!(listing["files"][0]["size"], 9, "{listing}");
+}
+
+/// A rename is one `renamed` entry with where it came from; a chmod alone is `changed` with
+/// `metadata` only; `max_keys` and `cursor` walk the list a page at a time.
+#[test]
+fn diff_reports_rename_and_metadata_only_change() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let put = |path: &str, body: &[u8]| {
+        let url = format!("/v1/disks/main/file?path={path}");
+        assert_eq!(server.http("PUT", &url, Some(body), &[]).0, 200);
+    };
+    put("/a.txt", b"moves");
+    put("/run.sh", b"echo hi\n");
+    put("/edit.txt", b"one");
+    let v1 = Some(json!({ "name": "v1" }));
+    assert_eq!(server.json("POST", "/v1/disks/main/snapshots", v1).0, 201);
+    let moved = Some(json!({ "from": "/a.txt", "to": "/b.txt" }));
+    assert_eq!(server.json("POST", "/v1/disks/main/rename", moved).0, 200);
+    let chmod = "/v1/disks/main/file?path=/run.sh&mode=493";
+    assert_eq!(server.http("PATCH", chmod, None, &[]).0, 200);
+    put("/edit.txt", b"two");
+
+    let (status, diff) = server.json("GET", "/v1/disks/main/diff?from=v1", None);
+    assert_eq!(status, 200, "{diff}");
+    let changes = diff["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 3, "{diff}");
+    assert_eq!(
+        (
+            &changes[0]["path"],
+            &changes[0]["change"],
+            &changes[0]["from"]
+        ),
+        (&json!("/b.txt"), &json!("renamed"), &json!("/a.txt"))
+    );
+    assert_eq!(changes[1]["path"], "/edit.txt");
+    assert_eq!(changes[1]["changed"], json!(["data"]));
+    assert_eq!(
+        (&changes[2]["path"], &changes[2]["changed"]),
+        (&json!("/run.sh"), &json!(["metadata"]))
+    );
+    assert_eq!(
+        (&changes[2]["old"]["mode"], &changes[2]["new"]["mode"]),
+        (&json!(0o644), &json!(0o755))
+    );
+
+    let mut walked = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let url = format!("/v1/disks/main/diff?from=v1&max_keys=1{cursor}");
+        let (status, page) = server.json("GET", &url, None);
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["changes"].as_array().unwrap().len(), 1, "{page}");
+        walked.push(page["changes"][0]["path"].as_str().unwrap().to_string());
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(walked, ["/b.txt", "/edit.txt", "/run.sh"]);
+    let (status, _) = server.json("GET", "/v1/disks/main/diff?from=v1&path=/run.sh", None);
+    assert_eq!(status, 200);
+    let (_, only) = server.json("GET", "/v1/disks/main/diff?from=v1&path=/run.sh", None);
+    assert_eq!(only["changes"].as_array().unwrap().len(), 1, "{only}");
+    let (status, _) = server.json("GET", "/v1/disks/main/diff?from=v1&max_keys=0", None);
+    assert_eq!(status, 400);
+}
+
+/// The patch of a diff turns a copy of the old tree into the new one with `git apply`: an edit,
+/// a new file, a removal, a rename and a chmod.
+#[test]
+fn diff_patch_applies_with_git_apply() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let put = |path: &str, body: &[u8]| {
+        let url = format!("/v1/disks/main/file?path={}", path.replace(' ', "%20"));
+        assert_eq!(server.http("PUT", &url, Some(body), &[]).0, 200);
+    };
+    let old = [
+        ("src/lib.rs", "fn a() {}\nfn b() {}\nfn c() {}\n"),
+        ("gone.txt", "bye\n"),
+        ("old name.txt", "same\n"),
+        ("run.sh", "echo hi\n"),
+        ("no-newline.txt", "last"),
+    ];
+    for (path, body) in old {
+        put(&format!("/{path}"), body.as_bytes());
+    }
+    let v1 = Some(json!({ "name": "v1" }));
+    assert_eq!(server.json("POST", "/v1/disks/main/snapshots", v1).0, 201);
+    put("/src/lib.rs", b"fn a() {}\nfn bee() {}\nfn c() {}\n");
+    put("/new.txt", b"hello\n");
+    put("/no-newline.txt", b"last, still");
+    assert_eq!(
+        server
+            .http("DELETE", "/v1/disks/main/file?path=/gone.txt", None, &[])
+            .0,
+        200
+    );
+    let moved = Some(json!({ "from": "/old name.txt", "to": "/new name.txt" }));
+    assert_eq!(server.json("POST", "/v1/disks/main/rename", moved).0, 200);
+    let chmod = "/v1/disks/main/file?path=/run.sh&mode=493";
+    assert_eq!(server.http("PATCH", chmod, None, &[]).0, 200);
+
+    let (status, patch) = server.http("GET", "/v1/disks/main/diff?from=v1&format=patch", None, &[]);
+    assert_eq!(status, 200);
+    let tree = tempfile::tempdir().unwrap();
+    for (path, body) in old {
+        let file = tree.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, body).unwrap();
+    }
+    let script = tree.path().join("run.sh");
+    let mut mode = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o644);
+    std::fs::set_permissions(&script, mode).unwrap();
+    let patch_file = tree.path().join("changes.patch");
+    std::fs::write(&patch_file, &patch).unwrap();
+    let applied = Command::new("git")
+        .args(["apply", "--exclude=changes.patch", "changes.patch"])
+        .current_dir(tree.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&patch);
+    assert!(
+        applied.status.success(),
+        "{}\n{text}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    std::fs::remove_file(&patch_file).unwrap();
+    let read = |path: &str| std::fs::read_to_string(tree.path().join(path)).unwrap();
+    assert_eq!(read("src/lib.rs"), "fn a() {}\nfn bee() {}\nfn c() {}\n");
+    assert_eq!(read("new.txt"), "hello\n");
+    assert_eq!(read("new name.txt"), "same\n");
+    assert_eq!(read("no-newline.txt"), "last, still");
+    assert!(!tree.path().join("gone.txt").exists());
+    assert!(!tree.path().join("old name.txt").exists());
+    let mode = std::fs::metadata(&script).unwrap().permissions();
+    assert_ne!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o100,
+        0,
+        "{text}"
+    );
+}
+
+/// The archive of a disk is a tar stream with modes, owners and symlink targets; at a
+/// checkpoint it holds the bytes the checkpoint has, and `prefix` keeps one directory.
+#[test]
+fn archive_streams_tar_of_snapshot() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main?mode=493", None).0, 201);
+    let mut client = server
+        .connect(&server.token("main", true), "mount-a")
+        .unwrap();
+    client.commit(
+        vec![
+            create(ROOT_INO, "docs", 2, Kind::Dir),
+            create(2, "readme", 3, Kind::File),
+            write(3, 0, b"read me\n"),
+            create(ROOT_INO, "shortcut", 4, Kind::Symlink),
+        ],
+        true,
+    );
+    drop(client);
+    let put = |path: &str, body: &[u8]| {
+        let url = format!("/v1/disks/main/file?path={path}");
+        assert_eq!(server.http("PUT", &url, Some(body), &[]).0, 200);
+    };
+    put("/a.txt", b"first");
+    put("/bin/tool&mode=493", b"#!/bin/sh\n");
+    let v1 = Some(json!({ "name": "v1" }));
+    assert_eq!(server.json("POST", "/v1/disks/main/snapshots", v1).0, 201);
+    put("/a.txt", b"second version");
+
+    let dir = tempfile::tempdir().unwrap();
+    let tar = |query: &str, name: &str, args: &[&str]| {
+        let (status, body) =
+            server.http("GET", &format!("/v1/disks/main/archive{query}"), None, &[]);
+        assert_eq!(status, 200);
+        let file = dir.path().join(name);
+        std::fs::write(&file, body).unwrap();
+        let out = Command::new("tar")
+            .arg("-f")
+            .arg(&file)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let listing = tar("", "live.tar", &["-tv"]);
+    let line = |name: &str| {
+        listing
+            .lines()
+            .find(|line| line.split_whitespace().nth(5) == Some(name))
+            .unwrap_or_else(|| panic!("no {name} in:\n{listing}"))
+            .to_string()
+    };
+    assert!(line("bin/tool").starts_with("-rwxr-xr-x"), "{listing}");
+    assert!(line("a.txt").starts_with("-rw-r--r--"), "{listing}");
+    assert!(line("docs/").starts_with("drw"), "{listing}");
+    assert!(
+        line("shortcut").starts_with('l') && line("shortcut").ends_with("-> docs/readme"),
+        "{listing}"
+    );
+    assert!(line("docs/readme").contains("1000/1000"), "{listing}");
+    assert_eq!(tar("", "live2.tar", &["-xO", "a.txt"]), "second version");
+    assert_eq!(tar("?at=v1", "v1.tar", &["-xO", "a.txt"]), "first");
+    assert_eq!(
+        tar("?at=v1", "v1b.tar", &["-xO", "docs/readme"]),
+        "read me\n"
+    );
+    let only = tar("?prefix=/bin", "bin.tar", &["-t"]);
+    assert_eq!(only, "bin/\nbin/tool\n");
+    let (status, _) = server.http("GET", "/v1/disks/main/archive?at=nope", None, &[]);
+    assert_eq!(status, 404);
+}

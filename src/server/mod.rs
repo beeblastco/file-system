@@ -3,6 +3,7 @@
 //! object store.
 
 mod admin;
+mod archive;
 mod cache;
 mod changes;
 mod conn;
@@ -13,6 +14,7 @@ mod grep;
 mod lease;
 mod metrics;
 mod orphans;
+mod patch;
 mod plain;
 mod s3;
 mod segment;

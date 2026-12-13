@@ -58,6 +58,13 @@ The server acknowledges a commit once it is durable in its data dir, and uploads
 
 At startup `byeol serve` prints a warning when the store is `file://` and when the data dir is on tmpfs or ramfs.
 
+### Checkpoints, diffs and export
+
+- `GET /v1/disks/{id}/file?path=...&at=<checkpoint>` and `GET /v1/disks/{id}/files?path=...&at=<checkpoint>` read and list a file as a checkpoint holds it; `at=head` or no `at` is the live disk. An unknown checkpoint answers 404, a disk in its own bucket 409.
+- `GET /v1/disks/{id}/diff?from=<checkpoint>&to=<checkpoint or head>` lists what differs, sorted by path. Each entry has `path`, `change` (`added`, `changed`, `removed`, `renamed`), `kind`, `old` and `new` (`mode`, `size`, a symlink's `target`), `changed` (`data`, `metadata` or both) and, for a rename, `from`. An inode removed at one path and added at another is one `renamed` entry. `path=/dir` keeps what is at or under it. `max_keys` (1 to 10,000) and `cursor` page through it: an answer with more after it has `next_cursor`. Without `max_keys` one answer holds up to 100,000 entries and says `truncated`.
+- `format=patch` answers the same page as a patch in git's format that `git apply` takes: content changes, new and removed files, renames (`similarity index 100%` when only the path moved) and the owner execute bit. Directories, owners and other mode bits are left out, and a file over 64 MiB or with a NUL byte shows as binary, as git shows one. The next page's cursor is in the `x-byeol-next-cursor` header.
+- `GET /v1/disks/{id}/archive[?at=<checkpoint>][&prefix=/dir]` streams the disk, or the directory at `prefix`, as a tar archive: directories, files and symlinks with their mode, owner, mtime and target, paths relative to the disk's root, long paths and large sizes in pax headers. A live export is the disk at one seq.
+
 ### Encryption at rest
 
 Byeol does not encrypt data itself. It keeps data in three places, and each is encrypted by what holds it:
