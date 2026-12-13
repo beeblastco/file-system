@@ -929,3 +929,27 @@ fn prefetch_then_server_down_still_serves() {
     assert_eq!(fs::read(mountpoint.join("data/sub/b")).unwrap(), files[1].1);
     mount.kill();
 }
+
+/// A name over 255 bytes is ENAMETOOLONG for every call, lookups included; 255 bytes work.
+#[test]
+fn names_over_255_bytes_are_too_long() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let root = mount.path();
+    let longest = root.join("n".repeat(255));
+    fs::write(&longest, "fits").unwrap();
+    assert_eq!(fs::read(&longest).unwrap(), b"fits");
+    let over = root.join("n".repeat(256));
+    let code = |result: std::io::Result<()>| result.unwrap_err().raw_os_error();
+    assert_eq!(
+        code(fs::metadata(&over).map(|_| ())),
+        Some(libc::ENAMETOOLONG)
+    );
+    assert_eq!(code(fs::write(&over, "x")), Some(libc::ENAMETOOLONG));
+    assert_eq!(code(fs::create_dir(&over)), Some(libc::ENAMETOOLONG));
+    assert_eq!(code(fs::remove_file(&over)), Some(libc::ENAMETOOLONG));
+    assert_eq!(code(fs::rename(&longest, &over)), Some(libc::ENAMETOOLONG));
+    mount.stop();
+}

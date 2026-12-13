@@ -1,16 +1,12 @@
 # A pjdfstest file or application check that is known to fail, and why. Its failure counts as a skip.
 pjdfstest/chmod/00.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/chmod/01.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/chmod/02.t	a lookup of a name over 255 bytes answers ENOENT, not ENAMETOOLONG: the client's lookup needs a length check
 pjdfstest/chmod/11.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/chown/00.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/chown/01.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/chown/02.t	a lookup of a name over 255 bytes answers ENOENT, not ENAMETOOLONG: the client's lookup needs a length check
 pjdfstest/chown/07.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/ftruncate/02.t	a lookup of a name over 255 bytes answers ENOENT, not ENAMETOOLONG: the client's lookup needs a length check
 pjdfstest/link/00.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/link/01.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/link/02.t	a lookup of a name over 255 bytes answers ENOENT, not ENAMETOOLONG: the client's lookup needs a length check
 pjdfstest/link/10.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/mkdir/01.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/mkdir/10.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
@@ -35,7 +31,6 @@ pjdfstest/open/17.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod an
 pjdfstest/open/22.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/open/24.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/rename/00.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/rename/01.t	a lookup of a name over 255 bytes answers ENOENT, not ENAMETOOLONG: the client's lookup needs a length check
 pjdfstest/rename/09.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/rename/10.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/rename/12.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
@@ -44,12 +39,9 @@ pjdfstest/rename/14.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod 
 pjdfstest/rename/20.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/rename/23.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/rmdir/01.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/rmdir/02.t	a lookup of a name over 255 bytes answers ENOENT, not ENAMETOOLONG: the client's lookup needs a length check
 pjdfstest/rmdir/06.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/symlink/08.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/truncate/02.t	a lookup of a name over 255 bytes answers ENOENT, not ENAMETOOLONG: the client's lookup needs a length check
 pjdfstest/unlink/00.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/unlink/02.t	a lookup of a name over 255 bytes answers ENOENT, not ENAMETOOLONG: the client's lookup needs a length check
 pjdfstest/unlink/11.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/utimensat/00.t	Byeol keeps no atime: it reads as mtime and utimensat does not set it
 pjdfstest/utimensat/02.t	Byeol keeps no atime: it reads as mtime and utimensat does not set it

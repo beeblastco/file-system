@@ -699,6 +699,9 @@ impl Table {
 
     /// Finds a name and counts one kernel reference on what it points to.
     pub fn lookup(&mut self, parent: Ino, name: &[u8]) -> Result<Found, Errno> {
+        if name.len() > MAX_NAME_BYTES {
+            return Err(libc::ENAMETOOLONG);
+        }
         let ino = *self.dir(parent)?.get(name).ok_or(libc::ENOENT)?;
         let inode = self.inodes.get_mut(&ino).ok_or(libc::ENOENT)?;
         inode.lookups += 1;
