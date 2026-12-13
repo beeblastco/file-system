@@ -544,16 +544,16 @@ fn delegation_git_add_from_two_mounts_takes_turns() {
     };
     let mut sorted = wanted.clone();
     sorted.sort();
-    eventually("every add on both mounts", SEEN_WITHIN, || {
-        listed(&on_a) == sorted && listed(&on_b) == sorted
-    });
+    let seen_a = eventually("every add on a", SEEN_WITHIN, || listed(&on_a) == sorted);
+    let seen_b = eventually("every add on b", SEEN_WITHIN, || listed(&on_b) == sorted);
     git(&on_a, &["fsck", "--strict"]);
     git(&on_b, &["fsck", "--strict"]);
     agree(&first.path(), &second.path(), SEEN_WITHIN);
     assert!(first.stop().0 && second.stop().0);
     eprintln!(
         "{} git adds from two mounts into one repository in {took:?}: every file in the index \
-         on both, fsck clean; index.lock was busy {busy_a} times on a and {busy_b} on b",
+         on both ({seen_a:?} on a, {seen_b:?} more on b), fsck clean; index.lock was busy \
+         {busy_a} times on a and {busy_b} on b",
         2 * FILES
     );
 }

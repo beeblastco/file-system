@@ -175,6 +175,9 @@ pub struct Table {
     shared: bool,
     /// Inodes without a name that the kernel still holds.
     unlinked: BTreeSet<Ino>,
+    /// Those of `unlinked` that another client removed, with the threads whose open of one
+    /// was answered ESTALE.
+    lost: BTreeMap<Ino, BTreeSet<u32>>,
     /// Dirty bytes that `take` has not handed to the shipper yet.
     unshipped_bytes: u64,
     read_ahead: u64,
@@ -265,6 +268,7 @@ impl Table {
             slab: None,
             slab_end: 0,
             unlinked: BTreeSet::new(),
+            lost: BTreeMap::new(),
             unshipped_bytes: 0,
             read_ahead: DEFAULT_READ_AHEAD,
             tick: 0,
@@ -717,6 +721,15 @@ impl Table {
     /// of removed files readable while a mount says it holds them.
     pub fn holding(&self) -> Vec<Ino> {
         self.unlinked.iter().copied().collect()
+    }
+
+    /// True when `thread` should get ESTALE for opening `ino`: another client removed it, so
+    /// the kernel reached it by a name it cached and looks the name up again on ESTALE. A
+    /// second open by the same thread came without a name, as through `/proc/self/fd`.
+    pub fn open_is_stale(&mut self, ino: Ino, thread: u32) -> bool {
+        self.lost
+            .get_mut(&ino)
+            .is_some_and(|threads| threads.insert(thread))
     }
 
     pub fn inode_count(&self) -> u64 {
@@ -1759,6 +1772,7 @@ impl Table {
             self.remove(ino);
         } else {
             self.unlinked.insert(ino);
+            self.lost.insert(ino, BTreeSet::new());
         }
     }
 
@@ -1865,6 +1879,7 @@ impl Table {
         self.open_files.remove(&ino);
         self.outdated.remove(&ino);
         self.unlinked.remove(&ino);
+        self.lost.remove(&ino);
         self.dropped.remove(&ino);
         if let Some(Inode {
             body: Body::File(file),

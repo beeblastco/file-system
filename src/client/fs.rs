@@ -7,8 +7,7 @@ use crate::client::shared::Shared;
 use crate::client::table::{Change, Errno, Found, Located, NOT_LISTED, NewInode, Table, now_ns};
 use crate::proto::{Attr, Ino, Kind, Usage};
 use fuser::consts::{
-    FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_NO_OPEN_SUPPORT, FUSE_PARALLEL_DIROPS,
-    FUSE_WRITEBACK_CACHE,
+    FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_PARALLEL_DIROPS, FUSE_WRITEBACK_CACHE,
 };
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
@@ -97,8 +96,6 @@ pub struct ByeolFs {
     dir_handles: DirHandles,
     jobs: Sender<Job>,
     next_dir_handle: u64,
-    /// The kernel opens files without asking, which saves two round trips per file.
-    no_open: bool,
     ops: Arc<OpStats>,
     shared: Arc<Shared>,
     /// Ask the kernel for its writeback cache. Only a mount that starts as the lone writer
@@ -140,7 +137,6 @@ impl ByeolFs {
             dir_handles: Arc::default(),
             jobs: jobs,
             next_dir_handle: 1,
-            no_open: false,
             ops: ops,
             shared: shared,
             writeback: writeback,
@@ -269,7 +265,6 @@ impl Drop for OpTimer {
 impl Filesystem for ByeolFs {
     fn init(&mut self, _request: &Request, config: &mut KernelConfig) -> Result<(), libc::c_int> {
         let mut wanted = vec![
-            (FUSE_NO_OPEN_SUPPORT, "no_open"),
             (FUSE_CACHE_SYMLINKS, "cache_symlinks"),
             (FUSE_PARALLEL_DIROPS, "parallel_dirops"),
             (FUSE_AUTO_INVAL_DATA, "auto_inval_data"),
@@ -281,7 +276,6 @@ impl Filesystem for ByeolFs {
         for (capability, name) in wanted {
             if config.add_capabilities(capability).is_ok() {
                 enabled.push(name);
-                self.no_open |= capability == FUSE_NO_OPEN_SUPPORT;
                 if capability == FUSE_WRITEBACK_CACHE {
                     self.shared.table().trust_kernel_times();
                 }
@@ -493,12 +487,13 @@ impl Filesystem for ByeolFs {
         );
     }
 
-    fn open(&mut self, _request: &Request, _ino: u64, _flags: i32, reply: ReplyOpen) {
+    /// ESTALE for a file another mount removed, reached by a name the kernel had cached: it
+    /// then looks the path up again and opens what the name holds now.
+    fn open(&mut self, request: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
         let _timed = self.ops.time(10);
-        if self.no_open {
-            reply.error(libc::ENOSYS);
-        } else {
-            reply.opened(0, fuser::consts::FOPEN_KEEP_CACHE);
+        match self.shared.table().open_is_stale(ino, request.pid()) {
+            true => reply.error(libc::ESTALE),
+            false => reply.opened(0, fuser::consts::FOPEN_KEEP_CACHE),
         }
     }
 

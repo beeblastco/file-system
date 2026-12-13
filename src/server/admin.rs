@@ -4,8 +4,8 @@
 use super::archive;
 use super::disk::{self, Change, Committed, Disk, FileView};
 use super::grep;
-use super::patch;
 use super::import;
+use super::patch;
 use super::plain::{self, Credentials};
 use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
