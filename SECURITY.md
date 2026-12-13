@@ -23,3 +23,4 @@ Only the latest release gets security fixes.
 - `/metrics` sits on the admin port behind the admin secret, and its only label is the disk id.
 - Test fault hooks (`BYEOL_FAULT`) exist only in builds with the `faults` cargo feature; release builds have none.
 - Quotas and connection limits bound what one client can use.
+- Data at rest is encrypted by the store and the volumes that hold it, not by Byeol. `--sse-kms-key` asks S3 for SSE-KMS with a given key on every put. See "Encryption at rest" in the README.
