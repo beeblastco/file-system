@@ -16,10 +16,9 @@ mod segment;
 mod store;
 mod table;
 
-use anyhow::{Context, bail};
 use crate::proto::MIN_SECRET_BYTES;
+use anyhow::{Context, bail};
 use cache::SegCache;
-use zeroize::Zeroizing;
 use disk::{Disk, Shared};
 use futures_util::StreamExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -31,11 +30,12 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use table::Refusal;
 use tokio::net::TcpListener;
-use tokio::task::block_in_place;
 use tokio::sync::OnceCell;
+use tokio::task::block_in_place;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::ring;
+use zeroize::Zeroizing;
 
 const DEFAULT_CACHE_BYTES: &str = "10737418240";
 const DEFAULT_CHECKPOINT_SECS: &str = "60";
@@ -485,6 +485,10 @@ async fn run(
         plain_quiet: Duration::from_secs(config.plain_quiet_secs),
         plain_relist: Duration::from_secs(config.plain_relist_secs.max(1)),
         plain_backlog_cap: config.plain_backlog,
+        plain_reach: plain::Reach {
+            file: config.allow_file_plain,
+            private: config.allow_private_endpoints,
+        },
         evict_after: Duration::from_secs(config.evict_after),
         store: store,
         upload_delay: Duration::from_millis(config.upload_delay_ms),
@@ -537,7 +541,8 @@ async fn run(
     }
     let closer = server.clone();
     tokio::spawn(async move {
-        let every = (closer.limits.disk_idle / 4).clamp(Duration::from_millis(200), Duration::from_secs(30));
+        let every = (closer.limits.disk_idle / 4)
+            .clamp(Duration::from_millis(200), Duration::from_secs(30));
         loop {
             tokio::time::sleep(every).await;
             closer.close_idle().await;

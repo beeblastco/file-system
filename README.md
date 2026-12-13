@@ -15,7 +15,7 @@ BYEOL_TOKEN_SECRET=... BYEOL_ADMIN_SECRET=... byeol serve \
   --tls-cert /etc/byeol/tls.crt --tls-key /etc/byeol/tls.key
 ```
 
-Both secrets are at least 16 bytes. Store credentials, region and endpoint come from the provider's usual environment variables (`AWS_*` for `s3://`, `GOOGLE_*` for `gs://`).
+Both secrets are at least 32 bytes. While rotating the token secret, put the old one in `BYEOL_TOKEN_SECRET_PREVIOUS`. Store credentials, region and endpoint come from the provider's usual environment variables (`AWS_*` for `s3://`, `GOOGLE_*` for `gs://`).
 
 ### Why the requirements below
 
@@ -29,6 +29,7 @@ The server acknowledges a commit once it is durable in its data dir, and uploads
 - TLS on any port reachable from outside the host. `--tls-cert` and `--tls-key` cover both the mount port and the admin port. Mounts then connect with `byeol mount --tls` (and `--ca` for a private CA). Without TLS, mount tokens, the admin secret and file data travel in the clear.
 - The admin port is for the operator only: bind it to a private address.
 - `s3://` or `gs://` for the store. `file://` is for tests and single-machine setups.
+- A plain disk's bucket must be on a public endpoint: loopback, private and link-local addresses are refused at every connect unless the server runs with `--allow-private-endpoints`. A `file://` bucket needs `--allow-file-plain`.
 
 At startup `byeol serve` prints a warning when the store is `file://` and when the data dir is on tmpfs or ramfs.
 

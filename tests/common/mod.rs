@@ -535,6 +535,7 @@ fn spawn(
             "--data-dir",
         ])
         .arg(data_dir)
+        .arg("--allow-file-plain")
         .args(extra)
         .envs(env.iter().map(|(name, value)| (name, value)))
         .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)

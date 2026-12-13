@@ -16,10 +16,10 @@ use crate::proto::{
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
-use std::sync::PoisonError;
 use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -279,7 +279,11 @@ async fn admit(
     token: &str,
     client_id: &str,
 ) -> Result<(Arc<Disk>, Claims), Refusal> {
-    let secrets: Vec<&[u8]> = server.token_secrets.iter().map(|secret| secret.as_slice()).collect();
+    let secrets: Vec<&[u8]> = server
+        .token_secrets
+        .iter()
+        .map(|secret| secret.as_slice())
+        .collect();
     let claims = verify_token(&secrets, token)
         .ok()
         .filter(|claims| claims.aud == Audience::Mount)
@@ -290,7 +294,10 @@ async fn admit(
         || client_id.len() > MAX_CLIENT_ID_BYTES
         || bad_sub
     {
-        return Err(Refusal::new(libc::EINVAL, "bad disk id, client id or session"));
+        return Err(Refusal::new(
+            libc::EINVAL,
+            "bad disk id, client id or session",
+        ));
     }
     let disk = server
         .disk(&claims.disk)
@@ -695,7 +702,9 @@ async fn talk(
 
 /// True when the disk revoked tokens issued at `iat`, in Unix seconds.
 fn revoked(revocations: &watch::Receiver<Arc<Revocation>>, claims: &Claims) -> bool {
-    revocations.borrow().refuses(claims.iat, claims.sub.as_deref())
+    revocations
+        .borrow()
+        .refuses(claims.iat, claims.sub.as_deref())
 }
 
 /// The name a connection of `client_id` is known by on its disk: the session and the client

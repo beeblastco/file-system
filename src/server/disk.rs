@@ -189,6 +189,8 @@ pub struct Shared {
     pub plain_relist: Duration,
     /// Bytes a plain disk may hold that its bucket does not have yet.
     pub plain_backlog_cap: u64,
+    /// Which buckets beyond public endpoints a plain disk may use.
+    pub plain_reach: plain::Reach,
     /// How long a client must have been gone before its commit ids may be forgotten.
     pub evict_after: Duration,
     pub store: Arc<dyn ObjectStore>,
@@ -414,7 +416,8 @@ impl State {
     fn evict_clients(&mut self, covered: u64, gone: Duration) {
         let now = Instant::now();
         let connected = &mut self.connected;
-        connected.retain(|_, (count, left)| *count > 0 || now.saturating_duration_since(*left) < gone);
+        connected
+            .retain(|_, (count, left)| *count > 0 || now.saturating_duration_since(*left) < gone);
         let writers = &self.leases;
         let keep = |client_id: &str| connected.contains_key(client_id) || writers.knows(client_id);
         self.head.writers.evict(covered, keep);
@@ -645,12 +648,18 @@ impl Disk {
 
     /// Notes that a request or connection asked for the disk.
     pub fn used(&self) {
-        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
 
     /// When a request or connection last asked for the disk.
     pub fn last_used(&self) -> Instant {
-        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner)
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// True when the disk can be closed and opened again later losing nothing: no connection,
@@ -706,7 +715,10 @@ impl Disk {
         let mut state = self.lock();
         let head = state.head.seq;
         state.orphans.joined(client_id, head);
-        let connected = state.connected.entry(client_id.to_string()).or_insert((0, Instant::now()));
+        let connected = state
+            .connected
+            .entry(client_id.to_string())
+            .or_insert((0, Instant::now()));
         connected.0 += 1;
     }
 
@@ -1141,7 +1153,11 @@ impl Disk {
     /// session `sub`, from now on and after restarts: new connections at once, live ones after
     /// the token grace. The cut only moves forward and a revoked session stays revoked.
     /// Returns the revocation in force.
-    pub async fn revoke(&self, before: Option<u64>, sub: Option<&str>) -> Result<Revocation, Refusal> {
+    pub async fn revoke(
+        &self,
+        before: Option<u64>,
+        sub: Option<&str>,
+    ) -> Result<Revocation, Refusal> {
         let _revoking = self.revoking.lock().await;
         if let Some(refusal) = &self.lock().fenced {
             return Err(refusal.clone());
@@ -1184,7 +1200,10 @@ impl Disk {
 
     /// What the operator calls the disk.
     pub fn label(&self) -> Option<String> {
-        self.label.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.label
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Names the disk `label`, durably in its store, from now on and after restarts.
@@ -1491,7 +1510,12 @@ impl Disk {
             Some(&mut entry),
         )?;
         let usage_bytes = match &header.body {
-            Body::Ops(_) => usage_after(state.usage_bytes, &state.head.table, &table, entry.touched()),
+            Body::Ops(_) => usage_after(
+                state.usage_bytes,
+                &state.head.table,
+                &table,
+                entry.touched(),
+            ),
             Body::Restore | Body::RestoreAs { .. } => block_in_place(|| table.bytes()),
             Body::Snapshot { .. } | Body::DropSnapshot { .. } => state.usage_bytes,
         };
@@ -1500,8 +1524,10 @@ impl Disk {
             let grows_over = |max: Option<u64>, before: u64, after: u64| {
                 max.is_some_and(|max| after > max && after > before)
             };
-            let (inodes_before, inodes_after) =
-                (state.head.table.inodes.len() as u64, table.inodes.len() as u64);
+            let (inodes_before, inodes_after) = (
+                state.head.table.inodes.len() as u64,
+                table.inodes.len() as u64,
+            );
             if grows_over(limits.bytes, state.usage_bytes, usage_bytes)
                 || grows_over(limits.inodes, inodes_before, inodes_after)
             {
@@ -2004,7 +2030,8 @@ impl Disk {
             loop {
                 let next = {
                     let state = self.lock();
-                    if state.closed || state.fenced.is_some() || self.retired.load(Ordering::SeqCst) {
+                    if state.closed || state.fenced.is_some() || self.retired.load(Ordering::SeqCst)
+                    {
                         return;
                     }
 
@@ -2407,7 +2434,8 @@ impl Writers {
         self.last
             .retain(|client_id, (_, seq)| *seq > covered || keep(client_id));
         let last = &self.last;
-        self.pools.retain(|client_id, _| last.contains_key(client_id));
+        self.pools
+            .retain(|client_id, _| last.contains_key(client_id));
     }
 
     /// True when someone other than `client_id` changed the tree after `seq`.
@@ -2740,9 +2768,11 @@ fn usage_after(before: u64, old: &Table, new: &Table, touched: &[Ino]) -> u64 {
         _ => 0,
     };
     let unique: HashSet<&Ino> = touched.iter().collect();
-    let (removed, added) = unique.into_iter().fold((0u64, 0u64), |(removed, added), ino| {
-        (removed + size(old, ino), added + size(new, ino))
-    });
+    let (removed, added) = unique
+        .into_iter()
+        .fold((0u64, 0u64), |(removed, added), ino| {
+            (removed + size(old, ino), added + size(new, ino))
+        });
 
     (before + added).saturating_sub(removed)
 }

@@ -28,7 +28,8 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential};
 use object_store::client::{
-    ClientOptions, HttpClient, HttpConnector, HttpRequestBody, ReqwestConnector,
+    ClientOptions, DnsFuture, DnsResolver, HttpClient, HttpConnector, HttpRequestBody,
+    ReqwestConnector,
 };
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
@@ -42,6 +43,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
+use std::net::IpAddr;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -101,6 +103,7 @@ pub struct Credentials {
 /// The bucket side of one plain disk. The mirror task in `run` does the bucket work; everyone
 /// else reads through `read` and kicks the mirror.
 pub struct Plain {
+    reach: Reach,
     /// Bytes of files the tree holds that the bucket does not have yet: recounted by each
     /// round, raised by each commit in between. Writes stop at `backlog_cap`.
     backlog: AtomicU64,
@@ -120,6 +123,14 @@ pub struct Plain {
     relist: AtomicBool,
     relist_every: Duration,
     skipped: Mutex<HashSet<String>>,
+}
+
+/// Which buckets this server lets a plain disk use beyond public endpoints: `file` for
+/// `file://` stores, `private` for endpoints on loopback, private or link-local addresses.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reach {
+    pub file: bool,
+    pub private: bool,
 }
 
 /// What a disk's status says about its bucket. `credentials` is `valid`, `expired` or
@@ -291,11 +302,12 @@ impl Plain {
         let config: Config = serde_json::from_slice(&bytes).context("bad plain.json")?;
         let prefixes = Arc::new(Prefixes::new(&config.exclude));
         let bucket = match config.store.starts_with("file://") {
-            true => Some(connect(&config, None)?),
+            true => Some(connect(&config, None, shared.plain_reach)?),
             false => None,
         };
 
         Ok(Some(Plain {
+            reach: shared.plain_reach,
             backlog: AtomicU64::new(0),
             backlog_cap: shared.plain_backlog_cap,
             config: Mutex::new(config),
@@ -365,7 +377,7 @@ impl Plain {
 
     /// Replaces the bucket credentials. Paused uploads go on with the new ones.
     pub fn set_credentials(&self, credentials: &Credentials) -> anyhow::Result<()> {
-        let bucket = connect(&self.config(), Some(credentials))?;
+        let bucket = connect(&self.config(), Some(credentials), self.reach)?;
         *lock(&self.bucket) = Some(bucket);
         self.kick.notify_one();
 
@@ -391,7 +403,8 @@ impl Plain {
     /// Refuses `bytes` more data while the bucket is `backlog_cap` behind, so one disk's
     /// writers cannot fill the data dir faster than its bucket takes uploads.
     pub fn admit(&self, bytes: u64) -> Result<(), Refusal> {
-        if bytes > 0 && self.backlog.load(Ordering::SeqCst).saturating_add(bytes) > self.backlog_cap {
+        if bytes > 0 && self.backlog.load(Ordering::SeqCst).saturating_add(bytes) > self.backlog_cap
+        {
             return Err(Refusal::new(
                 libc::ENOSPC,
                 "the bucket is too far behind this disk: writes wait until uploads catch up",
@@ -539,7 +552,8 @@ impl Plain {
         let prefixes = self.prefixes();
         let (wants, skipped) = desired(table, self.markers(), &prefixes);
         self.log_skipped(&disk.id, skipped, "stays out of the bucket");
-        self.backlog.store(behind_bytes(table, &wants), Ordering::SeqCst);
+        self.backlog
+            .store(behind_bytes(table, &wants), Ordering::SeqCst);
         let held = disk.orphan_sources();
         let mut plan = plan(table, &wants, &held, dirty, self.quiet, hurry, now);
         plan.deletes.retain(|key| !prefixes.hides(key));
@@ -676,7 +690,19 @@ pub async fn create(
     config: &Config,
     credentials: Option<&Credentials>,
 ) -> anyhow::Result<()> {
-    let bucket = connect(config, credentials)?;
+    let bucket = connect(config, credentials, shared.plain_reach)?;
+    if let Some(host) = config.endpoint.as_deref().and_then(|endpoint| {
+        url::Url::parse(endpoint)
+            .ok()?
+            .host_str()
+            .map(str::to_string)
+    }) && !shared.plain_reach.private
+    {
+        PublicOnly
+            .resolve(host.trim_matches(['[', ']']))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
     if let Err(error) = bucket.store.list_with_delimiter(None).await {
         bail!(
             "the bucket cannot be listed with these credentials: {}",
@@ -1063,8 +1089,12 @@ fn config_path(shared: &Shared, id: &str) -> PathBuf {
 }
 
 /// A client for the bucket of `config`. An `s3://` bucket needs credentials, and gets only
-/// those: nothing comes from the server's environment.
-fn connect(config: &Config, credentials: Option<&Credentials>) -> anyhow::Result<Bucket> {
+/// those: nothing comes from the server's environment. `reach` says which buckets are allowed.
+fn connect(
+    config: &Config,
+    credentials: Option<&Credentials>,
+    reach: Reach,
+) -> anyhow::Result<Bucket> {
     let url = url::Url::parse(&config.store).context("the store is not a URL")?;
     let prefix = url.path().trim_matches('/').to_string();
     let expires_at = credentials.and_then(|credentials| credentials.expires_at);
@@ -1078,6 +1108,11 @@ fn connect(config: &Config, credentials: Option<&Credentials>) -> anyhow::Result
         keys.into_iter().chain(token).collect()
     });
     match url.scheme() {
+        "file" if !reach.file => {
+            bail!(
+                "this server takes no file:// bucket for a plain disk: start it with --allow-file-plain"
+            )
+        }
         "file" => {
             std::fs::create_dir_all(url.path())?;
             let root = std::fs::canonicalize(url.path())?;
@@ -1098,7 +1133,15 @@ fn connect(config: &Config, credentials: Option<&Credentials>) -> anyhow::Result
                 .endpoint
                 .as_deref()
                 .is_some_and(|endpoint| endpoint.starts_with("http://"));
+            let mut options = ClientOptions::new().with_allow_http(plain_http);
+            if !reach.private {
+                if let Some(endpoint) = &config.endpoint {
+                    refuse_private_literal(endpoint)?;
+                }
+                options = options.with_dns_resolver(Arc::new(PublicOnly));
+            }
             let mut builder = AmazonS3Builder::new()
+                .with_client_options(options.clone())
                 .with_bucket_name(name)
                 .with_region(region)
                 .with_access_key_id(&credentials.access_key_id)
@@ -1119,8 +1162,7 @@ fn connect(config: &Config, credentials: Option<&Credentials>) -> anyhow::Result
                 Some(endpoint) => format!("{}/{name}", endpoint.trim_end_matches('/')),
                 None => format!("https://s3.{region}.amazonaws.com/{name}"),
             };
-            let client = ReqwestConnector::default()
-                .connect(&ClientOptions::new().with_allow_http(plain_http))?;
+            let client = ReqwestConnector::default().connect(&options)?;
             let signer = Signer {
                 client: client,
                 credential: Arc::new(AwsCredential {
@@ -1932,9 +1974,98 @@ fn write_config(path: &std::path::Path, config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolves bucket hosts to public addresses only, at every connect, so a name that later
+/// resolves to this host, its network or a metadata service is refused then.
+#[derive(Debug)]
+struct PublicOnly;
+
+impl DnsResolver for PublicOnly {
+    fn resolve(&self, host: &str) -> DnsFuture {
+        let host = host.to_string();
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let public: Vec<IpAddr> = found
+                .map(|address| address.ip())
+                .filter(|ip| is_public(*ip))
+                .collect();
+            if public.is_empty() {
+                return Err(format!("{host} has no public address: start the server with --allow-private-endpoints to reach it").into());
+            }
+
+            Ok(public)
+        })
+    }
+}
+
+/// False for loopback, private, carrier-grade NAT, link-local and unspecified addresses, and
+/// IPv6 unique-local and link-local ones; IPv4-mapped IPv6 is judged as IPv4.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let shared = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64;
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || shared
+                || v4.octets()[0] == 0)
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public(IpAddr::V4(v4)),
+            None => {
+                let first = v6.segments()[0];
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || first & 0xfe00 == 0xfc00
+                    || first & 0xffc0 == 0xfe80)
+            }
+        },
+    }
+}
+
+/// Refuses an endpoint whose host is a non-public IP address: those skip the resolver.
+fn refuse_private_literal(endpoint: &str) -> anyhow::Result<()> {
+    let url = url::Url::parse(endpoint).context("the endpoint is not a URL")?;
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4),
+        Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6),
+        _ => return Ok(()),
+    };
+    if !is_public(ip) {
+        bail!(
+            "{ip} is not a public address: start the server with --allow-private-endpoints to reach it"
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_public_addresses_pass() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
+        for public in ["52.95.110.1", "8.8.8.8", "2600:1f18::1", "::ffff:8.8.8.8"] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+    }
 
     fn found(etag: &str) -> Found {
         Found::File {

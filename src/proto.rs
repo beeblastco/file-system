@@ -292,7 +292,10 @@ pub fn kid(secret: &[u8]) -> String {
         secret,
     ));
 
-    digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Token format: `v2.<kid>.<base64url(json claims)>.<base64url(hmac-sha256(secret, "v2." + kid
@@ -428,9 +431,15 @@ mod tests {
             sub: None,
         };
         let token = mint_token(b"secret", &claims);
-        assert!(token.starts_with(&format!("v2.{}.", kid(b"secret"))), "{token}");
+        assert!(
+            token.starts_with(&format!("v2.{}.", kid(b"secret"))),
+            "{token}"
+        );
         assert_eq!(verify_token(&[b"secret"], &token).unwrap(), claims);
-        assert_eq!(verify_token(&[b"newer", b"secret"], &token).unwrap(), claims);
+        assert_eq!(
+            verify_token(&[b"newer", b"secret"], &token).unwrap(),
+            claims
+        );
         assert_eq!(read_claims(&token).unwrap(), claims);
         assert!(verify_token(&[b"other"], &token).is_err());
         let relabeled = token.replacen(&kid(b"secret"), &kid(b"other"), 1);

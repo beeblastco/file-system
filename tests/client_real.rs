@@ -633,6 +633,9 @@ fn mounts_are_nosuid_and_nodev() {
         .find(|line| line.split_whitespace().nth(1) == Some(path.to_str().unwrap()))
         .unwrap_or_else(|| panic!("{} is not in /proc/mounts", path.display()));
     let options: Vec<&str> = line.split_whitespace().nth(3).unwrap().split(',').collect();
-    assert!(options.contains(&"nosuid") && options.contains(&"nodev"), "{line}");
+    assert!(
+        options.contains(&"nosuid") && options.contains(&"nodev"),
+        "{line}"
+    );
     mount.stop();
 }

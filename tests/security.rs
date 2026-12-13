@@ -48,7 +48,13 @@ fn plaintext_beyond_loopback_needs_insecure() {
     assert!(stderr.contains("--insecure"), "{stderr}");
 
     let mut allowed = serve(
-        &["--listen", "0.0.0.0:0", "--admin", "127.0.0.1:0", "--insecure"],
+        &[
+            "--listen",
+            "0.0.0.0:0",
+            "--admin",
+            "127.0.0.1:0",
+            "--insecure",
+        ],
         &dir,
     );
     assert!(exited(&mut allowed).is_none(), "--insecure lets it serve");
@@ -91,7 +97,9 @@ impl Running {
         let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let (stderr, kept) = (child.stderr.take().unwrap(), log.clone());
         std::thread::spawn(move || {
-            for line in std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok) {
+            for line in
+                std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok)
+            {
                 kept.lock().unwrap().push_str(&format!("{line}\n"));
             }
         });
@@ -105,7 +113,12 @@ impl Running {
         }
     }
 
-    fn http(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> (u16, serde_json::Value) {
+    fn http(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
         let request = ureq::request(method, &format!("http://{}{path}", self.admin))
             .set("Authorization", &format!("Bearer {ADMIN_SECRET}"));
         let response = match body {
@@ -123,13 +136,19 @@ impl Running {
 
         let text = response.into_string().unwrap_or_default();
 
-        (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        )
     }
 
     /// Memory the server process has asked for, in KiB, touched or not.
     fn vm_kib(&self) -> u64 {
         let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id())).unwrap();
-        let line = status.lines().find(|line| line.starts_with("VmSize:")).unwrap();
+        let line = status
+            .lines()
+            .find(|line| line.starts_with("VmSize:"))
+            .unwrap();
 
         line.split_whitespace().nth(1).unwrap().parse().unwrap()
     }
@@ -150,9 +169,15 @@ fn token(disk: &str, write: bool) -> String {
 }
 
 /// Says Hello on a new connection. The answer and the stream.
-fn hello(mounts: &str, token: &str, client_id: &str) -> (byeol::proto::Response, std::net::TcpStream) {
+fn hello(
+    mounts: &str,
+    token: &str,
+    client_id: &str,
+) -> (byeol::proto::Response, std::net::TcpStream) {
     let mut stream = std::net::TcpStream::connect(mounts).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let hello = byeol::proto::Request::Hello {
         token: token.to_string(),
         client_id: client_id.to_string(),
@@ -168,7 +193,9 @@ fn hello(mounts: &str, token: &str, client_id: &str) -> (byeol::proto::Response,
 /// True when the server closed `stream` within two seconds.
 fn closed(stream: &mut std::net::TcpStream) -> bool {
     use std::io::{ErrorKind, Read};
-    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let mut byte = [0u8; 1];
     match stream.read(&mut byte) {
         Ok(0) => true,
@@ -203,7 +230,10 @@ fn request_frames_are_capped_and_buffers_grow_with_bytes() {
     }
     std::thread::sleep(Duration::from_millis(500));
     let grown = server.vm_kib().saturating_sub(before);
-    assert!(grown < 512 * 1024, "40 declared 64 MiB frames grew the server by {grown} KiB");
+    assert!(
+        grown < 512 * 1024,
+        "40 declared 64 MiB frames grew the server by {grown} KiB"
+    );
 }
 
 /// 2: connections are capped per disk and in all; handshakes in all and per peer; a silent
@@ -231,18 +261,27 @@ fn connections_are_capped_and_idle_ones_closed() {
     drop(first);
     std::thread::sleep(Duration::from_millis(200));
     let (welcome, third) = hello(&server.mounts, &reader, "d");
-    assert!(matches!(welcome, byeol::proto::Response::Welcome { .. }), "{welcome:?}");
+    assert!(
+        matches!(welcome, byeol::proto::Response::Welcome { .. }),
+        "{welcome:?}"
+    );
 
     let silent_one = std::net::TcpStream::connect(&server.mounts).unwrap();
     let silent_two = std::net::TcpStream::connect(&server.mounts).unwrap();
     let mut over = std::net::TcpStream::connect(&server.mounts).unwrap();
-    assert!(closed(&mut over), "a third handshake from one peer was let in");
+    assert!(
+        closed(&mut over),
+        "a third handshake from one peer was let in"
+    );
     drop((silent_one, silent_two));
     std::thread::sleep(Duration::from_millis(200));
 
     let mut quiet = third;
     std::thread::sleep(Duration::from_secs(3));
-    assert!(closed(&mut quiet), "a silent connection outlived --idle-secs");
+    assert!(
+        closed(&mut quiet),
+        "a silent connection outlived --idle-secs"
+    );
     drop(second);
 }
 
@@ -267,29 +306,64 @@ fn quotas_refuse_growth_past_the_limit() {
     let mut server = common::Harness::start(&[]);
     let limits = serde_json::json!({ "limits": { "bytes": 10, "inodes": 4 } });
     let made = server.json("PUT", "/v1/disks/q", Some(limits));
-    assert_eq!((made.0, &made.1["limits"]), (201, &serde_json::json!({ "bytes": 10, "inodes": 4 })));
+    assert_eq!(
+        (made.0, &made.1["limits"]),
+        (201, &serde_json::json!({ "bytes": 10, "inodes": 4 }))
+    );
     let put = |server: &common::Harness, path: &str, body: &[u8]| {
-        server.http("PUT", &format!("/v1/disks/q/file?path={path}"), Some(body), &[]).0
+        server
+            .http(
+                "PUT",
+                &format!("/v1/disks/q/file?path={path}"),
+                Some(body),
+                &[],
+            )
+            .0
     };
     assert_eq!(put(&server, "/a", b"12345678"), 200);
     assert_eq!(put(&server, "/b", b"12345"), 507);
-    assert_eq!(put(&server, "/a", b"123"), 200, "a commit that shrinks the disk goes through");
+    assert_eq!(
+        put(&server, "/a", b"123"),
+        200,
+        "a commit that shrinks the disk goes through"
+    );
     assert_eq!(put(&server, "/b", b"1"), 200);
     assert_eq!(put(&server, "/c", b"1"), 200);
-    assert_eq!(put(&server, "/d", b""), 507, "a fifth inode is over the limit");
+    assert_eq!(
+        put(&server, "/d", b""),
+        507,
+        "a fifth inode is over the limit"
+    );
     let mut mount = server.connect(&server.token("q", true), "m").unwrap();
-    assert_eq!(mount.commit_error(vec![common::create(ROOT_INO, "e", 0, Kind::File)]), libc::EDQUOT);
-    let a = server.json("GET", "/v1/disks/q/files?path=/", None).1["files"][0]["ino"].as_u64().unwrap();
-    assert_eq!(mount.commit_error(vec![common::write(a, 0, b"0123456789")]), libc::EDQUOT);
+    assert_eq!(
+        mount.commit_error(vec![common::create(ROOT_INO, "e", 0, Kind::File)]),
+        libc::EDQUOT
+    );
+    let a = server.json("GET", "/v1/disks/q/files?path=/", None).1["files"][0]["ino"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        mount.commit_error(vec![common::write(a, 0, b"0123456789")]),
+        libc::EDQUOT
+    );
     mount.bye();
     let raised = serde_json::json!({ "limits": { "bytes": 100 } });
     assert_eq!(server.json("PUT", "/v1/disks/q", Some(raised)).0, 200);
     assert_eq!(put(&server, "/d", b"more room now"), 200);
     let status = server.json("GET", "/v1/disks/q", None).1;
-    assert_eq!((status["bytes"].as_u64(), &status["limits"]), (Some(18), &serde_json::json!({ "bytes": 100, "inodes": null })));
+    assert_eq!(
+        (status["bytes"].as_u64(), &status["limits"]),
+        (
+            Some(18),
+            &serde_json::json!({ "bytes": 100, "inodes": null })
+        )
+    );
     server.kill();
     server.restart();
-    assert_eq!(server.json("GET", "/v1/disks/q", None).1["limits"]["bytes"], 100);
+    assert_eq!(
+        server.json("GET", "/v1/disks/q", None).1["limits"]["bytes"],
+        100
+    );
 }
 
 /// 3: below the free-space floor of the data dir no commit is taken (507), reads still work.
@@ -299,7 +373,10 @@ fn free_space_floor_refuses_commits() {
     assert_eq!(server.json("PUT", "/v1/disks/full", None).0, 201);
     let put = server.http("PUT", "/v1/disks/full/file?path=/a", Some(b"x"), &[]);
     assert_eq!(put.0, 507, "{}", String::from_utf8_lossy(&put.1));
-    assert_eq!(server.json("GET", "/v1/disks/full/files?path=/", None).0, 200);
+    assert_eq!(
+        server.json("GET", "/v1/disks/full/files?path=/", None).0,
+        200
+    );
 }
 
 /// 4: a plain disk takes no more data once its bucket is `--plain-backlog-bytes` behind, while
@@ -318,18 +395,37 @@ fn plain_backlog_is_capped_per_disk() {
     for disk in ["slow", "other"] {
         let store = format!("file://{}", buckets.path().join(disk).display());
         let plain = serde_json::json!({ "plain": { "store": store } });
-        assert_eq!(server.json("PUT", &format!("/v1/disks/{disk}"), Some(plain)).0, 201);
+        assert_eq!(
+            server
+                .json("PUT", &format!("/v1/disks/{disk}"), Some(plain))
+                .0,
+            201
+        );
     }
     let put = |disk: &str, path: &str| {
         let body = [b'x'; 60];
-        server.http("PUT", &format!("/v1/disks/{disk}/file?path={path}"), Some(&body), &[]).0
+        server
+            .http(
+                "PUT",
+                &format!("/v1/disks/{disk}/file?path={path}"),
+                Some(&body),
+                &[],
+            )
+            .0
     };
     assert_eq!(put("slow", "/a"), 200);
-    assert_eq!(put("slow", "/b"), 507, "a second 60 bytes is past the 100 byte backlog");
+    assert_eq!(
+        put("slow", "/b"),
+        507,
+        "a second 60 bytes is past the 100 byte backlog"
+    );
     assert_eq!(put("other", "/a"), 200, "another disk is not held back");
     let started = Instant::now();
     while put("slow", "/b") != 200 {
-        assert!(started.elapsed() < Duration::from_secs(20), "uploads never caught up");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "uploads never caught up"
+        );
         std::thread::sleep(Duration::from_millis(250));
     }
     assert!(buckets.path().join("slow/a").exists());
@@ -341,24 +437,42 @@ fn plain_backlog_is_capped_per_disk() {
 fn idle_disks_close_and_reopen() {
     let server = Running::start(&["--disk-idle-secs", "1", "--upload-delay-ms", "50"]);
     assert_eq!(server.http("PUT", "/v1/disks/sleepy", None).0, 201);
-    let put = ureq::put(&format!("http://{}/v1/disks/sleepy/file?path=/a", server.admin))
-        .set("Authorization", &format!("Bearer {ADMIN_SECRET}"))
-        .send_bytes(b"kept");
+    let put = ureq::put(&format!(
+        "http://{}/v1/disks/sleepy/file?path=/a",
+        server.admin
+    ))
+    .set("Authorization", &format!("Bearer {ADMIN_SECRET}"))
+    .send_bytes(b"kept");
     assert_eq!(put.unwrap().status(), 200);
     let started = Instant::now();
-    while !server.log.lock().unwrap().contains("disk sleepy: closed while idle") {
-        assert!(started.elapsed() < Duration::from_secs(15), "{}", server.log.lock().unwrap());
+    while !server
+        .log
+        .lock()
+        .unwrap()
+        .contains("disk sleepy: closed while idle")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{}",
+            server.log.lock().unwrap()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    let read = ureq::get(&format!("http://{}/v1/disks/sleepy/file?path=/a", server.admin))
-        .set("Authorization", &format!("Bearer {ADMIN_SECRET}"))
-        .call()
-        .unwrap()
-        .into_string()
-        .unwrap();
+    let read = ureq::get(&format!(
+        "http://{}/v1/disks/sleepy/file?path=/a",
+        server.admin
+    ))
+    .set("Authorization", &format!("Bearer {ADMIN_SECRET}"))
+    .call()
+    .unwrap()
+    .into_string()
+    .unwrap();
     assert_eq!(read, "kept");
     let (welcome, _) = hello(&server.mounts, &token("sleepy", true), "m");
-    assert!(matches!(welcome, byeol::proto::Response::Welcome { head_seq: 1, .. }), "{welcome:?}");
+    assert!(
+        matches!(welcome, byeol::proto::Response::Welcome { head_seq: 1, .. }),
+        "{welcome:?}"
+    );
 }
 
 fn session_token(disk: &str, sub: &str) -> String {
@@ -385,19 +499,37 @@ fn sessions_are_revoked_and_kept_apart() {
     assert_eq!(server.json("PUT", "/v1/disks/ses", None).0, 201);
     let (one, two) = (session_token("ses", "sbx-1"), session_token("ses", "sbx-2"));
     let mut first = server.connect(&one, "same-id").unwrap();
-    first.commit(vec![common::create(byeol::proto::ROOT_INO, "f", 0, byeol::proto::Kind::File)], true);
+    first.commit(
+        vec![common::create(
+            byeol::proto::ROOT_INO,
+            "f",
+            0,
+            byeol::proto::Kind::File,
+        )],
+        true,
+    );
     first.bye();
     let other = server.connect(&two, "same-id").unwrap();
-    assert_eq!(other.last_commit, 0, "another session does not see this session's commits");
+    assert_eq!(
+        other.last_commit, 0,
+        "another session does not see this session's commits"
+    );
     let mut live = server.connect(&one, "same-id").unwrap();
     assert_eq!(live.last_commit, 1);
     let bad = session_token("ses", "has/slash");
     assert_eq!(server.connect(&bad, "x").err(), Some(libc::EINVAL));
 
-    let revoked = server.json("POST", "/v1/disks/ses/revoke", Some(serde_json::json!({ "sub": "sbx-1" })));
+    let revoked = server.json(
+        "POST",
+        "/v1/disks/ses/revoke",
+        Some(serde_json::json!({ "sub": "sbx-1" })),
+    );
     assert_eq!(revoked.0, 200);
     assert_eq!(server.connect(&one, "again").err(), Some(libc::EACCES));
-    assert!(server.connect(&two, "again").is_ok(), "another session goes on");
+    assert!(
+        server.connect(&two, "again").is_ok(),
+        "another session goes on"
+    );
     std::thread::sleep(Duration::from_secs(6));
     match live.try_request(&byeol::proto::Request::Tree) {
         Some(Response::Error { code, .. }) => assert_eq!(code, libc::EKEYEXPIRED),
@@ -436,23 +568,39 @@ fn gone_clients_are_forgotten_after_a_checkpoint() {
     loop {
         std::thread::sleep(Duration::from_millis(700));
         n += 1;
-        stay.commit(vec![common::create(ROOT_INO, &format!("t{n}"), 0, Kind::File)], true);
+        stay.commit(
+            vec![common::create(ROOT_INO, &format!("t{n}"), 0, Kind::File)],
+            true,
+        );
         let back = server.connect(&writer, "gone").unwrap();
         if back.last_commit == 0 {
             break;
         }
         back.bye();
-        assert!(started.elapsed() < Duration::from_secs(20), "the gone client was never forgotten");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the gone client was never forgotten"
+        );
     }
     stay.bye();
     let stay_back = server.connect(&writer, "stay").unwrap();
-    assert!(stay_back.last_commit > 0, "a client connected through the checkpoint is kept");
+    assert!(
+        stay_back.last_commit > 0,
+        "a client connected through the checkpoint is kept"
+    );
 }
 
 /// Starts a loopback server with these secrets. The child and the stdout line with addresses.
 fn serve_with_secrets(dir: &tempfile::TempDir, secrets: &[(&str, &str)]) -> (Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_byeol"))
-        .args(["serve", "--listen", "127.0.0.1:0", "--admin", "127.0.0.1:0", "--data-dir"])
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--admin",
+            "127.0.0.1:0",
+            "--data-dir",
+        ])
         .arg(dir.path().join("data"))
         .arg("--store")
         .arg(format!("file://{}", dir.path().join("store").display()))
@@ -479,9 +627,16 @@ fn secrets_rotate_by_key_id() {
     let dir = tempfile::tempdir().unwrap();
     let (mut short, _) = serve_with_secrets(
         &dir,
-        &[("BYEOL_TOKEN_SECRET", &"s".repeat(31)), ("BYEOL_ADMIN_SECRET", ADMIN_SECRET)],
+        &[
+            ("BYEOL_TOKEN_SECRET", &"s".repeat(31)),
+            ("BYEOL_ADMIN_SECRET", ADMIN_SECRET),
+        ],
     );
-    assert!(!exited(&mut short).expect("a 31 byte secret must be refused").success());
+    assert!(
+        !exited(&mut short)
+            .expect("a 31 byte secret must be refused")
+            .success()
+    );
 
     let (mut child, line) = serve_with_secrets(
         &dir,
@@ -512,17 +667,74 @@ fn secrets_rotate_by_key_id() {
     };
     let kid = byeol::proto::kid(current.as_bytes());
     assert!(mint(&current).starts_with(&format!("v2.{kid}.")));
-    let welcomed = |secret: &str| matches!(hello(&mounts, &mint(secret), "m").0, byeol::proto::Response::Welcome { .. });
+    let welcomed = |secret: &str| {
+        matches!(
+            hello(&mounts, &mint(secret), "m").0,
+            byeol::proto::Response::Welcome { .. }
+        )
+    };
     assert!(welcomed(&current) && welcomed(&previous));
     assert!(!welcomed(&old));
 
     let proc_dir = format!("/proc/{}", child.id());
     if unsafe { libc::geteuid() } != 0 {
-        assert_eq!(std::fs::metadata(format!("{proc_dir}/environ")).unwrap().uid(), 0, "the server is dumpable");
+        assert_eq!(
+            std::fs::metadata(format!("{proc_dir}/environ"))
+                .unwrap()
+                .uid(),
+            0,
+            "the server is dumpable"
+        );
     }
     let limits = std::fs::read_to_string(format!("{proc_dir}/limits")).unwrap();
-    let core = limits.lines().find(|line| line.starts_with("Max core file size")).unwrap();
+    let core = limits
+        .lines()
+        .find(|line| line.starts_with("Max core file size"))
+        .unwrap();
     assert_eq!(core.split_whitespace().nth(4), Some("0"), "{core}");
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// 9: a plain disk takes a `file://` bucket only with `--allow-file-plain`, and reaches no
+/// loopback, private or link-local endpoint, by address or by name, without
+/// `--allow-private-endpoints`.
+#[test]
+fn plain_buckets_reach_public_endpoints_only() {
+    let buckets = tempfile::tempdir().unwrap();
+    let credentials = serde_json::json!({ "access_key_id": "test-key-id", "secret_access_key": "test-secret-key" });
+    let s3 = |endpoint: &str| {
+        serde_json::json!({ "plain": {
+            "store": "s3://bucket/p", "region": "us-east-1", "endpoint": endpoint, "credentials": credentials,
+        } })
+    };
+    let file =
+        serde_json::json!({ "plain": { "store": format!("file://{}", buckets.path().display()) } });
+
+    let strict = Running::start(&[]);
+    let (status, body) = strict.http("PUT", "/v1/disks/f", Some(file.clone()));
+    assert!(
+        status >= 400 && body.to_string().contains("--allow-file-plain"),
+        "{status} {body}"
+    );
+    for (disk, endpoint) in [
+        ("loop", "http://127.0.0.1:9"),
+        ("meta", "http://169.254.169.254"),
+        ("ula", "http://[fd00::1]:9"),
+        ("named", "http://localhost:9"),
+    ] {
+        let (status, body) = strict.http("PUT", &format!("/v1/disks/{disk}"), Some(s3(endpoint)));
+        assert!(
+            status >= 400 && body.to_string().contains("--allow-private-endpoints"),
+            "{endpoint}: {status} {body}"
+        );
+    }
+
+    let open = Running::start(&["--allow-file-plain", "--allow-private-endpoints"]);
+    assert_eq!(open.http("PUT", "/v1/disks/f", Some(file)).0, 201);
+    let (status, body) = open.http("PUT", "/v1/disks/named", Some(s3("http://localhost:9")));
+    assert!(
+        !body.to_string().contains("--allow-private-endpoints"),
+        "{status} {body}"
+    );
 }

@@ -777,7 +777,11 @@ async fn revoke_tokens(
     if body.before.is_none() && body.sub.is_none() {
         return Err(refuse(StatusCode::BAD_REQUEST, "give before, sub or both"));
     }
-    if body.sub.as_deref().is_some_and(|sub| !crate::proto::is_sub(sub)) {
+    if body
+        .sub
+        .as_deref()
+        .is_some_and(|sub| !crate::proto::is_sub(sub))
+    {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
             "a session id is 1 to 128 of A-Z, a-z, 0-9, ., _ and -",
@@ -786,7 +790,9 @@ async fn revoke_tokens(
     let disk = existing(&server, &id).await?;
     let revocation = disk.revoke(body.before, body.sub.as_deref()).await?;
 
-    Ok(Json(json!({ "before": revocation.before, "sub": body.sub })))
+    Ok(Json(
+        json!({ "before": revocation.before, "sub": body.sub }),
+    ))
 }
 
 fn router(server: Arc<Server>) -> Router {
