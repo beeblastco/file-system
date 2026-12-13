@@ -20,11 +20,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +42,7 @@ const DEFAULT_FILE_MODE: u32 = 0o644;
 /// How long the `pause-delete` test hook holds a delete after it started, to let a mount try.
 const FAULT_PAUSE: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ALLOWED_IPS: usize = 100;
 const MAX_LABEL_BYTES: usize = 255;
 const MAX_MODE: u32 = 0o7777;
 const MAX_PREFETCH_RANGES: usize = 1000;
@@ -70,6 +72,18 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.status, self.body)
     }
+}
+
+/// A change of a disk's settings: `immutable` refuses every change, or lets them in again.
+#[derive(Deserialize)]
+struct DiskChange {
+    immutable: Option<bool>,
+}
+
+/// The networks mounts of a disk may come from: CIDRs or single addresses. Empty allows any.
+#[derive(Deserialize)]
+struct NetworkRequest {
+    allowed_ips: Vec<String>,
 }
 
 /// What an archive holds: the disk or the path `prefix` on it, as the head or the checkpoint `at`
@@ -270,7 +284,7 @@ impl From<Refusal> for ApiError {
         let status = match refusal.code {
             libc::ENOENT => StatusCode::NOT_FOUND,
             libc::EACCES => StatusCode::FORBIDDEN,
-            libc::EBUSY | libc::EEXIST | libc::ENOTEMPTY => StatusCode::CONFLICT,
+            libc::EBUSY | libc::EEXIST | libc::ENOTEMPTY | libc::EROFS => StatusCode::CONFLICT,
             libc::E2BIG => StatusCode::PAYLOAD_TOO_LARGE,
             libc::EAGAIN | libc::ESTALE => StatusCode::SERVICE_UNAVAILABLE,
             libc::EIO => StatusCode::INTERNAL_SERVER_ERROR,
@@ -505,6 +519,22 @@ async fn authorize(State(server): App, request: Request, next: Next) -> Response
     }
 
     refuse(StatusCode::UNAUTHORIZED, "missing or wrong bearer token").into_response()
+}
+
+/// Changes a disk's settings. `immutable: true` first has every writer ship what it holds,
+/// then refuses every change, and mounts join again read-only; `false` lets changes in again,
+/// for mounts made from then on.
+async fn change_disk(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(body): Json<DiskChange>,
+) -> Api<Json<disk::Status>> {
+    let disk = existing(&server, &id).await?;
+    if let Some(immutable) = body.immutable {
+        disk.set_immutable(immutable).await?;
+    }
+
+    Ok(Json(disk.status()))
 }
 
 /// Changes the mode bits of a file or directory and nothing else.
@@ -1011,6 +1041,14 @@ async fn prefetch(
     Ok(Json(json!({ "ranges": ranges })))
 }
 
+/// The networks mounts of the disk may come from; empty allows any.
+async fn get_network(State(server): App, Path(id): Path<String>) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    let allowed = disk.access().borrow().allowed_ips.clone();
+
+    Ok(Json(json!({ "allowed_ips": allowed })))
+}
+
 async fn list_clients(State(server): App, Path(id): Path<String>) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
 
@@ -1220,7 +1258,10 @@ fn router(server: Arc<Server>) -> Router {
         .route("/v1/disks", get(list_disks))
         .route(
             "/v1/disks/{id}",
-            put(create_disk).get(get_disk).delete(delete_disk),
+            put(create_disk)
+                .get(get_disk)
+                .patch(change_disk)
+                .delete(delete_disk),
         )
         .route("/v1/disks/{id}/archive", get(archive_disk))
         .route("/v1/disks/{id}/branches", post(create_branch))
@@ -1240,6 +1281,7 @@ fn router(server: Arc<Server>) -> Router {
         )
         .route("/v1/disks/{id}/files", get(list_files))
         .route("/v1/disks/{id}/grep", post(grep_disk))
+        .route("/v1/disks/{id}/network", get(get_network).put(set_network))
         .route("/v1/disks/{id}/prefetch", post(prefetch))
         .route("/v1/disks/{id}/rename", post(rename_file))
         .route("/v1/disks/{id}/revoke", post(revoke_tokens))
@@ -1301,6 +1343,33 @@ async fn set_credentials(
         .map_err(bad_bucket)?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sets the networks mounts of the disk may come from (`10.0.0.0/8`, `2001:db8::/32` or one
+/// address), at most `MAX_ALLOWED_IPS`; empty allows any. A token with `anywhere`, as Broods
+/// mints for its sandboxes, mounts from any address. A live mount outside the new list ends.
+async fn set_network(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(body): Json<NetworkRequest>,
+) -> Api<Json<serde_json::Value>> {
+    if body.allowed_ips.len() > MAX_ALLOWED_IPS {
+        return Err(refuse(StatusCode::BAD_REQUEST, "at most 100 networks"));
+    }
+    let allowed = body
+        .allowed_ips
+        .iter()
+        .map(|text| {
+            let net = text.parse::<IpNet>();
+            net.or_else(|_| text.parse::<IpAddr>().map(IpNet::from))
+                .map(|net| net.trunc())
+                .map_err(|_| refuse(StatusCode::BAD_REQUEST, &format!("bad network {text}")))
+        })
+        .collect::<Api<Vec<IpNet>>>()?;
+    let disk = existing(&server, &id).await?;
+    disk.set_allowed_ips(allowed.clone()).await?;
+
+    Ok(Json(json!({ "allowed_ips": allowed })))
 }
 
 /// Writes a whole file. An existing file keeps its inode, and its mode and owner unless the

@@ -7,12 +7,12 @@
 //! log without another copy.
 
 use super::admin::components;
-use super::disk::{ANSWER_ENTRIES, Change, Connected, Disk, Io, Mount, Revocation};
+use super::disk::{ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation};
 use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Server, is_disk_id};
 use crate::proto::{
     Audience, Changed, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Node, Op,
-    ROOT_INO, Response, Usage, data_header, is_sub, unix_now, verify_token,
+    ROOT_INO, Response, Usage, data_header, is_sub, parse_version, unix_now, verify_token,
 };
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
@@ -383,20 +383,42 @@ impl Drop for Admission {
     }
 }
 
-/// Checks the token and client id of a new connection and finds the disk it names. Only a
-/// mount token issued after the disk's latest revocation, and that lives no longer than
-/// `--max-token-life`, gets in.
+/// Checks the token and client id of a new connection from `peer` and finds the disk it names.
+/// Only a mount token issued after the disk's latest revocation, that lives no longer than
+/// `--max-token-life`, from an address the disk allows, gets in; a one-use token only for the
+/// mount that used it first. On an immutable disk the token is read-only.
 async fn admit(
     server: &Server,
     token: &str,
     client_id: &str,
+    peer: IpAddr,
 ) -> Result<(Arc<Disk>, Claims), Refusal> {
-    let (disk, claims) = verify(server, token, client_id).await?;
+    let (disk, mut claims) = verify(server, token, client_id).await?;
     if revoked(&disk.revocations(), &claims) {
         return Err(Refusal::new(libc::EACCES, "mount token was revoked"));
     }
+    let access = disk.access().borrow().clone();
+    if !access.admits(peer, claims.anywhere) {
+        return Err(Refusal::new(
+            libc::EACCES,
+            "the disk does not allow mounts from this address",
+        ));
+    }
+    if claims.once {
+        let sub = claims
+            .sub
+            .as_deref()
+            .ok_or_else(|| Refusal::new(libc::EINVAL, "a one-use token needs a session (sub)"))?;
+        disk.consume(sub, client_id, claims.exp).await?;
+    }
+    claims.write &= !access.immutable;
 
     Ok((disk, claims))
+}
+
+/// True when the disk no longer lets a connection from `peer` with `claims` in: it ends now.
+fn shut_out(access: &watch::Receiver<Arc<Access>>, claims: &Claims, peer: IpAddr) -> bool {
+    !access.borrow().admits(peer, claims.anywhere)
 }
 
 /// Answers `RevokeSelf`: revokes the session of a valid mount token, its own and no other.
@@ -642,7 +664,13 @@ async fn expire(stream: &mut (impl AsyncWrite + Unpin)) {
 /// while the holder of the whole lease shares it. A read-only connection is known by its client
 /// id under `ro:`, so its pulls and goodbye never touch the removed files a writer holds. A
 /// `Reader` connection only reads: it is no mount of its own and joins no lease.
-async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Session, Refusal> {
+async fn greet(
+    server: &Server,
+    hello: Incoming<'_>,
+    version: Option<&str>,
+    peer: IpAddr,
+) -> Result<Session, Refusal> {
+    check_version(server, version)?;
     let (token, client_id, resume_at, delegated) = match hello {
         Incoming::Hello {
             token,
@@ -651,11 +679,11 @@ async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Ses
             delegated,
         } => (token, client_id, resume_at, delegated),
         Incoming::Reader { token, client_id } => {
-            return greet_reader(server, &token, &client_id).await;
+            return greet_reader(server, &token, &client_id, peer).await;
         }
         _ => return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello")),
     };
-    let (disk, claims) = admit(server, &token, &client_id).await?;
+    let (disk, claims) = admit(server, &token, &client_id, peer).await?;
     let root = confined_root(&disk, &claims)?;
     let delegated: Vec<Ino> = delegated.iter().map(|ino| inbound(root, *ino)).collect();
     let connection = server.next_connection.fetch_add(1, Ordering::Relaxed);
@@ -706,8 +734,13 @@ async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Ses
 }
 
 /// Admits an extra connection that only reads for a mount (`Request::Reader`).
-async fn greet_reader(server: &Server, token: &str, client_id: &str) -> Result<Session, Refusal> {
-    let (disk, claims) = admit(server, token, client_id).await?;
+async fn greet_reader(
+    server: &Server,
+    token: &str,
+    client_id: &str,
+    peer: IpAddr,
+) -> Result<Session, Refusal> {
+    let (disk, claims) = admit(server, token, client_id, peer).await?;
     let root = confined_root(&disk, &claims)?;
     let slot = disk
         .connect(server.limits.max_disk_connections, None)
@@ -727,6 +760,56 @@ async fn greet_reader(server: &Server, token: &str, client_id: &str) -> Result<S
         write: false,
         claims: claims,
     })
+}
+
+/// Refuses a client older than `--min-client-version`, or one that does not say its version
+/// while the server asks for one.
+fn check_version(server: &Server, version: Option<&str>) -> Result<(), Refusal> {
+    let Some(min) = server.client_versions.min else {
+        return Ok(());
+    };
+    if version
+        .and_then(parse_version)
+        .is_some_and(|version| version >= min)
+    {
+        return Ok(());
+    }
+    let [major, minor, patch] = min;
+
+    Err(Refusal::new(
+        libc::EPROTO,
+        &format!(
+            "this version of the byeol client ({}) is no longer supported: upgrade to \
+             {major}.{minor}.{patch} or newer",
+            version.unwrap_or("unknown")
+        ),
+    ))
+}
+
+/// The version a mount sent after its `Hello` or `Reader`, None from a client too old to send
+/// one.
+fn client_version(frame: &[u8]) -> Option<String> {
+    bincode::deserialize::<(Incoming, String)>(frame)
+        .ok()
+        .map(|(_, version)| version)
+}
+
+/// The warning a client older than `--warn-client-version` gets with its `Welcome`.
+fn deprecated(server: &Server, version: Option<&str>) -> Option<String> {
+    let warn = server.client_versions.warn?;
+    if version
+        .and_then(parse_version)
+        .is_some_and(|version| version >= warn)
+    {
+        return None;
+    }
+    let [major, minor, patch] = warn;
+
+    Some(format!(
+        "this version of the byeol client ({}) is deprecated and will stop mounting: upgrade \
+         to {major}.{minor}.{patch} or newer",
+        version.unwrap_or("unknown")
+    ))
 }
 
 /// Maps the inodes of a confined session's ops to the disk's and refuses the commit when one
@@ -1024,7 +1107,15 @@ async fn talk(
             let _ = write_frame(&mut stream, &answer).await;
             return;
         }
-        Ok(hello) => greet(server, hello, admission.peer).await,
+        Ok(hello) => {
+            greet(
+                server,
+                hello,
+                client_version(&frame).as_deref(),
+                admission.peer,
+            )
+            .await
+        }
         Err(_) => Err(Refusal::new(libc::EPROTO, "bad frame")),
     };
     admission.greeted();
@@ -1043,8 +1134,14 @@ async fn talk(
         head_seq: head_seq,
         last_commit: session.disk.last_commit(&session.client_id),
     };
-    let mut alive = write_frame(&mut stream, &welcome).await.is_ok();
+    let warning = deprecated(server, client_version(&frame).as_deref());
+    let mut alive = match warning {
+        Some(warning) => write_frame(&mut stream, &(&welcome, warning)).await.is_ok(),
+        None => write_frame(&mut stream, &welcome).await.is_ok(),
+    };
     let mut revocations = session.disk.revocations();
+    let mut access = session.disk.access();
+    let peer = admission.peer;
     let mut ends_at = session.ends_at;
     let idle = server.limits.idle;
     while alive {
@@ -1059,11 +1156,15 @@ async fn talk(
                 if revoked(&revocations, &session.claims) {
                     ends_at = ends_at.min(Instant::now() + TOKEN_GRACE);
                 }
+                if shut_out(&access, &session.claims, peer) {
+                    ends_at = ends_at.min(Instant::now());
+                }
                 let quiet_until = *heard.lock().unwrap_or_else(PoisonError::into_inner) + idle;
                 tokio::select! {
                     read = &mut reading => break Some(read),
                     _ = tokio::time::sleep_until(ends_at) => break None,
                     Ok(()) = revocations.changed() => {}
+                    Ok(()) = access.changed() => {}
                     _ = tokio::time::sleep_until(quiet_until) => {
                         let since = *heard.lock().unwrap_or_else(PoisonError::into_inner);
                         if Instant::now() >= since + idle {
@@ -1167,7 +1268,8 @@ async fn watch(
     client_id: &str,
     mut admission: Admission,
 ) {
-    let admitted = admit(server, token, client_id).await;
+    let peer = admission.peer;
+    let admitted = admit(server, token, client_id, peer).await;
     admission.greeted();
     let slot = admitted.and_then(|(disk, claims)| {
         let slot = disk
@@ -1184,6 +1286,7 @@ async fn watch(
     };
     let mut ends_at = token_deadline(claims.exp);
     let mut revocations = disk.revocations();
+    let mut access = disk.access();
     let mut moved = disk.watch();
     let client_id = match claims.write {
         true => client_key(&claims, client_id),
@@ -1208,6 +1311,9 @@ async fn watch(
         if revoked(&revocations, &claims) {
             ends_at = ends_at.min(Instant::now() + TOKEN_GRACE);
         }
+        if shut_out(&access, &claims, peer) {
+            ends_at = ends_at.min(Instant::now());
+        }
         tokio::select! {
             changed = moved.changed() => {
                 if changed.is_err() {
@@ -1220,6 +1326,7 @@ async fn watch(
                 return;
             }
             Ok(()) = revocations.changed() => {}
+            Ok(()) = access.changed() => {}
             _ = stream.read(&mut byte) => return,
         }
     }

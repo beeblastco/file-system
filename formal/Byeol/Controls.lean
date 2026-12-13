@@ -12,6 +12,7 @@ import Byeol.Security
 import Byeol.Lazy
 import Byeol.Append
 import Byeol.S3
+import Byeol.Access
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -576,6 +577,53 @@ theorem K_S3_unrevoked_lets_a_revoked_key_in :
 theorem K_S3_unexpiring_lets_an_expired_key_in :
     admitsUnexpiring [7] ⟨0, []⟩ 101 (s3Key true) ⟨some "d1", false⟩ = true ∧
       S3.admits [7] ⟨0, []⟩ 101 (s3Key true) ⟨some "d1", false⟩ = false := by
+  decide
+
+/-! ### Access: a one-use record kept only in memory, no owner check, a grace before a list
+change drops a connection, a list check that refuses everyone on an empty list -/
+
+/-- The one-use record in memory only: a restart forgets which mount took a session. -/
+def forgetOnRestart (_ : Access.Server) : Access.Server :=
+  { consumed := fun _ => none }
+
+/-- No owner check: every hello of a one-use session gets in and the first owner stays. -/
+def admitAlways (s : Access.Server) (sub client : String) : Bool × Access.Server :=
+  (true, (Access.consume s sub client).2)
+
+def oneUseRun : List Access.Input :=
+  [.hello "s" "a", .restart, .hello "s" "b"]
+
+theorem K_Access_volatile_record_lets_a_second_mount_in :
+    (Access.runWith Access.consume forgetOnRestart ⟨fun _ => none⟩ oneUseRun).2 =
+        [("s", "a", true), ("s", "b", true)] ∧
+      (Access.run ⟨fun _ => none⟩ oneUseRun).2 = [("s", "a", true), ("s", "b", false)] := by
+  decide
+
+theorem K_Access_no_owner_check_lets_a_second_mount_in :
+    (Access.runWith admitAlways Access.restart ⟨fun _ => none⟩ [.hello "s" "a", .hello "s" "b"]).2 =
+      [("s", "a", true), ("s", "b", true)] := by
+  decide
+
+/-- A list change that gives the connection the token grace instead of ending it now. -/
+def stepGrace (c : Access.Conn) : Access.Event → Access.Conn
+  | .setAllowed allowed =>
+    if Access.admits allowed c.peer c.anywhere then c else { c with endsAt := min c.endsAt (c.now + 5) }
+  | e => Access.step c e
+
+def liveConn : Access.Conn :=
+  { peer := 9, anywhere := false, now := 0, endsAt := 100, served := [] }
+
+theorem K_Access_grace_serves_after_the_list_left_it_out :
+    (stepGrace (stepGrace liveConn (.setAllowed [⟨1, 2⟩])) .request).served = [0] ∧
+      (Access.steps (Access.step liveConn (.setAllowed [⟨1, 2⟩])) [.request]).served = [] := by
+  decide
+
+/-- A list check without the empty case: an empty list refuses everyone. -/
+def admitsListed (allowed : List Access.Net) (peer : Nat) (anywhere : Bool) : Bool :=
+  anywhere || allowed.any (·.holds peer)
+
+theorem K_Access_empty_list_refuses_without_the_empty_case :
+    admitsListed [] 9 false = false ∧ Access.admits [] 9 false = true := by
   decide
 
 end Byeol.Controls

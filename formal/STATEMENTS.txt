@@ -1,4 +1,4 @@
-AUDIT PASSED: 2571 declarations, 1143 theorems, standard axioms only
+AUDIT PASSED: 2743 declarations, 1207 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -142,6 +142,29 @@ Option.map (fun t => (t.get 2).isSome)
   Option.map (fun t => (t.get 2).isSome)
       ((Byeol.Snap.step d1 (Byeol.Snap.Input.snapshot (Byeol.Controls.nm "s"))).fst.snaps (Byeol.Controls.nm "s")) =
     some false
+
+Byeol.Controls.K_Access_empty_list_refuses_without_the_empty_case
+  Byeol.Controls.admitsListed [] 9 false = false ∧ Byeol.Access.admits [] 9 false = true
+
+Byeol.Controls.K_Access_grace_serves_after_the_list_left_it_out
+  (Byeol.Controls.stepGrace
+        (Byeol.Controls.stepGrace Byeol.Controls.liveConn (Byeol.Access.Event.setAllowed [{ lo := 1, hi := 2 }]))
+        Byeol.Access.Event.request).served =
+    [0] ∧
+  (Byeol.Access.steps (Byeol.Access.step Byeol.Controls.liveConn (Byeol.Access.Event.setAllowed [{ lo := 1, hi := 2 }]))
+        [Byeol.Access.Event.request]).served =
+    []
+
+Byeol.Controls.K_Access_no_owner_check_lets_a_second_mount_in
+  (Byeol.Access.runWith Byeol.Controls.admitAlways Byeol.Access.restart { consumed := fun x => none }
+      [Byeol.Access.Input.hello "s" "a", Byeol.Access.Input.hello "s" "b"]).snd =
+  [("s", "a", true), ("s", "b", true)]
+
+Byeol.Controls.K_Access_volatile_record_lets_a_second_mount_in
+  (Byeol.Access.runWith Byeol.Access.consume Byeol.Controls.forgetOnRestart { consumed := fun x => none }
+        Byeol.Controls.oneUseRun).snd =
+    [("s", "a", true), ("s", "b", true)] ∧
+  (Byeol.Access.run { consumed := fun x => none } Byeol.Controls.oneUseRun).snd = [("s", "a", true), ("s", "b", false)]
 
 Byeol.Controls.K_S3_any_disk_lets_a_key_reach_another_disk
   Byeol.Controls.admitsAnyDisk [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key true)
@@ -294,6 +317,19 @@ Byeol.Theorems.acked_fsync_survives_crash
       (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs) keep).log =
         List.take n (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs).log
 
+Byeol.Theorems.allowlist_change_ends_outside_connection
+  ∀ (c : Byeol.Access.Conn) (allowed : List Byeol.Access.Net) (events : List Byeol.Access.Event),
+  Byeol.Access.admits allowed c.peer c.anywhere = false →
+    (Byeol.Access.steps (Byeol.Access.step c (Byeol.Access.Event.setAllowed allowed)) events).served = c.served
+
+Byeol.Theorems.allowlist_empty_admits_any
+  ∀ (peer : Nat) (anywhere : Bool), Byeol.Access.admits [] peer anywhere = true
+
+Byeol.Theorems.allowlist_refuses_outside
+  ∀ (allowed : List Byeol.Access.Net) (peer : Nat),
+  allowed ≠ [] →
+    (∀ (n : Byeol.Access.Net), n ∈ allowed → n.holds peer = false) → Byeol.Access.admits allowed peer false = false
+
 Byeol.Theorems.api_paths_stay_inside
   ∀ {path : List Char} {names : List Byeol.Name},
   Byeol.components path = Except.ok names →
@@ -444,6 +480,10 @@ Byeol.Theorems.localize_writes_only_unchanged_file
     a.table.CtimeLe a.seq →
       ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
         a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n'.sansAtime = n.sansAtime
+
+Byeol.Theorems.one_use_token_mounts_one_client
+  ∀ (s0 : Byeol.Access.Server) (inputs : List Byeol.Access.Input) (sub a b : String),
+  (sub, a, true) ∈ (Byeol.Access.run s0 inputs).snd → (sub, b, true) ∈ (Byeol.Access.run s0 inputs).snd → a = b
 
 Byeol.Theorems.orphan_freed_when_released
   ∀ (s : Byeol.Orphans.State) (now ino r : Nat),

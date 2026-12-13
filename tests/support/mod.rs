@@ -317,11 +317,16 @@ impl Server {
 
     /// Sends a JSON body to the admin API. `None` when the call fails or the status is an error.
     pub fn post_json(&self, path: &str, body: &serde_json::Value) -> Option<Vec<u8>> {
+        self.send_json("POST", path, body)
+    }
+
+    /// An admin call with a JSON body. None when the server refused.
+    pub fn send_json(&self, method: &str, path: &str, body: &serde_json::Value) -> Option<Vec<u8>> {
         let output = Command::new("curl")
             .args([
                 "-sf",
                 "-X",
-                "POST",
+                method,
                 "-H",
                 "Content-Type: application/json",
                 "-H",
@@ -416,6 +421,8 @@ impl Server {
                 write: write,
                 sub: None,
                 root: root.map(str::to_string),
+                once: false,
+                anywhere: false,
             },
         )
     }

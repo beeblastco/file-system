@@ -2,7 +2,8 @@
 //! breaks; and one on which the server tells the mount when to pull.
 
 use crate::proto::{
-    Ino, Lease, Request, Response, read_claims, read_frame, read_response, unix_now, write_frame,
+    Ino, Lease, Request, Response, VERSION, read_claims, read_frame, read_frame_and, read_response,
+    unix_now, write_frame,
 };
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
@@ -557,8 +558,12 @@ fn hello(
             delegated: delegated.to_vec(),
         },
     };
-    write_frame(stream, &request)?;
-    match read_frame(stream)? {
+    write_frame(stream, &(&request, VERSION))?;
+    let (answer, warning) = read_frame_and::<Response, String>(stream)?;
+    if let Some(warning) = warning {
+        eprintln!("byeol: warning: {warning}");
+    }
+    match answer {
         Response::Welcome {
             disk,
             lease,
@@ -628,14 +633,25 @@ fn open(target: &Target) -> anyhow::Result<Box<dyn Stream>> {
     Err(last_error)
 }
 
+/// The certificates the system trusts (`SSL_CERT_FILE` and `SSL_CERT_DIR` when set), or the
+/// ones built in when the system has none.
+fn system_roots() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    let found = rustls_native_certs::load_native_certs();
+    let (added, _) = roots.add_parsable_certificates(found.certs);
+    if added == 0 {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+
+    roots
+}
+
 #[allow(deprecated)]
 fn tls(
     target: &Target,
     tcp: TcpStream,
 ) -> anyhow::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
-    let mut roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
+    let mut roots = system_roots();
     if let Some(path) = &target.ca {
         roots = rustls::RootCertStore::empty();
         let file = File::open(path).with_context(|| format!("opening --ca {}", path.display()))?;

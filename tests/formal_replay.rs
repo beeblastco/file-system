@@ -199,6 +199,8 @@ fn claims(disk: &str, exp: u64, iat: u64, write: bool) -> Claims {
         write: write,
         sub: None,
         root: None,
+        once: false,
+        anywhere: false,
     }
 }
 

@@ -472,4 +472,32 @@ theorem s3_valid_key_admitted (kids : List Nat) (r : Security.Revocation) (now :
     (mode : q.write = true → k.write = true) : S3.admits kids r now k q = true :=
   S3.admits_complete kids r now k q held disk live kept mode
 
+/-! ## Access beyond the token (`Access.lean`) -/
+
+/-- A one-use token lets in one mount: two hellos of its session that got in, with any inputs
+and restarts in between, came from the same mount. `Controls.K_Access_volatile_*` and
+`K_Access_no_owner_check_*` show the claim failing without the durable record or the check. -/
+theorem one_use_token_mounts_one_client (s0 : Access.Server) (inputs : List Access.Input)
+    (sub a b : String) (ha : (sub, a, true) ∈ (Access.run s0 inputs).2)
+    (hb : (sub, b, true) ∈ (Access.run s0 inputs).2) : a = b :=
+  Access.one_use_one_mount s0 inputs sub a b ha hb
+
+/-- An empty allowlist lets any address in. `Controls.K_Access_empty_list_*`. -/
+theorem allowlist_empty_admits_any (peer : Nat) (anywhere : Bool) :
+    Access.admits [] peer anywhere = true :=
+  Access.empty_list_admits_all peer anywhere
+
+/-- A non-empty allowlist refuses an address none of its networks holds, unless the token says
+`anywhere`. -/
+theorem allowlist_refuses_outside (allowed : List Access.Net) (peer : Nat) (nonempty : allowed ≠ [])
+    (outside : ∀ n ∈ allowed, n.holds peer = false) : Access.admits allowed peer false = false :=
+  Access.outside_is_refused allowed peer nonempty outside
+
+/-- A live connection left out by a new allowlist answers nothing more, from that moment on.
+`Controls.K_Access_grace_*` shows a grace period failing it. -/
+theorem allowlist_change_ends_outside_connection (c : Access.Conn) (allowed : List Access.Net)
+    (events : List Access.Event) (out : Access.admits allowed c.peer c.anywhere = false) :
+    (Access.steps (Access.step c (.setAllowed allowed)) events).served = c.served :=
+  Access.shut_out_serves_nothing c allowed events out
+
 end Byeol.Theorems

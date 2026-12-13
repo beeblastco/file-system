@@ -7,7 +7,8 @@ use byeol::proto::{
 };
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,14 +26,11 @@ fn free_address() -> String {
     )
 }
 
-#[test]
+/// A server in `scratch` with a self-signed certificate for `localhost`, up over TLS: the
+/// process, its mount and admin addresses, the certificate and a client config that trusts it.
 #[allow(deprecated)]
-fn mount_and_admin_over_tls() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (cert, key) = (
-        scratch.path().join("cert.pem"),
-        scratch.path().join("key.pem"),
-    );
+fn tls_server(scratch: &Path) -> (Child, String, String, PathBuf, Arc<rustls::ClientConfig>) {
+    let (cert, key) = (scratch.join("cert.pem"), scratch.join("key.pem"));
     let made = Command::new("openssl")
         .args([
             "req",
@@ -60,14 +58,14 @@ fn mount_and_admin_over_tls() {
         .unwrap();
     assert!(made.success(), "openssl could not make a certificate");
     let (mounts, admin) = (free_address(), free_address());
-    let mut server = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let server = Command::new(env!("CARGO_BIN_EXE_byeol"))
         .args(["serve", "--listen", &mounts, "--admin", &admin])
         .args([
             "--store",
-            &format!("file://{}", scratch.path().join("store").display()),
+            &format!("file://{}", scratch.join("store").display()),
         ])
         .arg("--data-dir")
-        .arg(scratch.path().join("data"))
+        .arg(scratch.join("data"))
         .arg("--tls-cert")
         .arg(&cert)
         .arg("--tls-key")
@@ -77,7 +75,6 @@ fn mount_and_admin_over_tls() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-
     let mut roots = rustls::RootCertStore::empty();
     for found in rustls_pemfile::certs(&mut BufReader::new(std::fs::File::open(&cert).unwrap())) {
         roots.add(found.unwrap()).unwrap();
@@ -99,6 +96,15 @@ fn mount_and_admin_over_tls() {
         assert!(Instant::now() < deadline, "server did not come up over TLS");
         std::thread::sleep(Duration::from_millis(20));
     }
+
+    (server, mounts, admin, cert, config)
+}
+
+#[test]
+fn mount_and_admin_over_tls() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut server, mounts, admin, _, config) = tls_server(scratch.path());
+    let agent = ureq::AgentBuilder::new().tls_config(config.clone()).build();
 
     // Admin API over HTTPS; plain HTTP to the same port gets nothing.
     let bearer = format!("Bearer {ADMIN_SECRET}");
@@ -129,6 +135,8 @@ fn mount_and_admin_over_tls() {
             write: true,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         },
     );
     write_frame(
@@ -225,6 +233,61 @@ fn mount_and_admin_over_tls() {
     .unwrap();
     plain.flush().unwrap();
     assert!(read_frame::<Response>(&mut plain).is_err());
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
+/// Without `--ca` a mount trusts what the system trusts: a private CA in `SSL_CERT_FILE` is
+/// enough, and without it the same server is refused.
+#[test]
+fn system_trust_store_is_used() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut server, mounts, admin, cert, config) = tls_server(scratch.path());
+    let agent = ureq::AgentBuilder::new().tls_config(config).build();
+    let created = agent
+        .put(&format!("https://{admin}/v1/disks/trusted"))
+        .set("Authorization", &format!("Bearer {ADMIN_SECRET}"))
+        .call()
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let token = mint_token(
+        TOKEN_SECRET.as_bytes(),
+        &Claims {
+            aud: Audience::Mount,
+            disk: "trusted".to_string(),
+            exp: unix_now() + 600,
+            iat: unix_now(),
+            write: true,
+            sub: Some("one".to_string()),
+            root: None,
+            once: false,
+            anywhere: false,
+        },
+    );
+    let revoke = |cert_file: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        command
+            .args(["revoke-self", "--server", &mounts, "--tls"])
+            .env("BYEOL_TOKEN", &token)
+            .env_remove("SSL_CERT_DIR")
+            .env_remove("SSL_CERT_FILE");
+        if let Some(cert_file) = cert_file {
+            command.env("SSL_CERT_FILE", cert_file);
+        }
+        command.output().unwrap()
+    };
+    let refused = revoke(None);
+    assert!(
+        !refused.status.success(),
+        "a server no one trusts was let through"
+    );
+    let trusted = revoke(Some(&cert));
+    assert!(
+        trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
 
     server.kill().unwrap();
     server.wait().unwrap();

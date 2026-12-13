@@ -1877,6 +1877,8 @@ mod tests {
             write: true,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         };
         let target = Target {
             ca: None,

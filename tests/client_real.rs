@@ -328,6 +328,8 @@ fn mountpoint_must_be_a_directory() {
             write: true,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         },
     );
     let dir = tempfile::tempdir().unwrap();
@@ -1081,4 +1083,33 @@ fn subdir_mount_sees_only_subtree() {
         Some(&b"secret"[..])
     );
     assert!(mount.stop().0);
+}
+
+/// An immutable disk turns a live mount read-only once it shipped what it wrote: new writes
+/// fail with EROFS and the files stay readable.
+#[test]
+fn immutable_disk_turns_mounts_read_only() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    fs::write(mount.path().join("kept.txt"), "kept").unwrap();
+    let immutable = serde_json::json!({ "immutable": true });
+    assert!(
+        server
+            .send_json("PATCH", "/v1/disks/main", &immutable)
+            .is_some()
+    );
+    assert_eq!(server.read("/kept.txt").as_deref(), Some(&b"kept"[..]));
+    let started = std::time::Instant::now();
+    loop {
+        match fs::write(mount.path().join("late.txt"), "late") {
+            Err(error) if error.raw_os_error() == Some(libc::EROFS) => break,
+            _ => assert!(started.elapsed().as_secs() < 10, "the mount still writes"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fs::read(mount.path().join("kept.txt")).unwrap(), b"kept");
+    assert_eq!(server.read("/late.txt"), None);
+    mount.stop();
 }

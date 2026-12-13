@@ -65,6 +65,14 @@ At startup `byeol serve` prints a warning when the store is `file://` and when t
 - `format=patch` answers the same page as a patch in git's format that `git apply` takes: content changes, new and removed files, renames (`similarity index 100%` when only the path moved) and the owner execute bit. Directories, owners and other mode bits are left out, and a file over 64 MiB or with a NUL byte shows as binary, as git shows one. The next page's cursor is in the `x-byeol-next-cursor` header.
 - `GET /v1/disks/{id}/archive[?at=<checkpoint>][&prefix=/dir]` streams the disk, or the directory at `prefix`, as a tar archive: directories, files and symlinks with their mode, owner, mtime and target, paths relative to the disk's root, long paths and large sizes in pax headers. A live export is the disk at one seq.
 
+### Access beyond the token
+
+- `PATCH /v1/disks/{id}` with `{"immutable": true}` makes a disk immutable: every writer ships what it holds first, then loses its lease and joins again read-only, and every change from a mount, the file API (409) or S3 (`AccessDenied`) is refused. Snapshots and reads go on. `{"immutable": false}` lets changes in again for mounts made from then on. The flag is kept in the disk's store and survives restarts; the disk status shows `"immutable": true`.
+- `PUT /v1/disks/{id}/network` with `{"allowed_ips": ["10.0.0.0/8", "192.168.1.7"]}` (at most 100, empty allows any) lets mounts in only from those networks. A live mount outside a new list ends at once. A token with the claim `anywhere` mounts from any address: Broods mints those for its sandboxes, whose addresses their provider picks. `GET /v1/disks/{id}/network` answers the list.
+- A token with the claim `once` (and a session `sub`) mounts once: the first mount that uses it takes the session, durably in the disk's store before it gets in, and from then on only that mount's connections (reconnects, readers, notifications) get in with it, also after a restart. The server keeps the session id, never the token. The disk status lists `consumed` sessions with their mount and time until their token expires. `byeol token <disk> <ttl> sub=<id> once` mints one; `anywhere` adds that claim.
+- A mount says its version after its `Hello`. `--min-client-version x.y.z` refuses older clients, and clients that do not say a version, with a message to upgrade; `--warn-client-version x.y.z` lets them in and the mount prints a warning that its version is deprecated.
+- Without `--ca`, `byeol mount --tls` trusts the system's certificates (`SSL_CERT_FILE` and `SSL_CERT_DIR` when set), and the built-in Mozilla roots only when the system has none.
+
 ### Encryption at rest
 
 Byeol does not encrypt data itself. It keeps data in three places, and each is encrypted by what holds it:

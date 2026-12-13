@@ -66,6 +66,8 @@ fn token(disk: &str, write: bool) -> String {
             write: write,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         },
     )
 }

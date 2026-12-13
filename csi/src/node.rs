@@ -335,6 +335,8 @@ fn plan(request: &NodePublishVolumeRequest, now: u64) -> anyhow::Result<Plan> {
                 .volume_context
                 .get("subdir")
                 .map(|dir| format!("/{}", dir.trim_start_matches('/'))),
+            once: false,
+            anywhere: false,
         },
         target: PathBuf::from(&request.target_path),
     })

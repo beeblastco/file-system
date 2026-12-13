@@ -14,6 +14,7 @@
 
 use super::cache::SegCache;
 use super::changes::{Changes, Entry};
+use super::conn::TOKEN_GRACE;
 use super::exclude::Placed;
 use super::extent::{BUCKET, Extent, ExtentMap, Piece};
 use super::lease::{Join, LeaseTable, Resume};
@@ -28,6 +29,7 @@ use crate::proto::{
 use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt};
 use imbl::Vector;
+use ipnet::IpNet;
 use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::fs::File;
 use std::io::Write;
+use std::net::IpAddr;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -137,8 +140,11 @@ pub struct Disk {
     owner: OnceLock<OwnerRecord>,
     /// Tokens issued before this, in Unix seconds, are refused. Kept in the store.
     revoked: watch::Sender<Arc<Revocation>>,
-    /// Held while a revocation is written to the store, so the store keeps the latest one.
+    /// Held while a revocation or the access record is written to the store, so the store
+    /// keeps the latest one.
     revoking: tokio::sync::Mutex<()>,
+    /// Immutability, the address allowlist and the one-use sessions used. Kept in the store.
+    access: watch::Sender<Arc<Access>>,
     shared: Arc<Shared>,
     state: Mutex<State>,
     store: Arc<dyn ObjectStore>,
@@ -357,6 +363,12 @@ pub struct Status {
     pub plain: Option<plain::Status>,
     /// Which tokens the disk refuses, for anyone that checks tokens of this disk itself.
     pub revoked: Revocation,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub immutable: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ips: Vec<IpNet>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub consumed: BTreeMap<String, Consumed>,
 }
 
 /// What a disk remembers about the clients that wrote it: per client the id and seq of its
@@ -450,6 +462,39 @@ struct Seed {
 #[derive(Deserialize, Serialize)]
 struct TrashRecord {
     deleted_at: u64,
+}
+
+/// Who may use a disk besides what its tokens say, as its store keeps it: `immutable` refuses
+/// every change; `allowed_ips`, when not empty, the networks mounts may come from (a token
+/// with `anywhere` mounts from any); `consumed` the one-use sessions that mounted, by session.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Access {
+    #[serde(default)]
+    pub immutable: bool,
+    #[serde(default)]
+    pub allowed_ips: Vec<IpNet>,
+    #[serde(default)]
+    pub consumed: BTreeMap<String, Consumed>,
+}
+
+impl Access {
+    /// True when a mount from `peer` may use the disk.
+    pub fn admits(&self, peer: IpAddr, anywhere: bool) -> bool {
+        let peer = peer.to_canonical();
+
+        anywhere
+            || self.allowed_ips.is_empty()
+            || self.allowed_ips.iter().any(|net| net.contains(&peer))
+    }
+}
+
+/// The mount a one-use session went to: its client id, when in Unix seconds, and when the
+/// token expires, after which the entry is dropped: admission refuses the token by then.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Consumed {
+    pub client: String,
+    pub at: u64,
+    pub exp: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1060,8 +1105,9 @@ impl Disk {
                 None => recover_from_store(shared, &store, id).await,
             }
         };
-        let (revoked, label, limits, from_store) = tokio::try_join!(
+        let (revoked, access, label, limits, from_store) = tokio::try_join!(
             read_revoked(store.as_ref(), id),
+            read_access(store.as_ref(), id),
             read_label(store.as_ref(), id),
             read_limits(store.as_ref(), id),
             from_store
@@ -1160,6 +1206,7 @@ impl Disk {
                 revoked.pruned(unix_now(), shared.revocation_kept()),
             )),
             revoking: tokio::sync::Mutex::new(()),
+            access: watch::Sender::new(Arc::new(access)),
             shared: shared.clone(),
             sync: Mutex::new(SyncState {
                 failed: false,
@@ -1520,6 +1567,69 @@ impl Disk {
         self.revoked.subscribe()
     }
 
+    /// Changes whenever the access record does. Holds the one in force.
+    pub fn access(&self) -> watch::Receiver<Arc<Access>> {
+        self.access.subscribe()
+    }
+
+    /// Lets the one-use session `sub` in for mount `client`: the first mount takes it, durably
+    /// before it gets in, and only that mount's connections get in with it from then on.
+    pub async fn consume(&self, sub: &str, client: &str, exp: u64) -> Result<(), Refusal> {
+        self.change_access(|access| match access.consumed.get(sub) {
+            Some(used) if used.client != client => Err(Refusal::new(
+                libc::EACCES,
+                "the one-use mount token was used already",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                let used = Consumed {
+                    client: client.to_string(),
+                    at: unix_now(),
+                    exp: exp,
+                };
+                access.consumed.insert(sub.to_string(), used);
+                Ok(())
+            }
+        })
+        .await
+    }
+
+    /// Sets the networks mounts may come from; empty lets any address in. A live connection
+    /// from outside the new list ends at once, unless its token has `anywhere`.
+    pub async fn set_allowed_ips(&self, allowed: Vec<IpNet>) -> Result<(), Refusal> {
+        self.change_access(|access| {
+            access.allowed_ips = allowed;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Makes the disk immutable, or mutable again. Before it turns immutable every writer
+    /// ships what it holds; then each loses its lease and joins again read-only, and every
+    /// change, from a mount, the file API or S3, is refused with EROFS.
+    pub async fn set_immutable(&self, immutable: bool) -> Result<(), Refusal> {
+        if immutable && !self.access.borrow().immutable {
+            self.flush_mounts().await?;
+        }
+        self.change_access(|access| {
+            access.immutable = immutable;
+            Ok(())
+        })
+        .await?;
+        if immutable {
+            for writer in self.leases().writers {
+                self.release(&writer.client);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// True while the disk refuses every change.
+    pub fn immutable(&self) -> bool {
+        self.access.borrow().immutable
+    }
+
     /// Changes the key prefixes a plain disk keeps out of to what `change` makes of the list in
     /// force, and returns the new list. Changes run one at a time, so two never lose each
     /// other's entries. While any prefix is set no writer works ahead, so a change into one
@@ -1703,6 +1813,7 @@ impl Disk {
 
     /// The disk's state. The bucket part of a plain disk is worked out after the lock is let go.
     pub fn status(&self) -> Status {
+        let access = self.access.borrow().clone();
         let (mut status, table) = {
             let mut state = self.lock();
             state.leases.busy(Instant::now());
@@ -1726,6 +1837,9 @@ impl Disk {
                 limits: Some(self.limits()).filter(|limits| *limits != DiskLimits::default()),
                 plain: None,
                 revoked: (**self.revoked.borrow()).clone(),
+                immutable: access.immutable,
+                allowed_ips: access.allowed_ips.clone(),
+                consumed: access.consumed.clone(),
             };
 
             (status, state.head.table.clone())
@@ -2028,6 +2142,32 @@ impl Disk {
     }
 
     /// `commit` for callers inside this file, whose `build` may look at the whole state.
+    /// Writes what `change` makes of the access record to the store and puts it in force, one
+    /// change at a time. One-use sessions whose tokens expired are dropped on the way.
+    async fn change_access(
+        &self,
+        change: impl FnOnce(&mut Access) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let _changing = self.revoking.lock().await;
+        let current = self.access.borrow().clone();
+        let mut next = (*current).clone();
+        let now = unix_now();
+        next.consumed
+            .retain(|_, used| used.exp.saturating_add(TOKEN_GRACE.as_secs()) >= now);
+        change(&mut next)?;
+        if next == *current {
+            return Ok(());
+        }
+        let record = serde_json::to_vec(&next).map_err(storage)?;
+        self.store
+            .put(&store::access(&self.id), record.into())
+            .await
+            .map_err(storage)?;
+        self.access.send_replace(Arc::new(next));
+
+        Ok(())
+    }
+
     fn commit_with<'a>(
         &self,
         durable: bool,
@@ -2055,6 +2195,9 @@ impl Disk {
             let change = build(&state)?;
             let resent = origin
                 .is_some_and(|(client_id, id)| id <= state.head.writers.last_commit(client_id));
+            if !resent && self.immutable() && changes_files(&change) {
+                return Err(Refusal::new(libc::EROFS, "the disk is immutable"));
+            }
             match resent {
                 true => Committed {
                     seq: state.head.seq,
@@ -3180,6 +3323,16 @@ fn usage_after(before: u64, old: &Table, new: &Table, touched: &[Ino]) -> u64 {
 /// one below `next_ino` outside the ranges set aside for it, or one so large that `next_ino`
 /// would run out. The whole-lease holder picks from `next_ino` up. 0 asks the server to pick,
 /// and a number in use is left to the table, which answers EEXIST.
+/// True for a change an immutable disk refuses: one to its files. A plain disk's mirror of
+/// its bucket and snapshots go on.
+fn changes_files(change: &Change) -> bool {
+    match change {
+        Change::Ops(ops, _) => ops.iter().any(|op| !matches!(op, LogOp::Plain(_))),
+        Change::Restore(..) => true,
+        Change::Snapshot(_) | Change::DropSnapshot(_) => false,
+    }
+}
+
 fn check_inos(state: &State, client_id: &str, ops: &[LogOp]) -> Result<(), Refusal> {
     let table = &state.head.table;
     for op in ops {
@@ -3315,6 +3468,17 @@ pub async fn write_trashed(
     }
 
     Ok(())
+}
+
+/// The access record of disk `id` in `store`, the default when it has none.
+async fn read_access(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Access> {
+    let bytes = match store.get(&store::access(id)).await {
+        Ok(found) => found.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(Access::default()),
+        Err(error) => return Err(error.into()),
+    };
+
+    serde_json::from_slice(&bytes).context("bad access record")
 }
 
 async fn read_revoked(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Revocation> {

@@ -164,6 +164,8 @@ fn token(disk: &str, write: bool) -> String {
         write: write,
         sub: None,
         root: None,
+        once: false,
+        anywhere: false,
     };
 
     byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
@@ -486,6 +488,8 @@ fn session_token(disk: &str, sub: &str) -> String {
         write: true,
         sub: Some(sub.to_string()),
         root: None,
+        once: false,
+        anywhere: false,
     };
 
     byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
@@ -561,6 +565,8 @@ fn token_life_is_capped_and_old_revocations_are_dropped() {
             write: false,
             sub: Some("sbx-old".to_string()),
             root: None,
+            once: false,
+            anywhere: false,
         };
         byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
     };
@@ -756,6 +762,8 @@ fn secrets_rotate_by_key_id() {
             write: false,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         };
         byeol::proto::mint_token(secret.as_bytes(), &claims)
     };

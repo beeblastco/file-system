@@ -333,7 +333,10 @@ pub enum Audience {
 /// the token is for (Broods sends the sandbox id): a disk can revoke one session's tokens, and
 /// a session's writers are its own, apart from any other session's. `root` confines the token
 /// to a directory of the disk, a path such as `/users/42`: the mount sees it as its root and
-/// the server refuses anything outside it.
+/// the server refuses anything outside it. A token with `once` mounts once: the first mount
+/// that uses it takes its session (`sub`, which it needs), and only that mount's connections
+/// use it again. `anywhere` lets the token mount from outside the disk's address allowlist, for
+/// a sandbox whose address its provider picks.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Claims {
     pub aud: Audience,
@@ -345,7 +348,15 @@ pub struct Claims {
     pub sub: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub once: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub anywhere: bool,
 }
+
+/// This build's version. A mount sends it after its `Hello` or `Reader`, in the same frame,
+/// where a server that does not look for it ignores it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The longest session id a token may carry.
 pub const MAX_SUB_BYTES: usize = 128;
@@ -411,6 +422,38 @@ fn token_parts(token: &str) -> anyhow::Result<(&str, &str, &str)> {
     Ok((kid, claims, signature))
 }
 
+/// `major.minor.patch` as numbers; None for anything else.
+pub fn parse_version(text: &str) -> Option<[u64; 3]> {
+    let mut parts = text
+        .trim()
+        .splitn(3, '.')
+        .map(|part| part.parse::<u64>().ok());
+    let version = [parts.next()??, parts.next()??, parts.next()??];
+
+    Some(version)
+}
+
+/// Reads one frame of a `T` that may carry an `E` after it, as a newer peer sends.
+pub fn read_frame_and<T, E>(reader: &mut impl Read) -> anyhow::Result<(T, Option<E>)>
+where
+    T: for<'de> Deserialize<'de>,
+    E: for<'de> Deserialize<'de>,
+{
+    let mut length = [0u8; 4];
+    reader.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > MAX_FRAME_BYTES {
+        bail!("frame of {length} bytes is over the limit");
+    }
+    let mut payload = vec![0u8; length];
+    reader.read_exact(&mut payload)?;
+    if let Ok((first, extra)) = bincode::deserialize::<(T, E)>(&payload) {
+        return Ok((first, Some(extra)));
+    }
+
+    Ok((bincode::deserialize(&payload).context("bad frame")?, None))
+}
+
 pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> anyhow::Result<T> {
     let mut length = [0u8; 4];
     reader.read_exact(&mut length)?;
@@ -460,12 +503,13 @@ pub fn data_header(len: usize) -> Vec<u8> {
     header
 }
 
-/// `byeol token <disk> <ttl-seconds> [ro] [root=<dir>]` prints a mount token, for tests and
-/// scripts.
+/// `byeol token <disk> <ttl-seconds> [ro] [root=<dir>] [sub=<session>] [once] [anywhere]`
+/// prints a mount token, for tests and scripts.
 pub fn token_main(args: &[String]) -> anyhow::Result<()> {
     let [disk, ttl, rest @ ..] = args else {
         bail!(
-            "usage: BYEOL_TOKEN_SECRET=<secret> byeol token <disk> <ttl-seconds> [ro] [root=<dir>]"
+            "usage: BYEOL_TOKEN_SECRET=<secret> byeol token <disk> <ttl-seconds> [ro] \
+             [root=<dir>] [sub=<session>] [once] [anywhere]"
         );
     };
     let secret = std::env::var("BYEOL_TOKEN_SECRET").context("BYEOL_TOKEN_SECRET is not set")?;
@@ -479,15 +523,24 @@ pub fn token_main(args: &[String]) -> anyhow::Result<()> {
         exp: now + ttl.parse::<u64>()?,
         iat: now,
         write: !rest.iter().any(|arg| arg == "ro"),
-        sub: None,
+        sub: rest
+            .iter()
+            .find_map(|arg| arg.strip_prefix("sub="))
+            .map(str::to_string),
         root: rest
             .iter()
             .find_map(|arg| arg.strip_prefix("root="))
             .map(str::to_string),
+        once: rest.iter().any(|arg| arg == "once"),
+        anywhere: rest.iter().any(|arg| arg == "anywhere"),
     };
     println!("{}", mint_token(secret.as_bytes(), &claims));
 
     Ok(())
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub fn unix_now() -> u64 {
@@ -572,6 +625,8 @@ mod tests {
             write: true,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         };
         let token = mint_token(b"secret", &claims);
         assert!(

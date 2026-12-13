@@ -22,12 +22,14 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ignore = "0.4.35"
 imbl = { version = "7.0.2", features = ["serde"] }
+ipnet = { version = "2.12.3", features = ["serde"] }
 libc = "0.2"
 mime_guess = "2"
 object_store = { version = "0.14.2", features = ["aws", "gcp"] }
 percent-encoding = "2"
 regex = "1.13.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
 # Needs rustc 1.92 or newer, as s3s declares.
 s3s = "=0.14.0"

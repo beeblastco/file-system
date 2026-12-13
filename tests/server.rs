@@ -5,7 +5,7 @@ mod common;
 
 use byeol::proto::{
     Audience, Claims, Kind, Lease, MAX_FRAME_BYTES, Op, ROOT_INO, Request, Response, mint_token,
-    read_claims, read_frame, unix_now, write_frame,
+    read_claims, read_frame, read_frame_and, unix_now, write_frame,
 };
 use common::s3::FakeS3;
 use common::{ADMIN_SECRET, Harness, TOKEN_SECRET, create, find, write};
@@ -80,6 +80,8 @@ fn token_for(disk: &str, aud: Audience, iat: u64, write: bool) -> String {
             write: write,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         },
     )
 }
@@ -195,6 +197,8 @@ fn core_path() {
             write: true,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         },
     );
     let forged = mint_token(
@@ -207,6 +211,8 @@ fn core_path() {
             write: true,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         },
     );
     let tampered = server.token("main", false).replacen("v2.", "v2.A", 1);
@@ -671,6 +677,8 @@ fn expired_token_ends_the_connection() {
                 write: write,
                 sub: None,
                 root: None,
+                once: false,
+                anywhere: false,
             },
         )
     };
@@ -1542,6 +1550,8 @@ fn watchers_are_told_when_to_pull() {
             write: true,
             sub: None,
             root: None,
+            once: false,
+            anywhere: false,
         },
     );
     assert!(matches!(
@@ -2591,6 +2601,8 @@ fn status_lists_clients_leases_and_io() {
                 write: write,
                 sub: Some(sub.to_string()),
                 root: None,
+                once: false,
+                anywhere: false,
             },
         )
     };
@@ -3008,6 +3020,8 @@ fn subdir_token_cannot_reach_parent() {
             write: true,
             sub: None,
             root: Some(root.to_string()),
+            once: false,
+            anywhere: false,
         };
         mint_token(TOKEN_SECRET.as_bytes(), &claims)
     };
@@ -3350,4 +3364,233 @@ fn archive_streams_tar_of_snapshot() {
     assert_eq!(only, "bin/\nbin/tool\n");
     let (status, _) = server.http("GET", "/v1/disks/main/archive?at=nope", None, &[]);
     assert_eq!(status, 404);
+}
+
+/// A token with every claim spelled out, valid for ten minutes.
+fn token_with(disk: &str, sub: Option<&str>, once: bool, anywhere: bool) -> String {
+    mint_token(
+        TOKEN_SECRET.as_bytes(),
+        &Claims {
+            aud: Audience::Mount,
+            disk: disk.to_string(),
+            exp: unix_now() + 600,
+            iat: unix_now(),
+            write: true,
+            sub: sub.map(str::to_string),
+            root: None,
+            once: once,
+            anywhere: anywhere,
+        },
+    )
+}
+
+/// An immutable disk lets mounts in read-only and refuses changes from them and the file API,
+/// after a restart too; set mutable again, writes go through.
+#[test]
+fn immutable_disk_mounts_read_only_and_refuses_api_writes() {
+    let mut server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let put = |server: &Harness| {
+        server
+            .http(
+                "PUT",
+                "/v1/disks/main/file?path=/a.txt",
+                Some(b"bytes"),
+                &[],
+            )
+            .0
+    };
+    assert_eq!(put(&server), 200);
+    let mut writer = server
+        .connect(&server.token("main", true), "writer")
+        .unwrap();
+    assert_eq!(writer.lease, Lease::Whole);
+    let flushed = std::thread::scope(|scope| {
+        let changing = scope.spawn(|| {
+            let body = Some(json!({ "immutable": true }));
+            server.json("PATCH", "/v1/disks/main", body)
+        });
+        writer.answer_flush();
+
+        changing.join().unwrap()
+    });
+    assert_eq!(
+        (flushed.0, &flushed.1["immutable"]),
+        (200, &json!(true)),
+        "{}",
+        flushed.1
+    );
+    assert_ne!(
+        writer.commit_error(vec![create(ROOT_INO, "late", 3, Kind::File)]),
+        0
+    );
+    drop(writer);
+
+    for round in ["before a restart", "after a restart"] {
+        let mut reader = server
+            .connect(&server.token("main", true), "later")
+            .unwrap();
+        assert_eq!(reader.lease, Lease::ReadOnly, "{round}");
+        assert_ne!(
+            reader.commit_error(vec![create(ROOT_INO, "new", 0, Kind::File)]),
+            0
+        );
+        assert_eq!(reader.read(2, 0, 5), b"bytes", "{round}");
+        assert_eq!(put(&server), 409, "{round}");
+        assert_eq!(
+            server.json("GET", "/v1/disks/main", None).1["immutable"],
+            true
+        );
+        drop(reader);
+        server.restart();
+    }
+    let body = Some(json!({ "immutable": false }));
+    assert_eq!(server.json("PATCH", "/v1/disks/main", body).0, 200);
+    assert_eq!(put(&server), 200);
+    assert_eq!(
+        server
+            .connect(&server.token("main", true), "again")
+            .unwrap()
+            .lease,
+        Lease::Whole
+    );
+}
+
+/// A one-use token mounts once: the mount that used it may connect again, another is
+/// refused, also after a restart.
+#[test]
+fn one_use_token_mounts_once() {
+    let mut server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let once = token_with("main", Some("sandbox-1"), true, false);
+    let first = server.connect(&once, "first-mount").unwrap();
+    assert_eq!(first.lease, Lease::Whole);
+    drop(first);
+    assert!(
+        server.connect(&once, "first-mount").is_ok(),
+        "its own mount comes back"
+    );
+    assert_eq!(
+        server.connect(&once, "second-mount").err(),
+        Some(libc::EACCES)
+    );
+    let (_, status) = server.json("GET", "/v1/disks/main", None);
+    assert_eq!(
+        status["consumed"]["sandbox-1"]["client"], "first-mount",
+        "{status}"
+    );
+    server.restart();
+    assert_eq!(
+        server.connect(&once, "second-mount").err(),
+        Some(libc::EACCES)
+    );
+    assert!(server.connect(&once, "first-mount").is_ok());
+    let no_session = token_with("main", None, true, false);
+    assert_eq!(server.connect(&no_session, "any").err(), Some(libc::EINVAL));
+}
+
+/// A mount from outside the disk's allowlist is refused unless its token says `anywhere`, and
+/// a live one outside a new list is dropped at once.
+#[test]
+fn mount_from_outside_allowlist_is_refused() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let mut live = server.connect(&server.token("main", true), "live").unwrap();
+    let set = |list: serde_json::Value| {
+        server.json(
+            "PUT",
+            "/v1/disks/main/network",
+            Some(json!({ "allowed_ips": list })),
+        )
+    };
+    assert_eq!(set(json!(["not a network"])).0, 400);
+    let (status, answer) = set(json!(["10.0.0.0/8", "192.168.1.7"]));
+    assert_eq!(
+        (status, &answer["allowed_ips"]),
+        (200, &json!(["10.0.0.0/8", "192.168.1.7/32"]))
+    );
+    let dropped = Instant::now();
+    while let Some(Response::Usage(_)) = live.try_request(&Request::Usage) {
+        assert!(
+            dropped.elapsed() < Duration::from_secs(1),
+            "the live mount stayed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        server.connect(&server.token("main", true), "outside").err(),
+        Some(libc::EACCES)
+    );
+    let sandbox = token_with("main", None, false, true);
+    assert!(server.connect(&sandbox, "sandbox").is_ok());
+    assert_eq!(set(json!(["127.0.0.0/8"])).0, 200);
+    assert!(
+        server
+            .connect(&server.token("main", true), "inside")
+            .is_ok()
+    );
+    assert_eq!(set(json!([])).0, 200);
+    assert_eq!(
+        server.json("GET", "/v1/disks/main/network", None).1,
+        json!({ "allowed_ips": [] })
+    );
+}
+
+/// A client older than `--min-client-version`, or one that does not say its version, is
+/// refused with a message that says to upgrade.
+#[test]
+fn old_client_is_refused_with_upgrade_message() {
+    let server = Harness::start(&["--min-client-version", "0.2.0"]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let hello = |version: Option<&str>| {
+        let mut stream = server.raw();
+        let request = Request::Hello {
+            token: server.token("main", true),
+            client_id: "versioned".to_string(),
+            resume_at: None,
+            delegated: Vec::new(),
+        };
+        match version {
+            Some(version) => write_frame(&mut stream, &(&request, version)).unwrap(),
+            None => write_frame(&mut stream, &request).unwrap(),
+        }
+        read_frame::<Response>(&mut stream).unwrap()
+    };
+    for version in [None, Some("0.1.9"), Some("junk")] {
+        let Response::Error { message, .. } = hello(version) else {
+            panic!("{version:?} was let in");
+        };
+        assert!(
+            message.contains("no longer supported") && message.contains("0.2.0"),
+            "{message}"
+        );
+    }
+    assert!(matches!(hello(Some("0.2.0")), Response::Welcome { .. }));
+    assert!(matches!(hello(Some("1.0.0")), Response::Welcome { .. }));
+}
+
+/// A client older than `--warn-client-version` gets in with a warning after its `Welcome`,
+/// which an older client reading only the `Welcome` never sees.
+#[test]
+fn deprecated_client_is_warned() {
+    let server = Harness::start(&["--warn-client-version", "0.2.0"]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let hello = |version: &str| {
+        let mut stream = server.raw();
+        let request = Request::Hello {
+            token: server.token("main", true),
+            client_id: format!("client-{}", version.replace('.', "-")),
+            resume_at: None,
+            delegated: Vec::new(),
+        };
+        write_frame(&mut stream, &(&request, version)).unwrap();
+        read_frame_and::<Response, String>(&mut stream).unwrap()
+    };
+    let (welcome, warning) = hello("0.1.0");
+    assert!(matches!(welcome, Response::Welcome { .. }));
+    assert!(
+        warning.is_some_and(|warning| warning.contains("deprecated") && warning.contains("0.2.0"))
+    );
+    assert_eq!(hello("0.2.0").1, None);
+    assert!(server.connect(&server.token("main", true), "old").is_ok());
 }

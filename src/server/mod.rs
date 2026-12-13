@@ -21,7 +21,7 @@ mod segment;
 mod store;
 mod table;
 
-use crate::proto::MIN_SECRET_BYTES;
+use crate::proto::{MIN_SECRET_BYTES, parse_version};
 use anyhow::{Context, bail};
 use cache::SegCache;
 use disk::{Disk, Shared};
@@ -66,7 +66,9 @@ const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
 const DEFAULT_TRASH_DAYS: &str = "7";
 /// 24 hours, the life of a mount token Broods mints.
 const DEFAULT_MAX_TOKEN_LIFE: &str = "86400";
-const FLAGS: [&str; 26] = [
+const FLAGS: [&str; 28] = [
+    "min-client-version",
+    "warn-client-version",
     "max-token-life",
     "s3-listen",
     "s3-domain",
@@ -106,7 +108,7 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
 [--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--max-connections <n>] [--max-disk-connections <n>] \
-[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--sse-kms-key <kms key id or arn>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
+[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--min-client-version <x.y.z>] [--warn-client-version <x.y.z>] [--sse-kms-key <kms key id or arn>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
 secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
 
 /// Everything one server process holds: its secrets and the disks it has opened. `known` is
@@ -133,6 +135,15 @@ pub struct Server {
     shared: Arc<Shared>,
     /// The current token secret, then the previous one when a rotation is under way.
     token_secrets: Vec<Zeroizing<Vec<u8>>>,
+    client_versions: ClientVersions,
+}
+
+/// The oldest mount client let in (`--min-client-version`) and the oldest not warned that it
+/// is deprecated (`--warn-client-version`), as `[major, minor, patch]`.
+#[derive(Clone, Copy, Default)]
+pub struct ClientVersions {
+    pub min: Option<[u64; 3]>,
+    pub warn: Option<[u64; 3]>,
 }
 
 /// What one server lets clients have at once, and how long a connection may stay silent.
@@ -149,6 +160,7 @@ pub struct Limits {
 
 struct Config {
     admin: String,
+    client_versions: ClientVersions,
     limits: Limits,
     min_free: u64,
     plain_backlog: u64,
@@ -555,8 +567,20 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             as usize,
     };
 
+    let version = |name: &str| match values.get(name) {
+        Some(text) => parse_version(text)
+            .map(Some)
+            .with_context(|| format!("--{name} is not major.minor.patch")),
+        None => Ok(None),
+    };
+    let client_versions = ClientVersions {
+        min: version("min-client-version")?,
+        warn: version("warn-client-version")?,
+    };
+
     Ok(Config {
         admin: required("admin")?.to_string(),
+        client_versions: client_versions,
         limits: limits,
         min_free: number("min-free-bytes", DEFAULT_MIN_FREE_BYTES)?,
         plain_backlog: number("plain-backlog-bytes", DEFAULT_PLAIN_BACKLOG_BYTES)?,
@@ -670,6 +694,7 @@ async fn run(
         next_connection: AtomicU64::new(1),
         shared: shared,
         token_secrets: token_secrets,
+        client_versions: config.client_versions,
     });
     let records = futures_util::stream::iter(server.known_ids())
         .map(|id| {

@@ -1,5 +1,5 @@
 //! The object store behind a deployment and the layout of a disk inside it:
-//! `disks/<disk>/{owner, revoked, ckpt/<seq>, seg/<first seq>, snap/<name>, children/<disk>}`.
+//! `disks/<disk>/{owner, revoked, access, ckpt/<seq>, seg/<first seq>, snap/<name>, children/<disk>}`.
 
 use anyhow::{Context, bail};
 use futures_util::TryStreamExt;
@@ -11,6 +11,11 @@ use object_store::prefix::PrefixStore;
 use object_store::{ObjectMeta, ObjectStore};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Who may use the disk besides what its tokens say: `disk::Access` as JSON.
+pub fn access(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/access"))
+}
 
 /// Marker a branch leaves in each disk whose segments it reads, so that disk is not deleted.
 pub fn child(disk: &str, child: &str) -> Path {

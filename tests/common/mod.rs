@@ -467,6 +467,8 @@ impl Harness {
                 write: write,
                 sub: None,
                 root: None,
+                once: false,
+                anywhere: false,
             },
         )
     }
