@@ -374,7 +374,7 @@ fn default_cache_limit(cache_dir: &std::path::Path) -> u64 {
     if unsafe { libc::statfs(name.as_ptr(), &mut stat) } != 0 {
         return u64::MAX;
     }
-    let free = (stat.f_bavail as u64).saturating_mul(stat.f_bsize as u64) / 2;
+    let free = stat.f_bavail.saturating_mul(stat.f_bsize as u64) / 2;
     let in_memory = [libc::TMPFS_MAGIC, RAMFS_MAGIC].contains(&stat.f_type);
     let memory = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
     let memory = memory.and_then(|limit| limit.trim().parse::<u64>().ok());
