@@ -52,8 +52,12 @@ const DEFAULT_IDLE_SECS: &str = "120";
 const DEFAULT_MAX_OPEN_DISKS: &str = "1024";
 /// 1 GiB: below this much free space in the data dir no commit is taken.
 const DEFAULT_MIN_FREE_BYTES: &str = "1073741824";
-const DEFAULT_MAX_CONNECTIONS: &str = "4096";
-const DEFAULT_MAX_DISK_CONNECTIONS: &str = "512";
+/// Room for one full disk and others besides.
+const DEFAULT_MAX_CONNECTIONS: &str = "16384";
+/// 5,000 mounts of two connections each, as Archil's clients per disk, and some to spare.
+const DEFAULT_MAX_DISK_CONNECTIONS: &str = "10240";
+/// File descriptors kept for the data dir, the store and the admin port on top of connections.
+const SPARE_FILES: u64 = 1024;
 const DEFAULT_MAX_HANDSHAKES: &str = "256";
 const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
 const DEFAULT_TRASH_DAYS: &str = "7";
@@ -428,11 +432,34 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         token_secrets.push(secret("BYEOL_TOKEN_SECRET_PREVIOUS")?);
     }
     let admin_secret = secret("BYEOL_ADMIN_SECRET")?;
+    raise_open_files(config.limits.max_connections as u64 + SPARE_FILES);
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run(config, token_secrets, admin_secret))
+}
+
+/// Raises the soft limit of open files to `wanted`, or as far as the hard limit allows, and
+/// warns when that is not enough for every connection the server takes.
+fn raise_open_files(wanted: u64) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    if limit.rlim_cur < wanted {
+        limit.rlim_cur = wanted.min(limit.rlim_max);
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+    if limit.rlim_cur < wanted {
+        eprintln!(
+            "byeol: warning: at most {} open files: lower --max-connections or raise the hard limit (nofile)",
+            limit.rlim_cur
+        );
+    }
 }
 
 /// True when `path` is on tmpfs or ramfs, whose contents a restart loses.

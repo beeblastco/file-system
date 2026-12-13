@@ -15,7 +15,7 @@ Measured 2026-12-13 on Byeol `0.1.0` at commit `97027e1`, on one 4-core, 15 GiB 
 | File size                          | 2^63 - 1 bytes (the kernel's limit for FUSE; the server counts in u64)                                                   | 1 PiB                                      | `table.rs` write refuses past u64 with `EFBIG`; not tested near the limit |
 | File size on a plain disk's bucket | about 156 GiB: 10,000 parts of 16 MiB, S3's part limit                                                                   | bucket's own limit                         | `src/server/plain.rs` `PART_BYTES`; from the code, not tested             |
 | Files per directory                | no limit in the code; largest measured 50,000 files on one disk                                                          | unlimited, 80K+ seen                       | `tests/bench.rs` `snapshot_and_branch_with_fifty_thousand_files`          |
-| Mounts per disk                    | 256 by default: a mount holds 2 connections and `--max-disk-connections` is 512. Raise it for more; 5,000 measured below | 5,000 connected clients                    | `--max-disk-connections`, `--max-connections` (4,096 per server)          |
+| Mounts per disk                    | 5,000 by default: a mount holds 2 connections and `--max-disk-connections` is 10,240; measured below | 5,000 connected clients                    | `--max-disk-connections`, `--max-connections` (16,384 per server); the server raises its open-file limit to match |
 | Open disks per server              | 1,024 at once (`--max-open-disks`); a disk closes after 600 s idle (`--disk-idle-secs`). No limit on disks in the store  | not stated                                 | `src/server/mod.rs`                                                       |
 | Data sources per disk              | 1: a plain disk mirrors one bucket prefix                                                                                | 1                                          |                                                                           |
 | Servers per store prefix           | exactly 1: all of a disk's reads and writes go through one server                                                        | metadata and data spread over many servers | README, Requirements                                                      |
@@ -81,6 +81,7 @@ One run of `snapshot_and_branch_with_fifty_thousand_files`:
 | --------------------------------- | ---------------------------------- | ------------- |
 | Clients connected                 | 5,000 in 7 s (sequential connects) | up to 5,000   |
 | Commit to visible on every client | p50 577 ms, p99 2.3 s              | not published |
+| Server memory with 10,000 connections | 197 MiB peak, 13 MiB before: about 19 KiB a connection (one run, 2026-12-13) | not published |
 
 The 5,000 client threads ran on the same 4 cores as the server, so this is an upper bound on what the server needs.
 
