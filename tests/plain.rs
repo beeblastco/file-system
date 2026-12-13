@@ -2050,3 +2050,269 @@ fn private_endpoints_are_refused_for_every_scheme() {
         }
     }
 }
+
+/// An import into a managed disk over a `file://` bucket: see `import_round_trip`.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn import_shows_the_bucket_at_once_and_copies_it_in() {
+    import_round_trip(Bucket::new(), &FAST);
+}
+
+/// The same on MinIO, an S3-compatible store with static keys.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn import_round_trip_on_minio() {
+    let Some(minio) = minio() else {
+        return;
+    };
+    import_round_trip(Bucket::minio(&minio), &LOCAL_FAST);
+}
+
+/// The same on a real bucket, when `BYEOL_PLAIN_TEST_STORE` names a prefix there.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn import_round_trip_on_real_bucket() {
+    if std::env::var("BYEOL_PLAIN_TEST_STORE").is_err() {
+        eprintln!("skipped: BYEOL_PLAIN_TEST_STORE is not set");
+        return;
+    }
+    import_round_trip(Bucket::from_env(), &FAST);
+}
+
+/// An object changed in the bucket before its copy is never read as a mix: it reads EIO and
+/// shows as an import error, and the import does not complete.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn import_never_reads_an_object_changed_before_its_copy() {
+    let bucket = Bucket::new();
+    bucket.write("kept.txt", b"kept");
+    bucket.write("edited.txt", b"before the import");
+    let server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "hold-import")]);
+    create_import(&server, "imp", &bucket);
+    bucket.write("edited.txt", b"after the listing, longer");
+    let mut client = server
+        .connect(&server.token("imp", false), "reader")
+        .unwrap();
+    let edited = ino_of(&client.tree(), "edited.txt");
+    let mut read_edited = || {
+        client.request(&Request::Read {
+            ino: edited,
+            offset: 0,
+            len: 100,
+        })
+    };
+
+    let answer = read_edited();
+    assert!(
+        matches!(
+            answer,
+            Response::Error {
+                code: libc::EIO,
+                ..
+            }
+        ),
+        "a changed object was read: {answer:?}"
+    );
+    release_import(&server, "imp", &bucket);
+    eventually("the copy of kept.txt", Duration::from_secs(20), || {
+        import_status(&server, "imp")["files_done"] == 1
+    });
+    let status = import_status(&server, "imp");
+    assert_eq!(status["state"], "copying", "{status}");
+    assert_eq!(status["errors"][0]["key"], "edited.txt", "{status}");
+    assert_eq!(read_file(&server, "imp", "/kept.txt").1, b"kept");
+    let answer = read_edited();
+    assert!(
+        matches!(
+            answer,
+            Response::Error {
+                code: libc::EIO,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let (status, _) = server.json("POST", "/v1/disks/imp/import/delete-source", None);
+    assert_eq!(status, 409);
+    assert_eq!(
+        bucket.object("edited.txt").as_deref(),
+        Some(&b"after the listing, longer"[..])
+    );
+}
+
+/// Once copied, an object changed in the bucket fails verification, and the delete refuses and
+/// deletes nothing.
+#[test]
+fn import_delete_refuses_when_a_source_object_changed() {
+    let bucket = Bucket::new();
+    bucket.write("a.txt", b"a");
+    bucket.write("b.txt", b"b");
+    let server = Harness::start(&FAST);
+    create_import(&server, "imp", &bucket);
+    eventually("the import complete", Duration::from_secs(20), || {
+        import_status(&server, "imp")["state"] == "complete"
+    });
+    bucket.write("b.txt", b"b, edited by another tool");
+
+    let (status, report) = server.json("POST", "/v1/disks/imp/import/verify", None);
+    assert_eq!(status, 200);
+    assert_eq!(report["verified"], false, "{report}");
+    assert_eq!(report["mismatched"][0]["key"], "b.txt", "{report}");
+    let (status, refused) = server.json("POST", "/v1/disks/imp/import/delete-source", None);
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["report"]["matched"], 1, "{refused}");
+    assert_eq!(
+        bucket.objects(),
+        vec!["a.txt=a", "b.txt=b, edited by another tool"]
+    );
+    assert_eq!(read_file(&server, "imp", "/b.txt").1, b"b");
+}
+
+/// The import round trip on any bucket, with the copier held until `release_import`: the
+/// listing shows at once and reads come from the bucket; a snapshot and a branch are taken and
+/// the disk is changed mid-import; a restart keeps the import; verify and delete refuse until it
+/// is complete. Then everything copies, verifies, the bucket's objects are deleted, and the
+/// disk, the branch and a branch of the snapshot all read what they held from the copies.
+fn import_round_trip(bucket: Bucket, flags: &[&str]) {
+    let big = pattern(20 << 20, 7);
+    bucket.write("readme.md", b"from before");
+    bucket.write("data/big.bin", &big);
+    bucket.write("data/deep/leaf.txt", b"leaf");
+    bucket.write("gone.txt", b"removed on the disk");
+    let mut server = Harness::start_with_env(flags, &[("BYEOL_FAULT", "hold-import")]);
+    let created = create_import(&server, "imp", &bucket);
+    assert_eq!(created["import"]["state"], "copying", "{created}");
+    assert_eq!(created["import"]["files"], 4, "{created}");
+    let total = (big.len() + 11 + 4 + 19) as u64;
+    assert_eq!(created["import"]["bytes"], total, "{created}");
+
+    let (_, listing) = server.json("GET", "/v1/disks/imp/files?path=/data", None);
+    let names: Vec<(&str, u64)> = listing["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["name"].as_str().unwrap(),
+                entry["size"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(names, vec![("big.bin", big.len() as u64), ("deep", 0)]);
+    let ranged = server.http(
+        "GET",
+        "/v1/disks/imp/file?path=/data/big.bin",
+        None,
+        &[("Range", "bytes=17000000-17000009")],
+    );
+    assert_eq!(ranged.1, &big[17_000_000..17_000_010]);
+    assert_eq!(read_file(&server, "imp", "/readme.md").1, b"from before");
+    assert_eq!(import_status(&server, "imp")["files_done"], 0);
+
+    let (status, _) = server.json(
+        "POST",
+        "/v1/disks/imp/snapshots",
+        Some(json!({ "name": "mid" })),
+    );
+    assert_eq!(status, 201);
+    let (status, _) = server.json(
+        "POST",
+        "/v1/disks/imp/branches",
+        Some(json!({ "new_disk": "imp-b" })),
+    );
+    assert_eq!(status, 201);
+    put_file(&server, "imp", "/readme.md", b"changed on the disk");
+    let (status, _) = server.http("DELETE", "/v1/disks/imp/file?path=/gone.txt", None, &[]);
+    assert_eq!(status, 200);
+    assert_eq!(
+        read_file(&server, "imp-b", "/gone.txt").1,
+        b"removed on the disk"
+    );
+    for call in ["verify", "delete-source"] {
+        let (status, body) = server.json("POST", &format!("/v1/disks/imp/import/{call}"), None);
+        assert_eq!(status, 409, "{call} before the import is complete: {body}");
+    }
+
+    server.restart();
+    release_import(&server, "imp", &bucket);
+    let took = eventually("the import complete", Duration::from_secs(120), || {
+        import_status(&server, "imp")["state"] == "complete"
+    });
+    println!("import copied {total} bytes in {took:?}");
+    let status = import_status(&server, "imp");
+    assert_eq!(
+        (&status["files_done"], &status["bytes_done"]),
+        (&json!(4), &json!(total))
+    );
+    let (status, report) = server.json("POST", "/v1/disks/imp/import/verify", None);
+    assert_eq!(
+        (status, &report["verified"], &report["matched"]),
+        (200, &json!(true), &json!(4))
+    );
+    assert_eq!(
+        bucket.object("readme.md").as_deref(),
+        Some(&b"from before"[..])
+    );
+
+    let (status, deleted) = server.json("POST", "/v1/disks/imp/import/delete-source", None);
+    assert_eq!((status, &deleted["deleted"]), (200, &json!(4)), "{deleted}");
+    for key in [
+        "readme.md",
+        "data/big.bin",
+        "data/deep/leaf.txt",
+        "gone.txt",
+    ] {
+        assert!(bucket.object(key).is_none(), "{key} is still in the bucket");
+    }
+    let (status, _) = server.json(
+        "POST",
+        "/v1/disks/imp/branches",
+        Some(json!({ "new_disk": "imp-mid", "from_snapshot": "mid" })),
+    );
+    assert_eq!(status, 201);
+    server.restart();
+    let expect = [
+        ("imp", "/readme.md", &b"changed on the disk"[..]),
+        ("imp", "/data/deep/leaf.txt", b"leaf"),
+        ("imp-b", "/readme.md", b"from before"),
+        ("imp-b", "/gone.txt", b"removed on the disk"),
+        ("imp-mid", "/readme.md", b"from before"),
+        ("imp-mid", "/gone.txt", b"removed on the disk"),
+    ];
+    for (disk, path, body) in expect {
+        assert_eq!(read_file(&server, disk, path).1, body, "{disk}{path}");
+    }
+    for disk in ["imp", "imp-b", "imp-mid"] {
+        assert_eq!(read_file(&server, disk, "/data/big.bin").1, big, "{disk}");
+    }
+    assert_eq!(read_file(&server, "imp", "/gone.txt").0, 404);
+    assert_eq!(import_status(&server, "imp")["state"], "complete");
+}
+
+fn create_import(server: &Harness, disk: &str, bucket: &Bucket) -> serde_json::Value {
+    let (status, body) = server.json(
+        "PUT",
+        &format!("/v1/disks/{disk}?mode=511"),
+        Some(json!({ "import": bucket.plain() })),
+    );
+    assert_eq!(status, 201, "{body}");
+
+    body
+}
+
+fn import_status(server: &Harness, disk: &str) -> serde_json::Value {
+    server.json("GET", &format!("/v1/disks/{disk}"), None).1["import"].clone()
+}
+
+/// Sends the bucket's credentials again, which also lets a copier held by `hold-import` go.
+fn release_import(server: &Harness, disk: &str, bucket: &Bucket) {
+    let update = bucket
+        .credentials_update()
+        .unwrap_or_else(|| json!({ "store": bucket.url() }));
+    let (status, body) = server.json(
+        "PUT",
+        &format!("/v1/disks/{disk}/credentials"),
+        Some(update),
+    );
+    assert_eq!(status, 204, "{body}");
+}

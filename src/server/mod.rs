@@ -10,6 +10,7 @@ mod disk;
 mod exclude;
 mod extent;
 mod grep;
+mod import;
 mod lease;
 mod metrics;
 mod orphans;
@@ -642,6 +643,7 @@ async fn run(
         data_dir: config.data_dir.clone(),
         min_free: config.min_free,
         free: Mutex::new(None),
+        imports: Mutex::new(HashMap::new()),
     });
     let listed = shared
         .store

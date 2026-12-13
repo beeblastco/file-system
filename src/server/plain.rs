@@ -160,6 +160,8 @@ pub struct Plain {
     skipped: Mutex<HashSet<String>>,
     /// Keys the latest listing found that the tree cannot take, with why.
     not_imported: Mutex<BTreeMap<String, String>>,
+    /// The source of a managed disk's import (`import.rs`), not a plain disk's own bucket.
+    import: bool,
 }
 
 /// Which buckets this server lets a plain disk use beyond public endpoints: `file` for
@@ -211,8 +213,8 @@ enum Arrival {
 /// keeps none. `secrets` are the credential values, to cut out of any error text that might
 /// echo them.
 #[derive(Clone)]
-struct Bucket {
-    store: Arc<dyn ObjectStore>,
+pub(super) struct Bucket {
+    pub(super) store: Arc<dyn ObjectStore>,
     expires_at: Option<u64>,
     secrets: Arc<Zeroizing<Vec<String>>>,
     signer: Option<Signer>,
@@ -394,33 +396,87 @@ impl Plain {
             Err(error) => return Err(error.into()),
         };
         let config: Config = serde_json::from_slice(&bytes).context("bad plain.json")?;
-        let prefixes = Arc::new(Prefixes::new(&config.exclude));
-        let bucket = match config.store.starts_with("file://") || config.anonymous {
-            true => Some(connect(&config, None, shared.plain_reach)?),
-            false => None,
-        };
-        let read_only = config.anonymous;
 
-        Ok(Some(Plain {
-            reach: shared.plain_reach,
-            backlog: AtomicU64::new(0),
-            backlog_cap: shared.plain_backlog_cap,
-            config: Mutex::new(config),
-            prefixes: Mutex::new(prefixes),
-            exclude_lock: tokio::sync::Mutex::new(()),
-            config_path: config_path(shared, id),
-            bucket: Mutex::new(bucket),
-            gate: tokio::sync::Mutex::new(()),
-            hurry: AtomicBool::new(false),
-            kick: Notify::new(),
-            listed_at: Mutex::new(None),
-            quiet: shared.plain_quiet,
-            relist: AtomicBool::new(false),
-            relist_every: shared.plain_relist,
-            read_only: read_only,
-            skipped: Mutex::new(HashSet::new()),
-            not_imported: Mutex::new(BTreeMap::new()),
-        }))
+        Plain::build(shared, config, config_path(shared, id), false).map(Some)
+    }
+
+    /// The bucket an import reads from: it is only listed once and read, never mirrored to.
+    pub fn import_source(shared: &Shared, config: Config) -> anyhow::Result<Plain> {
+        Plain::build(shared, config, PathBuf::new(), true)
+    }
+
+    /// Lists the bucket once and commits what it holds into `disk`, a managed disk, as the
+    /// writer `bucket`: each file reads its bytes from its object, if it still has the etag
+    /// listed. Returns each file taken as `(key, etag, size)`. A file without an etag is not
+    /// taken, so a read can never get bytes of another version.
+    pub async fn import_into(&self, disk: &Disk) -> anyhow::Result<Vec<(String, String, u64)>> {
+        let bucket = self
+            .bucket()
+            .map_err(|why| anyhow::anyhow!("credentials are {why}"))?;
+        let _gate = self.gate.lock().await;
+        let listed = async {
+            let listed: Vec<ObjectMeta> = bucket.store.list(None).try_collect().await?;
+
+            arrivals(&bucket, &disk.head().0, listed, self.markers()).await
+        };
+        let listed = listed
+            .await
+            .map_err(|error| anyhow::anyhow!(bucket.scrub(format!("{error:#}"))))?;
+        let mut not_imported = BTreeMap::new();
+        let mut taken = Vec::new();
+        for arrival in listed {
+            match &arrival {
+                Arrival::Arrived(key, Found::File { etag: None, .. }) => {
+                    not_imported.insert(key.clone(), "the store gave no etag".to_string());
+                }
+                _ => taken.push(arrival),
+            }
+        }
+        let mut files = Vec::new();
+        for batch in taken.chunks(IMPORT_BATCH) {
+            let (_, skipped) = import_ops(&disk.head().0, batch, now_ns());
+            let left_out: HashSet<&String> = skipped.iter().map(|(key, _)| key).collect();
+            for arrival in batch {
+                if let Arrival::Arrived(
+                    key,
+                    Found::File {
+                        etag: Some(etag),
+                        size,
+                        ..
+                    },
+                ) = arrival
+                    && !left_out.contains(key)
+                {
+                    files.push((key.clone(), etag.clone(), *size));
+                }
+            }
+            self.log_skipped(&disk.id, skipped.clone(), "was not imported");
+            not_imported.extend(skipped);
+            let id = disk.last_commit(BUCKET_WRITER) + 1;
+            disk.commit_shared(Some((BUCKET_WRITER, id)), |table| {
+                let (mut ops, _) = import_ops(table, batch, now_ns());
+                ops.retain(|op| !op.is_bookkeeping());
+
+                Ok(Change::Ops(ops, Vec::new()))
+            })
+            .await
+            .map_err(refused)?;
+        }
+        *lock(&self.not_imported) = not_imported;
+
+        Ok(files)
+    }
+
+    /// Keys the latest listing found that the tree cannot take, with why: at most `MAX_LISTED`
+    /// and the whole count.
+    pub fn not_imported(&self) -> (Vec<Skipped>, usize) {
+        let not_imported = lock(&self.not_imported);
+        let listed = not_imported
+            .iter()
+            .take(MAX_LISTED)
+            .map(|(key, why)| skipped_entry((key.clone(), why.clone())));
+
+        (listed.collect(), not_imported.len())
     }
 
     /// Bytes of a bucket extent, from the object `source` names. Refused with EIO when the
@@ -451,7 +507,12 @@ impl Plain {
             Err(
                 object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. },
             ) => {
-                if !self.relist.swap(true, Ordering::SeqCst) {
+                if self.import {
+                    eprintln!(
+                        "byeol: disk {disk}: {} changed in the bucket before it was imported",
+                        source.key
+                    );
+                } else if !self.relist.swap(true, Ordering::SeqCst) {
                     eprintln!(
                         "byeol: disk {disk}: {} changed in the bucket since it was listed, reads of it fail until the listing that follows now",
                         source.key
@@ -559,7 +620,7 @@ impl Plain {
             .count();
         let not_mirrored_count = skipped.len();
         let not_mirrored = skipped.into_iter().take(MAX_LISTED).map(skipped_entry);
-        let not_imported = lock(&self.not_imported);
+        let (not_imported, not_imported_count) = self.not_imported();
 
         Status {
             store: config.store,
@@ -572,17 +633,51 @@ impl Plain {
             pending: behind + extra,
             not_mirrored: not_mirrored.collect(),
             not_mirrored_count: not_mirrored_count,
-            not_imported: not_imported
-                .iter()
-                .take(MAX_LISTED)
-                .map(|(key, why)| skipped_entry((key.clone(), why.clone())))
-                .collect(),
-            not_imported_count: not_imported.len(),
+            not_imported: not_imported,
+            not_imported_count: not_imported_count,
         }
     }
 
+    /// A plain disk's bucket side from its config, or with `import` an import's source. A
+    /// `file://` or anonymous bucket needs no credentials and opens at once.
+    fn build(
+        shared: &Shared,
+        config: Config,
+        config_path: PathBuf,
+        import: bool,
+    ) -> anyhow::Result<Plain> {
+        let prefixes = Arc::new(Prefixes::new(&config.exclude));
+        let bucket = match config.store.starts_with("file://") || config.anonymous {
+            true => Some(connect(&config, None, shared.plain_reach)?),
+            false => None,
+        };
+        let read_only = config.anonymous;
+
+        Ok(Plain {
+            reach: shared.plain_reach,
+            backlog: AtomicU64::new(0),
+            backlog_cap: shared.plain_backlog_cap,
+            config: Mutex::new(config),
+            prefixes: Mutex::new(prefixes),
+            exclude_lock: tokio::sync::Mutex::new(()),
+            config_path: config_path,
+            bucket: Mutex::new(bucket),
+            gate: tokio::sync::Mutex::new(()),
+            hurry: AtomicBool::new(false),
+            kick: Notify::new(),
+            listed_at: Mutex::new(None),
+            quiet: shared.plain_quiet,
+            relist: AtomicBool::new(false),
+            relist_every: shared.plain_relist,
+            read_only: read_only,
+            skipped: Mutex::new(HashSet::new()),
+            not_imported: Mutex::new(BTreeMap::new()),
+            import: import,
+        })
+    }
+
     /// The client for the bucket, or why there is none: credentials `missing` or `expired`.
-    fn bucket(&self) -> Result<Bucket, &'static str> {
+    pub(super) fn bucket(&self) -> Result<Bucket, &'static str> {
         let bucket = lock(&self.bucket).clone().ok_or("missing")?;
         if bucket.expires_at.is_some_and(|at| at <= unix_now()) {
             return Err("expired");
@@ -770,7 +865,7 @@ impl Plain {
 
 impl Bucket {
     /// Error text with every credential value cut out.
-    fn scrub(&self, text: impl std::fmt::Display) -> String {
+    pub(super) fn scrub(&self, text: impl std::fmt::Display) -> String {
         scrub(&self.secrets, text)
     }
 }
@@ -816,6 +911,18 @@ pub async fn create(
     config: &Config,
     credentials: Option<&Credentials>,
 ) -> anyhow::Result<()> {
+    let config = check_bucket(shared, config, credentials).await?;
+
+    block_in_place(|| write_config(&config_path(shared, id), &config))
+}
+
+/// Checks that the bucket of `config` is one this server may reach and can be listed with
+/// `credentials`, and answers the config with the region it found for an `s3://` bucket.
+pub async fn check_bucket(
+    shared: &Shared,
+    config: &Config,
+    credentials: Option<&Credentials>,
+) -> anyhow::Result<Config> {
     let reach = shared.plain_reach;
     let bucket = connect(config, credentials, reach)?;
     if let Some(host) = config.endpoint.as_deref().and_then(|endpoint| {
@@ -848,7 +955,8 @@ pub async fn create(
         };
         bail!("the bucket cannot be listed {how}: {}", bucket.scrub(error));
     }
-    block_in_place(|| write_config(&config_path(shared, id), &config))
+
+    Ok(config)
 }
 
 /// Refuses an `exclude` list unless each entry is a key prefix below the store that ends in
@@ -1795,13 +1903,13 @@ fn now_ns() -> i64 {
 
 /// The object_store path of a key, without the escaping `Path::from` would add, so the object
 /// is at exactly `prefix/key`.
-fn object_path(key: &str) -> anyhow::Result<Path> {
+pub(super) fn object_path(key: &str) -> anyhow::Result<Path> {
     Ok(Path::parse(key)?)
 }
 
 /// The part size for an upload of `size` bytes: `PART_BYTES`, or more in whole MiB so the
 /// upload fits in S3's 10,000 parts, up to S3's largest part.
-fn part_bytes(size: u64) -> u64 {
+pub(super) fn part_bytes(size: u64) -> u64 {
     let needed = size.div_ceil(MAX_PARTS).next_multiple_of(1 << 20);
 
     needed.clamp(PART_BYTES as u64, MAX_PART_BYTES)
