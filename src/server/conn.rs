@@ -7,7 +7,7 @@
 //! log without another copy.
 
 use super::disk::{ANSWER_ENTRIES, Change, Connected, Disk, Io, Mount, Revocation};
-use super::table::{LogOp, Refusal};
+use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Server, is_disk_id};
 use crate::proto::{
     Audience, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Op, Response, Usage,
@@ -142,6 +142,11 @@ enum IncomingOp<'a> {
     Write {
         ino: Ino,
         offset: u64,
+        #[serde(with = "serde_bytes")]
+        data: &'a [u8],
+    },
+    Append {
+        ino: Ino,
         #[serde(with = "serde_bytes")]
         data: &'a [u8],
     },
@@ -354,7 +359,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                             ));
                         }
                         let whole = leases.whole() == Some(session.client_id.as_str());
-                        let (ops, data) = log_ops(ops, (!whole).then_some(table));
+                        let (ops, data) = log_ops(ops, table, !whole);
 
                         Ok(Change::Ops(ops, data))
                     })
@@ -525,9 +530,26 @@ async fn greet(server: &Server, hello: Incoming<'_>, peer: IpAddr) -> Result<Ses
 /// table when the commit comes from a shared writer: data and file times it kept back for an
 /// inode that another client has deleted meanwhile are dropped, not refused. An inode the
 /// commit itself makes, inside a delegation, is not gone.
-fn log_ops<'a>(ops: Vec<IncomingOp<'a>>, shared: Option<&Table>) -> (Vec<LogOp>, Vec<&'a [u8]>) {
+fn log_ops<'a>(
+    ops: Vec<IncomingOp<'a>>,
+    table: &Table,
+    shared: bool,
+) -> (Vec<LogOp>, Vec<&'a [u8]>) {
+    let shared = shared.then_some(table);
     let mut data = Vec::new();
     let mut total = 0u64;
+    let mut sizes: HashMap<Ino, u64> = HashMap::new();
+    let size_of = |sizes: &mut HashMap<Ino, u64>, ino: Ino| -> u64 {
+        *sizes
+            .entry(ino)
+            .or_insert_with(|| match table.inodes.get(&ino) {
+                Some(Inode {
+                    body: Body::File { size, .. },
+                    ..
+                }) => *size,
+                _ => 0,
+            })
+    };
     let made: HashSet<Ino> = ops
         .iter()
         .filter_map(|op| match op {
@@ -541,7 +563,7 @@ fn log_ops<'a>(ops: Vec<IncomingOp<'a>>, shared: Option<&Table>) -> (Vec<LogOp>,
     let ops = ops
         .into_iter()
         .filter(|op| match op {
-            IncomingOp::Write { ino, .. } => !gone(ino),
+            IncomingOp::Write { ino, .. } | IncomingOp::Append { ino, .. } => !gone(ino),
             IncomingOp::SetAttr {
                 ino,
                 mode: None,
@@ -597,14 +619,19 @@ fn log_ops<'a>(ops: Vec<IncomingOp<'a>>, shared: Option<&Table>) -> (Vec<LogOp>,
                 gid,
                 size,
                 mtime_ns,
-            } => LogOp::Change(Op::SetAttr {
-                ino: ino,
-                mode: mode,
-                uid: uid,
-                gid: gid,
-                size: size,
-                mtime_ns: mtime_ns,
-            }),
+            } => {
+                if let Some(size) = size {
+                    sizes.insert(ino, size);
+                }
+                LogOp::Change(Op::SetAttr {
+                    ino: ino,
+                    mode: mode,
+                    uid: uid,
+                    gid: gid,
+                    size: size,
+                    mtime_ns: mtime_ns,
+                })
+            }
             IncomingOp::Unlink { parent, name } => LogOp::Change(Op::Unlink {
                 parent: parent,
                 name: name,
@@ -614,6 +641,22 @@ fn log_ops<'a>(ops: Vec<IncomingOp<'a>>, shared: Option<&Table>) -> (Vec<LogOp>,
                 offset,
                 data: bytes,
             } => {
+                let end = offset.saturating_add(bytes.len() as u64);
+                let size = size_of(&mut sizes, ino).max(end);
+                sizes.insert(ino, size);
+                let op = LogOp::Write {
+                    ino: ino,
+                    offset: offset,
+                    data_offset: total,
+                    len: bytes.len() as u64,
+                };
+                total += bytes.len() as u64;
+                data.push(bytes);
+                op
+            }
+            IncomingOp::Append { ino, data: bytes } => {
+                let offset = size_of(&mut sizes, ino);
+                sizes.insert(ino, offset.saturating_add(bytes.len() as u64));
                 let op = LogOp::Write {
                     ino: ino,
                     offset: offset,
@@ -918,6 +961,7 @@ async fn write_frame<T: Serialize>(
 mod tests {
     use super::*;
     use crate::proto::Request;
+    use crate::server::table::Owner;
 
     /// One of every `Op`. The match makes a new variant a compile error here, so it gets added
     /// to `IncomingOp` too.
@@ -967,6 +1011,10 @@ mod tests {
                 offset: 70,
                 data: b"second!".to_vec(),
             },
+            Op::Append {
+                ino: 9,
+                data: b"tail".to_vec(),
+            },
         ];
         for op in &ops {
             match op {
@@ -975,7 +1023,8 @@ mod tests {
                 | Op::Rename { .. }
                 | Op::SetAttr { .. }
                 | Op::Unlink { .. }
-                | Op::Write { .. } => {}
+                | Op::Write { .. }
+                | Op::Append { .. } => {}
             }
         }
 
@@ -1001,8 +1050,13 @@ mod tests {
         else {
             panic!("not a commit")
         };
-        let (log, data) = log_ops(decoded, None);
-        assert_eq!(data, vec![&b"first"[..], b"second!"]);
+        let owner = Owner {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        let (log, data) = log_ops(decoded, &Table::fresh("d", owner, 0), false);
+        assert_eq!(data, vec![&b"first"[..], b"second!", b"tail"]);
         assert_eq!(
             log[..5],
             ops[..5]
@@ -1028,6 +1082,16 @@ mod tests {
                 data_offset: 5,
                 len: 7
             }
+        );
+        assert_eq!(
+            log[7],
+            LogOp::Write {
+                ino: 9,
+                offset: 77,
+                data_offset: 12,
+                len: 4
+            },
+            "an append lands at the end the ops before it left"
         );
 
         let hello = bincode::serialize(&Request::Hello {

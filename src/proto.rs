@@ -122,6 +122,14 @@ pub enum Op {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+    /// Writes `data` at the end of the file as the server has it when it applies the op, after
+    /// the ops before it in the same commit: O_APPEND across mounts. Logged as a `Write` at that
+    /// offset.
+    Append {
+        ino: Ino,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

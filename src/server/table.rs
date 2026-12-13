@@ -276,7 +276,7 @@ impl Table {
                 mtime_ns,
             }) => self.set_attr(*ino, *mode, *uid, *gid, *size, *mtime_ns, place),
             LogOp::Change(Op::Unlink { parent, name }) => self.unlink(*parent, name, place),
-            LogOp::Change(Op::Write { .. }) => {
+            LogOp::Change(Op::Write { .. } | Op::Append { .. }) => {
                 Err(Refusal::new(libc::EINVAL, "write without a data reference"))
             }
             LogOp::Write {

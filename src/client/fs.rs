@@ -732,8 +732,8 @@ impl Filesystem for ByeolFs {
         _handle: u64,
         offset: i64,
         data: &[u8],
-        _write_flags: u32,
-        _flags: i32,
+        write_flags: u32,
+        flags: i32,
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
@@ -743,7 +743,13 @@ impl Filesystem for ByeolFs {
             return;
         }
         let mut table = self.shared.table();
-        match table.write(ino, offset as u64, data) {
+        let from_cache = write_flags & fuser::consts::FUSE_WRITE_CACHE != 0;
+        let append = flags & libc::O_APPEND != 0 && !from_cache;
+        let written = match append && table.is_shared() {
+            true => table.append(ino, data),
+            false => table.write(ino, offset as u64, data),
+        };
+        match written {
             Ok(()) => self.shared.finish_write(table, reply, data.len() as u32),
             Err(code) => reply.error(code),
         }

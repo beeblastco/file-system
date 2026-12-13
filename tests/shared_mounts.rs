@@ -321,6 +321,63 @@ fn api_appends_after_what_a_mount_appended() {
     assert!(mount.stop().0);
 }
 
+/// Two mounts append 1,000 lines each to one file with O_APPEND, at once: every line lands
+/// whole, none overwrites another, and each mount's lines keep their order.
+#[test]
+fn appends_from_two_mounts_keep_every_line() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &["--no-writeback-cache"]).unwrap();
+    fs::write(first.path().join("shared.log"), "").unwrap();
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (mount, name) in [(&first, "a"), (&second, "b")] {
+            let start = &start;
+            scope.spawn(move || {
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(mount.path().join("shared.log"))
+                    .unwrap();
+                start.wait();
+                for line in 0..1000 {
+                    file.write_all(format!("mount {name} line {line:04}\n").as_bytes())
+                        .unwrap();
+                    if line % 100 == 99 {
+                        file.sync_data().unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let body = server
+        .api("GET", "/v1/disks/main/file", Some("/shared.log"))
+        .unwrap();
+    let body = String::from_utf8(body).unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2000, "{body}");
+    for name in ["a", "b"] {
+        let own: Vec<String> = lines
+            .iter()
+            .filter(|line| line.starts_with(&format!("mount {name} ")))
+            .map(|line| line.to_string())
+            .collect();
+        let expected: Vec<String> = (0..1000)
+            .map(|line| format!("mount {name} line {line:04}"))
+            .collect();
+        assert_eq!(own, expected);
+    }
+    for mount in [&first, &second] {
+        eventually("every line on both mounts", SEEN_WITHIN, || {
+            read(mount.path().join("shared.log")) == body
+        });
+    }
+    assert!(first.stop().0);
+    assert!(second.stop().0);
+}
+
 #[test]
 fn api_write_recalls_the_whole_lease_and_it_comes_back() {
     if !Path::new("/dev/fuse").exists() {

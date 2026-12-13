@@ -18,7 +18,7 @@ use crate::proto::{
 };
 use anyhow::{Context, anyhow, bail};
 use fuser::ReplyWrite;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -802,7 +802,11 @@ impl Shared {
                     slab,
                     start,
                     end,
+                    append,
                 } => {
+                    if *append && !ops.is_empty() && bytes + (end - start) as usize > COMMIT_BYTES {
+                        break;
+                    }
                     let path = if slab.is_some() {
                         slab_path(&self.cache_dir)
                     } else {
@@ -814,16 +818,21 @@ impl Shared {
                         continue;
                     };
                     let mut cursor = *start;
-                    while cursor < *end && bytes < COMMIT_BYTES {
+                    while cursor < *end && (bytes < COMMIT_BYTES || *append) {
                         let stop = (*end).min(cursor + WRITE_OP_BYTES);
                         let data = read_range(&file, shift + cursor, shift + stop);
                         bytes += data.len();
-                        if !data.is_empty() {
-                            ops.push(Op::Write {
+                        match (data.is_empty(), *append) {
+                            (true, _) => {}
+                            (false, true) => ops.push(Op::Append {
+                                ino: *ino,
+                                data: data,
+                            }),
+                            (false, false) => ops.push(Op::Write {
                                 ino: *ino,
                                 offset: cursor,
                                 data: data,
-                            });
+                            }),
                         }
                         cursor = stop;
                     }
@@ -1409,22 +1418,64 @@ impl Shared {
             backlog.durable = durable && last && !resent;
             let shipped: usize = ops
                 .iter()
-                .map(|op| {
-                    if let Op::Write { data, .. } = op {
-                        data.len()
-                    } else {
-                        0
-                    }
+                .map(|op| match op {
+                    Op::Write { data, .. } | Op::Append { data, .. } => data.len(),
+                    _ => 0,
                 })
                 .sum();
             self.stats
                 .bytes_shipped
                 .fetch_add(shipped as u64, Ordering::Relaxed);
+            let appended: Vec<(Ino, u64)> = backlog
+                .items
+                .iter()
+                .take(built.done)
+                .filter_map(|item| match item {
+                    Item::Data {
+                        ino,
+                        start,
+                        append: true,
+                        ..
+                    } => Some((*ino, *start)),
+                    _ => None,
+                })
+                .collect();
             self.confirm(backlog, built.done, built.partial);
+            self.settle_appends(appended);
         }
         backlog.last_error.clear();
 
         Ok(())
+    }
+
+    /// After appends reached the server: each file takes the server's size and drops what it
+    /// cached from where its first append started, since the server may have put them further on.
+    fn settle_appends(&self, appended: Vec<(Ino, u64)>) {
+        if appended.is_empty() {
+            return;
+        }
+        let mut from: HashMap<Ino, u64> = HashMap::new();
+        for (ino, start) in appended {
+            let at = from.entry(ino).or_insert(start);
+            *at = (*at).min(start);
+        }
+        let wanted: Vec<(Ino, bool)> = from.keys().map(|ino| (*ino, false)).collect();
+        let fetched = fetch_nodes(&mut lock(&self.link), &wanted);
+        let nodes = fetched.map_or(Vec::new(), |(_, _, nodes)| nodes);
+        let sizes: HashMap<Ino, u64> = nodes
+            .into_iter()
+            .flatten()
+            .map(|node| (node.attr.ino, node.attr.size))
+            .collect();
+        let mut stale = Vec::new();
+        let mut table = self.table();
+        for (ino, start) in from {
+            let known = table.attr(ino).map_or(0, |attr| attr.size);
+            let size = sizes.get(&ino).copied().unwrap_or(known);
+            stale.extend(table.appended(ino, start, size));
+        }
+        drop(table);
+        self.notice(stale);
     }
 
     /// Waits for `interval` or a kick. Returns true when the mount is going away.
@@ -1503,7 +1554,10 @@ impl Shared {
 /// The inode an op changes by number: its data, attributes or a new link to it.
 fn named_ino(op: &Op) -> Option<Ino> {
     match op {
-        Op::Link { ino, .. } | Op::SetAttr { ino, .. } | Op::Write { ino, .. } => Some(*ino),
+        Op::Link { ino, .. }
+        | Op::SetAttr { ino, .. }
+        | Op::Write { ino, .. }
+        | Op::Append { ino, .. } => Some(*ino),
         Op::Create { .. } | Op::Rename { .. } | Op::Unlink { .. } => None,
     }
 }

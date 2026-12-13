@@ -17,6 +17,8 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// An append shipped in one commit holds at most about this much, so it lands in one piece.
+const APPEND_BYTES: u64 = 16 << 20;
 const FETCH_ALIGN: u64 = 128 << 10;
 const FETCH_BYTES: u64 = 4 << 20;
 const MAX_NAME_BYTES: usize = 255;
@@ -46,11 +48,13 @@ pub const NOT_LISTED: Errno = -1;
 pub enum Item {
     /// Bytes `start..end` of file `ino`, read when the commit is built: from the slab when
     /// `slab` says where byte 0 of the file sits in it, else from the cache file of `ino`.
+    /// With `append` they go to the end of the file as the server has it, in one commit.
     Data {
         ino: Ino,
         slab: Option<u64>,
         start: u64,
         end: u64,
+        append: bool,
     },
     Meta(Op),
 }
@@ -149,6 +153,9 @@ enum Body {
 
 #[derive(Default)]
 struct FileState {
+    /// Bytes written with O_APPEND in shared mode and not shipped yet, each range at most
+    /// `APPEND_BYTES`. They are also in `dirty`, which `take` takes them out of.
+    appends: Vec<(u64, u64)>,
     dirty: Ranges,
     has_cache_file: bool,
     /// A directory that names the file, to find the files likely read next. 0 when unknown.
@@ -420,7 +427,9 @@ impl Table {
                 None => format!("attributes of {}", self.path(*ino)),
             },
             Item::Meta(Op::Unlink { parent, name }) => format!("remove {}", under(parent, name)),
-            Item::Meta(Op::Write { ino, .. }) => format!("data of {}", self.path(*ino)),
+            Item::Meta(Op::Write { ino, .. } | Op::Append { ino, .. }) => {
+                format!("data of {}", self.path(*ino))
+            }
         }
     }
 
@@ -1058,12 +1067,23 @@ impl Table {
                 if let Some(cut) = file.truncated_to.take() {
                     items.push(Item::Meta(set_size(ino, cut)));
                 }
+                for (start, end) in file.appends.drain(..) {
+                    file.dirty.remove(start, end);
+                    items.push(Item::Data {
+                        ino: ino,
+                        slab: None,
+                        start: start,
+                        end: end,
+                        append: true,
+                    });
+                }
                 for (start, end) in file.dirty.take() {
                     items.push(Item::Data {
                         ino: ino,
                         slab: file.slab_at,
                         start: start,
                         end: end,
+                        append: false,
                     });
                 }
             }
@@ -1185,6 +1205,45 @@ impl Table {
     }
 
     /// Writes into the cache and remembers the range as not shipped.
+    /// Writes `data` at the end of the file and keeps it back as an append: the server puts it
+    /// at the end of the file as it has it then, so appends of several mounts never overwrite
+    /// each other. Until then this mount reads it where it wrote it.
+    pub fn append(&mut self, ino: Ino, data: &[u8]) -> Result<(), Errno> {
+        let start = self.live(ino)?.attr.size;
+        self.leave_slab(ino)?;
+        self.cache_file(ino)?;
+        self.write(ino, start, data)?;
+        let end = start + data.len() as u64;
+        let appends = &mut self.file(ino)?.appends;
+        match appends.last_mut() {
+            Some(last) if last.1 == start && last.1 - last.0 < APPEND_BYTES => last.1 = end,
+            _ => appends.push((start, end)),
+        }
+
+        Ok(())
+    }
+
+    /// After appends to `ino` from `from` on reached the server, perhaps further on than this
+    /// mount wrote them: the cached bytes from there on go, the size becomes the server's,
+    /// and the kernel drops its copy. Bytes not shipped yet stay.
+    pub fn appended(&mut self, ino: Ino, from: u64, server_size: u64) -> Vec<Stale> {
+        let Some(inode) = self.inodes.get_mut(&ino) else {
+            return Vec::new();
+        };
+        let Body::File(file) = &mut inode.body else {
+            return Vec::new();
+        };
+        let dirty = file.dirty.clone();
+        for (start, end) in dirty.gaps(from, u64::MAX) {
+            file.present.remove(start, end);
+        }
+        inode.attr.size = server_size.max(file.dirty.end());
+        file.present.truncate(inode.attr.size);
+        self.data_epoch += 1;
+
+        vec![Stale::Data(ino)]
+    }
+
     pub fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let end = offset + data.len() as u64;
         let size = self.live(ino)?.attr.size;
@@ -2191,7 +2250,8 @@ mod tests {
             ino: new.ino,
             slab: Some(3),
             start: 0,
-            end: 5
+            end: 5,
+            append: false,
         }));
         assert!(
             !items

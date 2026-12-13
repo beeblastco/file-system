@@ -8,6 +8,7 @@ import Byeol.Plain
 import Byeol.Stale
 import Byeol.Security
 import Byeol.Lazy
+import Byeol.Append
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -409,5 +410,15 @@ theorem K_listing_without_version_check :
   by_cases hs : s = 0
   · exact ⟨1, by subst hs; decide⟩
   · exact ⟨0, by simp [Lazy.assemble, renamedDir, hs]⟩
+
+/-! ### Appends across mounts -/
+
+/-- K: appends as positional writes at the end each mount last saw. Two mounts both saw an
+empty file and append `[1]` and `[2]`: the second write lands on the first, and the file holds
+`[2]`. Resolved by the server at commit, both land, in the order it took them. -/
+theorem K_append_at_the_end_a_mount_saw_overwrites :
+    Append.serveAt ([] : List Nat) [(0, [1]), (1, [2])] 0 = [2] ∧
+      Append.serve ([] : List Nat) [(0, [1]), (1, [2])] = [1, 2] := by
+  decide
 
 end Byeol.Controls

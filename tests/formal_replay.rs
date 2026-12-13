@@ -273,6 +273,8 @@ fn ops_json(ops: &[Op]) -> Value {
         }
         Op::Write { ino, offset, data } => json!({ "write": {
             "ino": ino, "offset": offset, "data": String::from_utf8_lossy(data) } }),
+        Op::Append { ino, data } => json!({ "append": {
+            "ino": ino, "data": String::from_utf8_lossy(data) } }),
     };
 
     Value::Array(ops.iter().map(one).collect())

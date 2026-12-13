@@ -282,6 +282,20 @@ theorem listing_pages_are_one_seq (D : Nat → Nat → Option Nat) (ver : Nat �
     ∀ n, Lazy.assemble D pages n = D t0 n :=
   Lazy.listing_one_seq D ver hs t0 pages agree covered
 
+/-! ## Appends across mounts (`Append.lean`) -/
+
+/-- Appends from any number of mounts never overwrite each other: whatever order the server
+takes the commits in, each commit's bytes sit whole right after the file and every commit taken
+before it, and the file grows by exactly what all of them appended.
+`Controls.K_append_at_the_end_a_mount_saw_overwrites` shows mounts that place appends themselves
+losing one. -/
+theorem appends_land_whole_in_serial_order {α : Type} (f : List α)
+    (commits : List (Nat × List α)) (i : Nat) (h : i < commits.length) :
+    ((Append.serve f commits).drop (Append.offset f commits i)).take (commits[i].2.length) =
+        commits[i].2 ∧
+      (Append.serve f commits).length = f.length + (commits.map (fun c => c.2.length)).sum :=
+  ⟨Append.lands_whole f commits i h, Append.nothing_lost f commits⟩
+
 /-! ## Staleness on reconnect (`Stale.lean`) -/
 
 /-- `Writers::stale`, keeping one more seq (the F6 fix), answers what its doc says. -/

@@ -10,9 +10,11 @@
 //! the server has the file's data, so the API reads it at once and the other mounts after
 //! their next pull, which the server asks for at once. Bytes that two mounts write at the same
 //! place end up as the server took them last, and every mount converges to that. O_APPEND is
-//! not atomic across mounts: each mount appends at the end it knows, so two mounts appending
-//! to one file at once can overwrite each other's lines, as on NFS. Use one file per writer,
-//! or a lock file made with O_EXCL.
+//! atomic across mounts: a shared mount ships what it appended as appends, which the server
+//! puts at the end of the file as it has it then, each flush in one piece and in some order.
+//! A mount that started as the lone writer keeps the kernel's writeback cache, which turns
+//! appends into plain writes; it appends atomically only when started with
+//! `--no-writeback-cache`.
 //!
 //! A file that is removed or renamed over, by another mount, the API or this mount, stays
 //! readable where it is open or mapped, as on a local filesystem: with its size and its bytes,
@@ -63,7 +65,7 @@ const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
 /// `statfs` type of ramfs, from linux/magic.h; libc does not name it.
 const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
-                     [--read-only] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--op-stats] <mountpoint>\n\
+                     [--read-only] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] <mountpoint>\n\
                      or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect";
 
 struct Options {
@@ -72,6 +74,7 @@ struct Options {
     max_cache_bytes: Option<u64>,
     max_dirty_bytes: u64,
     mountpoint: PathBuf,
+    no_writeback_cache: bool,
     op_stats: bool,
     read_ahead: u64,
     read_only: bool,
@@ -154,7 +157,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         started: started,
     };
     let ops = Arc::new(OpStats::default());
-    let writeback = !read_only && lease == Lease::Whole;
+    let writeback = !read_only && lease == Lease::Whole && !options.no_writeback_cache;
     let filesystem = ByeolFs::new(Arc::clone(&shared), banner, Arc::clone(&ops), writeback);
     let mut session = match Session::new(filesystem, &options.mountpoint, &mount_options(read_only))
     {
@@ -259,6 +262,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut max_cache_bytes = None;
     let mut max_dirty_bytes = DEFAULT_MAX_DIRTY_BYTES;
     let mut mountpoint = None;
+    let mut no_writeback_cache = false;
     let mut op_stats = false;
     let mut read_ahead = DEFAULT_READ_AHEAD;
     let mut read_only = false;
@@ -280,6 +284,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
             "--max-dirty-bytes" => {
                 max_dirty_bytes = value()?.parse().context("bad --max-dirty-bytes")?
             }
+            "--no-writeback-cache" => no_writeback_cache = true,
             "--op-stats" => op_stats = true,
             "--read-ahead" => read_ahead = value()?.parse().context("bad --read-ahead")?,
             "--read-only" => read_only = true,
@@ -309,6 +314,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         max_cache_bytes: max_cache_bytes,
         max_dirty_bytes: max_dirty_bytes,
         mountpoint: mountpoint,
+        no_writeback_cache: no_writeback_cache,
         op_stats: op_stats,
         read_ahead: read_ahead,
         read_only: read_only,

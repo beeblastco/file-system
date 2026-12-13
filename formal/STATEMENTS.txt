@@ -1,4 +1,4 @@
-AUDIT PASSED: 2228 declarations, 955 theorems, standard axioms only
+AUDIT PASSED: 2240 declarations, 963 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -143,6 +143,9 @@ Option.map (fun t => (t.get 2).isSome)
       ((Byeol.Snap.step d1 (Byeol.Snap.Input.snapshot (Byeol.Controls.nm "s"))).fst.snaps (Byeol.Controls.nm "s")) =
     some false
 
+Byeol.Controls.K_append_at_the_end_a_mount_saw_overwrites
+  Byeol.Append.serveAt [] [(0, [1]), (1, [2])] 0 = [2] ∧ Byeol.Append.serve [] [(0, [1]), (1, [2])] = [1, 2]
+
 Byeol.Controls.K_bucket_clock_ahead_loses_local_write
   Byeol.Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true
 
@@ -227,6 +230,12 @@ Byeol.Theorems.api_paths_stay_inside
               n ≠ ['.'] ∧
                 n ≠ ['.', '.'] ∧
                   List.contains n '/' = false ∧ List.contains n (Char.ofNat 0) = false ∧ Byeol.utf8Len n ≤ 255
+
+Byeol.Theorems.appends_land_whole_in_serial_order
+  ∀ {α : Type} (f : List α) (commits : List (Nat × List α)) (i : Nat) (h : i < commits.length),
+  List.take commits[i].snd.length (List.drop (Byeol.Append.offset f commits i) (Byeol.Append.serve f commits)) =
+      commits[i].snd ∧
+    (Byeol.Append.serve f commits).length = f.length + (List.map (fun c => c.snd.length) commits).sum
 
 Byeol.Theorems.branch_never_affects_source
   ∀ (f : Byeol.Snap.Fleet) (src : Nat) (inputs : List Byeol.Snap.FleetInput),

@@ -37,6 +37,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `Stale`                             | `disk.rs`                | `Writers::stale`, which decides whether a writer that comes back gets its lease back.                                                                                               |
 | `Security`                          | `disk.rs`, `admin.rs`, `proto.rs`, `mod.rs` | Session revocation (`sub`), delete into the trash (revokes every token issued so far), the quota check, key ids for secret rotation, the plaintext bind check. |
 | `Lazy`                              | `client/shared.rs`, `client/table.rs` | A mount's lazily loaded table: fetches taken only when not older than the table, pulls that update only what it holds and drop a directory sent without its entries, the pages of one listing. |
+| `Append`                            | `conn.rs`, `client/` | Appends across mounts: the server puts each commit's appends at the end of the file as it is then, so commits land whole in the order it takes them. |
 
 ## What is proved
 
@@ -55,6 +56,7 @@ The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` ha
 - A listing replaces a locally changed file only with an object stamped no earlier, and never with this server's own unsettled upload.
 - `Writers::stale` answers what its doc says.
 - A mount that loads its table lazily never misses a change: every key it holds is the server's at a seq between its table's seq and the newest answer it took, and after a pull computed once the answers before it were, it holds exactly what the eager table holds at that seq. A key a pull named without its value is dropped, not kept stale. A fetch never changes what the table holds. Pages of one listing that carry the same directory version are the directory at one seq.
+- Appends from any number of mounts never overwrite each other: each commit's appended bytes sit whole after everything the server took before it, and nothing is lost.
 - A revocation only grows; revoking one session refuses no other session's token; a delete refuses every token issued up to it, also after an undelete; a disk within its quota stays within it; a token is checked only against the current or previous secret its kid names; plaintext is served only on loopback or with `--insecure`.
 
 Each main theorem has a control in `Controls.lean` that breaks it. The `F*_was` controls are the code before each fix.

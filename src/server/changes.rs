@@ -156,7 +156,7 @@ impl Entry {
                 self.touched.push(*parent);
                 self.touched.extend(named(parent, name));
             }
-            LogOp::Change(Op::Write { .. }) => {}
+            LogOp::Change(Op::Write { .. } | Op::Append { .. }) => {}
             LogOp::Write {
                 ino, offset, len, ..
             } => {
