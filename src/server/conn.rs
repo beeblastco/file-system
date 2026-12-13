@@ -11,11 +11,13 @@ use super::disk::{ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Re
 use super::locks::Held;
 use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Server, is_disk_id};
+use crate::identity::Credential;
 use crate::proto::{
     Audience, Changed, Claims, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Node,
     Op, ROOT_INO, Response, Usage, WriteMode, data_header, is_sub, parse_version, unix_now,
     verify_token,
 };
+use crate::server::identity;
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -447,6 +449,15 @@ async fn admit(
     Ok((disk, claims))
 }
 
+/// True for a client id a mount may say: 1 to `MAX_CLIENT_ID_BYTES` of `A-Z a-z 0-9 . _ -`.
+fn is_client_id(client_id: &str) -> bool {
+    !client_id.is_empty()
+        && client_id.len() <= MAX_CLIENT_ID_BYTES
+        && client_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// True when the disk no longer lets a connection from `peer` with `claims` in: it ends now.
 fn shut_out(access: &watch::Receiver<Arc<Access>>, claims: &Claims, peer: IpAddr) -> bool {
     !access.borrow().admits(peer, claims.anywhere)
@@ -471,6 +482,9 @@ async fn verify(
     token: &str,
     client_id: &str,
 ) -> Result<(Arc<Disk>, Claims), Refusal> {
+    if let Some(credential) = crate::identity::parse(token) {
+        return verify_identity(server, credential, client_id).await;
+    }
     let secrets: Vec<&[u8]> = server
         .token_secrets
         .iter()
@@ -487,14 +501,7 @@ async fn verify(
         ));
     }
     let bad_sub = claims.sub.as_deref().is_some_and(|sub| !is_sub(sub));
-    if !is_disk_id(&claims.disk)
-        || client_id.is_empty()
-        || client_id.len() > MAX_CLIENT_ID_BYTES
-        || !client_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        || bad_sub
-    {
+    if !is_disk_id(&claims.disk) || !is_client_id(client_id) || bad_sub {
         return Err(Refusal::new(
             libc::EINVAL,
             "bad disk id, client id or session",
@@ -504,6 +511,38 @@ async fn verify(
         .disk(&claims.disk)
         .await?
         .ok_or_else(|| Refusal::new(libc::ENOENT, "no such disk"))?;
+
+    Ok((disk, claims))
+}
+
+/// Checks a workload identity against the principals its disk trusts and turns it into the
+/// claims of a mount token that lives no longer than `--max-token-life`.
+async fn verify_identity(
+    server: &Server,
+    credential: Credential,
+    client_id: &str,
+) -> Result<(Arc<Disk>, Claims), Refusal> {
+    let disk_id = match &credential {
+        Credential::Oidc { disk, .. } | Credential::Aws { disk, .. } => disk.clone(),
+    };
+    if !is_disk_id(&disk_id) || !is_client_id(client_id) {
+        return Err(Refusal::new(libc::EINVAL, "bad disk id or client id"));
+    }
+    let disk = server
+        .disk(&disk_id)
+        .await?
+        .ok_or_else(|| Refusal::new(libc::ENOENT, "no such disk"))?;
+    let principals = disk.access().borrow().principals.clone();
+    let now = unix_now();
+    let mut claims = match &credential {
+        Credential::Oidc { jwt, .. } => identity::admit_oidc(&principals, &disk_id, jwt, now)?,
+        Credential::Aws { request, .. } => {
+            identity::admit_aws(&principals, &server.sts, &disk_id, request, now).await?
+        }
+    };
+    claims.exp = claims
+        .exp
+        .min(now.saturating_add(server.shared.max_token_life));
 
     Ok((disk, claims))
 }

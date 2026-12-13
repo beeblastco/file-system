@@ -102,6 +102,13 @@ At startup `byeol serve` prints a warning when the store is `file://` and when t
 - A mount says its version after its `Hello`. `--min-client-version x.y.z` refuses older clients, and clients that do not say a version, with a message to upgrade; `--warn-client-version x.y.z` lets them in and the mount prints a warning that its version is deprecated.
 - Without `--ca`, `byeol mount --tls` trusts the system's certificates (`SSL_CERT_FILE` and `SSL_CERT_DIR` when set), and the built-in Mozilla roots only when the system has none.
 
+### Workload identity mounts
+
+A disk can trust workload identities, so a mount needs no Byeol token: `PUT /v1/disks/{id}/principals` with `{"principals": [...]}` (at most 100, replacing the list; `GET` answers it). It is kept in the disk's store with the allowlist and survives restarts. A trusted identity gets the claims of a mount token for that disk: read-only unless its principal says `"write": true`, no session, and the address allowlist, immutability and a revocation by issue time (`before`) apply as for tokens. It reaches no other disk.
+
+- `{"type": "oidc", "issuer": "https://...", "audience": "byeol", "subject": "system:serviceaccount:ns:agent", "jwks": {"keys": [...]}, "write": true}` trusts ID tokens with that `iss`, `sub` and an `aud` that holds `audience`, signed RS256 or ES256 by one of the keys (the issuer's JWKS as its `jwks_uri` serves it; send them again when the issuer rotates its keys). The token must not have expired; the connection ends 5 s after its `exp`. `byeol mount --disk <id> --oidc-token-file <path>` reads the token from the file on every connect, so a Kubernetes projected service account token or a GitHub Actions ID token written there keeps working as it is renewed.
+- `{"type": "aws", "arn": "arn:aws:iam::<account>:role/<name>", "write": true}` trusts every session of that IAM role (or an IAM user by its ARN). `byeol mount --disk <id> --aws-iam` signs an STS `GetCallerIdentity` request with the keys in `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, for STS in `AWS_REGION`, with the disk id in the signed header `x-byeol-disk`. The server checks that the request names the disk, was signed within 5 minutes, and goes to an STS host, sends it to STS (`--sts-endpoint <url>` replaces STS, for tests) and matches the ARN STS answers. The connection lives an hour; the mount signs again when it reconnects.
+
 ### Encryption at rest
 
 Byeol does not encrypt data itself. It keeps data in three places, and each is encrypted by what holds it:

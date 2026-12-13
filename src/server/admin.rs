@@ -83,6 +83,12 @@ struct DiskChange {
     ack: Option<disk::Ack>,
 }
 
+/// The workload identities that mount a disk without a token, in place of the ones before.
+#[derive(Deserialize)]
+struct PrincipalsRequest {
+    principals: Vec<super::identity::Principal>,
+}
+
 /// The networks mounts of a disk may come from: CIDRs or single addresses. Empty allows any.
 #[derive(Deserialize)]
 struct NetworkRequest {
@@ -1150,6 +1156,16 @@ async fn get_network(State(server): App, Path(id): Path<String>) -> Api<Json<ser
     Ok(Json(json!({ "allowed_ips": allowed })))
 }
 
+async fn get_principals(
+    State(server): App,
+    Path(id): Path<String>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    let principals = disk.access().borrow().principals.clone();
+
+    Ok(Json(json!({ "principals": principals })))
+}
+
 async fn list_clients(State(server): App, Path(id): Path<String>) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
 
@@ -1436,6 +1452,10 @@ fn router(server: Arc<Server>) -> Router {
         .route("/v1/disks/{id}/grep", post(grep_disk))
         .route("/v1/disks/{id}/network", get(get_network).put(set_network))
         .route(
+            "/v1/disks/{id}/principals",
+            get(get_principals).put(set_principals),
+        )
+        .route(
             "/v1/disks/{id}/import/delete-source",
             post(delete_import_source),
         )
@@ -1513,6 +1533,20 @@ async fn set_credentials(
 /// Sets the networks mounts of the disk may come from (`10.0.0.0/8`, `2001:db8::/32` or one
 /// address), at most `MAX_ALLOWED_IPS`; empty allows any. A token with `anywhere`, as Broods
 /// mints for its sandboxes, mounts from any address. A live mount outside the new list ends.
+/// Sets the workload identities (OIDC, AWS IAM) that mount the disk without a token.
+async fn set_principals(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(body): Json<PrincipalsRequest>,
+) -> Api<Json<serde_json::Value>> {
+    super::identity::check(&body.principals)
+        .map_err(|error| refuse(StatusCode::BAD_REQUEST, &error))?;
+    let disk = existing(&server, &id).await?;
+    disk.set_principals(body.principals.clone()).await?;
+
+    Ok(Json(json!({ "principals": body.principals })))
+}
+
 async fn set_network(
     State(server): App,
     Path(id): Path<String>,

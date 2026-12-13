@@ -11,6 +11,7 @@ mod disk;
 mod exclude;
 mod extent;
 mod grep;
+mod identity;
 mod import;
 mod lease;
 mod locks;
@@ -68,13 +69,14 @@ const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
 const DEFAULT_TRASH_DAYS: &str = "7";
 /// 24 hours, the life of a mount token Broods mints.
 const DEFAULT_MAX_TOKEN_LIFE: &str = "86400";
-const FLAGS: [&str; 28] = [
+const FLAGS: [&str; 29] = [
     "min-client-version",
     "warn-client-version",
     "max-token-life",
     "s3-listen",
     "s3-domain",
     "sse-kms-key",
+    "sts-endpoint",
     "trash-days",
     "evict-after-secs",
     "disk-idle-secs",
@@ -110,7 +112,7 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
 [--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--max-connections <n>] [--max-disk-connections <n>] \
-[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--min-client-version <x.y.z>] [--warn-client-version <x.y.z>] [--sse-kms-key <kms key id or arn>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
+[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--min-client-version <x.y.z>] [--warn-client-version <x.y.z>] [--sse-kms-key <kms key id or arn>] [--sts-endpoint <url>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
 secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
 
 /// Everything one server process holds: its secrets and the disks it has opened. `known` is
@@ -138,6 +140,8 @@ pub struct Server {
     /// The current token secret, then the previous one when a rotation is under way.
     token_secrets: Vec<Zeroizing<Vec<u8>>>,
     client_versions: ClientVersions,
+    /// Where signed AWS identity requests go.
+    sts: identity::Sts,
 }
 
 /// The oldest mount client let in (`--min-client-version`) and the oldest not warned that it
@@ -181,6 +185,7 @@ struct Config {
     s3_domain: Option<String>,
     s3_listen: Option<String>,
     sse_kms_key: Option<String>,
+    sts_endpoint: Option<String>,
     store: String,
     tls: Option<(PathBuf, PathBuf)>,
     upload_delay_ms: u64,
@@ -617,6 +622,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
         s3_domain: values.get("s3-domain").map(|domain| domain.to_string()),
         s3_listen: values.get("s3-listen").map(|address| address.to_string()),
         sse_kms_key: values.get("sse-kms-key").map(|key| key.to_string()),
+        sts_endpoint: values.get("sts-endpoint").map(|url| url.to_string()),
         store: required("store")?.to_string(),
         tls: tls,
         upload_delay_ms: values
@@ -698,6 +704,9 @@ async fn run(
         shared: shared,
         token_secrets: token_secrets,
         client_versions: config.client_versions,
+        sts: identity::Sts {
+            endpoint: config.sts_endpoint.clone(),
+        },
     });
     let records = futures_util::stream::iter(server.known_ids())
         .map(|id| {

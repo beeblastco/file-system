@@ -18,6 +18,7 @@ import Byeol.S3
 import Byeol.Access
 import Byeol.StoreAck
 import Byeol.Exclusive
+import Byeol.Identity
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -785,6 +786,33 @@ theorem EX_join_ignoring_the_holder_lets_a_second_writer_in :
     let inputs := [Exclusive.Input.join 1 .exclusive, .join 2 .auto]
     (Exclusive.run false inputs).exclusive = some 1 ∧ (Exclusive.run false inputs).writers = [2, 1] ∧
       (Exclusive.run true inputs).writers = [1] := by
+  decide
+
+/-! ### Workload identity: no audience check, a role in any account, no disk binding -/
+
+/-- Without the audience check, an ID token the issuer made for another service gets in. -/
+theorem ID_no_audience_check_lets_another_services_token_in :
+    let p := [Identity.Principal.oidc 1 2 3 4 true]
+    let token := Identity.Credential.oidc 1 [9] 3 4 100
+    Identity.admit { anyAudience := true } p 7 10 token = some true ∧
+      Identity.admit {} p 7 10 token = none := by
+  decide
+
+/-- Matching a role by name alone lets a role of that name in another account in. -/
+theorem ID_role_by_name_lets_another_account_in :
+    let p := [Identity.Principal.aws 1 .role 5 true]
+    let request := Identity.Credential.aws 7 10 (some (.session 2 5))
+    Identity.admit { anyAccount := true } p 7 10 request = some true ∧
+      Identity.admit {} p 7 10 request = none := by
+  decide
+
+/-- Without the disk binding, a request signed for one disk opens another that trusts the
+same role. -/
+theorem ID_no_disk_binding_opens_a_disk_not_named :
+    let p := [Identity.Principal.aws 1 .role 5 true]
+    let request := Identity.Credential.aws 7 10 (some (.session 1 5))
+    Identity.admit { anyDisk := true } p 8 10 request = some true ∧
+      Identity.admit {} p 8 10 request = none := by
   decide
 
 end Byeol.Controls

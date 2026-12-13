@@ -618,4 +618,32 @@ theorem exclusive_mount_keeps_others_out (inputs : List Exclusive.Input) (h c : 
   ⟨Exclusive.exclusive_refuses_api inputs h hh,
     Exclusive.join_while_exclusive_is_read_only inputs h c hc hh⟩
 
+/-! ## Workload identity mounts (`Identity.lean`) -/
+
+/-- An identity gets into a disk only when a principal of that disk names it, and may write
+only when such a principal says so. `Controls.ID_*` break it: no audience check, a role in any
+account, no disk binding. -/
+theorem identity_admits_only_trusted (principals : List Identity.Principal) (disk now : Nat)
+    (cred : Identity.Credential) (w : Bool)
+    (h : Identity.admit {} principals disk now cred = some w) :
+    ∃ p ∈ principals, Identity.trusts {} disk now p cred = true ∧ (w = true → ∃ q ∈ principals,
+      Identity.trusts {} disk now q cred = true ∧ Identity.write q = true) :=
+  Identity.admit_sound principals disk now cred w h
+
+/-- A disk that trusts nobody, the default, lets no identity in; a signed AWS request opens
+only the disk it names. -/
+theorem identity_bound_to_its_disk (principals : List Identity.Principal) (disk named at_ now : Nat)
+    (caller : Option Identity.Caller) (cred : Identity.Credential) (hd : named ≠ disk) :
+    Identity.admit {} [] disk now cred = none ∧
+      Identity.admit {} principals disk now (.aws named at_ caller) = none :=
+  ⟨Identity.nobody_trusted disk now cred,
+    Identity.aws_opens_named_disk_only principals disk named at_ now caller hd⟩
+
+/-- And every identity a principal of the disk names gets in. -/
+theorem identity_trusted_gets_in (principals : List Identity.Principal) (disk now : Nat)
+    (cred : Identity.Credential) (p : Identity.Principal) (hp : p ∈ principals)
+    (ht : Identity.trusts {} disk now p cred = true) :
+    (Identity.admit {} principals disk now cred).isSome = true :=
+  Identity.admit_complete principals disk now cred p hp ht
+
 end Byeol.Theorems

@@ -1,6 +1,7 @@
 //! The connections to the server: one for requests, one answer each, and a reconnect when it
 //! breaks; and one on which the server tells the mount when to pull.
 
+use crate::identity;
 use crate::proto::{
     Ino, Lease, Request, Response, VERSION, WriteMode, read_claims, read_frame, read_frame_and,
     read_response, unix_now, write_frame,
@@ -65,6 +66,17 @@ pub struct Target {
 pub enum TokenSource {
     Fixed(String),
     File(PathBuf),
+    /// An OIDC ID token in a file, read again on every connect, for a disk that trusts it.
+    Oidc {
+        disk: String,
+        path: PathBuf,
+    },
+    /// A `GetCallerIdentity` request signed with the AWS keys in the environment on every
+    /// connect, for STS in `region`.
+    Aws {
+        disk: String,
+        region: String,
+    },
 }
 
 /// What the server said in a `Welcome`.
@@ -421,7 +433,7 @@ impl Target {
     fn renewable(&self) -> bool {
         let given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
 
-        given.is_none() && matches!(self.token, TokenSource::File(_))
+        given.is_none() && !matches!(self.token, TokenSource::Fixed(_))
     }
 
     /// When to start looking for a token that replaces `token`, see `TokenSource::renew_at`.
@@ -444,6 +456,15 @@ impl TokenSource {
                 return Ok(token.clone());
             }
             TokenSource::File(path) => path,
+            TokenSource::Oidc { disk, path } => {
+                let jwt = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading the OIDC token file {}", path.display()))?;
+                return Ok(identity::oidc(disk, &jwt));
+            }
+            TokenSource::Aws { disk, region } => {
+                let keys = identity::AwsKeys::from_env()?;
+                return identity::aws(disk, &keys, region, unix_now());
+            }
         };
         let token = std::fs::read_to_string(path)
             .with_context(|| format!("reading the token file {}", path.display()))?;
@@ -460,10 +481,14 @@ impl TokenSource {
     /// When to start looking for a token that replaces `token`: `RENEW_BEFORE` before it
     /// expires. None for a fixed token, which nothing can replace.
     fn renew_at(&self, token: &str) -> Option<Instant> {
-        let TokenSource::File(_) = self else {
+        if let TokenSource::Fixed(_) = self {
             return None;
-        };
-        let left = read_claims(token).ok()?.exp.saturating_sub(unix_now());
+        }
+        let exp = read_claims(token)
+            .ok()
+            .map(|claims| claims.exp)
+            .or_else(|| identity::expires(token))?;
+        let left = exp.saturating_sub(unix_now());
 
         Some(Instant::now() + Duration::from_secs(left).saturating_sub(RENEW_BEFORE))
     }

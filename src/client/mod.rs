@@ -69,7 +69,8 @@ const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const MAX_CONNECTIONS: usize = 16;
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
                      [--read-only | --exclusive [--force]] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] [--xattrs] <mountpoint>\n\
-                     or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect";
+                     or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect,\n\
+                     or --disk <id> with --oidc-token-file <path> or --aws-iam: a workload identity the disk trusts";
 
 struct Options {
     ca: Option<PathBuf>,
@@ -93,6 +94,8 @@ struct Options {
     /// Extended attributes and POSIX ACLs. Off by default: with them the kernel asks the
     /// mount for `security.capability` on every write.
     xattrs: bool,
+    /// A workload identity in place of a mount token: `--oidc-token-file` or `--aws-iam`.
+    identity: Option<TokenSource>,
 }
 
 /// Mounts a disk. `args` are the command line arguments after `mount`.
@@ -102,11 +105,17 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let token = match (
         std::env::var("BYEOL_TOKEN").ok(),
         options.token_file.clone(),
+        options.identity.clone(),
     ) {
-        (Some(_), Some(_)) => bail!("set BYEOL_TOKEN or --token-file, not both"),
-        (Some(token), None) => TokenSource::Fixed(token),
-        (None, Some(path)) => TokenSource::File(path),
-        (None, None) => bail!("BYEOL_TOKEN is not set and there is no --token-file\n{USAGE}"),
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+            bail!("give one of BYEOL_TOKEN, --token-file, --oidc-token-file or --aws-iam")
+        }
+        (Some(token), None, None) => TokenSource::Fixed(token),
+        (None, Some(path), None) => TokenSource::File(path),
+        (None, None, Some(identity)) => identity,
+        (None, None, None) => {
+            bail!("BYEOL_TOKEN is not set and there is no --token-file\n{USAGE}")
+        }
     };
     if !options.tls && !is_loopback(&options.server) {
         eprintln!(
@@ -315,6 +324,9 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut tls = false;
     let mut token_file = None;
     let mut xattrs = false;
+    let mut disk = None;
+    let mut oidc_token_file = None;
+    let mut aws_iam = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut value = || {
@@ -341,6 +353,9 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
             "--tls" => tls = true,
             "--token-file" => token_file = Some(PathBuf::from(value()?)),
             "--xattrs" => xattrs = true,
+            "--disk" => disk = Some(value()?.clone()),
+            "--oidc-token-file" => oidc_token_file = Some(PathBuf::from(value()?)),
+            "--aws-iam" => aws_iam = true,
             flag if flag.starts_with("--") => bail!("unknown option {flag}\n{USAGE}"),
             path if mountpoint.is_none() => mountpoint = Some(PathBuf::from(path)),
             _ => bail!("{USAGE}"),
@@ -350,6 +365,23 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     if ca.is_some() && !tls {
         bail!("--ca only makes sense with --tls\n{USAGE}");
     }
+    let identity = match (disk, oidc_token_file, aws_iam) {
+        (None, None, false) => None,
+        (Some(disk), Some(path), false) => Some(TokenSource::Oidc {
+            disk: disk,
+            path: path,
+        }),
+        (Some(disk), None, true) => {
+            let region = std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .unwrap_or_else(|_| "us-east-1".to_string());
+            Some(TokenSource::Aws {
+                disk: disk,
+                region: region,
+            })
+        }
+        _ => bail!("--disk goes with one of --oidc-token-file or --aws-iam\n{USAGE}"),
+    };
     if force && !exclusive {
         bail!("--force goes with --exclusive\n{USAGE}");
     }
@@ -384,6 +416,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         tls: tls,
         token_file: token_file,
         xattrs: xattrs,
+        identity: identity,
     })
 }
 

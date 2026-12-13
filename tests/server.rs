@@ -3764,3 +3764,246 @@ fn store_ack_is_refused_for_plain_disks() {
     );
     assert_eq!(server.json("GET", "/v1/disks/p", None).1["ack"], "local");
 }
+
+/// A P-256 key that signs ES256 ID tokens, and its JWK with `kid`.
+fn oidc_key(kid: &str) -> (ring::signature::EcdsaKeyPair, serde_json::Value) {
+    use base64::Engine;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let point = key.public_key().as_ref().to_vec();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let jwk = json!({
+        "kty": "EC", "crv": "P-256", "kid": kid,
+        "x": b64.encode(&point[1..33]), "y": b64.encode(&point[33..65]),
+    });
+
+    (key, jwk)
+}
+
+/// An ES256 ID token with `claims`, signed by `key`.
+fn id_token(key: &ring::signature::EcdsaKeyPair, kid: &str, claims: serde_json::Value) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = json!({ "alg": "ES256", "kid": kid, "typ": "JWT" });
+    let signed = format!(
+        "{}.{}",
+        b64.encode(header.to_string()),
+        b64.encode(claims.to_string())
+    );
+    let signature = key
+        .sign(&ring::rand::SystemRandom::new(), signed.as_bytes())
+        .unwrap();
+
+    format!("{signed}.{}", b64.encode(signature.as_ref()))
+}
+
+/// A disk trusts OIDC principals: an ID token of a trusted subject mounts it without a Byeol
+/// token, writable or read-only as its principal says, and opens no other disk. A token for
+/// another audience, issuer or subject, an expired one, one another key signed, a changed one
+/// and one with `alg: none` are refused. The trust survives a restart, and a revocation by
+/// issue time reaches identity mounts too.
+#[test]
+fn oidc_token_mounts_bound_disk_only() {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut server = Harness::start(&[]);
+    for disk in ["a", "b"] {
+        assert_eq!(
+            server.json("PUT", &format!("/v1/disks/{disk}"), None).0,
+            201
+        );
+    }
+    let (key, jwk) = oidc_key("k1");
+    let (other_key, _) = oidc_key("k1");
+    let issuer = "https://issuer.test";
+    let subject = |name: &str| format!("system:serviceaccount:agents:{name}");
+    let principal = |name: &str, write: bool| {
+        json!({
+            "type": "oidc", "issuer": issuer, "audience": "byeol", "subject": subject(name),
+            "jwks": { "keys": [jwk.clone()] }, "write": write,
+        })
+    };
+    let body = json!({ "principals": [principal("writer", true), principal("reader", false)] });
+    assert_eq!(
+        server.json("PUT", "/v1/disks/a/principals", Some(body)).0,
+        200
+    );
+    let now = unix_now();
+    let claims = |name: &str| json!({ "iss": issuer, "aud": "byeol", "sub": subject(name), "iat": now, "exp": now + 600 });
+    let writer = id_token(&key, "k1", claims("writer"));
+    let hello = |server: &Harness, disk: &str, jwt: &str| {
+        server
+            .connect(&byeol::identity::oidc(disk, jwt), "workload")
+            .map(|client| client.lease)
+    };
+    let mut client = server
+        .connect(&byeol::identity::oidc("a", &writer), "workload")
+        .unwrap();
+    assert_eq!(client.lease, Lease::Whole);
+    client.commit(vec![create(ROOT_INO, "made.txt", 2, Kind::File)], true);
+    client.bye();
+    assert_eq!(hello(&server, "b", &writer), Err(libc::EACCES));
+    let reader = id_token(&key, "k1", claims("reader"));
+    assert_eq!(hello(&server, "a", &reader), Ok(Lease::ReadOnly));
+
+    let mut refused = Vec::new();
+    for (field, value) in [
+        ("aud", json!("someone-else")),
+        ("iss", json!("https://other.test")),
+        ("sub", json!(subject("stranger"))),
+        ("exp", json!(now - 1)),
+    ] {
+        let mut changed = claims("writer");
+        changed[field] = value;
+        refused.push(id_token(&key, "k1", changed));
+    }
+    refused.push(id_token(&other_key, "k1", claims("writer")));
+    let (head, rest) = writer.split_once('.').unwrap();
+    let signature = rest.split_once('.').unwrap().1;
+    let stranger = b64.encode(claims("stranger").to_string());
+    refused.push(format!("{head}.{stranger}.{signature}"));
+    let none = b64.encode(json!({ "alg": "none" }).to_string());
+    refused.push(format!(
+        "{none}.{}.",
+        b64.encode(claims("writer").to_string())
+    ));
+    for jwt in &refused {
+        assert_eq!(hello(&server, "a", jwt), Err(libc::EACCES), "{jwt}");
+    }
+
+    let (status, listed) = server.json("GET", "/v1/disks/a/principals", None);
+    assert_eq!(
+        (status, listed["principals"].as_array().unwrap().len()),
+        (200, 2)
+    );
+    let bad = json!({ "principals": [{ "type": "oidc", "issuer": "http://plain.test",
+        "audience": "byeol", "subject": "x", "jwks": { "keys": [jwk.clone()] } }] });
+    assert_eq!(
+        server.json("PUT", "/v1/disks/a/principals", Some(bad)).0,
+        400
+    );
+    server.kill();
+    server.restart();
+    assert_eq!(hello(&server, "a", &writer), Ok(Lease::Whole));
+    let revoked = server.json(
+        "POST",
+        "/v1/disks/a/revoke",
+        Some(json!({ "before": now + 1 })),
+    );
+    assert_eq!(revoked.0, 200);
+    assert_eq!(hello(&server, "a", &writer), Err(libc::EACCES));
+}
+
+/// A fake STS: answers `GetCallerIdentity` with the ARN of the access key that signed, from
+/// `callers`, and 403 for any other key or body. Returns its URL.
+fn fake_sts(callers: &'static [(&'static str, &'static str)]) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let caller = callers.iter().find(|(key, _)| {
+                head.contains(&format!("Credential={key}/"))
+                    && body == byeol::identity::CALLER_IDENTITY.as_bytes()
+            });
+            let answer = match caller {
+                Some((_, arn)) => {
+                    let xml = format!(
+                        "<GetCallerIdentityResponse><GetCallerIdentityResult><Arn>{arn}</Arn>\
+                         </GetCallerIdentityResult></GetCallerIdentityResponse>"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{xml}",
+                        xml.len()
+                    )
+                }
+                None => "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n".to_string(),
+            };
+            let _ = reader.get_mut().write_all(answer.as_bytes());
+        }
+    });
+
+    url
+}
+
+/// A disk trusts an IAM role: a mount whose signed `GetCallerIdentity` STS answers with a
+/// session of that role gets in, and nothing else does: a role of that name in another
+/// account, a request signed for another disk, an old signature, one STS refuses, and a disk
+/// that trusts nobody.
+#[test]
+fn iam_hello_matches_principal() {
+    static CALLERS: [(&str, &str); 2] = [
+        (
+            "AKIDAGENT",
+            "arn:aws:sts::111122223333:assumed-role/agent/session-1",
+        ),
+        (
+            "AKIDOTHER",
+            "arn:aws:sts::444455556666:assumed-role/agent/session-1",
+        ),
+    ];
+    let sts = fake_sts(&CALLERS);
+    let server = Harness::start(&["--sts-endpoint", &sts]);
+    for disk in ["a", "b"] {
+        assert_eq!(
+            server.json("PUT", &format!("/v1/disks/{disk}"), None).0,
+            201
+        );
+    }
+    let body = json!({ "principals": [
+        { "type": "aws", "arn": "arn:aws:iam::111122223333:role/team/agent", "write": true },
+    ] });
+    assert_eq!(
+        server.json("PUT", "/v1/disks/a/principals", Some(body)).0,
+        200
+    );
+    let keys = |id: &str| byeol::identity::AwsKeys {
+        access_key_id: id.to_string(),
+        secret_access_key: "secret".to_string(),
+        session_token: Some("session".to_string()),
+    };
+    let signed = |disk: &str, key: &str, at: u64| {
+        byeol::identity::aws(disk, &keys(key), "eu-west-1", at).unwrap()
+    };
+    let hello = |token: &str| server.connect(token, "workload").map(|client| client.lease);
+    let now = unix_now();
+    let mut client = server
+        .connect(&signed("a", "AKIDAGENT", now), "workload")
+        .unwrap();
+    assert_eq!(client.lease, Lease::Whole);
+    client.commit(vec![create(ROOT_INO, "from-iam.txt", 2, Kind::File)], true);
+    client.bye();
+    assert_eq!(hello(&signed("b", "AKIDAGENT", now)), Err(libc::EACCES));
+    assert_eq!(hello(&signed("a", "AKIDOTHER", now)), Err(libc::EACCES));
+    assert_eq!(hello(&signed("a", "AKIDSTRANGER", now)), Err(libc::EACCES));
+    assert_eq!(
+        hello(&signed("a", "AKIDAGENT", now - 3600)),
+        Err(libc::EACCES)
+    );
+    let for_b = signed("b", "AKIDAGENT", now);
+    let moved = for_b.replacen("byeol-aws:b:", "byeol-aws:a:", 1);
+    assert_eq!(hello(&moved), Err(libc::EACCES));
+    let bad = json!({ "principals": [{ "type": "aws", "arn": "arn:aws:iam::1:role/x" }] });
+    assert_eq!(
+        server.json("PUT", "/v1/disks/a/principals", Some(bad)).0,
+        400
+    );
+}

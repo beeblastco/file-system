@@ -46,6 +46,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `Xattr`                             | `table.rs`, `conn.rs`    | Extended attributes on the commit path: setxattr's create and replace flags, commits all or nothing, the log of applied commits and its replay. |
 | `StoreAck`                          | `disk.rs`                | `Ack::Store` across any number of servers on one store: opening a disk claims it, a segment is put on the condition its name is free, the owner record is read after the put, checkpoints by any server, garbage collection that frees names, and losing a data dir. |
 | `Exclusive`                         | `lease.rs`, `disk.rs`    | Exclusive mounts: a join with `WriteMode` while another mount holds the disk exclusively, `force` taking every writer's place, leaving and release, API writes refused. |
+| `Identity`                          | `identity.rs`, `conn.rs` | Workload identity mounts: OIDC tokens (issuer, audience, subject, signing key, expiry) and signed AWS requests (the disk they name, their time, the caller STS answers) checked against the principals a disk trusts. |
 | `Locks`                             | `locks.rs`               | File locks across mounts: the conflict check, an owner's locks cut as fcntl replaces them, unlock, goodbye, and the grace after a mount left. |
 
 ## What is proved
@@ -81,6 +82,8 @@ The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` ha
 - With `ack: store`, every acknowledged commit is in the history a server recovers from the store alone, whatever any number of servers on the store do, losing their data dirs included; two servers never both acknowledge a commit at one seq; a standby that opens the disk starts past every acknowledged commit. Controls: the local ack, the owner read before the put (a put under a name garbage collection freed), a put without its condition.
 
 - While a mount holds the disk exclusively it is the only writer, whatever mounts join, leave or are released; another writable mount joins read-only and an API write is refused. Control: a join that ignores the holder.
+
+- An identity gets into a disk only when a principal of that disk names it, and writes only when such a principal says so; a disk that trusts nobody lets no identity in; a signed AWS request opens only the disk it names; every identity a principal names gets in. Controls: no audience check, a role matched in any account, no disk binding.
 
 Each main theorem has a control in `Controls.lean` that breaks it. The `F*_was` controls are the code before each fix.
 
@@ -122,6 +125,7 @@ Seven scenarios: file API, `if_version` across inodes, snapshots and restore, to
 - `Locks` is proved, not replayed; `tests/shared_mounts.rs` (`fcntl_lock_excludes_across_mounts`, `sqlite_on_three_mounts_at_once`) and the unit test in `locks.rs` check the binary. What a lock makes a mount ship and pull is not modelled.
 - `StoreAck` is proved, not replayed; `tests/server.rs` (`store_ack_*`) checks the binary on `file://`, MinIO and S3. It models a put as one step that lands or not; a put that answers an error after it landed, and the retry that finds its own segment, are left out. The history is a list of records; a checkpoint's content is a prefix of it.
 - `Exclusive` is proved, not replayed; `tests/shared_mounts.rs` (`exclusive_mount_makes_others_read_only`, `force_takes_over_and_old_holder_gets_eio`) checks the binary. It keeps only who writes and who holds the disk; the waits and recalls of a newcomer are `Lease`'s.
+- `Identity` is proved, not replayed; `tests/server.rs` (`oidc_token_mounts_bound_disk_only`, `iam_hello_matches_principal`) checks the binary against a test issuer key and a fake STS, and `identity.rs` unit tests check an RS256 token and the SigV4 signing key. Signature checks (ring) and STS are assumed sound: a signature verifies only under the key that made it, and STS answers the true signer of a request it accepts.
 - Trace hooks inside `src/` (phase 2) are not done.
 - `Import` is proved, not replayed; `tests/plain.rs` (`import_*`) checks the binary on `file://`, MinIO and S3. It models one file of fixed size per run (files are independent in the code) and leaves out truncates, a branch reading through its origin, and the race between a verification and the delete, which the README names.
 - Multipart uploads are proved, not replayed: the model is the store's multipart rule plus the code completing only after the last part. `tests/plain.rs` `crash_mid_multipart_upload_keeps_the_previous_object` crashes the binary after one part and checks the bucket.

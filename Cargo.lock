@@ -263,6 +263,7 @@ dependencies = [
  "object_store",
  "percent-encoding",
  "regex",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",

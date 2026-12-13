@@ -491,7 +491,8 @@ pub enum Ack {
 /// Who may use a disk besides what its tokens say, as its store keeps it: `immutable` refuses
 /// every change; `allowed_ips`, when not empty, the networks mounts may come from (a token
 /// with `anywhere` mounts from any); `consumed` the one-use sessions that mounted, by session.
-/// `ack` is when its durable commits are acknowledged.
+/// `ack` is when its durable commits are acknowledged. `principals` are the workload
+/// identities that mount it without a token (`identity.rs`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Access {
     #[serde(default)]
@@ -502,6 +503,8 @@ pub struct Access {
     pub allowed_ips: Vec<IpNet>,
     #[serde(default)]
     pub consumed: BTreeMap<String, Consumed>,
+    #[serde(default)]
+    pub principals: Vec<super::identity::Principal>,
 }
 
 impl Access {
@@ -1719,6 +1722,19 @@ impl Disk {
     pub async fn set_allowed_ips(&self, allowed: Vec<IpNet>) -> Result<(), Refusal> {
         self.change_access(|access| {
             access.allowed_ips = allowed;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Sets the workload identities that mount the disk without a token. Mounts already in keep
+    /// their connection until it ends.
+    pub async fn set_principals(
+        &self,
+        principals: Vec<super::identity::Principal>,
+    ) -> Result<(), Refusal> {
+        self.change_access(|access| {
+            access.principals = principals;
             Ok(())
         })
         .await
