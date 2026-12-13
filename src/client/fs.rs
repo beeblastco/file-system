@@ -109,7 +109,7 @@ struct New {
 /// The mode, group and inherited extended attributes of a new inode.
 struct Born {
     gid: u32,
-    inherited: Vec<(&'static [u8], Vec<u8>)>,
+    inherited: acl::Inherited,
     mode: u32,
 }
 

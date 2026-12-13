@@ -984,7 +984,7 @@ async fn diff(
     }
     let mut text = String::new();
     let in_git = |kind: &str| kind == "file" || kind == "symlink";
-    for change in page.iter().filter(|change| in_git(&change.kind)) {
+    for change in page.iter().filter(|change| in_git(change.kind)) {
         let old_path = change.from.as_ref().unwrap_or(&change.path);
         let old = patch_side(&disk, &from, change.old_ino, old_path).await?;
         let new = patch_side(&disk, &to, change.new_ino, &change.path).await?;

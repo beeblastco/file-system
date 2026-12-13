@@ -12,15 +12,14 @@ const VERSION: u32 = 2;
 /// One ACL entry: tag, permission bits, user or group id.
 type Entry = (u16, u16, u32);
 
+/// Attributes a new inode inherits, by name.
+pub type Inherited = Vec<(&'static [u8], Vec<u8>)>;
+
 /// What a new inode with `mode` inherits from its directory's default ACL, as the kernel's
 /// `posix_acl_create` does: its mode, and the attributes to give it (an access ACL when the
 /// mode bits alone cannot say it; a directory also keeps the default ACL). None for an ACL
 /// that does not parse.
-pub fn inherit(
-    default: &[u8],
-    mode: u32,
-    dir: bool,
-) -> Option<(u32, Vec<(&'static [u8], Vec<u8>)>)> {
+pub fn inherit(default: &[u8], mode: u32, dir: bool) -> Option<(u32, Inherited)> {
     let mut entries = parse(default)?;
     let (mut owner, mut group, mut other) = (0, 0, 0);
     let has_mask = entries.iter().any(|(tag, ..)| *tag == MASK);
