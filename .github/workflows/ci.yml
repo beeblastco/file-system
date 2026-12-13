@@ -41,6 +41,25 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y fuse3 strace
       - run: cargo test --release --features faults
 
+  # POSIX and application conformance on a real FUSE mount: docs/posix.md has the latest list.
+  posix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y fuse3 autoconf automake rsync
+      - run: cargo build --release
+      # Applications run as the runner user (PostgreSQL refuses root), pjdfstest as root.
+      - run: tests/posix/apps.sh
+      - run: sudo env "PATH=$PATH" tests/posix/run.sh
+        if: success() || failure()
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: posix-results
+          path: posix-results.tsv
+
   formal:
     runs-on: ubuntu-latest
     steps:

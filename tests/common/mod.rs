@@ -1,6 +1,8 @@
 //! Test side of the server: starts the real binary and speaks the wire protocol and admin API.
 #![allow(dead_code)]
 
+pub mod s3;
+
 use byeol::proto::{
     Audience, Changed, Claims, Ino, Kind, Lease, Node, Op, Request, Response, mint_token,
     read_frame, unix_now, write_frame,
@@ -416,6 +418,21 @@ impl Harness {
             Ok(base) => format!("{}/{unique}", base.trim_end_matches('/')),
             Err(_) => format!("file://{}", scratch.path().join("store").display()),
         };
+        Harness::start_in(scratch, &store, extra, env)
+    }
+
+    /// Starts a server on `store` with extra flags and environment variables.
+    pub fn start_at(store: &str, extra: &[&str], env: &[(&str, &str)]) -> Harness {
+        Harness::start_in(tempfile::tempdir().unwrap(), store, extra, env)
+    }
+
+    fn start_in(
+        scratch: tempfile::TempDir,
+        store: &str,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> Harness {
+        let store = store.to_string();
         let (mounts, admin) = (free_address(), free_address());
         let data_dir = scratch.path().join("data");
         let extra: Vec<String> = extra.iter().map(|arg| arg.to_string()).collect();

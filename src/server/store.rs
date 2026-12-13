@@ -46,7 +46,11 @@ pub async fn list(store: &dyn ObjectStore, prefix: &Path) -> object_store::Resul
 /// Opens `s3://bucket/prefix`, `gs://bucket/prefix` or `file:///abs/path`. Credentials, region
 /// and endpoint come from the provider's usual environment variables. For `file://` the
 /// directory is returned too, so segments can be hard linked into it instead of copied.
-pub fn open(url: &str) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<PathBuf>)> {
+/// `sse_kms_key` makes every put to an `s3://` store ask for SSE-KMS with that key.
+pub fn open(
+    url: &str,
+    sse_kms_key: Option<&str>,
+) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<PathBuf>)> {
     let parsed = url::Url::parse(url).context("--store is not a URL")?;
     let bucket = format!(
         "{}://{}",
@@ -54,6 +58,9 @@ pub fn open(url: &str) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<PathBuf>)
         parsed.host_str().unwrap_or_default()
     );
     let prefix = parsed.path().trim_matches('/');
+    if sse_kms_key.is_some() && parsed.scheme() != "s3" {
+        bail!("--sse-kms-key needs an s3:// store");
+    }
     let store: Arc<dyn ObjectStore> = match parsed.scheme() {
         "file" => {
             std::fs::create_dir_all(parsed.path())?;
@@ -66,7 +73,14 @@ pub fn open(url: &str) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<PathBuf>)
                 .with_url(bucket)
                 .build()?,
         ),
-        "s3" => Arc::new(AmazonS3Builder::from_env().with_url(bucket).build()?),
+        "s3" => {
+            let builder = AmazonS3Builder::from_env().with_url(bucket);
+            let builder = match sse_kms_key {
+                Some(key) => builder.with_sse_kms_encryption(key),
+                None => builder,
+            };
+            Arc::new(builder.build()?)
+        }
         other => bail!("--store scheme {other} is not supported: use s3://, gs:// or file://"),
     };
     let store = if prefix.is_empty() {

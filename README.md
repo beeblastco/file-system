@@ -39,6 +39,16 @@ The server acknowledges a commit once it is durable in its data dir, and uploads
 
 At startup `byeol serve` prints a warning when the store is `file://` and when the data dir is on tmpfs or ramfs.
 
+### Encryption at rest
+
+Byeol does not encrypt data itself. It keeps data in three places, and each is encrypted by what holds it:
+
+- The store. S3 and GCS encrypt every object. Byeol sends no encryption header by default, so the bucket's default encryption applies, SSE-KMS included. `--sse-kms-key <key id, alias or ARN>` makes every put to an `s3://` store ask for SSE-KMS with that key, whatever the bucket default is. The server's role then needs `kms:GenerateDataKey` (to write) and `kms:Decrypt` (to read) on the key. For GCS, set a customer-managed key as the bucket's default key.
+- The data dir. It holds commits not yet uploaded, the segment cache, and the whole log of every plain disk. Put it on an encrypted volume: an encrypted EBS volume or StorageClass, or LUKS.
+- The mount cache. `byeol mount --cache-dir` holds the file data the mount has read or written. Put it on an encrypted disk too.
+
+A plain disk writes to the customer's bucket with no encryption header, so that bucket's default encryption applies. When that default is an SSE-KMS key, the credentials given for the bucket need `kms:GenerateDataKey` and `kms:Decrypt` on it.
+
 ### Kubernetes sketch
 
 ```yaml

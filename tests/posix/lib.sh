@@ -1,0 +1,98 @@
+# Sourced by tests/posix/*.sh and bench/workloads.sh: one `byeol serve` on a file:// store and
+# one `byeol mount` of its disk `bench`, all under $WORK, and the result rows of a run.
+
+BYEOL=$(realpath "${BYEOL:-target/release/byeol}")
+export BYEOL_TOKEN_SECRET=posix-token-secret-at-least-32-bytes
+export BYEOL_ADMIN_SECRET=posix-admin-secret-at-least-32-bytes
+SERVE_PID=
+MOUNT_PID=
+
+die() {
+	echo "$*" >&2
+	exit 1
+}
+
+free_address() {
+	python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print("127.0.0.1:%d" % s.getsockname()[1])'
+}
+
+# Starts the server in $WORK, creates disk `bench` with an open root, and mounts it at $MNT.
+byeol_up() {
+	mkdir -p "$WORK/mnt"
+	MNT=$WORK/mnt
+	LISTEN=$(free_address)
+	ADMIN=$(free_address)
+	"$BYEOL" serve --listen "$LISTEN" --admin "$ADMIN" --data-dir "$WORK/data" \
+		--store "file://$WORK/store" >"$WORK/serve.log" 2>&1 &
+	SERVE_PID=$!
+	for _ in $(seq 200); do
+		curl -sf "http://$ADMIN/healthz" >/dev/null && break
+		sleep 0.05
+	done
+	curl -sf -X PUT -H "Authorization: Bearer $BYEOL_ADMIN_SECRET" \
+		"http://$ADMIN/v1/disks/bench?mode=511" >/dev/null || die "cannot create the disk"
+	byeol_mount
+}
+
+# Mounts disk `bench` at $MNT with a cache of its own, so the mount starts cold.
+byeol_mount() {
+	local cache
+	cache=$(mktemp -d "$WORK/cache.XXXX")
+	BYEOL_TOKEN=$("$BYEOL" token bench 86400) "$BYEOL" mount --server "$LISTEN" \
+		--cache-dir "$cache" "$MNT" 2>>"$WORK/mount.log" &
+	MOUNT_PID=$!
+	for _ in $(seq 400); do
+		mountpoint -q "$MNT" && return
+		sleep 0.05
+	done
+	die "the mount did not come up: $(tail -3 "$WORK/mount.log")"
+}
+
+byeol_unmount() {
+	[ -n "$MOUNT_PID" ] || return 0
+	for _ in $(seq 100); do
+		fusermount3 -u "$MNT" 2>/dev/null && break
+		sleep 0.1
+	done
+	mountpoint -q "$MNT" && fusermount3 -uz "$MNT"
+	wait "$MOUNT_PID" || true
+	MOUNT_PID=
+}
+
+byeol_down() {
+	byeol_unmount
+	if [ -n "$SERVE_PID" ]; then
+		kill "$SERVE_PID" 2>/dev/null || true
+		wait "$SERVE_PID" 2>/dev/null || true
+		SERVE_PID=
+	fi
+}
+
+# Appends a row to $RESULTS: name, pass|fail|skip, detail.
+record() {
+	printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" | tee -a "$RESULTS"
+}
+
+# Turns each failure listed in known-skips.tsv into a skip with its reason, and fails when any
+# other failure is left. A listed check that passed is reported, so the list can shrink.
+check_results() {
+	local known=$1 failed=0 name status detail reason
+	local checked
+	checked=$(mktemp)
+	while IFS=$'\t' read -r name status detail; do
+		reason=$(awk -F'\t' -v name="$name" '$1 == name { print $2 }' "$known")
+		if [ "$status" = fail ] && [ -n "$reason" ]; then
+			status=skip
+			detail="$reason ($detail)"
+		elif [ "$status" = pass ] && [ -n "$reason" ]; then
+			echo "known skip passes now, take it off $known: $name"
+		elif [ "$status" = fail ]; then
+			echo "FAILED: $name $detail"
+			failed=1
+		fi
+		printf '%s\t%s\t%s\n' "$name" "$status" "$detail" >>"$checked"
+	done <"$RESULTS"
+	mv "$checked" "$RESULTS"
+	awk -F'\t' '{ count[$2]++ } END { printf "pass %d, skip %d, fail %d\n", count["pass"], count["skip"], count["fail"] }' "$RESULTS"
+	return "$failed"
+}

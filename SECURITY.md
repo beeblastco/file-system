@@ -24,3 +24,4 @@ Only the latest release gets security fixes.
 - Test fault hooks (`BYEOL_FAULT`) exist only in builds with the `faults` cargo feature; release builds have none.
 - Quotas and connection limits bound what one client can use.
 - A mount takes commands (`byeol status`, `update-token`, ...) only on a Unix socket in a directory private to its user, mode 0700, socket 0600. `update-token` reads the token from stdin, never from the command line.
+- Data at rest is encrypted by the store and the volumes that hold it, not by Byeol. `--sse-kms-key` asks S3 for SSE-KMS with a given key on every put. See "Encryption at rest" in the README.

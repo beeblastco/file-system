@@ -740,7 +740,7 @@ pub fn local_store(
 ) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<PathBuf>)> {
     let root = shared.cache.disk_dir(id).join("local");
 
-    store::open(&format!("file://{}", root.display()))
+    store::open(&format!("file://{}", root.display()), None)
 }
 
 /// The mirror of one plain disk, until the disk closes. While credentials are missing or

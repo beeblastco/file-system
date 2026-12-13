@@ -7,6 +7,7 @@ use byeol::proto::{
     Audience, Claims, Kind, Lease, MAX_FRAME_BYTES, Op, ROOT_INO, Request, Response, mint_token,
     read_claims, read_frame, unix_now, write_frame,
 };
+use common::s3::FakeS3;
 use common::{ADMIN_SECRET, Harness, TOKEN_SECRET, create, find, write};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -2721,4 +2722,84 @@ fn pulls_carry_the_entries_of_listed_directories_only() {
     });
     let (_, _, changes) = other.pull(since, false);
     assert_eq!(entries(changes), [(ROOT_INO, false), (2, true), (3, false)]);
+}
+
+/// With `--sse-kms-key` every put to an `s3://` store asks for SSE-KMS with that key. Without
+/// it puts carry no encryption header, so the bucket default applies. `file://` refuses it.
+#[test]
+fn store_puts_carry_sse_kms() {
+    for key in [Some("alias/byeol-test"), None] {
+        let s3 = FakeS3::start();
+        let env = s3.env();
+        let env: Vec<(&str, &str)> = env
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let extra = key.map_or(Vec::new(), |key| vec!["--sse-kms-key", key]);
+        let server = Harness::start_at("s3://bucket/prefix", &extra, &env);
+        let made = server.json("PUT", "/v1/disks/kms", Some(json!({ "label": "kms" })));
+        assert_eq!(made.0, 201, "{}", made.1);
+        let mut client = server.connect(&server.token("kms", true), "kms").unwrap();
+        client.commit(
+            vec![
+                create(ROOT_INO, "file", 2, Kind::File),
+                write(2, 0, b"at rest"),
+            ],
+            true,
+        );
+        client.bye();
+        server.wait_uploaded("kms");
+        let snapshot = server.json(
+            "POST",
+            "/v1/disks/kms/snapshots",
+            Some(json!({ "name": "s1" })),
+        );
+        assert_eq!(snapshot.0, 201, "{}", snapshot.1);
+        server.wait_uploaded("kms");
+        let puts: Vec<_> = s3
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "PUT")
+            .collect();
+        for kind in ["/owner", "/label", "/seg/", "/snap/s1"] {
+            let keys: Vec<&str> = puts.iter().map(|put| put.key.as_str()).collect();
+            assert!(
+                keys.iter().any(|key| key.contains(kind)),
+                "no {kind} put in {keys:?}"
+            );
+        }
+        for put in &puts {
+            let header = |name: &str| put.headers.get(name).map(String::as_str);
+            assert_eq!(
+                header("x-amz-server-side-encryption"),
+                key.map(|_| "aws:kms"),
+                "{}",
+                put.key
+            );
+            assert_eq!(
+                header("x-amz-server-side-encryption-aws-kms-key-id"),
+                key,
+                "{}",
+                put.key
+            );
+        }
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--admin", "127.0.0.1:0"])
+        .arg("--store")
+        .arg(format!("file://{}", scratch.path().join("store").display()))
+        .arg("--data-dir")
+        .arg(scratch.path().join("data"))
+        .args(["--sse-kms-key", "alias/byeol-test"])
+        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
+        .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let printed = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        printed.contains("--sse-kms-key needs an s3:// store"),
+        "{printed}"
+    );
 }

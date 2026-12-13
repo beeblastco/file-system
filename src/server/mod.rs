@@ -56,7 +56,8 @@ const DEFAULT_MAX_DISK_CONNECTIONS: &str = "512";
 const DEFAULT_MAX_HANDSHAKES: &str = "256";
 const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
 const DEFAULT_TRASH_DAYS: &str = "7";
-const FLAGS: [&str; 22] = [
+const FLAGS: [&str; 23] = [
+    "sse-kms-key",
     "trash-days",
     "evict-after-secs",
     "disk-idle-secs",
@@ -92,7 +93,7 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
 [--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--max-connections <n>] [--max-disk-connections <n>] \
-[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
+[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--sse-kms-key <kms key id or arn>] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
 secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
 
 /// Everything one server process holds: its secrets and the disks it has opened. `known` is
@@ -149,6 +150,7 @@ struct Config {
     listen: String,
     plain_quiet_secs: u64,
     plain_relist_secs: u64,
+    sse_kms_key: Option<String>,
     store: String,
     tls: Option<(PathBuf, PathBuf)>,
     upload_delay_ms: u64,
@@ -546,6 +548,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             .unwrap_or(&DEFAULT_PLAIN_RELIST_SECS)
             .parse()
             .context("--plain-relist-secs is not a number")?,
+        sse_kms_key: values.get("sse-kms-key").map(|key| key.to_string()),
         store: required("store")?.to_string(),
         tls: tls,
         upload_delay_ms: values
@@ -578,7 +581,7 @@ async fn run(
     for warning in storage_warnings(&config.store, &config.data_dir) {
         eprintln!("byeol: warning: {warning}");
     }
-    let (store, local_store) = store::open(&config.store)?;
+    let (store, local_store) = store::open(&config.store, config.sse_kms_key.as_deref())?;
     let shared = Arc::new(Shared {
         cache: SegCache::open(&config.data_dir, config.cache_bytes)?,
         checkpoint_every: Duration::from_secs(config.checkpoint_secs.max(1)),
