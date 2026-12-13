@@ -518,11 +518,23 @@ impl Filesystem for ByeolFs {
         reply: ReplyData,
     ) {
         let _timed = self.ops.time(12);
-        let local = self.shared.table().read_local(ino, offset as u64, size);
+        let (local, ahead) = {
+            let mut table = self.shared.table();
+            let local = table.read_local(ino, offset as u64, size);
+            let ahead = match local {
+                Ok(Some(_)) => table.ahead(ino, offset as u64, size),
+                _ => None,
+            };
+
+            (local, ahead)
+        };
         match local {
             Ok(Some(data)) => {
                 self.shared.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                 reply.data(&data);
+                if let Some((start, end)) = ahead {
+                    self.later(move |shared| shared.read_ahead(ino, start, end));
+                }
             }
             Ok(None) => {
                 self.shared
@@ -882,7 +894,13 @@ fn work(shared: &Shared, queue: &Mutex<Receiver<Job>>) {
                 size,
                 reply,
             }) => match shared.read(ino, offset, size) {
-                Ok(data) => reply.data(&data),
+                Ok(data) => {
+                    reply.data(&data);
+                    let ahead = shared.table().ahead(ino, offset, size);
+                    if let Some((start, end)) = ahead {
+                        shared.read_ahead(ino, start, end);
+                    }
+                }
                 Err(code) => reply.error(code),
             },
             Ok(Job::Sync { durable, reply }) => match shared.ship(durable) {

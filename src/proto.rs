@@ -3,7 +3,7 @@
 //! A notification connection opens with `Watch` instead and then only carries `Notify` frames
 //! from the server.
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
@@ -409,6 +409,42 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> anyho
     bincode::deserialize(&payload).context("bad frame")
 }
 
+/// Reads one `Response` frame. The bytes of a `Data` answer go straight into their own
+/// buffer instead of through a copy of the whole frame.
+pub fn read_response(reader: &mut impl Read) -> anyhow::Result<Response> {
+    let mut length = [0u8; 4];
+    reader.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > MAX_FRAME_BYTES {
+        bail!("frame of {length} bytes is over the limit");
+    }
+    let header = data_header(0);
+    let mut start = vec![0u8; header.len().min(length)];
+    reader.read_exact(&mut start)?;
+    if start.len() == header.len() && start[..4] == header[..4] {
+        let len = u64::from_le_bytes(start[4..].try_into()?) as usize;
+        ensure!(len == length - header.len(), "bad frame");
+        let mut data = Vec::with_capacity(len);
+        reader.take(len as u64).read_to_end(&mut data)?;
+        ensure!(data.len() == len, "frame cut short");
+        return Ok(Response::Data { data: data });
+    }
+    let mut payload = start;
+    payload.resize(length, 0);
+    reader.read_exact(&mut payload[header.len().min(length)..])?;
+
+    bincode::deserialize(&payload).context("bad frame")
+}
+
+/// The bincode bytes before the data of a `Response::Data` of `len` bytes.
+pub fn data_header(len: usize) -> Vec<u8> {
+    let mut header = bincode::serialize(&Response::Data { data: Vec::new() }).unwrap_or_default();
+    let at = header.len().saturating_sub(8);
+    header[at..].copy_from_slice(&(len as u64).to_le_bytes());
+
+    header
+}
+
 /// `byeol token <disk> <ttl-seconds> [ro]` prints a mount token, for tests and scripts.
 pub fn token_main(args: &[String]) -> anyhow::Result<()> {
     let [disk, ttl, rest @ ..] = args else {
@@ -467,7 +503,8 @@ pub fn verify_token(secrets: &[&[u8]], token: &str) -> anyhow::Result<Claims> {
 /// Sends a frame in one write, so a peer that has closed resets the connection only after the
 /// whole frame was sent, and what it said before closing can still be read.
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, message: &T) -> anyhow::Result<()> {
-    let mut frame = vec![0u8; 4];
+    let mut frame = Vec::with_capacity(4 + bincode::serialized_size(message)? as usize);
+    frame.extend_from_slice(&[0u8; 4]);
     bincode::serialize_into(&mut frame, message)?;
     let length = frame.len() - 4;
     if length > MAX_FRAME_BYTES {
@@ -483,6 +520,25 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, message: &T) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_response_takes_data_frames_as_written() {
+        let answers = [
+            Response::Data {
+                data: vec![5u8; 70_000],
+            },
+            Response::Data { data: Vec::new() },
+            Response::Notify {
+                head_seq: 3,
+                wanted: true,
+            },
+        ];
+        for answer in answers {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &answer).unwrap();
+            assert_eq!(read_response(&mut frame.as_slice()).unwrap(), answer);
+        }
+    }
 
     #[test]
     fn token_round_trip_and_tamper() {

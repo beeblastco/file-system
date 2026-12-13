@@ -28,8 +28,8 @@ const NEIGHBOUR_FILES: usize = 64;
 const NEIGHBOUR_MAX_BYTES: u64 = 256 << 10;
 /// How many tree entries one read plan may look at.
 const NEIGHBOUR_STEPS: usize = 1024;
-/// How far ahead a big file read in order is fetched, unless the mount says otherwise.
-pub const DEFAULT_READ_AHEAD: u64 = 4 * FETCH_BYTES;
+/// How far ahead a big file read in order is fetched at most, unless the mount says otherwise.
+pub const DEFAULT_READ_AHEAD: u64 = 16 * FETCH_BYTES;
 /// Past this much the slab takes no new files, so files deleted from it cannot waste more.
 const SLAB_LIMIT_BYTES: u64 = 4 << 30;
 /// A new file written in one piece up to this size goes into the slab.
@@ -167,6 +167,12 @@ struct FileState {
     truncated_to: Option<u64>,
     /// The table's `tick` when the file was last read or filled.
     used: u64,
+    /// Where the last read ended, and how far ahead of it to fetch while reads go on in
+    /// order: it doubles with every read that does, up to the mount's read-ahead.
+    read_end: u64,
+    window: u64,
+    /// Read-ahead was asked for up to here.
+    asked_to: u64,
 }
 
 struct Inode {
@@ -469,10 +475,11 @@ impl Table {
     }
 
     /// Which reads to send so that `offset..offset + size` can be answered: `(ino, offset, len)`,
-    /// the needed one first. The rest is a guess at what comes next: more chunks of a big file
-    /// read in order, or the small files that follow in the same directory. A read of a big
-    /// file that does not go on from cached bytes only fetches the `FETCH_ALIGN` blocks it
-    /// touches, so a random read costs one small exchange. Empty when nothing is missing.
+    /// the needed one first. The rest is a guess at what comes next: the small files that
+    /// follow in the same directory. A big file read in order gets one chunk here and more from
+    /// `ahead` meanwhile; one that does not go on from cached bytes only fetches the
+    /// `FETCH_ALIGN` blocks it touches, so a random read costs one small exchange. Empty when
+    /// nothing is missing.
     pub fn fetch_plan(
         &self,
         ino: Ino,
@@ -499,7 +506,7 @@ impl Table {
             let stop = gap_end.min(end.div_ceil(FETCH_ALIGN) * FETCH_ALIGN);
             return Ok(vec![(ino, start, (stop - start) as u32)]);
         }
-        let ahead = start.saturating_add(self.read_ahead.max(FETCH_BYTES));
+        let ahead = start.saturating_add(FETCH_BYTES);
         let mut plan = Vec::new();
         while start < gap_end.min(ahead) {
             let stop = gap_end.min(start + FETCH_BYTES);
@@ -508,6 +515,56 @@ impl Table {
         }
 
         Ok(plan)
+    }
+
+    /// Notes a read of `offset..offset + size` and, when the file is big and read in order,
+    /// says which bytes to fetch ahead of it now: `(start, end)`. None when nothing is due.
+    pub fn ahead(&mut self, ino: Ino, offset: u64, size: u32) -> Option<(u64, u64)> {
+        let read_ahead = self.read_ahead;
+        let inode = self.inodes.get_mut(&ino)?;
+        let file_size = inode.attr.size;
+        let Body::File(file) = &mut inode.body else {
+            return None;
+        };
+        let end = (offset + size as u64).min(file_size);
+        let in_order = offset == file.read_end;
+        file.read_end = end;
+        if !in_order || file_size <= FETCH_BYTES || read_ahead == 0 {
+            file.window = 0;
+            return None;
+        }
+        file.window = (file.window * 2).clamp(FETCH_BYTES, read_ahead.max(FETCH_BYTES));
+        let limit = (end + file.window).min(file_size);
+        let from = end.max(file.asked_to.min(limit));
+        let gap = file.present.first_gap(from, limit)?;
+        if gap >= end + file.window / 2 && file.asked_to > end {
+            return None;
+        }
+        file.asked_to = limit;
+
+        Some((gap, limit))
+    }
+
+    /// The reads that bring the bytes of `start..end` of `ino` the cache lacks, a chunk each.
+    pub fn gaps_plan(&self, ino: Ino, start: u64, end: u64) -> Vec<(Ino, u64, u32)> {
+        let Some(Inode {
+            body: Body::File(file),
+            ..
+        }) = self.inodes.get(&ino)
+        else {
+            return Vec::new();
+        };
+        let mut plan = Vec::new();
+        for (from, to) in file.present.gaps(start, end) {
+            let mut at = from;
+            while at < to {
+                let stop = to.min(at + FETCH_BYTES);
+                plan.push((ino, at, (stop - at) as u32));
+                at = stop;
+            }
+        }
+
+        plan
     }
 
     /// Stores bytes the server sent for `offset..offset + asked`, without touching anything that
@@ -2224,10 +2281,24 @@ mod tests {
             vec![(7, 50 << 20, 256 << 10)]
         );
         table.fill(7, 0, 4 << 20, &[]).unwrap();
-        let ahead = table.fetch_plan(7, 4 << 20, 4096).unwrap();
-        assert_eq!(ahead.len() as u64, DEFAULT_READ_AHEAD / FETCH_BYTES);
+        let next = table.fetch_plan(7, 4 << 20, 4096).unwrap();
+        assert_eq!(next, vec![(7, 4 << 20, 4 << 20)]);
+        let mib = 1u64 << 20;
+        assert_eq!(table.ahead(7, 0, 4096), Some((4 * mib, 4 * mib + 4096)));
+        assert_eq!(
+            table.ahead(7, 4096, 4096),
+            Some((4 * mib + 4096, 8 * mib + 8192)),
+            "the window doubles and starts where the last ask ended"
+        );
+        assert_eq!(table.ahead(7, 1 << 30, 4096), None, "out of order");
+        assert_eq!(
+            table.ahead(7, 8192, 4096),
+            None,
+            "out of order again: the window starts over"
+        );
+        let ahead = table.gaps_plan(7, 4 << 20, 13 << 20);
         assert_eq!(ahead[0], (7, 4 << 20, 4 << 20));
-        assert_eq!(ahead[3], (7, 16 << 20, 4 << 20));
+        assert_eq!(ahead[2], (7, 12 << 20, 1 << 20));
         std::fs::remove_dir_all(&table.cache_dir).unwrap();
     }
 

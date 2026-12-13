@@ -27,6 +27,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// Chunks one read-ahead exchange brings, so reads that miss meanwhile wait for little.
+const AHEAD_CHUNKS: usize = 2;
 /// A commit is sent once it holds this much, so a read never waits long behind one.
 const COMMIT_BYTES: usize = 16 << 20;
 const COMMIT_OPS: usize = 20_000;
@@ -378,56 +380,32 @@ impl Shared {
                 return Ok(data);
             }
             self.readers_waiting.fetch_add(1, Ordering::Relaxed);
-            let mut link = lock(&self.link);
+            let link = lock(&self.link);
             self.readers_waiting.fetch_sub(1, Ordering::Relaxed);
             let (plan, epoch) = {
                 let table = self.table();
 
                 (table.fetch_plan(ino, offset, size)?, table.data_epoch())
             };
-            if plan.is_empty() {
-                continue;
+            if !plan.is_empty() {
+                self.fetch(link, plan, epoch, (ino, offset, offset + size as u64))?;
             }
-            let requests: Vec<Request> = plan
-                .iter()
-                .map(|(ino, start, length)| Request::Read {
-                    ino: *ino,
-                    offset: *start,
-                    len: *length,
-                })
-                .collect();
-            let responses = link.call_many(&requests, Some(Instant::now() + READ_TIMEOUT));
-            drop(link);
-            let responses = responses.map_err(|error| {
-                eprintln!("byeol: read of inode {ino} failed: {error:#}");
-                libc::EIO
-            })?;
-            let mut table = self.table();
-            if table.data_epoch() != epoch {
-                continue;
-            }
-            for (index, ((wanted, start, length), response)) in
-                plan.into_iter().zip(responses).enumerate()
+        }
+    }
+
+    /// Fetches what a file read in order will want next, `start..end` of `ino`, while the
+    /// kernel reads what is cached. Failures are left to the read that needs the bytes.
+    pub fn read_ahead(&self, ino: Ino, start: u64, end: u64) {
+        let plan = self.table().gaps_plan(ino, start, end);
+        for chunks in plan.chunks(AHEAD_CHUNKS) {
+            let link = lock(&self.link);
+            let epoch = self.table().data_epoch();
+            if self
+                .fetch(link, chunks.to_vec(), epoch, (ino, start, start))
+                .is_err()
             {
-                match response {
-                    Response::Data { data } => {
-                        self.stats
-                            .bytes_fetched
-                            .fetch_add(data.len() as u64, Ordering::Relaxed);
-                        let filled = table.fill(wanted, start, length, &data);
-                        if index == 0 {
-                            filled?;
-                        }
-                    }
-                    Response::Error {
-                        code: libc::ENOENT, ..
-                    } if index == 0 => return Err(libc::ESTALE),
-                    Response::Error { code, .. } if index == 0 => return Err(code),
-                    _ if index == 0 => return Err(libc::EIO),
-                    _ => {}
-                }
+                return;
             }
-            table.trim_cache((ino, offset, offset + size as u64));
         }
     }
 
@@ -1444,6 +1422,60 @@ impl Shared {
             self.settle_appends(appended);
         }
         backlog.last_error.clear();
+
+        Ok(())
+    }
+
+    /// Sends the reads of `plan` in one exchange and stores what comes back, unless cached
+    /// data was dropped meanwhile (`epoch`). Only the first read's failure counts. Then trims
+    /// the cache, keeping `keep`, the bytes a read is about to answer from.
+    fn fetch(
+        &self,
+        mut link: MutexGuard<Link>,
+        plan: Vec<(Ino, u64, u32)>,
+        epoch: u64,
+        keep: (Ino, u64, u64),
+    ) -> Result<(), Errno> {
+        let requests: Vec<Request> = plan
+            .iter()
+            .map(|(ino, start, length)| Request::Read {
+                ino: *ino,
+                offset: *start,
+                len: *length,
+            })
+            .collect();
+        let responses = link.call_many(&requests, Some(Instant::now() + READ_TIMEOUT));
+        drop(link);
+        let responses = responses.map_err(|error| {
+            eprintln!("byeol: read of inode {} failed: {error:#}", keep.0);
+            libc::EIO
+        })?;
+        let mut table = self.table();
+        if table.data_epoch() != epoch {
+            return Ok(());
+        }
+        for (index, ((wanted, start, length), response)) in
+            plan.into_iter().zip(responses).enumerate()
+        {
+            match response {
+                Response::Data { data } => {
+                    self.stats
+                        .bytes_fetched
+                        .fetch_add(data.len() as u64, Ordering::Relaxed);
+                    let filled = table.fill(wanted, start, length, &data);
+                    if index == 0 {
+                        filled?;
+                    }
+                }
+                Response::Error {
+                    code: libc::ENOENT, ..
+                } if index == 0 => return Err(libc::ESTALE),
+                Response::Error { code, .. } if index == 0 => return Err(code),
+                _ if index == 0 => return Err(libc::EIO),
+                _ => {}
+            }
+        }
+        table.trim_cache(keep);
 
         Ok(())
     }

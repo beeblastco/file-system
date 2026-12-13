@@ -1,7 +1,9 @@
 //! The connections to the server: one for requests, one answer each, and a reconnect when it
 //! breaks; and one on which the server tells the mount when to pull.
 
-use crate::proto::{Ino, Lease, Request, Response, read_claims, read_frame, unix_now, write_frame};
+use crate::proto::{
+    Ino, Lease, Request, Response, read_claims, read_frame, read_response, unix_now, write_frame,
+};
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
 use std::fs::File;
@@ -512,7 +514,7 @@ fn exchange(stream: &mut Box<dyn Stream>, requests: &[Request]) -> anyhow::Resul
 
     let mut responses = Vec::with_capacity(requests.len());
     for _ in requests {
-        match read_frame(stream)? {
+        match read_response(stream)? {
             Response::Error {
                 code: libc::EKEYEXPIRED,
                 message,

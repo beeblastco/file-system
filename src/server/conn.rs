@@ -11,7 +11,7 @@ use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Server, is_disk_id};
 use crate::proto::{
     Audience, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Op, Response, Usage,
-    is_sub, unix_now, verify_token,
+    data_header, is_sub, unix_now, verify_token,
 };
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
@@ -858,7 +858,7 @@ async fn talk(
             }
             Err(_) => break,
         };
-        alive = match write_frame(&mut stream, &response).await {
+        alive = match write_response(&mut stream, &response).await {
             Err(error) if error.kind() == io::ErrorKind::InvalidData => write_frame(
                 &mut stream,
                 &refused(Refusal::new(libc::EFBIG, "answer is larger than a frame")),
@@ -978,13 +978,40 @@ async fn watch(
 }
 
 /// Sends one frame and returns its length.
+/// Sends an answer. The bytes of a `Data` answer go out as they are, after its header, not
+/// through a copy of the whole frame.
+async fn write_response(
+    stream: &mut (impl AsyncWrite + Unpin),
+    response: &Response,
+) -> io::Result<usize> {
+    let Response::Data { data } = response else {
+        return write_frame(stream, response).await;
+    };
+    let header = data_header(data.len());
+    let length = header.len() + data.len();
+    if length > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame is over the limit",
+        ));
+    }
+    stream.write_all(&(length as u32).to_le_bytes()).await?;
+    stream.write_all(&header).await?;
+    stream.write_all(data).await?;
+    stream.flush().await?;
+
+    Ok(length + 4)
+}
+
 async fn write_frame<T: Serialize>(
     stream: &mut (impl AsyncWrite + Unpin),
     message: &T,
 ) -> io::Result<usize> {
-    let mut frame = vec![0u8; 4];
-    block_in_place(|| bincode::serialize_into(&mut frame, message))
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+    let size = bincode::serialized_size(message).map_err(invalid)?;
+    let mut frame = Vec::with_capacity(4 + size as usize);
+    frame.extend_from_slice(&[0u8; 4]);
+    bincode::serialize_into(&mut frame, message).map_err(invalid)?;
     let length = frame.len() - 4;
     if length > MAX_FRAME_BYTES {
         return Err(io::Error::new(
