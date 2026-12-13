@@ -1,0 +1,1006 @@
+//! Mount client connections: the frames of `proto.rs` over TCP or TLS. One `Hello`, then one
+//! response per request until `Bye`, the connection drops or the token expires. A connection
+//! that opens with `Watch` instead only gets `Notify` frames, until it drops or the token expires.
+//!
+//! Requests are decoded into `Incoming`, which has the wire layout of `proto::Request` but
+//! borrows write data from the frame, so the bytes of a commit go from the socket buffer to the
+//! log without another copy.
+
+use super::disk::{Change, Connected, Disk, Revocation};
+use super::table::{LogOp, Refusal};
+use super::{Server, is_disk_id};
+use crate::proto::{
+    Audience, Claims, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Op, Response, is_sub,
+    verify_token,
+};
+use crate::server::table::Table;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::PoisonError;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::block_in_place;
+use tokio::time::Instant;
+use tokio_rustls::TlsAcceptor;
+
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+const HELLO_BYTES: usize = 64 << 10;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const KEPT_BUFFER_BYTES: usize = MAX_COMMIT_BYTES + (1 << 20);
+const MAX_CLIENT_ID_BYTES: usize = 128;
+const MAX_READ_BYTES: u32 = MAX_COMMIT_BYTES as u32;
+/// The largest frame a client may send after Hello: a full commit and room for its ops. The
+/// client keeps every commit below `MAX_COMMIT_BYTES` (client/shared.rs).
+const MAX_REQUEST_BYTES: usize = MAX_COMMIT_BYTES + (1 << 20);
+/// A frame's buffer grows by at most this much ahead of the bytes that arrived, so a declared
+/// length costs nothing until it is sent.
+const RESERVE_STEP: usize = 64 << 10;
+/// A frame at least this large is a commit on its way: while its bytes arrive, a recalled
+/// holder of the whole lease counts as shipping. Pulls and reads are far smaller.
+const SHIPPING_FRAME_BYTES: usize = 64 << 10;
+/// How long after its token expires or is revoked a connection may still send requests.
+const TOKEN_GRACE: Duration = Duration::from_secs(5);
+/// How long a frame the client did not ask for may take to send: a `Notify`, or the last frame
+/// to a client whose token expired. A client that stops reading cannot keep the connection.
+const UNASKED_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a notification connection gets a `Notify` while nothing happens, so the mount
+/// sees a dead connection within its read timeout.
+const WATCH_HEARTBEAT: Duration = Duration::from_secs(20);
+
+/// `proto::Request` as it is read off the wire. Variants and fields must stay in the order of
+/// `proto::Request`; the `mirrors_the_wire_format` test fails when they drift.
+#[derive(Deserialize)]
+enum Incoming<'a> {
+    Hello {
+        token: String,
+        client_id: String,
+        resume_at: Option<u64>,
+        delegated: Vec<Ino>,
+    },
+    Tree,
+    Read {
+        ino: Ino,
+        offset: u64,
+        len: u32,
+    },
+    Commit {
+        id: u64,
+        seen: u64,
+        #[serde(borrow)]
+        ops: Vec<IncomingOp<'a>>,
+        durable: bool,
+    },
+    Pull {
+        since: u64,
+        release: bool,
+        flushed: u64,
+        released: Vec<Ino>,
+        holding: Vec<Ino>,
+    },
+    Bye,
+    Watch {
+        token: String,
+        client_id: String,
+    },
+}
+
+/// `proto::Op` as it is read off the wire, in the same order, with borrowed write data.
+#[derive(Deserialize)]
+enum IncomingOp<'a> {
+    Create {
+        parent: Ino,
+        name: Vec<u8>,
+        ino: Ino,
+        kind: Kind,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        target: Option<Vec<u8>>,
+        mtime_ns: i64,
+    },
+    Link {
+        parent: Ino,
+        name: Vec<u8>,
+        ino: Ino,
+    },
+    Rename {
+        parent: Ino,
+        name: Vec<u8>,
+        new_parent: Ino,
+        new_name: Vec<u8>,
+    },
+    SetAttr {
+        ino: Ino,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        mtime_ns: Option<i64>,
+    },
+    Unlink {
+        parent: Ino,
+        name: Vec<u8>,
+    },
+    Write {
+        ino: Ino,
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        data: &'a [u8],
+    },
+}
+
+/// A client that said a valid `Hello`. `lease` is what its `Welcome` said; `claims` and
+/// `write` come from its token, and `client_id` is the name it has on the disk (`client_key`).
+/// The connection ends at `ends_at`, `TOKEN_GRACE` after the token expires or the disk
+/// revokes it.
+struct Session {
+    /// This connection's place among the disk's connections.
+    _slot: Connected,
+    claims: Claims,
+    clean: bool,
+    client_id: String,
+    connection: u64,
+    disk: Arc<Disk>,
+    ends_at: Instant,
+    lease: Lease,
+    write: bool,
+}
+
+impl Session {
+    /// Tells the disk that this writer is alive, and with `shipping` that it is sending a commit.
+    fn touch(&self, shipping: bool) {
+        if self.write {
+            self.disk.touch(&self.client_id, self.connection, shipping);
+        }
+    }
+}
+
+impl Drop for Session {
+    /// Gives up the place among the mounts and the writers however the connection ended.
+    fn drop(&mut self) {
+        self.disk
+            .leave(&self.client_id, self.connection, self.clean, self.write);
+    }
+}
+
+/// Accepts mount clients forever.
+pub async fn serve(
+    server: Arc<Server>,
+    listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+) -> anyhow::Result<()> {
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                eprintln!("byeol: accept failed: {error}");
+                tokio::time::sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
+        let Some(admission) = Admission::enter(&server, peer.ip()) else {
+            continue;
+        };
+        let (server, tls) = (server.clone(), tls.clone());
+        tokio::spawn(async move {
+            let _ = stream.set_nodelay(true);
+            match tls {
+                Some(acceptor) => {
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(HELLO_TIMEOUT, acceptor.accept(stream)).await
+                    {
+                        talk(&server, stream, admission).await;
+                    }
+                }
+                None => talk(&server, stream, admission).await,
+            }
+        });
+    }
+}
+
+/// Connections that have not finished Hello: how many in all and from each peer address.
+#[derive(Default)]
+pub struct Handshakes {
+    total: usize,
+    by_peer: HashMap<IpAddr, usize>,
+}
+
+/// A connection's place among the server's connections, and among the handshakes until its
+/// Hello is answered. A connection over a limit is dropped before anything is read from it.
+struct Admission {
+    handshaking: bool,
+    peer: IpAddr,
+    server: Arc<Server>,
+}
+
+impl Admission {
+    fn enter(server: &Arc<Server>, peer: IpAddr) -> Option<Admission> {
+        let limits = &server.limits;
+        if server.connections.fetch_add(1, Ordering::SeqCst) >= limits.max_connections {
+            server.connections.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let mut handshakes = server
+            .handshakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let from_peer = handshakes.by_peer.get(&peer).copied().unwrap_or(0);
+        if handshakes.total >= limits.max_handshakes || from_peer >= limits.max_handshakes_per_ip {
+            drop(handshakes);
+            server.connections.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        handshakes.total += 1;
+        handshakes.by_peer.insert(peer, from_peer + 1);
+
+        Some(Admission {
+            handshaking: true,
+            peer: peer,
+            server: server.clone(),
+        })
+    }
+
+    /// The Hello is answered: the connection no longer counts as a handshake.
+    fn greeted(&mut self) {
+        if !std::mem::take(&mut self.handshaking) {
+            return;
+        }
+        let mut handshakes = self
+            .server
+            .handshakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        handshakes.total -= 1;
+        let left = handshakes.by_peer.get(&self.peer).copied().unwrap_or(1) - 1;
+        match left {
+            0 => handshakes.by_peer.remove(&self.peer),
+            left => handshakes.by_peer.insert(self.peer, left),
+        };
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.greeted();
+        self.server.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Checks the token and client id of a new connection and finds the disk it names. Only a
+/// mount token issued after the disk's latest revocation gets in.
+async fn admit(
+    server: &Server,
+    token: &str,
+    client_id: &str,
+) -> Result<(Arc<Disk>, Claims), Refusal> {
+    let secrets: Vec<&[u8]> = server.token_secrets.iter().map(|secret| secret.as_slice()).collect();
+    let claims = verify_token(&secrets, token)
+        .ok()
+        .filter(|claims| claims.aud == Audience::Mount)
+        .ok_or_else(|| Refusal::new(libc::EACCES, "mount token was refused"))?;
+    let bad_sub = claims.sub.as_deref().is_some_and(|sub| !is_sub(sub));
+    if !is_disk_id(&claims.disk)
+        || client_id.is_empty()
+        || client_id.len() > MAX_CLIENT_ID_BYTES
+        || bad_sub
+    {
+        return Err(Refusal::new(libc::EINVAL, "bad disk id, client id or session"));
+    }
+    let disk = server
+        .disk(&claims.disk)
+        .await?
+        .ok_or_else(|| Refusal::new(libc::ENOENT, "no such disk"))?;
+    if revoked(&disk.revocations(), &claims) {
+        return Err(Refusal::new(libc::EACCES, "mount token was revoked"));
+    }
+
+    Ok((disk, claims))
+}
+
+/// Answers one request of a session.
+async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Refusal> {
+    match request {
+        Incoming::Bye | Incoming::Hello { .. } | Incoming::Watch { .. } => {
+            Err(Refusal::new(libc::EPROTO, "unexpected frame"))
+        }
+        Incoming::Commit { id: 0, .. } => Err(Refusal::new(libc::EINVAL, "commit ids start at 1")),
+        Incoming::Commit { .. } if !session.write => {
+            Err(Refusal::new(libc::EROFS, "this mount is read-only"))
+        }
+        Incoming::Commit {
+            id,
+            seen,
+            ops,
+            durable,
+        } => {
+            let origin = Some((session.client_id.as_str(), id));
+            let committed = block_in_place(|| {
+                session
+                    .disk
+                    .commit(durable, origin, Some(seen), |leases, table| {
+                        if !leases.writes(&session.client_id, session.connection) {
+                            return Err(Refusal::new(
+                                libc::ESTALE,
+                                "this connection lost its write lease",
+                            ));
+                        }
+                        let whole = leases.whole() == Some(session.client_id.as_str());
+                        let (ops, data) = log_ops(ops, (!whole).then_some(table));
+
+                        Ok(Change::Ops(ops, data))
+                    })
+            })?;
+
+            Ok(Response::Committed {
+                seq: committed.seq,
+                created: committed.created,
+                delegated: committed.delegated,
+                inos: committed.inos,
+            })
+        }
+        Incoming::Pull {
+            since,
+            release,
+            flushed,
+            released,
+            holding,
+        } => Ok(block_in_place(|| {
+            let (client_id, connection) = (&session.client_id, session.connection);
+            let disk = &session.disk;
+
+            disk.pull(
+                client_id, connection, since, release, flushed, &released, &holding,
+            )
+        })),
+        Incoming::Read { len, .. } if len > MAX_READ_BYTES => {
+            Err(Refusal::new(libc::E2BIG, "read is larger than the limit"))
+        }
+        Incoming::Read { ino, offset, len } => Ok(Response::Data {
+            data: session.disk.read(ino, offset, len as u64).await?,
+        }),
+        Incoming::Tree => {
+            let (table, head_seq, restored) = session.disk.tree();
+
+            Ok(Response::Tree {
+                head_seq: head_seq,
+                restored: restored,
+                nodes: block_in_place(|| table.nodes()),
+            })
+        }
+    }
+}
+
+fn decode<'a>(frame: &'a [u8]) -> io::Result<Incoming<'a>> {
+    bincode::deserialize(frame).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Tells a client that its token expired and closes the connection, as far as the client lets
+/// that happen within `UNASKED_WRITE_TIMEOUT`.
+async fn expire(stream: &mut (impl AsyncWrite + Unpin)) {
+    let expired = refused(Refusal::new(libc::EKEYEXPIRED, "the mount token expired"));
+    let goodbye = async {
+        write_frame(stream, &expired).await?;
+        stream.shutdown().await
+    };
+    let _ = tokio::time::timeout(UNASKED_WRITE_TIMEOUT, goodbye).await;
+}
+
+/// Checks the `Hello` of a new connection and hands out its lease. A new writer waits here
+/// while the holder of the whole lease shares it. A read-only connection is known by its client
+/// id under `ro:`, so its pulls and goodbye never touch the removed files a writer holds.
+async fn greet(server: &Server, hello: Incoming<'_>) -> Result<Session, Refusal> {
+    let Incoming::Hello {
+        token,
+        client_id,
+        resume_at,
+        delegated,
+    } = hello
+    else {
+        return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello"));
+    };
+    let (disk, claims) = admit(server, &token, &client_id).await?;
+    let slot = disk
+        .connect(server.limits.max_disk_connections)
+        .ok_or_else(|| Refusal::new(libc::EBUSY, "the disk has too many connections"))?;
+    let connection = server.next_connection.fetch_add(1, Ordering::Relaxed);
+    let client_id = client_key(&claims, &client_id);
+    let (lease, client_id) = match claims.write {
+        true => {
+            let lease = disk
+                .join(&client_id, connection, resume_at, &delegated)
+                .await?;
+            (lease, client_id)
+        }
+        false => (Lease::ReadOnly, format!("ro:{client_id}")),
+    };
+    disk.arrive(&client_id);
+
+    Ok(Session {
+        _slot: slot,
+        clean: false,
+        client_id: client_id,
+        connection: connection,
+        disk: disk,
+        ends_at: token_deadline(claims.exp),
+        lease: lease,
+        write: claims.write,
+        claims: claims,
+    })
+}
+
+/// Turns wire ops into log ops and the list of their write data, in order. `shared` is the
+/// table when the commit comes from a shared writer: data and file times it kept back for an
+/// inode that another client has deleted meanwhile are dropped, not refused. An inode the
+/// commit itself makes, inside a delegation, is not gone.
+fn log_ops<'a>(ops: Vec<IncomingOp<'a>>, shared: Option<&Table>) -> (Vec<LogOp>, Vec<&'a [u8]>) {
+    let mut data = Vec::new();
+    let mut total = 0u64;
+    let made: HashSet<Ino> = ops
+        .iter()
+        .filter_map(|op| match op {
+            IncomingOp::Create { ino, .. } if shared.is_some() => Some(*ino),
+            _ => None,
+        })
+        .collect();
+    let gone = |ino: &Ino| {
+        shared.is_some_and(|table| !table.inodes.contains_key(ino) && !made.contains(ino))
+    };
+    let ops = ops
+        .into_iter()
+        .filter(|op| match op {
+            IncomingOp::Write { ino, .. } => !gone(ino),
+            IncomingOp::SetAttr {
+                ino,
+                mode: None,
+                uid: None,
+                gid: None,
+                size: None,
+                ..
+            } => !gone(ino),
+            _ => true,
+        })
+        .map(|op| match op {
+            IncomingOp::Create {
+                parent,
+                name,
+                ino,
+                kind,
+                mode,
+                uid,
+                gid,
+                target,
+                mtime_ns,
+            } => LogOp::Change(Op::Create {
+                parent: parent,
+                name: name,
+                ino: ino,
+                kind: kind,
+                mode: mode,
+                uid: uid,
+                gid: gid,
+                target: target,
+                mtime_ns: mtime_ns,
+            }),
+            IncomingOp::Link { parent, name, ino } => LogOp::Change(Op::Link {
+                parent: parent,
+                name: name,
+                ino: ino,
+            }),
+            IncomingOp::Rename {
+                parent,
+                name,
+                new_parent,
+                new_name,
+            } => LogOp::Change(Op::Rename {
+                parent: parent,
+                name: name,
+                new_parent: new_parent,
+                new_name: new_name,
+            }),
+            IncomingOp::SetAttr {
+                ino,
+                mode,
+                uid,
+                gid,
+                size,
+                mtime_ns,
+            } => LogOp::Change(Op::SetAttr {
+                ino: ino,
+                mode: mode,
+                uid: uid,
+                gid: gid,
+                size: size,
+                mtime_ns: mtime_ns,
+            }),
+            IncomingOp::Unlink { parent, name } => LogOp::Change(Op::Unlink {
+                parent: parent,
+                name: name,
+            }),
+            IncomingOp::Write {
+                ino,
+                offset,
+                data: bytes,
+            } => {
+                let op = LogOp::Write {
+                    ino: ino,
+                    offset: offset,
+                    data_offset: total,
+                    len: bytes.len() as u64,
+                };
+                total += bytes.len() as u64;
+                data.push(bytes);
+                op
+            }
+        })
+        .collect();
+
+    (ops, data)
+}
+
+/// Reads one frame of at most `limit` bytes into `frame`. False when the peer closed between
+/// frames. `alive` is called with the frame's length whenever bytes arrive, so a slow large
+/// frame is not silence.
+async fn read_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+    frame: &mut Vec<u8>,
+    alive: impl Fn(usize),
+) -> io::Result<bool> {
+    let mut length = [0u8; 4];
+    match stream.read_exact(&mut length).await {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        other => other?,
+    };
+    let length = u32::from_le_bytes(length) as usize;
+    if length > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame is over the limit",
+        ));
+    }
+    frame.clear();
+    frame.reserve(length.min(RESERVE_STEP));
+    while frame.len() < length {
+        let left = (length - frame.len()) as u64;
+        if (&mut *stream).take(left).read_buf(frame).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        alive(length);
+    }
+
+    Ok(true)
+}
+
+fn refused(refusal: Refusal) -> Response {
+    Response::Error {
+        code: refusal.code,
+        message: refusal.message,
+    }
+}
+
+/// Runs one connection from `Hello` to the end. The frame buffer is reused between requests,
+/// because fresh memory for every large commit costs more than the copy into it.
+async fn talk(
+    server: &Server,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    mut admission: Admission,
+) {
+    let mut frame = Vec::new();
+    let Ok(Ok(true)) = tokio::time::timeout(
+        HELLO_TIMEOUT,
+        read_frame(&mut stream, HELLO_BYTES, &mut frame, |_| {}),
+    )
+    .await
+    else {
+        return;
+    };
+    let greeted = match decode(&frame) {
+        Ok(Incoming::Watch { token, client_id }) => {
+            return watch(server, stream, &token, &client_id, admission).await;
+        }
+        Ok(hello) => greet(server, hello).await,
+        Err(_) => Err(Refusal::new(libc::EPROTO, "bad frame")),
+    };
+    admission.greeted();
+    let mut session = match greeted {
+        Ok(session) => session,
+        Err(refusal) => {
+            let _ = write_frame(&mut stream, &refused(refusal)).await;
+            return;
+        }
+    };
+    let (table, head_seq) = session.disk.head();
+    let welcome = Response::Welcome {
+        disk: session.disk.id.clone(),
+        lease: session.lease,
+        next_ino: table.next_ino,
+        head_seq: head_seq,
+        last_commit: session.disk.last_commit(&session.client_id),
+    };
+    let mut alive = write_frame(&mut stream, &welcome).await.is_ok();
+    let mut revocations = session.disk.revocations();
+    let mut ends_at = session.ends_at;
+    let idle = server.limits.idle;
+    while alive {
+        let heard = std::sync::Mutex::new(Instant::now());
+        let read = {
+            let reading = read_frame(&mut stream, MAX_REQUEST_BYTES, &mut frame, |length| {
+                *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                session.touch(length >= SHIPPING_FRAME_BYTES)
+            });
+            tokio::pin!(reading);
+            loop {
+                if revoked(&revocations, &session.claims) {
+                    ends_at = ends_at.min(Instant::now() + TOKEN_GRACE);
+                }
+                let quiet_until = *heard.lock().unwrap_or_else(PoisonError::into_inner) + idle;
+                tokio::select! {
+                    read = &mut reading => break Some(read),
+                    _ = tokio::time::sleep_until(ends_at) => break None,
+                    Ok(()) = revocations.changed() => {}
+                    _ = tokio::time::sleep_until(quiet_until) => {
+                        let since = *heard.lock().unwrap_or_else(PoisonError::into_inner);
+                        if Instant::now() >= since + idle {
+                            break Some(Err(io::ErrorKind::TimedOut.into()));
+                        }
+                    }
+                }
+            }
+        };
+        let Some(read) = read.filter(|_| Instant::now() < ends_at) else {
+            expire(&mut stream).await;
+            break;
+        };
+        let response = match read.and_then(|open| open.then(|| decode(&frame)).transpose()) {
+            Ok(Some(Incoming::Bye)) => {
+                session.clean = true;
+                break;
+            }
+            Ok(None) => break,
+            Ok(Some(request)) => {
+                let response = answer(&session, request).await.unwrap_or_else(refused);
+                session.touch(false);
+                response
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let _ = write_frame(
+                    &mut stream,
+                    &refused(Refusal::new(libc::EPROTO, "bad frame")),
+                )
+                .await;
+                break;
+            }
+            Err(_) => break,
+        };
+        alive = match write_frame(&mut stream, &response).await {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => write_frame(
+                &mut stream,
+                &refused(Refusal::new(libc::EFBIG, "answer is larger than a frame")),
+            )
+            .await
+            .is_ok(),
+            other => other.is_ok(),
+        };
+        if frame.capacity() > KEPT_BUFFER_BYTES {
+            frame = Vec::new();
+        }
+    }
+}
+
+/// True when the disk revoked tokens issued at `iat`, in Unix seconds.
+fn revoked(revocations: &watch::Receiver<Arc<Revocation>>, claims: &Claims) -> bool {
+    revocations.borrow().refuses(claims.iat, claims.sub.as_deref())
+}
+
+/// The name a connection of `client_id` is known by on its disk: the session and the client
+/// id, so no token takes over another session's writer, resend state or removed files. A
+/// session id holds no `/`, so the name says where one ends.
+fn client_key(claims: &Claims, client_id: &str) -> String {
+    format!("{}/{client_id}", claims.sub.as_deref().unwrap_or(""))
+}
+
+/// When a connection whose token expires at `exp`, in Unix seconds, has to end.
+fn token_deadline(exp: u64) -> Instant {
+    let left = (UNIX_EPOCH + Duration::from_secs(exp))
+        .duration_since(SystemTime::now())
+        .unwrap_or_default();
+
+    Instant::now() + left + TOKEN_GRACE
+}
+
+/// Runs a notification connection: a `Notify` at once and every `WATCH_HEARTBEAT`, and one
+/// whenever the disk wakes its watchers with news for this mount: a recall, a flush, or a
+/// commit of someone else. It ends when the client closes it, the disk stops or the token
+/// expires or is revoked. It never touches the lease table, so it is no sign of life of a
+/// writer. A read-only token watches as `ro:<client id>`, as its mount connection is known,
+/// so it never learns what the server wants of a writer.
+async fn watch(
+    server: &Server,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    token: &str,
+    client_id: &str,
+    mut admission: Admission,
+) {
+    let admitted = admit(server, token, client_id).await;
+    admission.greeted();
+    let slot = admitted.and_then(|(disk, claims)| {
+        let slot = disk
+            .connect(server.limits.max_disk_connections)
+            .ok_or_else(|| Refusal::new(libc::EBUSY, "the disk has too many connections"))?;
+        Ok((disk, claims, slot))
+    });
+    let (disk, claims, _slot) = match slot {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
+            let _ = write_frame(&mut stream, &refused(refusal)).await;
+            return;
+        }
+    };
+    let mut ends_at = token_deadline(claims.exp);
+    let mut revocations = disk.revocations();
+    let mut moved = disk.watch();
+    let client_id = match claims.write {
+        true => client_key(&claims, client_id),
+        false => format!("ro:{}", client_key(&claims, client_id)),
+    };
+    let mut byte = [0u8; 1];
+    let mut since = None;
+    let mut beat_at = Instant::now();
+    while !disk.stopped() {
+        let (head_seq, notice) = disk.notice(&client_id, since);
+        if let Some(notice) = notice {
+            let sent = write_frame(&mut stream, &notice);
+            if !matches!(
+                tokio::time::timeout(UNASKED_WRITE_TIMEOUT, sent).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+            beat_at = Instant::now() + WATCH_HEARTBEAT;
+        }
+        since = Some(head_seq);
+        if revoked(&revocations, &claims) {
+            ends_at = ends_at.min(Instant::now() + TOKEN_GRACE);
+        }
+        tokio::select! {
+            changed = moved.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep_until(beat_at) => since = None,
+            _ = tokio::time::sleep_until(ends_at) => {
+                expire(&mut stream).await;
+                return;
+            }
+            Ok(()) = revocations.changed() => {}
+            _ = stream.read(&mut byte) => return,
+        }
+    }
+}
+
+async fn write_frame<T: Serialize>(
+    stream: &mut (impl AsyncWrite + Unpin),
+    message: &T,
+) -> io::Result<()> {
+    let mut frame = vec![0u8; 4];
+    block_in_place(|| bincode::serialize_into(&mut frame, message))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let length = frame.len() - 4;
+    if length > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame is over the limit",
+        ));
+    }
+    frame[..4].copy_from_slice(&(length as u32).to_le_bytes());
+    stream.write_all(&frame).await?;
+
+    stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Request;
+
+    /// One of every `Op`. The match makes a new variant a compile error here, so it gets added
+    /// to `IncomingOp` too.
+    fn every_op() -> Vec<Op> {
+        let ops = vec![
+            Op::Create {
+                parent: 1,
+                name: b"n".to_vec(),
+                ino: 9,
+                kind: Kind::Symlink,
+                mode: 0o644,
+                uid: 3,
+                gid: 4,
+                target: Some(b"t".to_vec()),
+                mtime_ns: 5,
+            },
+            Op::Link {
+                parent: 1,
+                name: b"l".to_vec(),
+                ino: 9,
+            },
+            Op::Rename {
+                parent: 1,
+                name: b"a".to_vec(),
+                new_parent: 2,
+                new_name: b"b".to_vec(),
+            },
+            Op::SetAttr {
+                ino: 9,
+                mode: Some(1),
+                uid: None,
+                gid: Some(2),
+                size: Some(3),
+                mtime_ns: Some(4),
+            },
+            Op::Unlink {
+                parent: 1,
+                name: b"u".to_vec(),
+            },
+            Op::Write {
+                ino: 9,
+                offset: 7,
+                data: b"first".to_vec(),
+            },
+            Op::Write {
+                ino: 9,
+                offset: 70,
+                data: b"second!".to_vec(),
+            },
+        ];
+        for op in &ops {
+            match op {
+                Op::Create { .. }
+                | Op::Link { .. }
+                | Op::Rename { .. }
+                | Op::SetAttr { .. }
+                | Op::Unlink { .. }
+                | Op::Write { .. } => {}
+            }
+        }
+
+        ops
+    }
+
+    #[test]
+    fn mirrors_the_wire_format() {
+        let ops = every_op();
+        let frame = bincode::serialize(&Request::Commit {
+            id: 12,
+            seen: 34,
+            ops: ops.clone(),
+            durable: true,
+        })
+        .unwrap();
+        let Incoming::Commit {
+            id: 12,
+            seen: 34,
+            ops: decoded,
+            durable: true,
+        } = decode(&frame).unwrap()
+        else {
+            panic!("not a commit")
+        };
+        let (log, data) = log_ops(decoded, None);
+        assert_eq!(data, vec![&b"first"[..], b"second!"]);
+        assert_eq!(
+            log[..5],
+            ops[..5]
+                .iter()
+                .cloned()
+                .map(LogOp::Change)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            log[5],
+            LogOp::Write {
+                ino: 9,
+                offset: 7,
+                data_offset: 0,
+                len: 5
+            }
+        );
+        assert_eq!(
+            log[6],
+            LogOp::Write {
+                ino: 9,
+                offset: 70,
+                data_offset: 5,
+                len: 7
+            }
+        );
+
+        let hello = bincode::serialize(&Request::Hello {
+            token: "t".to_string(),
+            client_id: "c".to_string(),
+            resume_at: Some(9),
+            delegated: vec![3, 4],
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&hello).unwrap(),
+            Incoming::Hello { token, client_id, resume_at: Some(9), delegated }
+                if token == "t" && client_id == "c" && delegated == [3, 4]
+        ));
+        let pull = bincode::serialize(&Request::Pull {
+            since: 7,
+            release: true,
+            flushed: 8,
+            released: vec![5],
+            holding: vec![6],
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&pull).unwrap(),
+            Incoming::Pull {
+                since: 7,
+                release: true,
+                flushed: 8,
+                released,
+                holding,
+            } if released == [5] && holding == [6]
+        ));
+        let read = bincode::serialize(&Request::Read {
+            ino: 4,
+            offset: 5,
+            len: 6,
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&read).unwrap(),
+            Incoming::Read {
+                ino: 4,
+                offset: 5,
+                len: 6
+            }
+        ));
+        assert!(matches!(
+            decode(&bincode::serialize(&Request::Tree).unwrap()).unwrap(),
+            Incoming::Tree
+        ));
+        assert!(matches!(
+            decode(&bincode::serialize(&Request::Bye).unwrap()).unwrap(),
+            Incoming::Bye
+        ));
+        let watch = bincode::serialize(&Request::Watch {
+            token: "t".to_string(),
+            client_id: "c".to_string(),
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&watch).unwrap(),
+            Incoming::Watch { token, client_id } if token == "t" && client_id == "c"
+        ));
+        for request in [
+            Request::Hello {
+                token: String::new(),
+                client_id: String::new(),
+                resume_at: None,
+                delegated: Vec::new(),
+            },
+            Request::Tree,
+            Request::Bye,
+        ] {
+            match request {
+                Request::Hello { .. }
+                | Request::Tree
+                | Request::Read { .. }
+                | Request::Commit { .. }
+                | Request::Pull { .. }
+                | Request::Bye
+                | Request::Watch { .. } => {}
+            }
+        }
+    }
+}

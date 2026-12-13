@@ -1,0 +1,1257 @@
+//! The admin HTTP API: disks, snapshots, branches and files, as JSON, behind the
+//! `BYEOL_ADMIN_SECRET` bearer. Paths are resolved through the inode table only.
+
+use super::disk::{self, Change, Committed, Disk, FileView};
+use super::plain::{self, Credentials};
+use super::table::{self, LogOp, Owner, Refusal, Table};
+use super::{Server, is_disk_id};
+use crate::proto::{Attr, Ino, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::header::{
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::task::block_in_place;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+
+const CHECKPOINTS_REFUSED: &str = "checkpoints are not available on a workspace in your own bucket";
+const DEFAULT_ROOT_MODE: u32 = 0o755;
+const DEFAULT_FILE_MODE: u32 = 0o644;
+/// How long the `pause-delete` test hook holds a delete after it started, to let a mount try.
+const FAULT_PAUSE: Duration = Duration::from_secs(2);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_LABEL_BYTES: usize = 255;
+const MAX_MODE: u32 = 0o7777;
+const MAX_SNAPSHOT_NAME_BYTES: usize = 64;
+const STREAM_CHUNK: u64 = 4 << 20;
+/// The header a file read answers with: the file's version, `<inode>-<ctime>`, which changes with
+/// every change to its content or metadata and names the file, so a path that comes to name
+/// another file has another version. A write passes it back as `if_version`. Opaque to callers.
+const VERSION_HEADER: &str = "x-byeol-version";
+
+type Api<T> = Result<T, ApiError>;
+type App = State<Arc<Server>>;
+
+/// An error answer: an HTTP status and a JSON body, `{"error": ...}` and sometimes more.
+struct ApiError {
+    status: StatusCode,
+    body: serde_json::Value,
+}
+
+/// Flags of a POST to a file: `append=1` is required, `create=1` makes a missing file first.
+#[derive(Deserialize)]
+struct AppendQuery {
+    append: Option<u8>,
+    create: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct BranchRequest {
+    new_disk: String,
+    from_snapshot: Option<String>,
+}
+
+/// The optional body of a disk create. With `plain` the disk keeps its files as plain objects
+/// in that bucket instead of in the server's store. `label` names the disk for people; sent
+/// again it replaces the one there is.
+#[derive(Default, Deserialize)]
+struct CreateRequest {
+    plain: Option<PlainRequest>,
+    label: Option<String>,
+    limits: Option<disk::DiskLimits>,
+}
+
+/// A change of a plain disk's exclude list: `add` goes in, then `remove` comes out.
+#[derive(Deserialize)]
+struct ExcludeChange {
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+/// New keys for a plain disk with the store, region and endpoint they are for, which must be
+/// the disk's. A missing store matches no disk.
+#[derive(Deserialize)]
+struct CredentialsRequest {
+    store: Option<String>,
+    region: Option<String>,
+    endpoint: Option<String>,
+    #[serde(flatten)]
+    credentials: Credentials,
+}
+
+#[derive(Deserialize)]
+struct DiffQuery {
+    from: String,
+    to: Option<String>,
+}
+
+/// One directory entry in a file listing.
+#[derive(Serialize)]
+struct FileInfo {
+    name: String,
+    ino: u64,
+    kind: &'static str,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    nlink: u32,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+/// Mode and owner for what a request creates. A missing owner comes from the parent directory.
+/// `mode` is for the disk root or the file: a new directory takes its parent's mode.
+#[derive(Default, Deserialize)]
+struct OwnerQuery {
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+
+/// The directory a request puts an entry in, after the creates for its missing ancestors.
+struct Parent {
+    ino: Ino,
+    owner: Owner,
+    is_new: bool,
+    next_ino: Ino,
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: String,
+}
+
+/// Where a plain disk's bucket is and the keys to reach it.
+#[derive(Deserialize)]
+struct PlainRequest {
+    #[serde(flatten)]
+    config: plain::Config,
+    credentials: Option<Credentials>,
+}
+
+#[derive(Deserialize)]
+struct RenameRequest {
+    from: String,
+    to: String,
+}
+
+/// With `save_as` a restore saves the head as that snapshot first.
+#[derive(Deserialize)]
+struct RestoreQuery {
+    save_as: Option<String>,
+}
+
+/// Tokens of a disk issued before `before`, in Unix seconds, are refused.
+#[derive(Deserialize)]
+struct RevokeRequest {
+    before: Option<u64>,
+    sub: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotRequest {
+    name: String,
+}
+
+/// Accepts TCP connections and finishes their TLS handshakes off the accept path, so one slow
+/// client cannot hold up the others.
+struct TlsListener {
+    address: SocketAddr,
+    ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+}
+
+/// With `if_version` a write goes through only while the file has that version.
+#[derive(Deserialize)]
+struct VersionQuery {
+    if_version: Option<String>,
+}
+
+impl From<Refusal> for ApiError {
+    fn from(refusal: Refusal) -> Self {
+        let status = match refusal.code {
+            libc::ENOENT => StatusCode::NOT_FOUND,
+            libc::EACCES => StatusCode::FORBIDDEN,
+            libc::EBUSY | libc::EEXIST | libc::ENOTEMPTY => StatusCode::CONFLICT,
+            libc::E2BIG => StatusCode::PAYLOAD_TOO_LARGE,
+            libc::EAGAIN | libc::ESTALE => StatusCode::SERVICE_UNAVAILABLE,
+            libc::EIO => StatusCode::INTERNAL_SERVER_ERROR,
+            libc::EDQUOT | libc::ENOSPC => StatusCode::INSUFFICIENT_STORAGE,
+            _ => StatusCode::BAD_REQUEST,
+        };
+
+        refuse(status, &refusal.message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Addr = SocketAddr;
+    type Io = TlsStream<TcpStream>;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.ready.recv().await {
+            Some(accepted) => accepted,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(self.address)
+    }
+}
+
+/// Serves the admin API forever, over TLS when an acceptor is given.
+pub async fn serve(
+    server: Arc<Server>,
+    listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+) -> anyhow::Result<()> {
+    let app = router(server);
+    match tls {
+        Some(acceptor) => axum::serve(tls_listener(listener, acceptor)?, app).await?,
+        None => axum::serve(listener, app).await?,
+    }
+
+    Ok(())
+}
+
+/// Adds the body at the end of a file, in one commit, at the size the file has when the commit
+/// is made, so appenders never overwrite each other. A missing file is refused unless `create`
+/// is set; then it is made as a PUT makes it. Answers the new size.
+async fn append_file(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<PathQuery>,
+    Query(flags): Query<AppendQuery>,
+    Query(owner): Query<OwnerQuery>,
+    Query(condition): Query<VersionQuery>,
+    body: Bytes,
+) -> Api<Json<serde_json::Value>> {
+    if flags.append != Some(1) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "a POST to a file appends to it: pass append=1",
+        ));
+    }
+    check_mode(&owner)?;
+    let disk = existing(&server, &id).await?;
+    let names = components(&query.path)?;
+    let create = flags.create == Some(1);
+    let size = AtomicU64::new(0);
+    let written = Mutex::new(None);
+    let committed = commit_if(&disk, &names, &condition, |table| {
+        let (ops, end, ino) = append_ops(table, &names, &owner, create, body.len() as u64)?;
+        size.store(end, Ordering::Relaxed);
+        let unchanged = ops.is_empty().then(|| version(table, &names)).flatten();
+        *written.lock().unwrap_or_else(PoisonError::into_inner) = Some((ino, unchanged));
+        Ok(Change::Ops(ops, vec![&body[..]]))
+    })
+    .await?;
+    let written = written.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let version = match written {
+        Some((_, Some(unchanged))) => unchanged,
+        Some((ino, None)) => version_of(ino, committed.time_ns),
+        None => String::new(),
+    };
+
+    Ok(Json(json!({
+        "seq": committed.seq,
+        "size": size.load(Ordering::Relaxed),
+        "version": version,
+    })))
+}
+
+async fn authorize(State(server): App, request: Request, next: Next) -> Response {
+    let given = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+    if given.is_some_and(|given| bool::from(given.ct_eq(&server.admin_secret))) {
+        return next.run(request).await;
+    }
+
+    refuse(StatusCode::UNAUTHORIZED, "missing or wrong bearer token").into_response()
+}
+
+/// Changes the mode bits of a file or directory and nothing else.
+async fn chmod_file(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<PathQuery>,
+    Query(owner): Query<OwnerQuery>,
+    Query(condition): Query<VersionQuery>,
+) -> Api<Json<serde_json::Value>> {
+    let mode = owner.mode.filter(|mode| *mode <= MAX_MODE).ok_or_else(|| {
+        refuse(
+            StatusCode::BAD_REQUEST,
+            "mode is required, in decimal, at most 4095 (07777)",
+        )
+    })?;
+    let disk = existing(&server, &id).await?;
+    let names = components(&query.path)?;
+    let target = AtomicU64::new(0);
+    let committed = commit_if(&disk, &names, &condition, |table| {
+        let ino = table.resolve(&names)?;
+        target.store(ino, Ordering::Relaxed);
+        let chmod = Op::SetAttr {
+            ino: ino,
+            mode: Some(mode),
+            uid: None,
+            gid: None,
+            size: None,
+            mtime_ns: None,
+        };
+
+        Ok(Change::Ops(vec![LogOp::Change(chmod)], Vec::new()))
+    })
+    .await?;
+
+    Ok(Json(json!({
+        "seq": committed.seq,
+        "version": version_of(target.load(Ordering::Relaxed), committed.time_ns),
+    })))
+}
+
+async fn create_branch(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(body): Json<BranchRequest>,
+) -> Api<Response> {
+    let parent = existing(&server, &id).await?;
+    checkpoints(&parent)?;
+    if !is_disk_id(&body.new_disk) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "disk ids are 1 to 64 of a-z, 0-9 and -",
+        ));
+    }
+    if body
+        .from_snapshot
+        .as_deref()
+        .is_some_and(|name| !is_snapshot_name(name))
+    {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad snapshot name"));
+    }
+    let _lifecycle = server.lifecycle.lock().await;
+    if server.knows(&body.new_disk) {
+        return Err(refuse(StatusCode::CONFLICT, "disk already exists"));
+    }
+    let seq = parent
+        .branch(&body.new_disk, body.from_snapshot.as_deref())
+        .await?;
+    server.learn(&body.new_disk);
+    let (opener, new_disk) = (server.clone(), body.new_disk.clone());
+    tokio::spawn(async move { opener.disk(&new_disk).await });
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "id": body.new_disk, "parent": id, "head_seq": seq })),
+    )
+        .into_response())
+}
+
+/// Makes a disk, or answers the one there is. A body with `plain` makes a plain disk, which
+/// imports what its bucket prefix already holds before this answers; asked again for the same
+/// bucket, it takes the credentials of the request.
+async fn create_disk(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(owner): Query<OwnerQuery>,
+    body: Bytes,
+) -> Api<Response> {
+    if !is_disk_id(&id) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "disk ids are 1 to 64 of a-z, 0-9 and -",
+        ));
+    }
+    check_mode(&owner)?;
+    let request: CreateRequest = match body.is_empty() {
+        true => CreateRequest::default(),
+        false => serde_json::from_slice(&body)
+            .map_err(|error| refuse(StatusCode::BAD_REQUEST, &format!("bad body: {error}")))?,
+    };
+    if let Some(asked) = &request.plain {
+        plain::check_exclude(&asked.config.exclude)?;
+    }
+    if let Some(label) = &request.label {
+        check_label(label)?;
+    }
+    let _lifecycle = server.lifecycle.lock().await;
+    if server.knows(&id) {
+        if let Some(disk) = server.disk(&id).await? {
+            match (&disk.plain, &request.plain) {
+                (_, None) => {}
+                (Some(plain), Some(asked)) if same_bucket(&plain.config(), &asked.config) => {
+                    if let Some(credentials) = &asked.credentials {
+                        plain.set_credentials(credentials).map_err(bad_bucket)?;
+                    }
+                    if plain.config().exclude != asked.config.exclude {
+                        let exclude = asked.config.exclude.clone();
+                        disk.change_exclude(|_| exclude).await?;
+                    }
+                }
+                _ => {
+                    return Err(refuse(
+                        StatusCode::CONFLICT,
+                        "disk already exists with another store",
+                    ));
+                }
+            }
+            if let Some(label) = &request.label {
+                disk.set_label(label).await?;
+                server.note_label(&id, Some(label.clone()));
+            }
+            if let Some(limits) = request.limits {
+                disk.set_limits(limits).await?;
+            }
+            return Ok(Json(disk.status()).into_response());
+        }
+    }
+    if let Some(asked) = &request.plain {
+        plain::create(
+            &server.shared,
+            &id,
+            &asked.config,
+            asked.credentials.as_ref(),
+        )
+        .await
+        .map_err(bad_bucket)?;
+    }
+    let root = Owner {
+        mode: owner.mode.unwrap_or(DEFAULT_ROOT_MODE),
+        uid: owner.uid.unwrap_or(0),
+        gid: owner.gid.unwrap_or(0),
+    };
+    disk::create(&server.shared, &id, root)?;
+    server.learn(&id);
+    let disk = existing(&server, &id).await?;
+    if let Some(label) = &request.label {
+        disk.set_label(label).await?;
+        server.note_label(&id, Some(label.clone()));
+    }
+    if let Some(limits) = request.limits {
+        disk.set_limits(limits).await?;
+    }
+    if let (Some(plain), Some(asked)) = (&disk.plain, &request.plain) {
+        if let Some(credentials) = &asked.credentials {
+            plain.set_credentials(credentials).map_err(bad_bucket)?;
+        }
+        plain.list(&disk).await.map_err(bad_bucket)?;
+    }
+
+    Ok((StatusCode::CREATED, Json(disk.status())).into_response())
+}
+
+async fn create_snapshot(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(body): Json<SnapshotRequest>,
+) -> Api<Response> {
+    let disk = existing(&server, &id).await?;
+    checkpoints(&disk)?;
+    if !is_snapshot_name(&body.name) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "snapshot names are 1 to 64 of A-Z, a-z, 0-9, ., _ and -, and not head",
+        ));
+    }
+    let seq = disk.snapshot(&body.name).await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "name": body.name, "seq": seq })),
+    )
+        .into_response())
+}
+
+/// Deletes a disk that no writable mount holds and no branch reads. From the check on, no
+/// writable mount may join; when the delete stops short before removing anything, they may
+/// again. Once objects are being removed the disk stays closed even when that fails, as part
+/// of its data may be gone: a second delete finishes the job.
+async fn delete_disk(State(server): App, Path(id): Path<String>) -> Api<StatusCode> {
+    let _lifecycle = server.lifecycle.lock().await;
+    let disk = existing(&server, &id).await?;
+    disk.begin_delete()?;
+    let ready = async {
+        if super::fault("pause-delete") {
+            tokio::time::sleep(FAULT_PAUSE).await;
+        }
+        if disk.has_children().await? {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "a branch still reads this disk's data",
+            ));
+        }
+        if disk.plain.is_some() {
+            disk.flush().await?;
+        }
+
+        Ok(())
+    };
+    if let Err(error) = ready.await {
+        disk.cancel_delete();
+        return Err(error);
+    }
+    disk.destroy().await?;
+    server.forget(&id);
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn collect_garbage(State(server): App, Path(id): Path<String>) -> Api<Json<disk::Collected>> {
+    Ok(Json(existing(&server, &id).await?.collect().await?))
+}
+
+async fn delete_snapshot(
+    State(server): App,
+    Path((id, name)): Path<(String, String)>,
+) -> Api<StatusCode> {
+    let disk = existing(&server, &id).await?;
+    checkpoints(&disk)?;
+    if !is_snapshot_name(&name) {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad snapshot name"));
+    }
+    disk.delete_snapshot(&name).await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes a file, symlink or empty directory. A directory with entries is refused with 409.
+async fn delete_file(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<PathQuery>,
+    Query(condition): Query<VersionQuery>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    let names = components(&query.path)?;
+    let committed = commit_if(&disk, &names, &condition, |table| {
+        let (name, parents) = names
+            .split_last()
+            .ok_or_else(|| Refusal::new(libc::EINVAL, "the root cannot be deleted"))?;
+        let unlink = Op::Unlink {
+            parent: table.resolve(parents)?,
+            name: name.clone(),
+        };
+
+        Ok(Change::Ops(vec![LogOp::Change(unlink)], Vec::new()))
+    })
+    .await?;
+
+    Ok(Json(json!({ "seq": committed.seq })))
+}
+
+async fn diff(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<DiffQuery>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    checkpoints(&disk)?;
+    let from = table_at(&disk, &query.from).await?;
+    let to = table_at(&disk, query.to.as_deref().unwrap_or("head")).await?;
+    let (changes, truncated) = block_in_place(|| table::diff(&from, &to));
+
+    Ok(Json(json!({ "changes": changes, "truncated": truncated })))
+}
+
+async fn get_disk(State(server): App, Path(id): Path<String>) -> Api<Json<disk::Status>> {
+    Ok(Json(existing(&server, &id).await?.status()))
+}
+
+/// Every disk id, sorted, and the labels of those that have one.
+async fn list_disks(State(server): App) -> Api<Json<serde_json::Value>> {
+    Ok(Json(
+        json!({ "disks": server.known_ids(), "labels": server.labels() }),
+    ))
+}
+
+/// Adds and removes key prefixes of a plain disk's exclude list in one change, which never
+/// interleaves with another, under the rules of a full replace. Answers the list in force.
+async fn change_exclude(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(body): Json<ExcludeChange>,
+) -> Api<Json<serde_json::Value>> {
+    plain::check_exclude(&body.add)?;
+    let disk = existing(&server, &id).await?;
+    if disk.plain.is_none() {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            "the disk is not in a bucket of its own",
+        ));
+    }
+    let exclude = disk
+        .change_exclude(|current| {
+            let mut changed: BTreeSet<String> = current.iter().cloned().collect();
+            changed.extend(body.add);
+            for prefix in &body.remove {
+                changed.remove(prefix);
+            }
+
+            changed.into_iter().collect()
+        })
+        .await?;
+
+    Ok(Json(json!({ "exclude": exclude })))
+}
+
+async fn list_files(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<PathQuery>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    let (table, _) = disk.head();
+    let entries = table.dir(table.resolve(&components(&query.path)?)?)?;
+    let files: Vec<FileInfo> = entries
+        .iter()
+        .filter_map(|(name, ino)| Some(file_info(name, table.attr(*ino)?)))
+        .collect();
+
+    Ok(Json(json!({ "files": files })))
+}
+
+async fn list_snapshots(
+    State(server): App,
+    Path(id): Path<String>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    checkpoints(&disk)?;
+
+    Ok(Json(json!({ "snapshots": disk.snapshots() })))
+}
+
+async fn read_file(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<PathQuery>,
+    headers: HeaderMap,
+) -> Api<Response> {
+    let disk = existing(&server, &id).await?;
+    let (table, _) = disk.head();
+    let names = components(&query.path)?;
+    let view = FileView::of(&table, table.resolve(&names)?)?;
+    let version = version(&table, &names).unwrap_or_default();
+    let version = HeaderValue::from_str(&version).map_err(internal)?;
+    let size = view.size;
+    let range = headers
+        .get(RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| byte_range(value, size));
+    let (start, end) = match range {
+        Some(Some(range)) => range,
+        Some(None) => {
+            let unsatisfiable = [(CONTENT_RANGE, format!("bytes */{size}"))];
+            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, unsatisfiable).into_response());
+        }
+        None => (0, size),
+    };
+    let chunks =
+        futures_util::stream::try_unfold((disk, view, start), move |(disk, view, at)| async move {
+            if at >= end {
+                return Ok(None);
+            }
+            let len = (end - at).min(STREAM_CHUNK);
+            let data = disk
+                .read_view(&view, at, len)
+                .await
+                .map_err(|refusal| io::Error::other(refusal.message))?;
+
+            Ok::<_, io::Error>(Some((Bytes::from(data), (disk, view, at + len))))
+        });
+    let mut response = Response::new(Body::from_stream(chunks));
+    let headers = response.headers_mut();
+    headers.insert(ACCEPT_RANGES, "bytes".parse().map_err(internal)?);
+    headers.insert(CONTENT_LENGTH, (end - start).into());
+    headers.insert(
+        CONTENT_TYPE,
+        "application/octet-stream".parse().map_err(internal)?,
+    );
+    headers.insert(VERSION_HEADER, version);
+    if range.is_some() {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            CONTENT_RANGE,
+            format!("bytes {start}-{}/{size}", end - 1)
+                .parse()
+                .map_err(internal)?,
+        );
+    }
+
+    Ok(response)
+}
+
+/// Moves a file or a directory in one commit, the way a mount's rename does: the entry keeps
+/// its inode, and a file or an empty directory at `to` is replaced. Missing directories above
+/// `to` are created, as an upload creates them. `if_version` is checked against `from`.
+async fn rename_file(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(condition): Query<VersionQuery>,
+    Json(body): Json<RenameRequest>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    let (from, to) = (components(&body.from)?, components(&body.to)?);
+    let moved = AtomicU64::new(0);
+    let committed = commit_if(&disk, &from, &condition, |table| {
+        let (name, parents) = from
+            .split_last()
+            .ok_or_else(|| Refusal::new(libc::EINVAL, "the root cannot be renamed"))?;
+        if let Ok(ino) = table.resolve(&from) {
+            moved.store(ino, Ordering::Relaxed);
+        }
+        let (new_name, new_parents) = to
+            .split_last()
+            .ok_or_else(|| Refusal::new(libc::EINVAL, "the root cannot be replaced"))?;
+        let (mut ops, new_parent) =
+            parent_ops(table, new_parents, &OwnerQuery::default(), now_ns())?;
+        ops.push(LogOp::Change(Op::Rename {
+            parent: table.resolve(parents)?,
+            name: name.clone(),
+            new_parent: new_parent.ino,
+            new_name: new_name.clone(),
+        }));
+
+        Ok(Change::Ops(ops, Vec::new()))
+    })
+    .await?;
+
+    Ok(Json(json!({
+        "seq": committed.seq,
+        "version": version_of(moved.load(Ordering::Relaxed), committed.time_ns),
+    })))
+}
+
+/// Restores a snapshot. With `save_as` the head is saved as that snapshot first, with nothing
+/// committed between the two; a `save_as` that exists is refused before anything happens.
+async fn restore_snapshot(
+    State(server): App,
+    Path((id, name)): Path<(String, String)>,
+    Query(query): Query<RestoreQuery>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    checkpoints(&disk)?;
+    let mut names = std::iter::once(name.as_str()).chain(query.save_as.as_deref());
+    if names.any(|name| !is_snapshot_name(name)) {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad snapshot name"));
+    }
+    let seq = disk.restore(&name, query.save_as.as_deref()).await?;
+
+    Ok(Json(json!({ "seq": seq, "saved_as": query.save_as })))
+}
+
+/// Refuses the disk's tokens issued before `before`: new connections at once, live ones within
+/// the token grace, and after restarts too. Answers the cut in force, which only moves forward.
+async fn revoke_tokens(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(body): Json<RevokeRequest>,
+) -> Api<Json<serde_json::Value>> {
+    if body.before.is_none() && body.sub.is_none() {
+        return Err(refuse(StatusCode::BAD_REQUEST, "give before, sub or both"));
+    }
+    if body.sub.as_deref().is_some_and(|sub| !crate::proto::is_sub(sub)) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "a session id is 1 to 128 of A-Z, a-z, 0-9, ., _ and -",
+        ));
+    }
+    let disk = existing(&server, &id).await?;
+    let revocation = disk.revoke(body.before, body.sub.as_deref()).await?;
+
+    Ok(Json(json!({ "before": revocation.before, "sub": body.sub })))
+}
+
+fn router(server: Arc<Server>) -> Router {
+    let api = Router::new()
+        .route("/v1/disks", get(list_disks))
+        .route(
+            "/v1/disks/{id}",
+            put(create_disk).get(get_disk).delete(delete_disk),
+        )
+        .route("/v1/disks/{id}/branches", post(create_branch))
+        .route("/v1/disks/{id}/credentials", put(set_credentials))
+        .route("/v1/disks/{id}/diff", get(diff))
+        .route("/v1/disks/{id}/exclude", post(change_exclude))
+        .route(
+            "/v1/disks/{id}/file",
+            get(read_file)
+                .put(write_file)
+                .post(append_file)
+                .patch(chmod_file)
+                .delete(delete_file),
+        )
+        .route("/v1/disks/{id}/files", get(list_files))
+        .route("/v1/disks/{id}/rename", post(rename_file))
+        .route("/v1/disks/{id}/revoke", post(revoke_tokens))
+        .route(
+            "/v1/disks/{id}/snapshots",
+            post(create_snapshot).get(list_snapshots),
+        )
+        .route("/v1/disks/{id}/gc", post(collect_garbage))
+        .route(
+            "/v1/disks/{id}/snapshots/{name}",
+            axum::routing::delete(delete_snapshot),
+        )
+        .route(
+            "/v1/disks/{id}/snapshots/{name}/restore",
+            post(restore_snapshot),
+        )
+        .layer(DefaultBodyLimit::max(MAX_COMMIT_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            authorize,
+        ));
+
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(api)
+        .with_state(server)
+}
+
+/// Replaces the bucket credentials of a plain disk. The request names the store, region and
+/// endpoint they are for, which must be the disk's, so keys never go to another bucket.
+async fn set_credentials(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(request): Json<CredentialsRequest>,
+) -> Api<StatusCode> {
+    let disk = existing(&server, &id).await?;
+    let plain = disk.plain.as_ref().ok_or_else(|| {
+        refuse(
+            StatusCode::CONFLICT,
+            "the disk is not in a bucket of its own",
+        )
+    })?;
+    let config = plain.config();
+    let same = request.store.as_ref() == Some(&config.store)
+        && request.region == config.region
+        && request.endpoint == config.endpoint;
+    if !same {
+        return Err(refuse(StatusCode::CONFLICT, "store mismatch"));
+    }
+    plain
+        .set_credentials(&request.credentials)
+        .map_err(bad_bucket)?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Writes a whole file. An existing file keeps its inode, and its mode and owner unless the
+/// request names them; a new one takes `mode` or the default.
+async fn write_file(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<PathQuery>,
+    Query(owner): Query<OwnerQuery>,
+    Query(condition): Query<VersionQuery>,
+    body: Bytes,
+) -> Api<Json<serde_json::Value>> {
+    check_mode(&owner)?;
+    let disk = existing(&server, &id).await?;
+    let names = components(&query.path)?;
+    let target = AtomicU64::new(0);
+    let committed = commit_if(&disk, &names, &condition, |table| {
+        let (ops, ino) = upload_ops(table, &names, &owner, body.len() as u64)?;
+        target.store(ino, Ordering::Relaxed);
+        Ok(Change::Ops(ops, vec![&body[..]]))
+    })
+    .await?;
+
+    Ok(Json(json!({
+        "seq": committed.seq,
+        "size": body.len(),
+        "version": version_of(target.load(Ordering::Relaxed), committed.time_ns),
+    })))
+}
+
+/// The ops that add `len` bytes at the end of the file at `names`, its size after them, and its
+/// inode. A missing file is made first, as `upload_ops` makes it, when `create` is set.
+fn append_ops(
+    table: &Table,
+    names: &[Vec<u8>],
+    owner: &OwnerQuery,
+    create: bool,
+    len: u64,
+) -> Result<(Vec<LogOp>, u64, Ino), Refusal> {
+    let (mut ops, ino, size) = match file_ops(table, names, owner, now_ns())? {
+        (ops, ino, Some(size)) => (ops, ino, size),
+        (ops, ino, None) if create => (ops, ino, 0),
+        _ => return Err(Refusal::new(libc::ENOENT, "no such file")),
+    };
+    if len > 0 {
+        ops.push(LogOp::Write {
+            ino: ino,
+            offset: size,
+            data_offset: 0,
+            len: len,
+        });
+    }
+
+    Ok((ops, size + len, ino))
+}
+
+/// The answer when a plain disk's bucket cannot be reached or set up. The detail is about the
+/// bucket and never holds credentials.
+fn bad_bucket(error: anyhow::Error) -> ApiError {
+    refuse(StatusCode::BAD_GATEWAY, &format!("bucket: {error:#}"))
+}
+
+/// Parses a `Range` header for a file of `size` bytes into `[start, end)`. None means serve the
+/// whole file (no usable single range); `Some(None)` means the range cannot be satisfied.
+fn byte_range(header: &str, size: u64) -> Option<Option<(u64, u64)>> {
+    let (first, last) = header.strip_prefix("bytes=")?.split_once('-')?;
+    let range = match (first.is_empty(), last.is_empty()) {
+        (true, true) => return None,
+        (true, false) => (size.saturating_sub(last.parse().ok()?), size),
+        (false, true) => (first.parse().ok()?, size),
+        (false, false) => (
+            first.parse().ok()?,
+            last.parse::<u64>().ok()?.saturating_add(1).min(size),
+        ),
+    };
+
+    Some((range.0 < range.1).then_some(range))
+}
+
+/// Refuses a label longer than 255 bytes or holding a control character (NUL included).
+fn check_label(label: &str) -> Api<()> {
+    if label.len() > MAX_LABEL_BYTES || label.chars().any(char::is_control) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "a label is at most 255 bytes of UTF-8 without control characters",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Refuses a `mode` above 4095 (07777), as a mode change does.
+fn check_mode(owner: &OwnerQuery) -> Api<()> {
+    match owner.mode {
+        Some(mode) if mode > MAX_MODE => Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "mode is in decimal, at most 4095 (07777)",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses snapshots, branches, restores and diffs on a plain disk.
+fn checkpoints(disk: &Disk) -> Api<()> {
+    match disk.plain {
+        Some(_) => Err(refuse(StatusCode::CONFLICT, CHECKPOINTS_REFUSED)),
+        None => Ok(()),
+    }
+}
+
+/// `commit_shared` for a write that may be conditional: with `if_version` the change is built
+/// only while the entry at `names` has that version, checked under the disk lock. Otherwise
+/// the answer is 412 with the version it has now, null when it is gone.
+async fn commit_if<'a>(
+    disk: &Disk,
+    names: &[Vec<u8>],
+    condition: &VersionQuery,
+    build: impl Fn(&Table) -> Result<Change<'a>, Refusal>,
+) -> Api<Committed> {
+    let changed: Mutex<Option<Option<String>>> = Mutex::new(None);
+    let committed = disk
+        .commit_shared(None, |table| {
+            let current = version(table, names);
+            if let Some(wanted) = &condition.if_version
+                && current.as_ref() != Some(wanted)
+            {
+                *changed.lock().unwrap_or_else(PoisonError::into_inner) = Some(current);
+                return Err(Refusal::new(libc::ECANCELED, "changed"));
+            }
+
+            build(table)
+        })
+        .await;
+    let changed = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
+    match (committed, changed) {
+        (Err(_), Some(current)) => Err(ApiError {
+            status: StatusCode::PRECONDITION_FAILED,
+            body: json!({ "error": "changed", "version": current }),
+        }),
+        (committed, _) => Ok(committed?),
+    }
+}
+
+/// Splits an API path into names. Empty parts are skipped, so `/a//b/` is `a`, `b`; `.`, `..`
+/// and NUL are refused.
+fn components(path: &str) -> Result<Vec<Vec<u8>>, Refusal> {
+    path.split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| table::check_name(part.as_bytes()).map(|()| part.as_bytes().to_vec()))
+        .collect()
+}
+
+/// The open disk for a request, or the 404 that says it does not exist.
+async fn existing(server: &Server, id: &str) -> Api<Arc<Disk>> {
+    if !is_disk_id(id) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "disk ids are 1 to 64 of a-z, 0-9 and -",
+        ));
+    }
+
+    server
+        .disk(id)
+        .await?
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))
+}
+
+fn file_info(name: &[u8], attr: Attr) -> FileInfo {
+    FileInfo {
+        name: String::from_utf8_lossy(name).into_owned(),
+        ino: attr.ino,
+        kind: table::kind_name(attr.kind),
+        mode: attr.mode,
+        uid: attr.uid,
+        gid: attr.gid,
+        size: attr.size,
+        nlink: attr.nlink,
+        mtime_ns: attr.mtime_ns,
+        ctime_ns: attr.ctime_ns,
+    }
+}
+
+/// The ops that make the file at `names` when it is missing, after its missing parent
+/// directories, with the file's inode and, when it exists already, its size. A new file takes
+/// `owner`'s mode, or the default, and the owner of its parent unless `owner` names one.
+fn file_ops(
+    table: &Table,
+    names: &[Vec<u8>],
+    owner: &OwnerQuery,
+    now: i64,
+) -> Result<(Vec<LogOp>, Ino, Option<u64>), Refusal> {
+    let (name, parents) = names
+        .split_last()
+        .ok_or_else(|| Refusal::new(libc::EISDIR, "the path names the root directory"))?;
+    let (mut ops, parent) = parent_ops(table, parents, owner, now)?;
+    let found = match parent.is_new {
+        true => None,
+        false => table.dir(parent.ino)?.get(name).copied(),
+    };
+    if let Some(ino) = found {
+        return Ok((ops, ino, Some(FileView::of(table, ino)?.size)));
+    }
+    ops.push(LogOp::Change(Op::Create {
+        parent: parent.ino,
+        name: name.clone(),
+        ino: parent.next_ino,
+        kind: Kind::File,
+        mode: owner.mode.unwrap_or(DEFAULT_FILE_MODE),
+        uid: parent.owner.uid,
+        gid: parent.owner.gid,
+        target: None,
+        mtime_ns: now,
+    }));
+
+    Ok((ops, parent.next_ino, None))
+}
+
+fn internal(error: impl std::fmt::Display) -> ApiError {
+    disk::storage(error).into()
+}
+
+fn is_snapshot_name(name: &str) -> bool {
+    let plain = name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+
+    plain
+        && !name.is_empty()
+        && name.len() <= MAX_SNAPSHOT_NAME_BYTES
+        && !name.starts_with('.')
+        && name != "head"
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as i64)
+}
+
+/// Walks `names` down from the root and returns a create for each directory that is missing,
+/// with the last directory. A new directory takes its parent's mode, and its parent's owner
+/// unless `owner` names one. `Parent::owner` is what an entry made in that directory takes.
+fn parent_ops(
+    table: &Table,
+    names: &[Vec<u8>],
+    owner: &OwnerQuery,
+    now: i64,
+) -> Result<(Vec<LogOp>, Parent), Refusal> {
+    let inherited = |ino: Ino| {
+        let attr = table
+            .attr(ino)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such file or directory"))?;
+
+        Ok::<_, Refusal>(Owner {
+            mode: attr.mode,
+            uid: owner.uid.unwrap_or(attr.uid),
+            gid: owner.gid.unwrap_or(attr.gid),
+        })
+    };
+    let mut ops = Vec::new();
+    let mut parent = Parent {
+        ino: ROOT_INO,
+        owner: inherited(ROOT_INO)?,
+        is_new: false,
+        next_ino: table.next_ino,
+    };
+    for name in names {
+        let found = match parent.is_new {
+            true => None,
+            false => table.dir(parent.ino)?.get(name).copied(),
+        };
+        match found {
+            Some(ino) => {
+                parent.ino = ino;
+                parent.owner = inherited(ino)?;
+            }
+            None => {
+                ops.push(LogOp::Change(Op::Create {
+                    parent: parent.ino,
+                    name: name.clone(),
+                    ino: parent.next_ino,
+                    kind: Kind::Dir,
+                    mode: parent.owner.mode,
+                    uid: parent.owner.uid,
+                    gid: parent.owner.gid,
+                    target: None,
+                    mtime_ns: now,
+                }));
+                parent.ino = parent.next_ino;
+                parent.is_new = true;
+                parent.next_ino += 1;
+            }
+        }
+    }
+
+    Ok((ops, parent))
+}
+
+fn refuse(status: StatusCode, message: &str) -> ApiError {
+    ApiError {
+        status: status,
+        body: json!({ "error": message }),
+    }
+}
+
+/// True when two plain configs name the same bucket: store, region and endpoint.
+fn same_bucket(a: &plain::Config, b: &plain::Config) -> bool {
+    a.store == b.store && a.region == b.region && a.endpoint == b.endpoint
+}
+
+/// The table a diff side names: `head` or a snapshot.
+async fn table_at(disk: &Disk, reference: &str) -> Api<Table> {
+    if reference == "head" {
+        return Ok(disk.head().0);
+    }
+    if !is_snapshot_name(reference) {
+        return Err(refuse(StatusCode::BAD_REQUEST, "bad snapshot name"));
+    }
+
+    Ok(disk.snapshot_table(reference).await?.0)
+}
+
+fn tls_listener(listener: TcpListener, acceptor: TlsAcceptor) -> io::Result<TlsListener> {
+    let address = listener.local_addr()?;
+    let (sender, ready) = mpsc::channel(64);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let (acceptor, sender) = (acceptor.clone(), sender.clone());
+            tokio::spawn(async move {
+                if let Ok(Ok(stream)) =
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                {
+                    let _ = sender.send((stream, peer)).await;
+                }
+            });
+        }
+    });
+
+    Ok(TlsListener {
+        address: address,
+        ready: ready,
+    })
+}
+
+/// The ops that write a whole file of `len` bytes at `names`: missing parent directories, then
+/// the file, then its bytes. An existing file is emptied first and keeps its inode, which is
+/// returned with the ops.
+fn upload_ops(
+    table: &Table,
+    names: &[Vec<u8>],
+    owner: &OwnerQuery,
+    len: u64,
+) -> Result<(Vec<LogOp>, Ino), Refusal> {
+    let (mut ops, ino, existing) = file_ops(table, names, owner, now_ns())?;
+    if existing.is_some() {
+        ops.push(LogOp::Change(Op::SetAttr {
+            ino: ino,
+            mode: owner.mode,
+            uid: owner.uid,
+            gid: owner.gid,
+            size: Some(0),
+            mtime_ns: None,
+        }));
+    }
+    ops.push(LogOp::Write {
+        ino: ino,
+        offset: 0,
+        data_offset: 0,
+        len: len,
+    });
+
+    Ok((ops, ino))
+}
+
+/// The version of the entry at `names`: its inode and its ctime, which every change to the
+/// inode moves forward. None when there is no such entry.
+fn version(table: &Table, names: &[Vec<u8>]) -> Option<String> {
+    let ino = table.resolve(names).ok()?;
+
+    table
+        .inodes
+        .get(&ino)
+        .map(|inode| version_of(ino, inode.ctime_ns))
+}
+
+/// A version as callers see it.
+fn version_of(ino: Ino, ctime_ns: i64) -> String {
+    format!("{ino}-{ctime_ns}")
+}

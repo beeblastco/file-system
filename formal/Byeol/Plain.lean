@@ -1,0 +1,257 @@
+import Byeol.Table
+
+/-!
+Plain disks (`src/server/plain.rs`): the tree mirrored 1:1 to a customer's bucket, `exclude`
+prefixes that belong to another disk, and listings that bring outside edits in.
+
+Three parts:
+1. `checkNamespace`: `Plain::check_namespace`, which refuses a commit that makes a name at or
+   below an excluded prefix, on the numbered ops, refusing what the trial table refuses.
+   `checkBefore` is the check before F3 was fixed: on unnumbered ops, stopping at the first op
+   the trial refused. The code finds prefixes with a trie (`exclude.rs`); the model scans the
+   list, which `exclude::tests::trie_hides_what_the_scan_hides` and the replay tie together.
+2. `Mirror`: a round plans with the exclude list it read, then acts; `set_exclude` waits for a
+   round in flight (`gated`, the F4 fix). `changeExclude` is `POST /v1/disks/{id}/exclude`.
+3. `takesBucket`: what a listing does with a changed object at the key of a file (plain.rs:881,
+   `upload_outrun` plain.rs:1667).
+-/
+
+namespace Byeol.Plain
+
+/-- An excluded prefix as names, e.g. `agent/` is `[agent]`. -/
+abbrev Prefix := List Name
+
+/-- Where an op puts a name, and whether it is an empty directory (allowed at a prefix itself). -/
+def target : Op → Option (Ino × Name × Bool)
+  | .create p n _ k _ _ => some (p, n, k == .dir)
+  | .link p n _ => some (p, n, false)
+  | .rename _ _ np nn => some (np, nn, false)
+  | _ => none
+
+def namesChange (ops : List Op) : Bool := ops.any (fun op => (target op).isSome)
+
+/-- The op would put a name at or below `pre` in `t`. -/
+def intoPrefix (t : Table) (pre : Prefix) (op : Op) : Bool :=
+  match target op, pre.getLast?, pre.dropLast with
+  | some (parent, name, emptyDir), some last, above =>
+    let inside := match t.resolve pre with
+      | .ok dir => t.isInside parent dir Table.depthFuel
+      | .error _ => false
+    let at_ := (match t.resolve above with | .ok p => p == parent | .error _ => false) && name == last
+    inside || (at_ && !emptyDir)
+  | _, _, _ => false
+
+/-- The prefix directory moved and now holds entries (plain.rs:254). -/
+def filled (t : Table) (pre : Prefix) (before : Option Ino) : Bool :=
+  match t.resolve pre with
+  | .ok d => some d != before && (match t.dir d with | .ok es => !es.isEmpty | .error _ => false)
+  | .error _ => false
+
+/-- The ops one at a time on a trial table. With `stopOk` (the code before F3) an op the trial
+table refuses ends the check with "fine"; the code refuses instead. -/
+def checkLoop (stopOk : Bool) (prefixes : List Prefix) (before : List (Option Ino)) :
+    Table → List Op → Except Nat Unit
+  | _, [] => .ok ()
+  | t, op :: rest =>
+    if prefixes.any (fun pre => intoPrefix t pre op) then .error Errno.EACCES
+    else match t.applyOp op 0 with
+      | .error e => if stopOk then .ok () else .error e
+      | .ok t' =>
+        if (prefixes.zip before).any (fun (pre, b) => filled t' pre b) then .error Errno.EACCES
+        else checkLoop stopOk prefixes before t' rest
+
+def before (t : Table) (prefixes : List Prefix) : List (Option Ino) :=
+  prefixes.map (fun pre => (t.resolve pre).toOption)
+
+/-- The check before F3 was fixed: on the ops as the client sent them. -/
+def checkBefore (t : Table) (ops : List Op) (prefixes : List Prefix) : Except Nat Unit :=
+  if prefixes.isEmpty || !namesChange ops then .ok ()
+  else checkLoop true prefixes (before t prefixes) t ops
+
+/-- `check_namespace` as the code runs it: creates numbered first, and what the trial table
+refuses is refused. -/
+def checkNamespace (t : Table) (ops : List Op) (prefixes : List Prefix) : Except Nat Unit :=
+  let ops := (numberCreates ops t.nextIno).1
+  if prefixes.isEmpty || !namesChange ops then .ok ()
+  else checkLoop false prefixes (before t prefixes) t ops
+
+/-- The check looks at every op of the commit, each on the table the ops before it left. -/
+theorem checkLoop_examines_all {prefixes : List Prefix} {bs : List (Option Ino)} :
+    ∀ {t : Table} {ops : List Op}, checkLoop false prefixes bs t ops = .ok () →
+      ∀ k (hk : k < ops.length), ∃ tk, t.applyOps (ops.take k) 0 = .ok tk ∧
+        prefixes.all (fun pre => !intoPrefix tk pre ops[k]) = true := by
+  intro t ops
+  induction ops generalizing t with
+  | nil => intro _ k hk; cases hk
+  | cons op rest ih =>
+    intro h k hk
+    unfold checkLoop at h
+    split at h
+    · cases h
+    · rename_i hpre
+      split at h
+      · cases h
+      · rename_i t' ht'
+        split at h
+        · cases h
+        · cases k with
+          | zero =>
+            refine ⟨t, rfl, ?_⟩
+            simp only [List.getElem_cons_zero]
+            simpa [List.all_eq_true, List.any_eq_true] using hpre
+          | succ k =>
+            obtain ⟨tk, htk, hall⟩ := ih h k (by simp at hk; omega)
+            refine ⟨tk, ?_, by simpa using hall⟩
+            simp only [List.take_succ_cons, Table.applyOps, List.foldlM_cons]
+            unfold Table.applyOps at htk
+            simp only [bind, Except.bind, ht']
+            exact htk
+
+/-! ### The mirror and `set_exclude` -/
+
+abbrev Key := List Char
+
+def hidden (exclude : List Key) (key : Key) : Bool :=
+  exclude.any (fun p => p.isPrefixOf key || p.dropLast == key)
+
+/-- `gated` is the code: `set_exclude` waits for the round in flight (false: before F4). -/
+structure Mirror where
+  exclude : List Key
+  round : List Key
+  /-- Every bucket write or delete, with the exclude list in force when it was made. -/
+  done : List (Key × List Key)
+  deriving Repr, DecidableEq
+
+inductive MInput where
+  /-- A round plans to write or delete these keys, leaving out what its exclude list hides. -/
+  | plan (keys : List Key)
+  /-- The round makes its next bucket call. -/
+  | act
+  | setExclude (ex : List Key)
+  deriving Repr
+
+def mstep (gated : Bool) (m : Mirror) : MInput → Mirror
+  | .plan keys =>
+    if m.round.isEmpty then { m with round := keys.filter (fun k => !hidden m.exclude k) } else m
+  | .act =>
+    match m.round with
+    | k :: rest => { m with round := rest, done := m.done ++ [(k, m.exclude)] }
+    | [] => m
+  | .setExclude ex => if gated && !m.round.isEmpty then m else { m with exclude := ex }
+
+def mrun (gated : Bool) (inputs : List MInput) : Mirror :=
+  inputs.foldl (mstep gated) { exclude := [], round := [], done := [] }
+
+def MInv (m : Mirror) : Prop :=
+  (∀ k ∈ m.round, hidden m.exclude k = false) ∧ ∀ p ∈ m.done, hidden p.2 p.1 = false
+
+theorem minv_step {m : Mirror} (h : MInv m) (i : MInput) : MInv (mstep true m i) := by
+  obtain ⟨h1, h2⟩ := h
+  cases i with
+  | plan keys =>
+    simp only [mstep]
+    split
+    · refine ⟨fun k hk => ?_, h2⟩
+      simpa using (List.mem_filter.1 hk).2
+    · exact ⟨h1, h2⟩
+  | act =>
+    simp only [mstep]
+    split
+    · rename_i k rest hr
+      refine ⟨fun x hx => h1 x (by rw [hr]; exact List.mem_cons_of_mem _ hx), ?_⟩
+      intro p hp
+      simp only [List.mem_append, List.mem_singleton] at hp
+      rcases hp with hp | hp
+      · exact h2 p hp
+      · subst hp; exact h1 k (by rw [hr]; exact List.mem_cons_self)
+    · exact ⟨h1, h2⟩
+  | setExclude ex =>
+    simp only [mstep, Bool.true_and]
+    split
+    · exact ⟨h1, h2⟩
+    · rename_i hr
+      simp only [Bool.not_eq_true', Bool.not_eq_false, List.isEmpty_iff] at hr
+      refine ⟨fun k hk => (by rw [hr] at hk; cases hk), h2⟩
+
+/-- With `set_exclude` waiting for the round in flight, the bucket is never written or deleted
+at a key the exclude list in force hides. -/
+theorem mirror_respects_exclude (inputs : List MInput) :
+    ∀ p ∈ (mrun true inputs).done, hidden p.2 p.1 = false := by
+  suffices ∀ m, MInv m → MInv (inputs.foldl (mstep true) m) from
+    (this _ ⟨fun k hk => (by cases hk), fun p hp => (by cases hp)⟩).2
+  induction inputs with
+  | nil => intro m h; exact h
+  | cons i rest ih => intro m h; exact ih _ (minv_step h i)
+
+/-! ### What a listing does with a changed object -/
+
+/-- A file at a key as a listing sees it. Times are server nanoseconds for `ctime`, and the
+bucket's `last_modified` for `modified`. `intent` is the tag of an upload this server started
+to that key and has not settled (`Table::uploads`). -/
+structure Seen where
+  dirty : Bool
+  ctime : Nat
+  localTag : Nat
+  modified : Nat
+  intent : Option Nat
+  deriving Repr, DecidableEq
+
+/-- True when the listing replaces the file with the bucket's object (plain.rs:881, :1667). -/
+def takesBucket (s : Seen) : Bool :=
+  match s.intent with
+  | some t => if s.localTag == t then !(s.dirty && decide (s.ctime > s.modified)) else false
+  | none => !(s.dirty && decide (s.ctime > s.modified))
+
+/-- An object someone else wrote after the last local write (by the bucket's clock) wins; a
+local write that is newer than the object, or not yet in the bucket, stays. -/
+theorem takes_only_newer (s : Seen) (h : takesBucket s = true) (dirty : s.dirty = true) :
+    s.ctime ≤ s.modified := by
+  unfold takesBucket at h
+  split at h
+  · split at h
+    · simp [dirty] at h; exact h
+    · cases h
+  · simp [dirty] at h; exact h
+
+/-- When this server's own unsettled upload is what the listing finds, and the file changed
+since that upload started, the change wins, whatever the clocks say. -/
+theorem own_upload_never_wins (s : Seen) (t : Nat) (h : s.intent = some t) (changed : s.localTag ≠ t) :
+    takesBucket s = false := by
+  unfold takesBucket
+  simp [h, changed]
+
+/-! ### `POST /v1/disks/{id}/exclude` -/
+
+/-- The list after a change: `add` goes in, then `remove` comes out. The code keeps it sorted
+without repeats (a `BTreeSet`); membership is what the model states. -/
+def changeExclude (cur add remove : List Key) : List Key :=
+  (cur ++ add).filter (fun k => !remove.contains k)
+
+theorem changeExclude_mem {cur add remove : List Key} {k : Key} :
+    k ∈ changeExclude cur add remove ↔ (k ∈ cur ∨ k ∈ add) ∧ k ∉ remove := by
+  simp only [changeExclude, List.mem_filter, List.mem_append, Bool.not_eq_true']
+  have : remove.contains k = false ↔ k ∉ remove := by
+    cases h : remove.contains k <;> simp_all [List.contains_iff_mem]
+  rw [this]
+
+/-- Two changes that do not undo each other give the same list in either order: two callers
+adding at once both land, because the code runs changes one at a time. -/
+theorem changes_commute {cur a1 r1 a2 r2 : List Key} (d1 : ∀ k ∈ a1, k ∉ r2) (d2 : ∀ k ∈ a2, k ∉ r1)
+    (k : Key) :
+    k ∈ changeExclude (changeExclude cur a1 r1) a2 r2 ↔ k ∈ changeExclude (changeExclude cur a2 r2) a1 r1 := by
+  simp only [changeExclude_mem]
+  constructor
+  · rintro ⟨h1, n2⟩
+    rcases h1 with ⟨h0, n1⟩ | a2m
+    · rcases h0 with c | a1m
+      · exact ⟨Or.inl ⟨Or.inl c, n2⟩, n1⟩
+      · exact ⟨Or.inr a1m, n1⟩
+    · exact ⟨Or.inl ⟨Or.inr a2m, n2⟩, d2 k a2m⟩
+  · rintro ⟨h1, n1⟩
+    rcases h1 with ⟨h0, n2⟩ | a1m
+    · rcases h0 with c | a2m
+      · exact ⟨Or.inl ⟨Or.inl c, n1⟩, n2⟩
+      · exact ⟨Or.inr a2m, n2⟩
+    · exact ⟨Or.inl ⟨Or.inr a1m, n1⟩, d1 k a1m⟩
+
+end Byeol.Plain

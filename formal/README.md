@@ -1,0 +1,87 @@
+# A Lean 4 specification of Byeol
+
+A model of the Byeol server in Lean 4, with proofs, a replay that ties it to the real binary, and controls that show both can fail. Lean core only, no Mathlib. Toolchain `leanprover/lean4:v4.34.0`.
+
+## How it fits together
+
+- Lean proves properties of the model. `Audit.lean` checks that every theorem rests only on Lean's three standard axioms: no `sorry`, no `native_decide`, nothing `partial` or `unsafe`.
+- The replay ties the model to the code. `tests/formal_replay.rs` drives the real `byeol serve` through its admin API and wire protocol and records every step; `ReplayMain.lean` runs the model over the same steps and compares. It is a test, not a proof.
+- Controls test the tests. `Byeol/Controls.lean` proves broken variants fail the theorems (kernel-checked). The replay runs broken model variants (`--fault`) and damaged recordings, and must disagree with each.
+- `FINDINGS.md` lists the bugs this found and where each was fixed.
+
+## How to run
+
+From `formal/`, with `~/.elan/bin` on `PATH`:
+
+| Command                                                        | Does                                                                                                                                |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `scripts/replay.sh`                                            | Records the binary, builds and audits, replays, runs the injected faults and the damaged recordings. Exits non-zero on any problem. |
+| `lake build`                                                   | Builds the model, the proofs and the replay executable.                                                                             |
+| `lake env lean Audit.lean`                                     | The audit, then every front statement as the kernel holds it (`STATEMENTS.txt`).                                                    |
+| `lake exe byeol-replay [--fault <name>] replay/traces/*.jsonl` | Replays recordings.                                                                                                                 |
+
+From the repository root: `cargo test --test findings` runs one test per finding; `cargo test --test formal_replay evidence -- --ignored --nocapture` shows with strace that a restarted server syncs the log it replays (F1).
+
+## What is modelled
+
+| Module                              | Code                     | What                                                                                                                                                                                |
+| ----------------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Table`, `TableProofs`              | `table.rs`               | The inode table and every op: create, link, rename, setattr, unlink, write, reserve; resolve; restore's ctime stamping. Logical time: a ctime is the seq of the record that set it. |
+| `Api`, `Admin`                      | `admin.rs`               | Path checks (`components`), versions (`<ino>-<ctime>`), `if_version`, the ops each file call commits, HTTP status per errno.                                                        |
+| `Wal`                               | `disk.rs`                | The log, its synced prefix, the store's prefix, acknowledged durable commits; process crash and power loss as inputs; recovery. The commit clock across restarts.                   |
+| `Lease`, `LeaseProofs`, `LeaseTree` | `lease.rs`, `disk.rs`    | Whole lease, shared writers, delegations, recall with a deadline, shipping extension, the nest check on resume, flushes for snapshots.                                              |
+| `Token`                             | `proto.rs`, `conn.rs`    | Admission (signature, audience, expiry, revocation `iat < before`) and the life of a connection: the 5 s grace after expiry or revocation, read-only commits.                       |
+| `Snapshot`                          | `disk.rs`                | Snapshots, restore (one record, with or without `save_as`), branches as separate disks.                                                                                             |
+| `Orphans`                           | `orphans.rs`             | Removed files kept readable while a mount may hold them.                                                                                                                            |
+| `Plain`                             | `plain.rs`, `exclude.rs` | The exclude check, mirror rounds against exclude changes, exclude add/remove, a listing's choice between a local change and a bucket object.                                        |
+| `Stale`                             | `disk.rs`                | `Writers::stale`, which decides whether a writer that comes back gets its lease back.                                                                                               |
+
+## What is proved
+
+The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` has them as the kernel holds them. In short:
+
+- An fsync the server acknowledged survives any crash, and recovery yields a state reachable without the crash.
+- The commit clock: a new record is later than every ctime across restarts, and every record is later than all before it.
+- A file whose version (`<ino>-<ctime>`) is unchanged is the very inode that was read, unchanged since: `if_version` refuses a write after any change, and after the path came to name another file.
+- No path the API accepts escapes the disk: no empty, `.`, `..`, `/` or NUL name, at most 255 bytes, and a plain disk's key splits back into the same names.
+- While a client holds the whole lease only its connections commit. A commit gets past `conflicts` only with no other writer's delegation in the way. Delegations never overlap between writers, resumes included.
+- A recalled holder past its deadline commits nothing; over any run a holder recalled at `r` commits nothing from `r + 40 s` on, however much it ships.
+- A snapshot waits for every asked writer to ship or lose its place. A checkpoint never changes until dropped. A branch never affects its source. Restore yields exactly the checkpoint's tree, `save_as` keeps the pre-restore tree, an existing `save_as` is refused with 409, and a restore that cannot be written changes nothing.
+- Only a signed, unexpired, unrevoked mount token gets in, and every such token does. A connection answers nothing at or after `exp + 5 s` or `5 s` after a revocation reached it, and commits nothing with a read-only token.
+- A removed file stays readable while a connected mount holds it and goes once none does.
+- A plain disk never writes or deletes a key under a prefix excluded at that moment; its exclude check examines every op; exclude changes compose, so two callers adding at once both land.
+- A listing replaces a locally changed file only with an object stamped no earlier, and never with this server's own unsettled upload.
+- `Writers::stale` answers what its doc says.
+
+Each main theorem has a control in `Controls.lean` that breaks it. The `F*_was` controls are the code before each fix.
+
+## Replay
+
+Seven scenarios: file API, `if_version` across inodes, snapshots and restore, tokens, crash and restart, plain exclude, labels and exclude changes. Times are bound rather than predicted: the first answer that shows a seq's time binds it, later answers must agree, and times must rise with seq on each disk, which checks the commit clock on the binary. Injected faults: `revocation-le`, `no-exclude-check`, `no-restore-stamp`, `no-if-version`, `store-only-recovery`, and the code before four fixes: `old-exclude-check` (F3), `ctime-only-version` (F2), `two-record-restore` (F7), `labels-ignored`.
+
+## Admin API additions
+
+- Disk label. `PUT /v1/disks/{id}` takes an optional `"label"` (at most 255 bytes of UTF-8, no control characters, else 400). It is kept in the disk's store at `disks/<id>/label` as `{"label": "..."}`, for managed and plain disks, and survives restarts. Sent again, it replaces the label. The disk status has `"label"` when set. `GET /v1/disks` answers `{"disks": ["id", ...], "labels": {"id": "label", ...}}`.
+- Exclude changes. `POST /v1/disks/{id}/exclude` with `{"add": ["chat/k1/"], "remove": ["old/"]}` (either may be left out) adds, then removes, in one change, and answers `{"exclude": [...]}`, the list in force, sorted. Changes run one at a time under the rules of a full replace: entries checked (400), the whole lease and delegations recalled, a mirror round in flight finished, the config written durably, the bucket listed again. 409 for a disk that is not plain. Prefixes live in a trie (`exclude.rs`), so a key or an op is checked in time that grows with its depth, not with the number of prefixes.
+
+## Assumptions
+
+- A1: fsync means what POSIX says: synced bytes survive power loss. After a power loss a log keeps its synced prefix and maybe more, never a hole (the CRC catches a torn record).
+- A2: the object store is durable once a put returns, and one server runs per store prefix.
+- A3: HMAC-SHA256 signatures cannot be forged.
+- A4: the `conflicts` walk, with its `walked` set, reaches every ancestor; the model asks the question the walk answers.
+- A5: the lease model holds the directory tree still; renames that move delegated subtrees go through `conflicts` in the code but are not coupled to the lease model.
+- A6: one clock serves token `exp` (Unix seconds) and connection deadlines (monotonic `Instant`); a wall clock that jumps is not modelled.
+- A7: a plain disk's bucket stamps `last_modified` with a clock in step with the server's. With the bucket ahead, an older outside write can replace a newer acknowledged local one.
+- A8: after a restart the clock knows the times of replayed records only; records a checkpoint covers count through the ctimes they stamped.
+
+## GAPS
+
+- Leases, orphans, flushes and Watch/Notify are proved but not replayed against the binary, except what the focused tests in `tests/findings.rs` show.
+- N1 (inode numbers), N3 (resend detection) and N7 (read-only watch) have focused tests but no Lean model.
+- The FUSE client (`src/client/`) is not modelled; the replay speaks the wire protocol, no mount. The client's handling of a lease taken at the recall deadline is the existing lost-lease path (drop, log, EIO on fsync): a holder that ships within the deadline keeps the lease, and each commit it ships buys 5 s more, up to 40 s.
+- Garbage collection of shared segments (children markers, pending pins, condemned rounds, checkpoint horizon) is not modelled; branch isolation is proved at the table level.
+- The log model is per record: sealing, file rolls, upload order and a second server taking a disk over are abstracted.
+- The table model leaves out uid, gid, mtimes, extents and plain bookkeeping; file bytes are a list.
+- The exclude check in the code follows each op incrementally through the trie and compares a prefix's place with its place before that op; the model compares with the place at the start of the commit. They differ only for a commit that moves a prefix directory away and back.
+- Trace hooks inside `src/` (phase 2) are not done.

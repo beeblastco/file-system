@@ -1,0 +1,119 @@
+//! The object store behind a deployment and the layout of a disk inside it:
+//! `disks/<disk>/{owner, revoked, ckpt/<seq>, seg/<first seq>, snap/<name>, children/<disk>}`.
+
+use anyhow::{Context, bail};
+use futures_util::TryStreamExt;
+use object_store::aws::AmazonS3Builder;
+use object_store::gcp::GoogleCloudStorageBuilder;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path;
+use object_store::prefix::PrefixStore;
+use object_store::{ObjectMeta, ObjectStore};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Marker a branch leaves in each disk whose segments it reads, so that disk is not deleted.
+pub fn child(disk: &str, child: &str) -> Path {
+    Path::from(format!("disks/{disk}/children/{child}"))
+}
+
+pub fn children(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/children"))
+}
+
+pub fn ckpt(disk: &str, seq: u64) -> Path {
+    Path::from(format!("disks/{disk}/ckpt/{seq:020}"))
+}
+
+pub fn ckpts(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/ckpt"))
+}
+
+pub fn disk_root(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}"))
+}
+
+/// The prefix every disk lives under.
+pub fn disks() -> Path {
+    Path::from("disks")
+}
+
+/// Lists every object under `prefix`.
+pub async fn list(store: &dyn ObjectStore, prefix: &Path) -> object_store::Result<Vec<ObjectMeta>> {
+    store.list(Some(prefix)).try_collect().await
+}
+
+/// Opens `s3://bucket/prefix`, `gs://bucket/prefix` or `file:///abs/path`. Credentials, region
+/// and endpoint come from the provider's usual environment variables. For `file://` the
+/// directory is returned too, so segments can be hard linked into it instead of copied.
+pub fn open(url: &str) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<PathBuf>)> {
+    let parsed = url::Url::parse(url).context("--store is not a URL")?;
+    let bucket = format!(
+        "{}://{}",
+        parsed.scheme(),
+        parsed.host_str().unwrap_or_default()
+    );
+    let prefix = parsed.path().trim_matches('/');
+    let store: Arc<dyn ObjectStore> = match parsed.scheme() {
+        "file" => {
+            std::fs::create_dir_all(parsed.path())?;
+            let root = std::fs::canonicalize(parsed.path())?;
+            let local = LocalFileSystem::new_with_prefix(&root)?.with_automatic_cleanup(true);
+            return Ok((Arc::new(local), Some(root)));
+        }
+        "gs" => Arc::new(
+            GoogleCloudStorageBuilder::from_env()
+                .with_url(bucket)
+                .build()?,
+        ),
+        "s3" => Arc::new(AmazonS3Builder::from_env().with_url(bucket).build()?),
+        other => bail!("--store scheme {other} is not supported: use s3://, gs:// or file://"),
+    };
+    let store = if prefix.is_empty() {
+        store
+    } else {
+        Arc::new(PrefixStore::new(store, prefix))
+    };
+
+    Ok((store, None))
+}
+
+pub fn owner(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/owner"))
+}
+
+/// Which tokens of the disk are revoked, as JSON `{"before": <unix seconds>}`.
+/// The most the disk may hold, as `{"bytes": n, "inodes": n}`.
+pub fn limits(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/limits"))
+}
+
+/// The label an operator gave the disk, as `{"label": "..."}`.
+pub fn label(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/label"))
+}
+
+pub fn revoked(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/revoked"))
+}
+
+pub fn seg(disk: &str, obj: u64) -> Path {
+    Path::from(format!("disks/{disk}/seg/{obj:020}"))
+}
+
+pub fn segs(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/seg"))
+}
+
+pub fn snap(disk: &str, name: &str) -> Path {
+    Path::from(format!("disks/{disk}/snap/{name}"))
+}
+
+pub fn snaps(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/snap"))
+}
+
+/// The number a checkpoint or segment object is named after.
+pub fn tail_number(path: &Path) -> Option<u64> {
+    path.filename()?.parse().ok()
+}

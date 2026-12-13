@@ -1,0 +1,1289 @@
+//! The file tree of one disk: every inode, held in memory, and the rules for changing it.
+//! The maps are persistent, so a clone is cheap and shares structure. Commits, snapshots and
+//! checkpoints all lean on that.
+
+use super::extent::{BUCKET, Extent, ExtentMap};
+use crate::proto::{Attr, Ino, Kind, Node, Op, ROOT_INO};
+use imbl::{OrdMap, Vector};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub const MAX_DIFF_ENTRIES: usize = 100_000;
+pub const MAX_NAME_BYTES: usize = 255;
+pub const MAX_PATH_BYTES: usize = 4096;
+pub const MAX_TARGET_BYTES: usize = 4095;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Body {
+    Dir {
+        entries: OrdMap<Vec<u8>, Ino>,
+        parent: Ino,
+    },
+    /// `source` is set on a plain disk once the file has bytes in the bucket.
+    File {
+        extents: ExtentMap,
+        size: u64,
+        source: Option<Box<Source>>,
+    },
+    Symlink {
+        target: Vec<u8>,
+    },
+}
+
+/// One path that differs between two tables.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Change {
+    pub path: String,
+    pub change: ChangeKind,
+    pub kind: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Added,
+    Changed,
+    Removed,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Inode {
+    pub body: Body,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+/// An `Op` as it is stored in a segment: a write names its bytes by position instead of
+/// carrying them. `Change` never holds `Op::Write`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum LogOp {
+    Change(Op),
+    Write {
+        ino: Ino,
+        offset: u64,
+        data_offset: u64,
+        len: u64,
+    },
+    Plain(PlainOp),
+    /// Sets inode numbers `first..first + count` aside for a mount that makes inodes inside
+    /// its delegations. With `first` 0 the server picks it, as for a `Create` with `ino` 0.
+    Reserve {
+        first: Ino,
+        count: u64,
+    },
+}
+
+/// Mode and owner for something the server creates itself: a disk root or an API upload.
+#[derive(Clone, Copy, Debug)]
+pub struct Owner {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Where and when an op lands: the commit time and the segment position its writes point into.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub time_ns: i64,
+    pub obj: u64,
+    pub data_base: u64,
+}
+
+/// Bookkeeping of a plain disk, written only by the server itself: what its bucket holds and
+/// which object a file reads its bucket bytes from.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum PlainOp {
+    /// The bucket holds `key` as `object`: this server wrote it or saw it in a listing.
+    Stored { key: String, object: Stored },
+    /// The bucket no longer holds `key`.
+    Forgot { key: String },
+    /// File `ino` reads its bucket bytes from `source` from now on. Without `tag` the object is
+    /// the new content of the file, `size` bytes. With `tag` the object holds the file as it was
+    /// when its content had that tag, and when it still has that tag all of it is in the object.
+    Source {
+        ino: Ino,
+        source: Source,
+        size: u64,
+        tag: Option<u64>,
+    },
+    /// With `tag`, an upload of content with that tag to `key` is about to replace the object;
+    /// None once its bookkeeping is done or a listing has settled it.
+    Uploading { key: String, tag: Option<u64> },
+}
+
+/// Why an op or request was turned down. `code` is a Linux errno.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: i32,
+    pub message: String,
+}
+
+/// The object a plain file reads its bucket bytes from. A bucket extent keeps `off` equal to
+/// its file offset, so any object that holds those bytes at the same offsets can stand in.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Source {
+    pub key: String,
+    pub etag: Option<String>,
+}
+
+/// One object of a plain disk's bucket as the server knows it. `tag` is the content tag of
+/// what this server wrote there; None for what it saw in a listing or copied into place.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Stored {
+    pub etag: Option<String>,
+    pub tag: Option<u64>,
+}
+
+/// All inodes of a disk. `disks` names every disk whose segments the extents point into; the
+/// last one is the disk this table belongs to. `objects` is, for a plain disk, every object
+/// of its bucket by key below the prefix, as far as the server knows; empty otherwise.
+/// `uploads` are a plain disk's uploads that may have reached the bucket without their
+/// bookkeeping, by key, with the content tag each put there.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Table {
+    pub disks: Vector<String>,
+    pub inodes: OrdMap<Ino, Inode>,
+    pub next_ino: Ino,
+    pub objects: OrdMap<String, Stored>,
+    pub uploads: OrdMap<String, u64>,
+}
+
+impl LogOp {
+    /// True for plain bookkeeping that leaves the tree and the bytes of every file as they are.
+    pub fn is_bookkeeping(&self) -> bool {
+        matches!(
+            self,
+            LogOp::Plain(
+                PlainOp::Stored { .. }
+                    | PlainOp::Forgot { .. }
+                    | PlainOp::Source { tag: Some(_), .. }
+                    | PlainOp::Uploading { .. }
+            )
+        )
+    }
+}
+
+impl Refusal {
+    pub fn new(code: i32, message: &str) -> Self {
+        Self {
+            code: code,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl Table {
+    /// Applies one op. On error the table may be half changed: apply to a clone and drop it.
+    pub fn apply(&mut self, op: &LogOp, place: &Place) -> Result<(), Refusal> {
+        match op {
+            LogOp::Change(Op::Create {
+                parent,
+                name,
+                ino,
+                kind,
+                mode,
+                uid,
+                gid,
+                target,
+                mtime_ns,
+            }) => {
+                let owner = Owner {
+                    mode: *mode,
+                    uid: *uid,
+                    gid: *gid,
+                };
+                self.create(
+                    *parent,
+                    name,
+                    *ino,
+                    *kind,
+                    owner,
+                    target.as_deref(),
+                    *mtime_ns,
+                    place,
+                )
+            }
+            LogOp::Change(Op::Link { parent, name, ino }) => self.link(*parent, name, *ino, place),
+            LogOp::Change(Op::Rename {
+                parent,
+                name,
+                new_parent,
+                new_name,
+            }) => self.rename(*parent, name, *new_parent, new_name, place),
+            LogOp::Change(Op::SetAttr {
+                ino,
+                mode,
+                uid,
+                gid,
+                size,
+                mtime_ns,
+            }) => self.set_attr(*ino, *mode, *uid, *gid, *size, *mtime_ns, place),
+            LogOp::Change(Op::Unlink { parent, name }) => self.unlink(*parent, name, place),
+            LogOp::Change(Op::Write { .. }) => {
+                Err(Refusal::new(libc::EINVAL, "write without a data reference"))
+            }
+            LogOp::Write {
+                ino,
+                offset,
+                data_offset,
+                len,
+            } => self.write(*ino, *offset, *data_offset, *len, place),
+            LogOp::Plain(op) => {
+                self.apply_plain(op, place);
+                Ok(())
+            }
+            LogOp::Reserve { first, count } => {
+                self.next_ino = self.next_ino.max(first.saturating_add(*count));
+                Ok(())
+            }
+        }
+    }
+
+    /// Attributes of one inode the way a client sees them.
+    pub fn attr(&self, ino: Ino) -> Option<Attr> {
+        let inode = self.inodes.get(&ino)?;
+        let subdirs = match &inode.body {
+            Body::Dir { entries, .. } => entries
+                .values()
+                .filter(|child| self.is_dir(**child))
+                .count() as u32,
+            _ => 0,
+        };
+
+        Some(attr_of(ino, inode, subdirs))
+    }
+
+    /// The table a new branch starts from: same tree, extents still pointing at this disk.
+    pub fn branch(&self, new_disk: &str) -> Table {
+        let mut table = self.clone();
+        table.disks.push_back(new_disk.to_string());
+
+        table
+    }
+
+    /// Sum of all file sizes.
+    pub fn bytes(&self) -> u64 {
+        self.inodes
+            .values()
+            .map(|inode| {
+                if let Body::File { size, .. } = &inode.body {
+                    *size
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    /// Entries of a directory.
+    pub fn dir(&self, ino: Ino) -> Result<&OrdMap<Vec<u8>, Ino>, Refusal> {
+        match self.inodes.get(&ino).map(|inode| &inode.body) {
+            Some(Body::Dir { entries, .. }) => Ok(entries),
+            Some(_) => Err(Refusal::new(libc::ENOTDIR, "not a directory")),
+            None => Err(Refusal::new(libc::ENOENT, "no such inode")),
+        }
+    }
+
+    /// An empty disk: only the root directory.
+    pub fn fresh(disk: &str, root: Owner, time_ns: i64) -> Table {
+        let inode = Inode {
+            body: Body::Dir {
+                entries: OrdMap::new(),
+                parent: ROOT_INO,
+            },
+            mode: root.mode & 0o7777,
+            uid: root.uid,
+            gid: root.gid,
+            nlink: 1,
+            mtime_ns: time_ns,
+            ctime_ns: time_ns,
+        };
+
+        Table {
+            disks: Vector::unit(disk.to_string()),
+            inodes: OrdMap::unit(ROOT_INO, inode),
+            next_ino: ROOT_INO + 1,
+            objects: OrdMap::new(),
+            uploads: OrdMap::new(),
+        }
+    }
+
+    /// True when `ino` is `ancestor` or sits below it.
+    pub fn is_inside(&self, ino: Ino, ancestor: Ino) -> bool {
+        let mut current = ino;
+        loop {
+            if current == ancestor {
+                return true;
+            }
+            match self.parent(current) {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// The latest ctime of any inode. A commit made after this table has a later time.
+    pub fn latest_ctime(&self) -> i64 {
+        let ctimes = self.inodes.values().map(|inode| inode.ctime_ns);
+
+        ctimes.max().unwrap_or(0)
+    }
+
+    /// One inode the way `Tree` lists it. None when there is no such inode.
+    pub fn node(&self, ino: Ino) -> Option<Node> {
+        let attr = self.attr(ino)?;
+        let (entries, target) = match &self.inodes.get(&ino)?.body {
+            Body::Dir { entries, .. } => (
+                Some(
+                    entries
+                        .iter()
+                        .map(|(name, child)| (name.clone(), *child))
+                        .collect(),
+                ),
+                None,
+            ),
+            Body::File { .. } => (None, None),
+            Body::Symlink { target } => (None, Some(target.clone())),
+        };
+
+        Some(Node {
+            attr: attr,
+            entries: entries,
+            target: target,
+        })
+    }
+
+    /// Full dump for `Request::Tree`.
+    pub fn nodes(&self) -> Vec<Node> {
+        let mut subdirs: HashMap<Ino, u32> = HashMap::new();
+        for (ino, inode) in &self.inodes {
+            if let Body::Dir { parent, .. } = &inode.body {
+                if ino != parent {
+                    *subdirs.entry(*parent).or_default() += 1;
+                }
+            }
+        }
+
+        self.inodes
+            .iter()
+            .map(|(ino, inode)| Node {
+                attr: attr_of(*ino, inode, subdirs.get(ino).copied().unwrap_or(0)),
+                entries: match &inode.body {
+                    Body::Dir { entries, .. } => Some(
+                        entries
+                            .iter()
+                            .map(|(name, child)| (name.clone(), *child))
+                            .collect(),
+                    ),
+                    _ => None,
+                },
+                target: match &inode.body {
+                    Body::Symlink { target } => Some(target.clone()),
+                    _ => None,
+                },
+            })
+            .collect()
+    }
+
+    /// Index into `disks` of the disk this table belongs to.
+    pub fn own_disk(&self) -> u32 {
+        (self.disks.len() - 1) as u32
+    }
+
+    /// The directory above directory `ino`. None for the root and for anything else.
+    pub fn parent(&self, ino: Ino) -> Option<Ino> {
+        match self.inodes.get(&ino).map(|inode| &inode.body) {
+            Some(Body::Dir { parent, .. }) if *parent != ino => Some(*parent),
+            _ => None,
+        }
+    }
+
+    /// Walks `names` down from the root. Symlinks are not followed.
+    pub fn resolve(&self, names: &[Vec<u8>]) -> Result<Ino, Refusal> {
+        let mut ino = ROOT_INO;
+        for name in names {
+            ino = *self
+                .dir(ino)?
+                .get(name)
+                .ok_or_else(|| Refusal::new(libc::ENOENT, "no such file or directory"))?;
+        }
+
+        Ok(ino)
+    }
+
+    /// The segment objects of disk `disk` (an index into `disks`) that any file points into.
+    pub fn segments(&self, disk: u32) -> HashSet<u64> {
+        let files = self.inodes.values().filter_map(|inode| match &inode.body {
+            Body::File { extents, .. } => Some(extents),
+            _ => None,
+        });
+
+        files
+            .flat_map(|extents| extents.extents())
+            .filter(|extent| extent.disk == disk)
+            .map(|extent| extent.obj)
+            .collect()
+    }
+
+    /// Gives every inode that is not as it was in `before` the ctime `time_ns`, the time of the
+    /// restore that made this table, so mounts can tell which inodes it replaced.
+    pub fn stamp_changed(&mut self, before: &Table, time_ns: i64) {
+        let changed: Vec<Ino> = self
+            .inodes
+            .iter()
+            .filter(|(ino, inode)| before.inodes.get(*ino) != Some(*inode))
+            .map(|(ino, _)| *ino)
+            .collect();
+        for ino in changed {
+            if let Some(inode) = self.inodes.get_mut(&ino) {
+                inode.ctime_ns = time_ns;
+            }
+        }
+    }
+
+    /// Applies plain bookkeeping. A `Source` for a file that is gone changes nothing.
+    fn apply_plain(&mut self, op: &PlainOp, place: &Place) {
+        match op {
+            PlainOp::Stored { key, object } => {
+                self.objects.insert(key.clone(), object.clone());
+            }
+            PlainOp::Forgot { key } => {
+                self.objects.remove(key);
+            }
+            PlainOp::Uploading { key, tag } => match tag {
+                Some(tag) => {
+                    self.uploads.insert(key.clone(), *tag);
+                }
+                None => {
+                    self.uploads.remove(key);
+                }
+            },
+            PlainOp::Source {
+                ino,
+                source,
+                size,
+                tag,
+            } => {
+                let Some(inode) = self.inodes.get_mut(ino) else {
+                    return;
+                };
+                let Body::File {
+                    extents,
+                    size: current,
+                    source: current_source,
+                } = &mut inode.body
+                else {
+                    return;
+                };
+                let whole = tag.is_none_or(|tag| {
+                    tag == file_tag(extents, *current, current_source.as_deref())
+                });
+                if whole {
+                    *extents = ExtentMap::default();
+                    let object = Extent {
+                        disk: BUCKET,
+                        obj: 0,
+                        off: 0,
+                        len: *size,
+                    };
+                    extents.write(0, object);
+                    *current = *size;
+                }
+                *current_source = Some(Box::new(source.clone()));
+                if tag.is_none() {
+                    inode.ctime_ns = place.time_ns;
+                }
+            }
+        }
+    }
+
+    fn create(
+        &mut self,
+        parent: Ino,
+        name: &[u8],
+        ino: Ino,
+        kind: Kind,
+        owner: Owner,
+        target: Option<&[u8]>,
+        mtime_ns: i64,
+        place: &Place,
+    ) -> Result<(), Refusal> {
+        check_name(name)?;
+        if self.dir(parent)?.contains_key(name) {
+            return Err(Refusal::new(libc::EEXIST, "name already exists"));
+        }
+        if ino <= ROOT_INO || self.inodes.contains_key(&ino) {
+            return Err(Refusal::new(libc::EEXIST, "inode number is taken"));
+        }
+        let body = match (kind, target) {
+            (Kind::Dir, None) => Body::Dir {
+                entries: OrdMap::new(),
+                parent: parent,
+            },
+            (Kind::File, None) => Body::File {
+                extents: ExtentMap::default(),
+                size: 0,
+                source: None,
+            },
+            (Kind::Symlink, Some(target))
+                if !target.is_empty() && target.len() <= MAX_TARGET_BYTES =>
+            {
+                Body::Symlink {
+                    target: target.to_vec(),
+                }
+            }
+            _ => {
+                return Err(Refusal::new(
+                    libc::EINVAL,
+                    "a target belongs to a symlink and only to a symlink",
+                ));
+            }
+        };
+        let inode = Inode {
+            body: body,
+            mode: owner.mode & 0o7777,
+            uid: owner.uid,
+            gid: owner.gid,
+            nlink: 1,
+            mtime_ns: mtime_ns,
+            ctime_ns: place.time_ns,
+        };
+        self.inodes.insert(ino, inode);
+        self.entries_mut(parent, place)?.insert(name.to_vec(), ino);
+        self.next_ino = self.next_ino.max(ino.saturating_add(1));
+
+        Ok(())
+    }
+
+    /// Takes one link away from an inode and removes it when none are left.
+    fn drop_link(&mut self, ino: Ino, place: &Place) {
+        let gone = match self.inodes.get_mut(&ino) {
+            Some(inode) if inode.nlink > 1 => {
+                inode.nlink -= 1;
+                inode.ctime_ns = place.time_ns;
+                false
+            }
+            _ => true,
+        };
+        if gone {
+            self.inodes.remove(&ino);
+        }
+    }
+
+    /// Entries of a directory for changing. Also stamps the directory as changed.
+    fn entries_mut(
+        &mut self,
+        ino: Ino,
+        place: &Place,
+    ) -> Result<&mut OrdMap<Vec<u8>, Ino>, Refusal> {
+        let inode = self
+            .inodes
+            .get_mut(&ino)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such inode"))?;
+        inode.mtime_ns = place.time_ns;
+        inode.ctime_ns = place.time_ns;
+        match &mut inode.body {
+            Body::Dir { entries, .. } => Ok(entries),
+            _ => Err(Refusal::new(libc::ENOTDIR, "not a directory")),
+        }
+    }
+
+    fn is_dir(&self, ino: Ino) -> bool {
+        matches!(
+            self.inodes.get(&ino).map(|inode| &inode.body),
+            Some(Body::Dir { .. })
+        )
+    }
+
+    fn link(&mut self, parent: Ino, name: &[u8], ino: Ino, place: &Place) -> Result<(), Refusal> {
+        check_name(name)?;
+        if self.dir(parent)?.contains_key(name) {
+            return Err(Refusal::new(libc::EEXIST, "name already exists"));
+        }
+        let inode = self
+            .inodes
+            .get_mut(&ino)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such inode"))?;
+        if matches!(inode.body, Body::Dir { .. }) {
+            return Err(Refusal::new(
+                libc::EPERM,
+                "a directory cannot be hard linked",
+            ));
+        }
+        inode.nlink = inode
+            .nlink
+            .checked_add(1)
+            .ok_or_else(|| Refusal::new(libc::EMLINK, "too many links"))?;
+        inode.ctime_ns = place.time_ns;
+        self.entries_mut(parent, place)?.insert(name.to_vec(), ino);
+
+        Ok(())
+    }
+
+    fn rename(
+        &mut self,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+        place: &Place,
+    ) -> Result<(), Refusal> {
+        check_name(new_name)?;
+        let moved = *self
+            .dir(parent)?
+            .get(name)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such entry"))?;
+        let replaced = self.dir(new_parent)?.get(new_name).copied();
+        if replaced == Some(moved) {
+            return Ok(());
+        }
+        let moved_is_dir = self.is_dir(moved);
+        if moved_is_dir && self.is_inside(new_parent, moved) {
+            return Err(Refusal::new(
+                libc::EINVAL,
+                "a directory cannot move into itself",
+            ));
+        }
+        if let Some(replaced) = replaced {
+            match (moved_is_dir, self.dir(replaced)) {
+                (true, Ok(entries)) if entries.is_empty() => {}
+                (true, Ok(_)) => {
+                    return Err(Refusal::new(
+                        libc::ENOTEMPTY,
+                        "destination directory is not empty",
+                    ));
+                }
+                (true, Err(_)) => {
+                    return Err(Refusal::new(
+                        libc::ENOTDIR,
+                        "destination is not a directory",
+                    ));
+                }
+                (false, Ok(_)) => {
+                    return Err(Refusal::new(libc::EISDIR, "destination is a directory"));
+                }
+                (false, Err(_)) => {}
+            }
+            self.drop_link(replaced, place);
+        }
+        self.entries_mut(parent, place)?.remove(name);
+        self.entries_mut(new_parent, place)?
+            .insert(new_name.to_vec(), moved);
+        if let Some(inode) = self.inodes.get_mut(&moved) {
+            inode.ctime_ns = place.time_ns;
+            if let Body::Dir { parent, .. } = &mut inode.body {
+                *parent = new_parent;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn set_attr(
+        &mut self,
+        ino: Ino,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        mtime_ns: Option<i64>,
+        place: &Place,
+    ) -> Result<(), Refusal> {
+        let inode = self
+            .inodes
+            .get_mut(&ino)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such inode"))?;
+        if let Some(new_size) = size {
+            match &mut inode.body {
+                Body::File { extents, size, .. } => {
+                    extents.truncate(new_size);
+                    *size = new_size;
+                }
+                Body::Dir { .. } => {
+                    return Err(Refusal::new(libc::EISDIR, "a directory has no size to set"));
+                }
+                Body::Symlink { .. } => {
+                    return Err(Refusal::new(libc::EINVAL, "a symlink has no size to set"));
+                }
+            }
+            inode.mtime_ns = place.time_ns;
+        }
+        inode.mode = mode.map_or(inode.mode, |mode| mode & 0o7777);
+        inode.uid = uid.unwrap_or(inode.uid);
+        inode.gid = gid.unwrap_or(inode.gid);
+        inode.mtime_ns = mtime_ns.unwrap_or(inode.mtime_ns);
+        inode.ctime_ns = place.time_ns;
+
+        Ok(())
+    }
+
+    fn unlink(&mut self, parent: Ino, name: &[u8], place: &Place) -> Result<(), Refusal> {
+        let ino = *self
+            .dir(parent)?
+            .get(name)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such entry"))?;
+        if self.dir(ino).is_ok_and(|entries| !entries.is_empty()) {
+            return Err(Refusal::new(libc::ENOTEMPTY, "directory not empty"));
+        }
+        self.entries_mut(parent, place)?.remove(name);
+        self.drop_link(ino, place);
+
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        ino: Ino,
+        offset: u64,
+        data_offset: u64,
+        len: u64,
+        place: &Place,
+    ) -> Result<(), Refusal> {
+        let disk = self.own_disk();
+        let inode = self
+            .inodes
+            .get_mut(&ino)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such inode"))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Refusal::new(libc::EFBIG, "write runs past the largest file size"))?;
+        match &mut inode.body {
+            Body::File { extents, size, .. } => {
+                extents.write(
+                    offset,
+                    Extent {
+                        disk: disk,
+                        obj: place.obj,
+                        off: place.data_base + data_offset,
+                        len: len,
+                    },
+                );
+                *size = (*size).max(end);
+            }
+            Body::Dir { .. } => {
+                return Err(Refusal::new(libc::EISDIR, "cannot write to a directory"));
+            }
+            Body::Symlink { .. } => {
+                return Err(Refusal::new(libc::EINVAL, "cannot write to a symlink"));
+            }
+        }
+        inode.mtime_ns = place.time_ns;
+        inode.ctime_ns = place.time_ns;
+
+        Ok(())
+    }
+}
+
+/// Rejects names that could escape a directory or that no filesystem accepts.
+pub fn check_name(name: &[u8]) -> Result<(), Refusal> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
+    {
+        return Err(Refusal::new(libc::EINVAL, "invalid name"));
+    }
+    if name.len() > MAX_NAME_BYTES {
+        return Err(Refusal::new(
+            libc::ENAMETOOLONG,
+            "name is longer than 255 bytes",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Lists the paths that differ between two tables of one disk family, sorted by path. The bool
+/// is true when the list was cut at `MAX_DIFF_ENTRIES`. Paths longer than `MAX_PATH_BYTES` are
+/// not descended into.
+pub fn diff(from: &Table, to: &Table) -> (Vec<Change>, bool) {
+    let mut changes = Vec::new();
+    let mut stack = vec![(String::new(), Some(ROOT_INO), Some(ROOT_INO))];
+    while let Some((prefix, old_dir, new_dir)) = stack.pop() {
+        let old_entries = old_dir.and_then(|ino| from.dir(ino).ok());
+        let new_entries = new_dir.and_then(|ino| to.dir(ino).ok());
+        let names: BTreeSet<&Vec<u8>> = old_entries
+            .into_iter()
+            .chain(new_entries)
+            .flat_map(|entries| entries.keys())
+            .collect();
+        for name in names {
+            if changes.len() >= MAX_DIFF_ENTRIES {
+                changes.sort_by(|a: &Change, b: &Change| a.path.cmp(&b.path));
+                return (changes, true);
+            }
+            let path = format!("{prefix}/{}", String::from_utf8_lossy(name));
+            let old_ino = old_entries.and_then(|entries| entries.get(name)).copied();
+            let new_ino = new_entries.and_then(|entries| entries.get(name)).copied();
+            let old = old_ino.and_then(|ino| from.inodes.get(&ino));
+            let new = new_ino.and_then(|ino| to.inodes.get(&ino));
+            let change = match (old, new) {
+                (Some(old), Some(new)) if same(old, new) => None,
+                (Some(_), Some(new)) => Some((ChangeKind::Changed, new)),
+                (Some(old), None) => Some((ChangeKind::Removed, old)),
+                (None, Some(new)) => Some((ChangeKind::Added, new)),
+                (None, None) => None,
+            };
+            if let Some((change, inode)) = change {
+                changes.push(Change {
+                    path: path.clone(),
+                    change: change,
+                    kind: kind_name(kind_of(inode)),
+                });
+            }
+            let old_child = old_ino.filter(|ino| from.is_dir(*ino));
+            let new_child = new_ino.filter(|ino| to.is_dir(*ino));
+            if (old_child.is_some() || new_child.is_some()) && path.len() <= MAX_PATH_BYTES {
+                stack.push((path, old_child, new_child));
+            }
+        }
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+
+    (changes, false)
+}
+
+/// A fingerprint of a file's content: the same extents, size and source give the same tag.
+/// Plain disks use it to tell whether a file changed while its bytes went to the bucket.
+pub fn file_tag(extents: &ExtentMap, size: u64, source: Option<&Source>) -> u64 {
+    let bytes = bincode::serialize(&(extents, size, source)).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+
+    u64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
+}
+
+/// Lower-case name of a kind for JSON.
+pub fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Dir => "dir",
+        Kind::File => "file",
+        Kind::Symlink => "symlink",
+    }
+}
+
+fn attr_of(ino: Ino, inode: &Inode, subdirs: u32) -> Attr {
+    let (size, nlink) = match &inode.body {
+        Body::Dir { .. } => (0, 2 + subdirs),
+        Body::File { size, .. } => (*size, inode.nlink),
+        Body::Symlink { target } => (target.len() as u64, inode.nlink),
+    };
+
+    Attr {
+        ino: ino,
+        kind: kind_of(inode),
+        mode: inode.mode,
+        uid: inode.uid,
+        gid: inode.gid,
+        size: size,
+        nlink: nlink,
+        mtime_ns: inode.mtime_ns,
+        ctime_ns: inode.ctime_ns,
+    }
+}
+
+fn kind_of(inode: &Inode) -> Kind {
+    match inode.body {
+        Body::Dir { .. } => Kind::Dir,
+        Body::File { .. } => Kind::File,
+        Body::Symlink { .. } => Kind::Symlink,
+    }
+}
+
+/// True when two inodes look the same to a reader. A directory compares by mode and owner only:
+/// its children are compared on their own.
+fn same(old: &Inode, new: &Inode) -> bool {
+    let same_meta = old.mode == new.mode && old.uid == new.uid && old.gid == new.gid;
+    match (&old.body, &new.body) {
+        (Body::Dir { .. }, Body::Dir { .. }) => same_meta,
+        (old_body, new_body) => same_meta && old_body == new_body && old.mtime_ns == new.mtime_ns,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLACE: Place = Place {
+        time_ns: 7,
+        obj: 1,
+        data_base: 100,
+    };
+
+    fn create(parent: Ino, name: &str, ino: Ino, kind: Kind) -> LogOp {
+        let target = (kind == Kind::Symlink).then(|| b"target".to_vec());
+
+        LogOp::Change(Op::Create {
+            parent: parent,
+            name: name.as_bytes().to_vec(),
+            ino: ino,
+            kind: kind,
+            mode: 0o644,
+            uid: 1,
+            gid: 1,
+            target: target,
+            mtime_ns: 5,
+        })
+    }
+
+    fn code(result: Result<(), Refusal>) -> i32 {
+        result.unwrap_err().code
+    }
+
+    fn rename(parent: Ino, name: &str, new_parent: Ino, new_name: &str) -> LogOp {
+        LogOp::Change(Op::Rename {
+            parent: parent,
+            name: name.as_bytes().to_vec(),
+            new_parent: new_parent,
+            new_name: new_name.as_bytes().to_vec(),
+        })
+    }
+
+    fn table() -> Table {
+        Table::fresh(
+            "d",
+            Owner {
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+            0,
+        )
+    }
+
+    fn unlink(parent: Ino, name: &str) -> LogOp {
+        LogOp::Change(Op::Unlink {
+            parent: parent,
+            name: name.as_bytes().to_vec(),
+        })
+    }
+
+    #[test]
+    fn create_checks_names_parents_and_inos() {
+        let mut table = table();
+        table
+            .apply(&create(1, "file", 2, Kind::File), &PLACE)
+            .unwrap();
+
+        for bad in ["", ".", "..", "a/b", "a\0b"] {
+            assert_eq!(
+                code(table.apply(&create(1, bad, 9, Kind::File), &PLACE)),
+                libc::EINVAL,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            code(table.apply(&create(1, &"x".repeat(256), 9, Kind::File), &PLACE)),
+            libc::ENAMETOOLONG
+        );
+        assert_eq!(
+            code(table.apply(&create(1, "file", 9, Kind::File), &PLACE)),
+            libc::EEXIST
+        );
+        assert_eq!(
+            code(table.apply(&create(1, "other", 2, Kind::File), &PLACE)),
+            libc::EEXIST
+        );
+        assert_eq!(
+            code(table.apply(&create(1, "other", 1, Kind::File), &PLACE)),
+            libc::EEXIST
+        );
+        assert_eq!(
+            code(table.apply(&create(2, "child", 9, Kind::File), &PLACE)),
+            libc::ENOTDIR
+        );
+        assert_eq!(
+            code(table.apply(&create(77, "child", 9, Kind::File), &PLACE)),
+            libc::ENOENT
+        );
+        assert_eq!(table.next_ino, 3);
+    }
+
+    #[test]
+    fn create_wants_a_target_only_for_symlinks() {
+        let mut table = table();
+        let mut with_target = create(1, "f", 2, Kind::File);
+        if let LogOp::Change(Op::Create { target, .. }) = &mut with_target {
+            *target = Some(b"x".to_vec());
+        }
+        let mut without_target = create(1, "s", 3, Kind::Symlink);
+        if let LogOp::Change(Op::Create { target, .. }) = &mut without_target {
+            *target = None;
+        }
+
+        assert_eq!(code(table.apply(&with_target, &PLACE)), libc::EINVAL);
+        assert_eq!(code(table.apply(&without_target, &PLACE)), libc::EINVAL);
+        table
+            .apply(&create(1, "s", 3, Kind::Symlink), &PLACE)
+            .unwrap();
+        assert_eq!(table.attr(3).unwrap().size, 6);
+    }
+
+    #[test]
+    fn diff_lists_added_removed_and_changed_paths() {
+        let mut old = table();
+        old.apply(&create(1, "dir", 2, Kind::Dir), &PLACE).unwrap();
+        old.apply(&create(2, "keep", 3, Kind::File), &PLACE)
+            .unwrap();
+        old.apply(&create(2, "gone", 4, Kind::File), &PLACE)
+            .unwrap();
+        old.apply(&create(2, "edit", 5, Kind::File), &PLACE)
+            .unwrap();
+        let mut new = old.clone();
+        new.apply(&unlink(2, "gone"), &PLACE).unwrap();
+        new.apply(
+            &LogOp::Write {
+                ino: 5,
+                offset: 0,
+                data_offset: 0,
+                len: 3,
+            },
+            &PLACE,
+        )
+        .unwrap();
+        new.apply(&create(1, "sub", 6, Kind::Dir), &PLACE).unwrap();
+        new.apply(&create(6, "new", 7, Kind::File), &PLACE).unwrap();
+
+        let (changes, cut) = diff(&old, &new);
+        let seen: Vec<(&str, ChangeKind)> = changes
+            .iter()
+            .map(|change| (change.path.as_str(), change.change))
+            .collect();
+        assert!(!cut);
+        assert_eq!(
+            seen,
+            vec![
+                ("/dir/edit", ChangeKind::Changed),
+                ("/dir/gone", ChangeKind::Removed),
+                ("/sub", ChangeKind::Added),
+                ("/sub/new", ChangeKind::Added),
+            ]
+        );
+        assert_eq!(diff(&old, &old).0, vec![]);
+    }
+
+    #[test]
+    fn link_and_unlink_count_links() {
+        let mut table = table();
+        table.apply(&create(1, "a", 2, Kind::File), &PLACE).unwrap();
+        table.apply(&create(1, "d", 3, Kind::Dir), &PLACE).unwrap();
+        table
+            .apply(
+                &LogOp::Change(Op::Link {
+                    parent: 3,
+                    name: b"b".to_vec(),
+                    ino: 2,
+                }),
+                &PLACE,
+            )
+            .unwrap();
+
+        assert_eq!(table.attr(2).unwrap().nlink, 2);
+        assert_eq!(
+            code(table.apply(
+                &LogOp::Change(Op::Link {
+                    parent: 1,
+                    name: b"dd".to_vec(),
+                    ino: 3
+                }),
+                &PLACE
+            )),
+            libc::EPERM
+        );
+        assert_eq!(
+            code(table.apply(
+                &LogOp::Change(Op::Link {
+                    parent: 1,
+                    name: b"x".to_vec(),
+                    ino: 99
+                }),
+                &PLACE
+            )),
+            libc::ENOENT
+        );
+        assert_eq!(code(table.apply(&unlink(1, "d"), &PLACE)), libc::ENOTEMPTY);
+        table.apply(&unlink(1, "a"), &PLACE).unwrap();
+        assert_eq!(table.attr(2).unwrap().nlink, 1);
+        table.apply(&unlink(3, "b"), &PLACE).unwrap();
+        assert!(table.attr(2).is_none());
+        assert_eq!(code(table.apply(&unlink(3, "b"), &PLACE)), libc::ENOENT);
+        table.apply(&unlink(1, "d"), &PLACE).unwrap();
+        assert_eq!(table.inodes.len(), 1);
+    }
+
+    #[test]
+    fn nodes_report_directory_link_counts() {
+        let mut table = table();
+        table.apply(&create(1, "a", 2, Kind::Dir), &PLACE).unwrap();
+        table.apply(&create(1, "b", 3, Kind::Dir), &PLACE).unwrap();
+        table.apply(&create(1, "f", 4, Kind::File), &PLACE).unwrap();
+
+        let nodes = table.nodes();
+        assert_eq!(nodes[0].attr.nlink, 4);
+        assert_eq!(nodes[1].attr.nlink, 2);
+        assert_eq!(nodes[0].entries.as_ref().unwrap().len(), 3);
+        assert_eq!(table.attr(1).unwrap(), nodes[0].attr);
+    }
+
+    #[test]
+    fn rename_replaces_and_guards_directories() {
+        let mut table = table();
+        table.apply(&create(1, "a", 2, Kind::Dir), &PLACE).unwrap();
+        table.apply(&create(2, "b", 3, Kind::Dir), &PLACE).unwrap();
+        table.apply(&create(1, "f", 4, Kind::File), &PLACE).unwrap();
+        table.apply(&create(1, "g", 5, Kind::File), &PLACE).unwrap();
+
+        assert_eq!(
+            code(table.apply(&rename(1, "a", 3, "loop"), &PLACE)),
+            libc::EINVAL
+        );
+        assert_eq!(
+            code(table.apply(&rename(1, "a", 2, "self"), &PLACE)),
+            libc::EINVAL
+        );
+        assert_eq!(
+            code(table.apply(&rename(1, "f", 1, "a"), &PLACE)),
+            libc::EISDIR
+        );
+        assert_eq!(
+            code(table.apply(&rename(1, "a", 1, "f"), &PLACE)),
+            libc::ENOTDIR
+        );
+        assert_eq!(
+            code(table.apply(&rename(1, "missing", 1, "x"), &PLACE)),
+            libc::ENOENT
+        );
+        assert_eq!(
+            code(table.apply(&rename(1, "f", 1, "bad/name"), &PLACE)),
+            libc::EINVAL
+        );
+        table.apply(&rename(1, "f", 1, "g"), &PLACE).unwrap();
+        assert!(table.attr(5).is_none());
+        assert_eq!(table.resolve(&[b"g".to_vec()]).unwrap(), 4);
+        table.apply(&rename(2, "b", 1, "moved"), &PLACE).unwrap();
+        assert_eq!(table.resolve(&[b"moved".to_vec()]).unwrap(), 3);
+        table.apply(&rename(1, "a", 3, "inside"), &PLACE).unwrap();
+        assert_eq!(
+            table
+                .resolve(&[b"moved".to_vec(), b"inside".to_vec()])
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn stamp_changed_marks_only_what_a_restore_changes() {
+        let mut checkpoint = table();
+        for (name, ino) in [("same", 2), ("edited", 3), ("removed", 4)] {
+            checkpoint
+                .apply(&create(ROOT_INO, name, ino, Kind::File), &PLACE)
+                .unwrap();
+        }
+        let mut live = checkpoint.clone();
+        live.apply(
+            &LogOp::Write {
+                ino: 3,
+                offset: 0,
+                data_offset: 0,
+                len: 4,
+            },
+            &PLACE,
+        )
+        .unwrap();
+        live.apply(&unlink(ROOT_INO, "removed"), &PLACE).unwrap();
+        let mut restored = checkpoint.clone();
+        restored.stamp_changed(&live, 99);
+        let ctime = |ino: Ino| restored.inodes[&ino].ctime_ns;
+        assert_eq!((ctime(2), ctime(3), ctime(4)), (7, 99, 99));
+        assert_eq!(ctime(ROOT_INO), 99);
+    }
+
+    #[test]
+    fn write_and_truncate_track_size() {
+        let mut table = table();
+        table.apply(&create(1, "f", 2, Kind::File), &PLACE).unwrap();
+        table.apply(&create(1, "d", 3, Kind::Dir), &PLACE).unwrap();
+        table
+            .apply(
+                &LogOp::Write {
+                    ino: 2,
+                    offset: 10,
+                    data_offset: 4,
+                    len: 6,
+                },
+                &PLACE,
+            )
+            .unwrap();
+
+        assert_eq!(table.attr(2).unwrap().size, 16);
+        assert_eq!(
+            code(table.apply(
+                &LogOp::Write {
+                    ino: 3,
+                    offset: 0,
+                    data_offset: 0,
+                    len: 1
+                },
+                &PLACE
+            )),
+            libc::EISDIR
+        );
+        assert_eq!(
+            code(table.apply(
+                &LogOp::Write {
+                    ino: 9,
+                    offset: 0,
+                    data_offset: 0,
+                    len: 1
+                },
+                &PLACE
+            )),
+            libc::ENOENT
+        );
+        assert_eq!(
+            code(table.apply(
+                &LogOp::Write {
+                    ino: 2,
+                    offset: u64::MAX,
+                    data_offset: 0,
+                    len: 2
+                },
+                &PLACE
+            )),
+            libc::EFBIG
+        );
+        let shrink = LogOp::Change(Op::SetAttr {
+            ino: 2,
+            mode: Some(0o17777),
+            uid: None,
+            gid: None,
+            size: Some(12),
+            mtime_ns: None,
+        });
+        table.apply(&shrink, &PLACE).unwrap();
+        assert_eq!(table.attr(2).unwrap().size, 12);
+        assert_eq!(table.attr(2).unwrap().mode, 0o7777);
+        let Body::File { extents, .. } = &table.inodes.get(&2).unwrap().body else {
+            panic!("not a file")
+        };
+        assert_eq!(
+            extents.resolve(0, 100)[0].extent,
+            Extent {
+                disk: 0,
+                obj: 1,
+                off: 104,
+                len: 2
+            }
+        );
+        let grow_dir = LogOp::Change(Op::SetAttr {
+            ino: 3,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: Some(1),
+            mtime_ns: None,
+        });
+        assert_eq!(code(table.apply(&grow_dir, &PLACE)), libc::EISDIR);
+    }
+}

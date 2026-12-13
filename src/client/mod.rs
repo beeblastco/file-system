@@ -1,0 +1,331 @@
+//! `byeol mount`: a FUSE client that works on an in-memory copy of the disk and a local data
+//! cache. A lone writer ships what changed about once a second; several writers share the disk
+//! and see each other's changes as soon as they reach the server, which tells every mount when
+//! to pull.
+//!
+//! What several writers get: a namespace change (create, mkdir, rename, unlink, chmod, link)
+//! is applied by the server before the call returns, so O_EXCL and EEXIST hold across mounts,
+//! and the mount has taken in what others did before it, so a lock file protocol such as git's
+//! `index.lock` works across mounts. File data is close-to-open: a close or fsync returns once
+//! the server has the file's data, so the API reads it at once and the other mounts after
+//! their next pull, which the server asks for at once. Bytes that two mounts write at the same
+//! place end up as the server took them last, and every mount converges to that. O_APPEND is
+//! not atomic across mounts: each mount appends at the end it knows, so two mounts appending
+//! to one file at once can overwrite each other's lines, as on NFS. Use one file per writer,
+//! or a lock file made with O_EXCL.
+//!
+//! A file that is removed or renamed over, by another mount, the API or this mount, stays
+//! readable where it is open or mapped, as on a local filesystem: with its size and its bytes,
+//! until the last close. The mount reads what it has not cached from the server, which keeps
+//! a removed file while any mount says its kernel holds it. A restore is different on purpose:
+//! a file it replaced or removed answers ESTALE where it is still open, and a mapping of it
+//! gets SIGBUS, so nothing keeps working on content that was rolled back. A server restart
+//! forgets removed files: then only the bytes a mount had cached stay readable.
+//!
+//! A directory a writer makes is delegated to it: inside, it creates, links, renames, removes
+//! and closes at the speed of a lone writer, and ships what it did about once a second, in
+//! order, or at fsync. The others read what it shipped, as a read-only mount reads the holder
+//! of the whole lease. A namespace change inside from anyone else, or a restore, recalls the
+//! delegation: it waits until the holder shipped everything, so O_EXCL and EEXIST still hold
+//! and the change sees all of it. A holder silent for 5 s by then loses its place, as the
+//! holder of the whole lease does.
+//!
+//! A writer that lost its place with changes the server never had drops them, lists them in
+//! the log and turns read-only. From then on every fsync answers EIO, and so does the close of
+//! a file whose changes it dropped, until the disk is mounted again.
+
+mod fs;
+mod link;
+mod ranges;
+mod shared;
+mod table;
+
+use crate::proto::{Lease, Request, Response};
+use anyhow::{Context, bail};
+use fs::{Banner, ByeolFs, OpStats};
+use fuser::{MountOption, Notifier, Session};
+use link::{Link, Stats, Target, TokenSource};
+use shared::Shared;
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use std::ffi::OsStr;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
+use table::{Stale, Table};
+
+const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
+const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
+                     [--read-only] [--max-dirty-bytes <n>] [--op-stats] <mountpoint>\n\
+                     or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect";
+
+struct Options {
+    ca: Option<PathBuf>,
+    cache_dir: PathBuf,
+    max_dirty_bytes: u64,
+    mountpoint: PathBuf,
+    op_stats: bool,
+    read_only: bool,
+    server: String,
+    tls: bool,
+    token_file: Option<PathBuf>,
+}
+
+/// Mounts a disk. `args` are the command line arguments after `mount`.
+pub fn main(args: &[String]) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let options = parse(args)?;
+    let token = match (
+        std::env::var("BYEOL_TOKEN").ok(),
+        options.token_file.clone(),
+    ) {
+        (Some(_), Some(_)) => bail!("set BYEOL_TOKEN or --token-file, not both"),
+        (Some(token), None) => TokenSource::Fixed(token),
+        (None, Some(path)) => TokenSource::File(path),
+        (None, None) => bail!("BYEOL_TOKEN is not set and there is no --token-file\n{USAGE}"),
+    };
+    if !options.tls && !is_loopback(&options.server) {
+        eprintln!(
+            "byeol: warning: {} is not this host and --tls is off: the token and file data travel in the clear",
+            options.server
+        );
+    }
+    let client_id = random_id()?;
+    let stats = Arc::new(Stats::default());
+    let closing = Arc::new(AtomicBool::new(false));
+    let target = Target {
+        ca: options.ca.clone(),
+        client_id: client_id.clone(),
+        server: options.server.clone(),
+        tls: options.tls,
+        token: token,
+    };
+    let watch_target = target.clone();
+    let mut link = Link::connect(target, Arc::clone(&stats), Arc::clone(&closing))?;
+    let nodes = match link.call(&Request::Tree, None)? {
+        Response::Tree {
+            head_seq, nodes, ..
+        } => {
+            link.saw(head_seq);
+            nodes
+        }
+        Response::Error { code, message } => {
+            bail!("the server refused Tree: {message} (errno {code})")
+        }
+        _ => bail!("the server answered Tree with something else"),
+    };
+    let disk = link.welcome().disk.clone();
+    let lease = link.welcome().lease;
+    let read_only = options.read_only || lease == Lease::ReadOnly;
+    let cache_dir = options.cache_dir.join(format!("byeol-{client_id}"));
+    let next_ino = link.welcome().next_ino;
+    let table = Table::load(nodes, next_ino, cache_dir.clone(), lease != Lease::Whole)
+        .with_context(|| format!("preparing the cache in {}", cache_dir.display()))?;
+    let (notices, stale) = channel();
+    let shared = Arc::new(Shared::new(
+        table,
+        link,
+        Arc::clone(&stats),
+        Arc::clone(&closing),
+        cache_dir.clone(),
+        options.max_dirty_bytes,
+        read_only,
+        notices,
+    ));
+
+    let banner = Banner {
+        disk: disk,
+        lease: match lease {
+            Lease::Whole => "whole",
+            Lease::Shared => "shared",
+            Lease::ReadOnly => "read-only",
+        },
+        started: started,
+    };
+    let ops = Arc::new(OpStats::default());
+    let writeback = !read_only && lease == Lease::Whole;
+    let filesystem = ByeolFs::new(Arc::clone(&shared), banner, Arc::clone(&ops), writeback);
+    let mut session = match Session::new(filesystem, &options.mountpoint, &mount_options(read_only))
+    {
+        Ok(session) => session,
+        Err(error) => {
+            shared.bye();
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            return Err(error)
+                .with_context(|| format!("mounting on {}", options.mountpoint.display()));
+        }
+    };
+    let mut unmounter = session.unmount_callable();
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            let _ = unmounter.unmount();
+        }
+    });
+    let background = Arc::clone(&shared);
+    let notifier = session.notifier();
+    std::thread::spawn(move || tell_kernel(&notifier, stale));
+    let worker = std::thread::spawn(move || background.run());
+    let (watcher, watch_closing) = (Arc::clone(&shared), Arc::clone(&closing));
+    std::thread::spawn(move || {
+        link::watch(&watch_target, &watch_closing, |head_seq, wanted| {
+            watcher.notified(head_seq, wanted)
+        })
+    });
+
+    let served = session.run();
+    drop(session);
+    closing.store(true, Ordering::Relaxed);
+    shared.kick();
+    let _ = worker.join();
+    let shipped = shared.ship(true);
+    shared.bye();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    if options.op_stats {
+        eprintln!("byeol: fuse requests: {}", ops.report());
+    }
+    eprintln!(
+        "byeol: unmounted: {} round trips, {} bytes shipped, {} bytes fetched, {} ms waited on server, \
+         cache hits {} misses {}, {} commits not resent, {} reconnects",
+        stats.round_trips.load(Ordering::Relaxed),
+        stats.bytes_shipped.load(Ordering::Relaxed),
+        stats.bytes_fetched.load(Ordering::Relaxed),
+        stats.wait_micros.load(Ordering::Relaxed) / 1000,
+        stats.cache_hits.load(Ordering::Relaxed),
+        stats.cache_misses.load(Ordering::Relaxed),
+        stats.commits_not_resent.load(Ordering::Relaxed),
+        stats.reconnects.load(Ordering::Relaxed),
+    );
+    if shared.lost() {
+        bail!("the lease was lost while changes had not reached the server; they are listed above");
+    }
+    if let Err(error) = shipped {
+        let left = shared.unshipped();
+        bail!(
+            "NOT SHIPPED: {} bytes of file data and {} metadata changes were lost: {error:#}",
+            left.bytes,
+            left.ops
+        );
+    }
+    served.context("the FUSE session failed")?;
+
+    Ok(())
+}
+
+/// How the kernel mounts the disk. `NoSuid` and `NoDev`: a file another writer of the disk made
+/// never runs with its owner's rights or opens a device on this host.
+fn mount_options(read_only: bool) -> Vec<MountOption> {
+    let mut options = vec![
+        MountOption::FSName("byeol".to_string()),
+        MountOption::Subtype("byeol".to_string()),
+        MountOption::DefaultPermissions,
+        MountOption::NoAtime,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+    ];
+    if read_only {
+        options.push(MountOption::RO);
+    }
+    if is_root() {
+        options.push(MountOption::AllowOther);
+    }
+
+    options
+}
+
+fn parse(args: &[String]) -> anyhow::Result<Options> {
+    let mut ca = None;
+    let mut cache_dir = None;
+    let mut max_dirty_bytes = DEFAULT_MAX_DIRTY_BYTES;
+    let mut mountpoint = None;
+    let mut op_stats = false;
+    let mut read_only = false;
+    let mut server = None;
+    let mut tls = false;
+    let mut token_file = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let mut value = || {
+            rest.next()
+                .with_context(|| format!("{arg} needs a value\n{USAGE}"))
+        };
+        match arg.as_str() {
+            "--ca" => ca = Some(PathBuf::from(value()?)),
+            "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--max-dirty-bytes" => {
+                max_dirty_bytes = value()?.parse().context("bad --max-dirty-bytes")?
+            }
+            "--op-stats" => op_stats = true,
+            "--read-only" => read_only = true,
+            "--server" => server = Some(value()?.clone()),
+            "--tls" => tls = true,
+            "--token-file" => token_file = Some(PathBuf::from(value()?)),
+            flag if flag.starts_with("--") => bail!("unknown option {flag}\n{USAGE}"),
+            path if mountpoint.is_none() => mountpoint = Some(PathBuf::from(path)),
+            _ => bail!("{USAGE}"),
+        }
+    }
+
+    if ca.is_some() && !tls {
+        bail!("--ca only makes sense with --tls\n{USAGE}");
+    }
+    let mountpoint = mountpoint.context(USAGE)?;
+    if !mountpoint.is_dir() {
+        bail!(
+            "the mountpoint {} must be an existing directory",
+            mountpoint.display()
+        );
+    }
+
+    Ok(Options {
+        ca: ca,
+        cache_dir: cache_dir.context(USAGE)?,
+        max_dirty_bytes: max_dirty_bytes,
+        mountpoint: mountpoint,
+        op_stats: op_stats,
+        read_only: read_only,
+        server: server.context(USAGE)?,
+        tls: tls,
+        token_file: token_file,
+    })
+}
+
+/// Tells the kernel what to forget, entry by entry, until the mount goes away. It runs on its
+/// own thread because the kernel may hold such a call until the mount has answered a request.
+fn tell_kernel(notifier: &Notifier, stale: Receiver<Stale>) {
+    for entry in stale {
+        let _ = match entry {
+            Stale::Attr(ino) => notifier.inval_inode(ino, -1, 0),
+            Stale::Data(ino) => notifier.inval_inode(ino, 0, 0),
+            Stale::Entry(parent, name) => notifier.inval_entry(parent, OsStr::from_bytes(&name)),
+        };
+    }
+}
+
+/// True when every address `server` (`host:port`) resolves to is on this host.
+fn is_loopback(server: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addresses) = server.to_socket_addrs() else {
+        return false;
+    };
+    let addresses: Vec<_> = addresses.collect();
+
+    !addresses.is_empty() && addresses.iter().all(|address| address.ip().is_loopback())
+}
+
+fn random_id() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn is_root() -> bool {
+    std::fs::metadata("/proc/self")
+        .map(|meta| std::os::unix::fs::MetadataExt::uid(&meta) == 0)
+        .unwrap_or(false)
+}

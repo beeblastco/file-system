@@ -1,0 +1,917 @@
+//! Who may write to a disk. A lone writer holds the whole disk and works ahead of the server.
+//! When anyone else wants to write, that hold is recalled and every writer works in shared
+//! mode. The last writer left gets the whole disk back after a quiet while.
+//!
+//! In shared mode a writer that makes a directory gets a delegation on it: it changes the
+//! namespace inside alone and ships later, as the holder of the whole lease does. Whoever else
+//! changes a name inside first recalls it. Delegations never overlap between writers.
+
+use super::table::{LogOp, Table};
+use crate::proto::{Ino, Kind, Lease, Op};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// How long a writer that went silent keeps its place: a dropped connection may come back, and
+/// a recalled holder may still be flushing.
+pub const GRACE: Duration = Duration::from_secs(5);
+/// How long a writer must have been the only one before it gets the whole lease back.
+pub const REGRANT_AFTER: Duration = Duration::from_secs(10);
+/// How long after a recall a holder that keeps shipping may keep the whole lease, at most.
+/// Below the 45 s a new writer waits in `Disk::join`, so the newcomer gets in.
+pub const SHIP_LIMIT: Duration = Duration::from_secs(40);
+
+/// What a commit of a shared writer hands out, from `LeaseTable::grants`. `made` holds the
+/// positions, among its `Create` ops with `ino` 0, of the directories it now changes alone.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Grants {
+    pub held: Vec<Ino>,
+    pub made: Vec<usize>,
+    pub reserve: bool,
+}
+
+/// What a writable mount that reconnects held: it gets that back or nothing.
+#[derive(Clone, Copy, Debug)]
+pub enum Resume<'a> {
+    Nothing,
+    Whole,
+    Delegations(&'a [Ino]),
+}
+
+/// What `join` and `recall` say to someone who wants to write.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Join {
+    Lease(Lease),
+    /// The holder of the whole lease was told to share. Ask again when the lease table changes,
+    /// and at the latest at this time, when a silent holder has lost its place.
+    Wait(Instant),
+}
+
+/// The writers of one disk. `flushes` counts the flushes asked for, by snapshots.
+/// `delegations` holds, by directory, the subtrees that one shared writer changes alone.
+#[derive(Debug, Default)]
+pub struct LeaseTable {
+    delegations: HashMap<Ino, Delegation>,
+    flushes: u64,
+    /// Set when no writer may work ahead of the server: there is no whole lease and no
+    /// delegation, so every namespace change reaches the server before it is answered.
+    guarded: bool,
+    /// When a second writer or an API write was last seen.
+    other_at: Option<Instant>,
+    /// True while someone waits for the holder of the whole lease to share it.
+    recalled: bool,
+    /// When the recalled holder loses the whole lease, alive or not: `GRACE` after the recall,
+    /// pushed back by each commit it ships, never past `SHIP_LIMIT` after the recall.
+    recall_deadline: Option<(Instant, Instant)>,
+    whole: Option<String>,
+    writers: HashMap<String, Writer>,
+}
+
+/// One directory subtree that `holder` changes alone. `recalled` while someone waits for it.
+#[derive(Debug)]
+struct Delegation {
+    holder: String,
+    recalled: bool,
+}
+
+/// One writable mount. `connection` tells a reconnect apart from the connection it replaced.
+/// `seen` is when it last sent anything, or when its connection dropped. `asked` is the
+/// latest flush asked of it and `flushed` the latest it answered; both survive a reconnect.
+/// `pooled` while inode numbers it has not run out of are set aside for it.
+#[derive(Debug)]
+struct Writer {
+    asked: u64,
+    connected: bool,
+    connection: u64,
+    flushed: u64,
+    pooled: bool,
+    seen: Instant,
+}
+
+impl LeaseTable {
+    /// Asks every writer to commit what it holds. Returns the number of the flush, for
+    /// `unflushed`.
+    pub fn ask_flush(&mut self) -> u64 {
+        self.flushes += 1;
+        for writer in self.writers.values_mut() {
+            writer.asked = self.flushes;
+        }
+
+        self.flushes
+    }
+
+    /// True while any writer is connected or within its grace.
+    pub fn busy(&mut self, now: Instant) -> bool {
+        self.expire(now);
+
+        !self.writers.is_empty()
+    }
+
+    /// Recalls the delegations held by others than `client` (None for the API) that `ops`
+    /// would change a name inside: any at or above a directory an op changes an entry of, and
+    /// any at or below a directory that an op moves, removes or replaces. A holder silent for
+    /// the grace loses its place here. True while one of them is still held: the caller asks
+    /// again later.
+    pub fn conflicts(
+        &mut self,
+        client: Option<&str>,
+        ops: &[LogOp],
+        table: &Table,
+        now: Instant,
+    ) -> bool {
+        let foreign = |delegation: &Delegation| Some(delegation.holder.as_str()) != client;
+        if !self.delegations.values().any(foreign) {
+            return false;
+        }
+        let dir_at = |parent: &Ino, name: &Vec<u8>| {
+            let entry = table
+                .dir(*parent)
+                .ok()
+                .and_then(|entries| entries.get(name));
+            entry.copied().filter(|ino| table.parent(*ino).is_some())
+        };
+        let mut wanted = HashSet::new();
+        let mut walked = HashSet::new();
+        for op in ops {
+            let (dirs, subtrees) = match op {
+                LogOp::Change(Op::Create { parent, .. } | Op::Link { parent, .. }) => {
+                    ([Some(*parent), None], [None, None])
+                }
+                LogOp::Change(Op::Unlink { parent, name }) => {
+                    ([Some(*parent), None], [dir_at(parent, name), None])
+                }
+                LogOp::Change(Op::Rename {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                }) => (
+                    [Some(*parent), Some(*new_parent)],
+                    [dir_at(parent, name), dir_at(new_parent, new_name)],
+                ),
+                _ => continue,
+            };
+            for dir in dirs.into_iter().flatten() {
+                let mut at = Some(dir);
+                while let Some(current) = at.filter(|current| walked.insert(*current)) {
+                    if self.delegations.get(&current).is_some_and(foreign) {
+                        wanted.insert(current);
+                    }
+                    at = table.parent(current);
+                }
+            }
+            for subtree in subtrees.into_iter().flatten() {
+                let inside = self.delegations.iter().filter(|(dir, delegation)| {
+                    foreign(delegation) && table.is_inside(**dir, subtree)
+                });
+                wanted.extend(inside.map(|(dir, _)| *dir));
+            }
+        }
+
+        self.recall_delegations(wanted, now)
+    }
+
+    /// True when another holder's delegation sits at, above or below one of `dirs`, so `client`
+    /// cannot have them back without nesting delegations.
+    pub fn nests(&self, client: &str, dirs: &[Ino], table: &Table) -> bool {
+        let others = self.delegations.iter().filter(|(_, d)| d.holder != client);
+
+        others.into_iter().any(|(held, _)| {
+            dirs.iter()
+                .any(|dir| table.is_inside(*dir, *held) || table.is_inside(*held, *dir))
+        })
+    }
+
+    /// Recalls every delegation, for a change of the whole tree. True while one is still held.
+    pub fn conflicts_all(&mut self, now: Instant) -> bool {
+        let every = self.delegations.keys().copied().collect();
+
+        self.recall_delegations(every, now)
+    }
+
+    /// How many delegations are held.
+    pub fn delegations(&self) -> usize {
+        self.delegations.len()
+    }
+
+    /// What a commit of `client` hands out when it is a shared writer: the directories that
+    /// its `Create` ops with `ino` 0 make outside its own delegations, which it will change
+    /// alone, and inode numbers when it needs them. It needs them for its first delegation, and
+    /// when it made an inode inside one with the server's number, because it ran out or does
+    /// not know the delegation: those are told again. None for anyone else.
+    pub fn grants(&self, client: &str, ops: &[LogOp], table: &Table) -> Option<Grants> {
+        let writer = self.writers.get(client)?;
+        if self.whole.as_deref() == Some(client) {
+            return None;
+        }
+        if self.guarded {
+            return Some(Grants::default());
+        }
+        let mut grants = Grants::default();
+        let numbered = ops.iter().filter_map(|op| match op {
+            LogOp::Change(Op::Create {
+                parent,
+                ino: 0,
+                kind,
+                ..
+            }) => Some((*parent, *kind)),
+            _ => None,
+        });
+        for (index, (parent, kind)) in numbered.enumerate() {
+            match self.owner(client, parent, table) {
+                Some(dir) => grants.held.push(dir),
+                None if kind == Kind::Dir => grants.made.push(index),
+                None => {}
+            }
+        }
+        grants.held.dedup();
+        grants.reserve = !grants.held.is_empty() || (!grants.made.is_empty() && !writer.pooled);
+
+        Some(grants)
+    }
+
+    /// Hands `client` the subtrees under `dirs`.
+    pub fn grant(&mut self, client: &str, dirs: &[Ino]) {
+        for dir in dirs {
+            let delegation = Delegation {
+                holder: client.to_string(),
+                recalled: false,
+            };
+            self.delegations.insert(*dir, delegation);
+        }
+    }
+
+    /// Admits a writable mount. A newcomer gets the whole lease on a disk nobody writes, waits
+    /// while another client holds it, and gets a shared lease otherwise. A client that
+    /// reconnects gets back what it held or nothing: the whole lease when nobody else writes
+    /// and the disk is not `stale` for it, and its delegations when the server still knows it
+    /// as their holder or, after losing its place, when the disk is not `stale` for it.
+    pub fn join(
+        &mut self,
+        client_id: &str,
+        connection: u64,
+        resume: Resume,
+        stale: bool,
+        now: Instant,
+    ) -> Join {
+        self.expire(now);
+        let held_by_other = self
+            .whole
+            .as_deref()
+            .is_some_and(|holder| holder != client_id);
+        let others = |writers: &HashMap<String, Writer>| writers.keys().any(|id| id != client_id);
+        let known = self.writers.contains_key(client_id);
+        let kept = match resume {
+            Resume::Nothing => true,
+            Resume::Delegations(_) if self.guarded => false,
+            Resume::Whole => {
+                !stale && !held_by_other && (self.whole.is_some() || !others(&self.writers))
+            }
+            Resume::Delegations(dirs) if known => dirs.iter().all(|dir| {
+                let delegation = self.delegations.get(dir);
+                delegation.is_some_and(|delegation| delegation.holder == client_id)
+            }),
+            Resume::Delegations(dirs) => {
+                let free = dirs.iter().all(|dir| !self.delegations.contains_key(dir));
+                !stale && !held_by_other && free
+            }
+        };
+        if !kept {
+            self.remove(client_id, now);
+            return Join::Lease(Lease::ReadOnly);
+        }
+        if held_by_other && let Some(until) = self.recall(now) {
+            return Join::Wait(until);
+        }
+        let others = others(&self.writers);
+        let (asked, flushed, pooled) =
+            self.writers.get(client_id).map_or((0, 0, false), |writer| {
+                (writer.asked, writer.flushed, writer.pooled)
+            });
+        let writer = Writer {
+            asked: asked,
+            connected: true,
+            connection: connection,
+            flushed: flushed,
+            pooled: pooled,
+            seen: now,
+        };
+        self.writers.insert(client_id.to_string(), writer);
+        if let Resume::Delegations(dirs) = resume {
+            self.grant(client_id, dirs);
+            self.other_at = Some(now);
+            return Join::Lease(Lease::Shared);
+        }
+        if others || self.guarded {
+            self.other_at = Some(now);
+            return Join::Lease(Lease::Shared);
+        }
+        self.whole = Some(client_id.to_string());
+
+        Join::Lease(Lease::Whole)
+    }
+
+    /// The flush this connection still owes, for its `Pulled`.
+    pub fn flush_due(&self, client_id: &str, connection: u64) -> Option<u64> {
+        let writer = self.writers.get(client_id)?;
+        let due = writer.connection == connection && writer.asked > writer.flushed;
+
+        due.then_some(writer.asked)
+    }
+
+    /// Notes that this connection committed everything it held when flush `flush` was asked.
+    pub fn flushed(&mut self, client_id: &str, connection: u64, flush: u64) {
+        if let Some(writer) = self
+            .writers
+            .get_mut(client_id)
+            .filter(|writer| writer.connection == connection)
+        {
+            writer.flushed = writer.flushed.max(flush.min(writer.asked));
+        }
+    }
+
+    /// Ends the place of a connection that goes away: at once after a clean goodbye, after the
+    /// grace otherwise, so a reconnect can resume.
+    pub fn leave(&mut self, client_id: &str, connection: u64, clean: bool, now: Instant) {
+        let Some(writer) = self
+            .writers
+            .get_mut(client_id)
+            .filter(|writer| writer.connection == connection)
+        else {
+            return;
+        };
+        if clean {
+            self.remove(client_id, now);
+        } else {
+            writer.connected = false;
+            writer.seen = now;
+        }
+    }
+
+    /// The delegation of `client` that `dir` sits inside, if any.
+    pub fn owner(&self, client: &str, dir: Ino, table: &Table) -> Option<Ino> {
+        let mut at = Some(dir);
+        while let Some(current) = at {
+            let delegation = self.delegations.get(&current);
+            if delegation.is_some_and(|delegation| delegation.holder == client) {
+                return Some(current);
+            }
+            at = table.parent(current);
+        }
+
+        None
+    }
+
+    /// Notes that inode numbers are set aside for `client`.
+    pub fn pooled(&mut self, client: &str) {
+        if let Some(writer) = self.writers.get_mut(client) {
+            writer.pooled = true;
+        }
+    }
+
+    /// The lease of a connection right now and whether its whole lease is recalled. Called for
+    /// every `Pull`, so it also counts as a sign of life, and it is where the last writer left
+    /// gets the whole lease back.
+    pub fn poll(&mut self, client_id: &str, connection: u64, now: Instant) -> (Lease, bool) {
+        self.expire(now);
+        if !self.writes(client_id, connection) {
+            return (Lease::ReadOnly, false);
+        }
+        self.touch(client_id, connection, now);
+        if self.whole.as_deref() == Some(client_id) {
+            return (Lease::Whole, self.recalled);
+        }
+        let quiet = self
+            .other_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= REGRANT_AFTER);
+        if self.whole.is_none() && self.writers.len() == 1 && quiet && !self.guarded {
+            self.whole = Some(client_id.to_string());
+            self.delegations.clear();
+            return (Lease::Whole, false);
+        }
+
+        (Lease::Shared, false)
+    }
+
+    /// Asks the holder of the whole lease to share it, for someone else who wants to write.
+    /// None when nobody holds it (any more): the caller may write. A holder that has been
+    /// silent for the grace, or has not given the lease up by the recall's deadline, loses its
+    /// place here.
+    pub fn recall(&mut self, now: Instant) -> Option<Instant> {
+        self.expire(now);
+        let silent_at = self
+            .whole
+            .as_ref()
+            .and_then(|holder| self.writers.get(holder))
+            .map(|writer| writer.seen + GRACE);
+        if silent_at.is_some() && self.recall_deadline.is_none() {
+            self.recall_deadline = Some((now, now + GRACE));
+        }
+        let silent_at = silent_at.map(|silent_at| {
+            self.recall_deadline
+                .map_or(silent_at, |(_, deadline)| silent_at.min(deadline))
+        });
+        match silent_at {
+            Some(silent_at) if now < silent_at => {
+                self.recalled = true;
+                Some(silent_at)
+            }
+            Some(_) => {
+                let holder = self.whole.clone().unwrap_or_default();
+                self.remove(&holder, now);
+                self.other_at = Some(now);
+                None
+            }
+            None => {
+                self.other_at = Some(now);
+                None
+            }
+        }
+    }
+
+    /// The delegations of `client` that someone waits for.
+    pub fn recalled(&self, client: &str) -> Vec<Ino> {
+        let recalled = self
+            .delegations
+            .iter()
+            .filter(|(_, delegation)| delegation.recalled && delegation.holder == client);
+
+        recalled.map(|(dir, _)| *dir).collect()
+    }
+
+    /// `client` gives up its delegations on `dirs`, after it committed what it made inside.
+    pub fn release(&mut self, client: &str, connection: u64, dirs: &[Ino]) {
+        if !self.writes(client, connection) {
+            return;
+        }
+        for dir in dirs {
+            if self
+                .delegations
+                .get(dir)
+                .is_some_and(|delegation| delegation.holder == client)
+            {
+                self.delegations.remove(dir);
+            }
+        }
+    }
+
+    /// None once every writer asked for flush `flush` has answered it or is gone. A writer
+    /// that has been silent for the grace loses its place here, as a silent holder does when
+    /// recalled. Otherwise when the first one that has not answered will have been silent
+    /// that long.
+    pub fn unflushed(&mut self, flush: u64, now: Instant) -> Option<Instant> {
+        self.expire(now);
+        let owing: Vec<(String, Instant)> = self
+            .writers
+            .iter()
+            .filter(|(_, writer)| writer.asked >= flush && writer.flushed < flush)
+            .map(|(client_id, writer)| (client_id.clone(), writer.seen + GRACE))
+            .collect();
+        let mut waiting: Option<Instant> = None;
+        for (client_id, silent_at) in owing {
+            if now >= silent_at {
+                self.remove(&client_id, now);
+            } else {
+                waiting = Some(waiting.map_or(silent_at, |first| first.min(silent_at)));
+            }
+        }
+
+        waiting
+    }
+
+    /// Keeps every writer from working ahead of the server from now on, or lets them again.
+    /// The caller recalls what is held already.
+    pub fn set_guarded(&mut self, guarded: bool) {
+        self.guarded = guarded;
+    }
+
+    /// The holder gives up the whole lease and stays as a shared writer.
+    pub fn share(&mut self, client_id: &str, connection: u64, now: Instant) {
+        if self.whole.as_deref() == Some(client_id) && self.writes(client_id, connection) {
+            self.whole = None;
+            self.recalled = false;
+            self.recall_deadline = None;
+            self.other_at = Some(now);
+        }
+    }
+
+    /// Notes that `client` committed: a recalled holder that is shipping what it kept back gets
+    /// `GRACE` more, up to `SHIP_LIMIT` after the recall.
+    pub fn shipped(&mut self, client: &str, now: Instant) {
+        if self.whole.as_deref() != Some(client) {
+            return;
+        }
+        if let Some((recalled_at, deadline)) = self.recall_deadline {
+            let later = (now + GRACE).min(recalled_at + SHIP_LIMIT);
+            self.recall_deadline = Some((recalled_at, deadline.max(later)));
+        }
+    }
+
+    /// Takes out writers gone for the grace and a recalled holder past its deadline. The
+    /// commit path calls it, so such a holder's commits are refused at once.
+    pub fn tick(&mut self, now: Instant) {
+        self.expire(now);
+    }
+
+    /// Notes that a writer sent something, so it is not taken for dead.
+    pub fn touch(&mut self, client_id: &str, connection: u64, now: Instant) {
+        if let Some(writer) = self
+            .writers
+            .get_mut(client_id)
+            .filter(|writer| writer.connection == connection)
+        {
+            writer.seen = now;
+        }
+    }
+
+    /// True while the server waits for this client: its whole lease or a delegation is
+    /// recalled or it owes a flush.
+    pub fn wanted(&self, client_id: &str) -> bool {
+        let recalled = self.recalled && self.whole.as_deref() == Some(client_id);
+        let delegation = self
+            .delegations
+            .values()
+            .any(|delegation| delegation.recalled && delegation.holder == client_id);
+        let owes = self
+            .writers
+            .get(client_id)
+            .is_some_and(|writer| writer.asked > writer.flushed);
+
+        recalled || delegation || owes
+    }
+
+    /// The client that holds the whole lease.
+    pub fn whole(&self) -> Option<&str> {
+        self.whole.as_deref()
+    }
+
+    /// True while `client` is a writer, connected or within its grace.
+    pub fn knows(&self, client: &str) -> bool {
+        self.writers.contains_key(client)
+    }
+
+    /// How many writable mounts the disk has.
+    pub fn writers(&self) -> usize {
+        self.writers.len()
+    }
+
+    /// True when this connection may commit.
+    pub fn writes(&self, client_id: &str, connection: u64) -> bool {
+        self.writers
+            .get(client_id)
+            .is_some_and(|writer| writer.connected && writer.connection == connection)
+    }
+
+    /// Drops writers whose connection has been gone for the grace, and a recalled holder of
+    /// the whole lease past its deadline.
+    fn expire(&mut self, now: Instant) {
+        if let (Some(holder), Some((_, deadline))) = (self.whole.clone(), self.recall_deadline)
+            && now >= deadline
+        {
+            self.remove(&holder, now);
+        }
+        let gone: Vec<(String, Instant)> = self
+            .writers
+            .iter()
+            .filter(|(_, writer)| !writer.connected && now >= writer.seen + GRACE)
+            .map(|(client_id, writer)| (client_id.clone(), writer.seen + GRACE))
+            .collect();
+        for (client_id, at) in gone {
+            self.remove(&client_id, at);
+        }
+    }
+
+    /// Recalls the delegations on `dirs`. A holder silent for the grace loses its place, and
+    /// with it every delegation it held. True while one of them is still held.
+    fn recall_delegations(&mut self, dirs: HashSet<Ino>, now: Instant) -> bool {
+        self.expire(now);
+        let mut waiting = false;
+        for dir in dirs {
+            let Some(holder) = self.delegations.get(&dir).map(|d| d.holder.clone()) else {
+                continue;
+            };
+            let silent = self
+                .writers
+                .get(&holder)
+                .is_none_or(|writer| now >= writer.seen + GRACE);
+            if silent {
+                self.remove(&holder, now);
+            } else if let Some(delegation) = self.delegations.get_mut(&dir) {
+                delegation.recalled = true;
+                waiting = true;
+            }
+        }
+
+        waiting
+    }
+
+    /// Takes a writer out, with its delegations. When it was not the holder, the quiet time
+    /// before the whole lease comes back starts at `at`.
+    fn remove(&mut self, client_id: &str, at: Instant) {
+        self.writers.remove(client_id);
+        self.delegations
+            .retain(|_, delegation| delegation.holder != client_id);
+        if self.whole.as_deref() == Some(client_id) {
+            self.whole = None;
+            self.recalled = false;
+            self.recall_deadline = None;
+        } else {
+            self.other_at = Some(self.other_at.map_or(at, |before| before.max(at)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::ROOT_INO;
+    use crate::server::table::{Owner, Place};
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn create(parent: Ino, name: &str, ino: Ino, kind: Kind) -> LogOp {
+        LogOp::Change(Op::Create {
+            parent: parent,
+            name: name.as_bytes().to_vec(),
+            ino: ino,
+            kind: kind,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            target: None,
+            mtime_ns: 0,
+        })
+    }
+
+    /// A disk with `/d2/d3`, and writers a and b sharing it.
+    fn shared_by_two(start: Instant) -> (LeaseTable, Table) {
+        let owner = Owner {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        let mut table = Table::fresh("d", owner, 0);
+        let place = Place {
+            time_ns: 0,
+            obj: 1,
+            data_base: 0,
+        };
+        table
+            .apply(&create(ROOT_INO, "d2", 2, Kind::Dir), &place)
+            .unwrap();
+        table.apply(&create(2, "d3", 3, Kind::Dir), &place).unwrap();
+        let mut leases = LeaseTable::default();
+        leases.join("a", 1, Resume::Nothing, false, start);
+        leases.share("a", 1, start);
+        leases.join("b", 2, Resume::Nothing, false, start);
+
+        (leases, table)
+    }
+
+    #[test]
+    fn delegations_are_granted_recalled_released_and_passed_over() {
+        let start = Instant::now();
+        let (mut leases, table) = shared_by_two(start);
+        let mkdir = [create(ROOT_INO, "d2", 0, Kind::Dir)];
+        let made = Grants {
+            held: Vec::new(),
+            made: vec![0],
+            reserve: true,
+        };
+        assert_eq!(leases.grants("a", &mkdir, &table), Some(made));
+        leases.grant("a", &[2]);
+        leases.pooled("a");
+        let inside = [create(3, "f", 0, Kind::File)];
+        let held = Grants {
+            held: vec![2],
+            made: Vec::new(),
+            reserve: true,
+        };
+        assert_eq!(leases.grants("a", &inside, &table), Some(held));
+        assert!(!leases.conflicts(Some("a"), &inside, &table, start));
+        assert!(!leases.wanted("a"));
+
+        assert!(leases.conflicts(Some("b"), &inside, &table, start + SECOND));
+        assert!(leases.wanted("a") && !leases.wanted("b"));
+        assert_eq!(leases.recalled("a"), vec![2]);
+        leases.release("b", 2, &[2]);
+        assert_eq!(leases.delegations(), 1);
+        leases.release("a", 1, &[2]);
+        assert!(!leases.conflicts(Some("b"), &inside, &table, start + SECOND));
+
+        leases.grant("a", &[3]);
+        let remove = LogOp::Change(Op::Unlink {
+            parent: 2,
+            name: b"d3".to_vec(),
+        });
+        assert!(leases.conflicts(Some("b"), &[remove], &table, start + SECOND));
+        leases.release("a", 1, &[3]);
+        leases.grant("a", &[3]);
+        let move_out = LogOp::Change(Op::Rename {
+            parent: ROOT_INO,
+            name: b"d2".to_vec(),
+            new_parent: ROOT_INO,
+            new_name: b"moved".to_vec(),
+        });
+        assert!(leases.conflicts(None, &[move_out], &table, start + SECOND));
+        assert_eq!(leases.recalled("a"), vec![3]);
+        leases.touch("b", 2, start + 2 * SECOND + GRACE);
+        assert!(!leases.conflicts(Some("b"), &inside, &table, start + 2 * SECOND + GRACE));
+        assert_eq!((leases.writers(), leases.delegations()), (1, 0));
+        assert!(!leases.writes("a", 1));
+    }
+
+    #[test]
+    fn delegations_come_back_after_a_reconnect_or_not_at_all() {
+        let start = Instant::now();
+        let (mut leases, _) = shared_by_two(start);
+        leases.grant("a", &[2]);
+        leases.leave("a", 1, false, start + SECOND);
+        let back = Resume::Delegations(&[2]);
+        assert_eq!(
+            leases.join("a", 3, back, true, start + 2 * SECOND),
+            Join::Lease(Lease::Shared)
+        );
+        assert_eq!(leases.delegations(), 1);
+
+        leases.leave("a", 3, false, start + 2 * SECOND);
+        leases.busy(start + 2 * SECOND + GRACE);
+        assert_eq!(leases.delegations(), 0);
+        assert_eq!(
+            leases.join("a", 4, back, true, start + 3 * SECOND + GRACE),
+            Join::Lease(Lease::ReadOnly)
+        );
+        assert!(!leases.writes("a", 4));
+        assert_eq!(
+            leases.join("a", 5, back, false, start + 3 * SECOND + GRACE),
+            Join::Lease(Lease::Shared)
+        );
+        assert_eq!(leases.recalled("a"), Vec::<Ino>::new());
+        assert_eq!(leases.delegations(), 1);
+    }
+
+    #[test]
+    fn dead_holder_loses_the_lease_after_the_grace() {
+        let start = Instant::now();
+        let mut leases = LeaseTable::default();
+        assert_eq!(
+            leases.join("a", 1, Resume::Nothing, false, start),
+            Join::Lease(Lease::Whole)
+        );
+        leases.leave("a", 1, false, start + SECOND);
+        assert!(!leases.writes("a", 1));
+        assert_eq!(
+            leases.join("b", 2, Resume::Nothing, false, start + 2 * SECOND),
+            Join::Wait(start + SECOND + GRACE)
+        );
+        assert_eq!(
+            leases.join("a", 3, Resume::Whole, false, start + 3 * SECOND),
+            Join::Lease(Lease::Whole)
+        );
+        leases.leave("a", 3, false, start + 3 * SECOND);
+        assert_eq!(
+            leases.join("b", 4, Resume::Nothing, false, start + 3 * SECOND + GRACE),
+            Join::Lease(Lease::Whole)
+        );
+        assert_eq!(
+            leases.join("a", 5, Resume::Whole, false, start + 4 * SECOND + GRACE),
+            Join::Lease(Lease::ReadOnly)
+        );
+        assert!(!leases.writes("a", 5));
+        assert_eq!(leases.whole(), Some("b"));
+    }
+
+    #[test]
+    fn recall_shares_and_the_last_writer_gets_the_whole_lease_back() {
+        let start = Instant::now();
+        let mut leases = LeaseTable::default();
+        assert_eq!(
+            leases.join("a", 1, Resume::Nothing, false, start),
+            Join::Lease(Lease::Whole)
+        );
+        assert_eq!(leases.poll("a", 1, start + SECOND), (Lease::Whole, false));
+        assert_eq!(
+            leases.join("b", 2, Resume::Nothing, false, start + SECOND),
+            Join::Wait(start + SECOND + GRACE)
+        );
+        assert_eq!(leases.poll("a", 1, start + SECOND), (Lease::Whole, true));
+        assert!(leases.wanted("a") && !leases.wanted("b"));
+        assert_eq!(
+            leases.poll("b", 2, start + SECOND),
+            (Lease::ReadOnly, false)
+        );
+        leases.share("a", 1, start + SECOND);
+        assert!(!leases.wanted("a"));
+        assert_eq!(
+            leases.join("b", 2, Resume::Nothing, false, start + SECOND),
+            Join::Lease(Lease::Shared)
+        );
+        assert_eq!(
+            leases.poll("a", 1, start + 2 * SECOND),
+            (Lease::Shared, false)
+        );
+        assert_eq!(leases.writers(), 2);
+
+        leases.leave("b", 2, true, start + 3 * SECOND);
+        assert_eq!(
+            leases.poll("a", 1, start + 12 * SECOND),
+            (Lease::Shared, false)
+        );
+        assert_eq!(
+            leases.poll("a", 1, start + 3 * SECOND + REGRANT_AFTER),
+            (Lease::Whole, false)
+        );
+        assert_eq!(leases.whole(), Some("a"));
+    }
+
+    #[test]
+    fn flush_waits_for_every_writer_and_passes_over_a_silent_one() {
+        let start = Instant::now();
+        let mut leases = LeaseTable::default();
+        leases.join("a", 1, Resume::Nothing, false, start);
+        leases.share("a", 1, start);
+        assert_eq!(
+            leases.join("b", 2, Resume::Nothing, false, start),
+            Join::Lease(Lease::Shared)
+        );
+        let flush = leases.ask_flush();
+        assert!(leases.wanted("a") && leases.wanted("b"));
+        assert_eq!(leases.flush_due("a", 1), Some(flush));
+        assert_eq!(leases.flush_due("a", 9), None);
+        leases.join("c", 3, Resume::Nothing, false, start + SECOND);
+        assert_eq!(leases.flush_due("c", 3), None);
+        assert_eq!(leases.unflushed(flush, start + SECOND), Some(start + GRACE));
+
+        leases.flushed("a", 1, flush);
+        leases.leave("b", 2, false, start + SECOND);
+        leases.join("b", 4, Resume::Nothing, false, start + 2 * SECOND);
+        assert_eq!(leases.flush_due("b", 4), Some(flush));
+        assert_eq!(
+            leases.unflushed(flush, start + 2 * SECOND),
+            Some(start + 2 * SECOND + GRACE)
+        );
+        leases.flushed("b", 4, flush);
+        assert_eq!(leases.unflushed(flush, start + 2 * SECOND), None);
+        assert!(!leases.wanted("a") && !leases.wanted("b") && !leases.wanted("c"));
+
+        let next = leases.ask_flush();
+        leases.touch("a", 1, start + 3 * SECOND);
+        leases.flushed("a", 1, next);
+        leases.flushed("c", 3, next);
+        assert_eq!(
+            leases.unflushed(next, start + 3 * SECOND),
+            Some(start + 2 * SECOND + GRACE)
+        );
+        assert_eq!(leases.unflushed(next, start + 2 * SECOND + GRACE), None);
+        assert!(!leases.writes("b", 4));
+        assert_eq!(leases.writers(), 2);
+    }
+
+    #[test]
+    fn silent_holder_is_passed_over_when_recalled() {
+        let start = Instant::now();
+        let mut leases = LeaseTable::default();
+        assert_eq!(
+            leases.join("a", 1, Resume::Nothing, false, start),
+            Join::Lease(Lease::Whole)
+        );
+        assert_eq!(leases.recall(start + SECOND), Some(start + GRACE));
+        assert_eq!(leases.recall(start + GRACE), None);
+        assert!(!leases.writes("a", 1));
+        assert_eq!(
+            leases.poll("a", 1, start + 8 * SECOND),
+            (Lease::ReadOnly, false)
+        );
+        assert!(!leases.busy(start + 8 * SECOND));
+    }
+
+    /// A recalled holder that stays alive without shipping loses the whole lease `GRACE` after
+    /// the recall. One that ships gets `GRACE` more per commit, up to `SHIP_LIMIT`.
+    #[test]
+    fn recalled_holder_has_a_deadline() {
+        let start = Instant::now();
+        let mut leases = LeaseTable::default();
+        leases.join("a", 1, Resume::Nothing, false, start);
+        leases.touch("a", 1, start + SECOND);
+        assert_eq!(leases.recall(start + SECOND), Some(start + SECOND + GRACE));
+        leases.touch("a", 1, start + 4 * SECOND);
+        assert_eq!(
+            leases.poll("a", 1, start + 5 * SECOND),
+            (Lease::Whole, true)
+        );
+        assert_eq!(leases.recall(start + SECOND + GRACE), None);
+        assert!(!leases.writes("a", 1));
+        assert_eq!(leases.poll("a", 1, start + 7 * SECOND).0, Lease::ReadOnly);
+
+        let mut leases = LeaseTable::default();
+        leases.join("b", 2, Resume::Nothing, false, start);
+        leases.recall(start);
+        for second in 1..60 {
+            let now = start + second * SECOND;
+            leases.touch("b", 2, now);
+            leases.shipped("b", now);
+            leases.tick(now);
+            let kept = leases.writes("b", 2);
+            assert_eq!(kept, now < start + SHIP_LIMIT, "at {second} s");
+        }
+    }
+}

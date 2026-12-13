@@ -1,0 +1,3114 @@
+//! One disk: its table in memory, its log on local disk, and its segments, checkpoints and
+//! snapshots in the object store.
+//!
+//! Everything a caller waits for is made durable on local disk only. A commit, a snapshot and a
+//! snapshot delete are records appended to the active log file under `wal/`; a new disk or
+//! branch is a `seed` file. The uploader then brings the store up to date in the background:
+//! it publishes the seed, puts sealed log files in the store as segment objects (keeping them
+//! under `seg/` as read cache), puts and deletes snapshot objects, and writes checkpoints.
+//! Recovery loads the seed or the newest checkpoint, then replays later segments from the
+//! store, then local log files that never reached the store.
+//!
+//! A plain disk keeps all of that in a store of its own under the data dir, and `plain.rs`
+//! mirrors its files to the customer's bucket as ordinary objects.
+
+use super::cache::SegCache;
+use super::changes::{Changes, Entry};
+use super::exclude::Placed;
+use super::extent::{BUCKET, Extent, ExtentMap, Piece};
+use super::lease::{Join, LeaseTable, Resume};
+use super::orphans::Orphans;
+use super::plain::{self, Plain};
+use super::segment::{self, Body, Header, Writer};
+use super::store;
+use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table};
+use crate::proto::{Changed, Ino, Lease, MAX_COMMIT_BYTES, Op, ROOT_INO, Response, Restored};
+use anyhow::{Context, bail, ensure};
+use futures_util::{StreamExt, TryStreamExt};
+use imbl::Vector;
+use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Display;
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, watch};
+use tokio::task::block_in_place;
+
+/// Bucket bytes of a plain disk are fetched in ranges of at most this size, several at once.
+const BUCKET_RANGE_BYTES: u64 = 1 << 20;
+const CHECKPOINT_SEGMENTS: u32 = 64;
+const CHECKPOINTS_KEPT: usize = 2;
+const DUMP_BYTES_PER_INODE: usize = 160;
+const FETCHES_AT_ONCE: usize = 16;
+/// How long a reading of the data dir's free space is trusted.
+const FREE_SPACE_EVERY: Duration = Duration::from_secs(1);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+const FORMAT: u32 = 7;
+/// How many inode numbers a mount with delegations gets set aside at a time.
+const INO_POOL: u64 = 1 << 16;
+/// Where local copies of bucket objects that removed files still read are made.
+const KEPT_DIR: &str = "kept";
+/// How long a new writer waits for the holder of the whole lease to share it.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Inode numbers a client may pick stay below this, so `next_ino` never saturates.
+const MAX_CLIENT_INO: u64 = 1 << 62;
+const MIN_BACKOFF: Duration = Duration::from_millis(100);
+/// How often an API write that waits for a recalled delegation asks again, at the latest.
+const RECALL_POLL: Duration = Duration::from_millis(50);
+const ROLL_BYTES: u64 = 64 << 20;
+const SMALL_WRITE: usize = 128 << 10;
+const WAIT_AHEAD_BYTES: u64 = 8 << 20;
+
+/// What a commit asks for: ops with the data their writes point into, in order, a whole table
+/// to put in place of the live one (after saving the head as the named snapshot first, when
+/// one is named), or a snapshot to take or drop.
+pub enum Change<'a> {
+    Ops(Vec<LogOp>, Vec<&'a [u8]>),
+    Restore(Table, Option<String>),
+    Snapshot(String),
+    DropSnapshot(String),
+}
+
+/// What a commit did: the seq of the disk after it, and the inode numbers picked for its
+/// `Create` ops that came without one. `created` is empty for a resend. For a shared writer,
+/// `delegated` and `inos` are what `Response::Committed` says. `time_ns` is the time of its
+/// record, the ctime of every inode it changed; 0 for a resend.
+pub struct Committed {
+    pub seq: u64,
+    pub created: Vec<Ino>,
+    pub delegated: Vec<Ino>,
+    pub inos: Option<(Ino, Ino)>,
+    pub time_ns: i64,
+}
+
+/// What one garbage collection round did.
+#[derive(Default, Serialize)]
+pub struct Collected {
+    pub deleted: usize,
+    pub condemned: usize,
+    pub segments: usize,
+}
+
+/// An open disk. Shared by every connection and API call that uses it. `store` holds its
+/// segments and checkpoints: the server's store, or for a plain disk one under the data dir,
+/// whose directory is `local_store` when the store is a `file://` one.
+pub struct Disk {
+    pub id: String,
+    pub plain: Option<Plain>,
+    commit_kick: Notify,
+    /// Mount connections to this disk now, notification connections included.
+    connections: Arc<AtomicUsize>,
+    flush_kick: Notify,
+    /// What the operator calls the disk. Kept in the store.
+    label: Mutex<Option<String>>,
+    /// When a request or connection last asked for the disk, for closing idle ones.
+    last_used: Mutex<Instant>,
+    /// Set when the server closes the disk for being idle: its tasks stop and it takes no
+    /// more commits; the next request opens it again.
+    retired: AtomicBool,
+    /// The uploader and the bucket mirror, awaited when the disk is closed.
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The most the disk may hold. Kept in the store.
+    limits: Mutex<DiskLimits>,
+    lease_kick: Notify,
+    local_store: Option<PathBuf>,
+    maintenance: tokio::sync::Mutex<Maintenance>,
+    owner: OnceLock<OwnerRecord>,
+    /// Tokens issued before this, in Unix seconds, are refused. Kept in the store.
+    revoked: watch::Sender<Arc<Revocation>>,
+    /// Held while a revocation is written to the store, so the store keeps the latest one.
+    revoking: tokio::sync::Mutex<()>,
+    shared: Arc<Shared>,
+    state: Mutex<State>,
+    store: Arc<dyn ObjectStore>,
+    sync: Mutex<SyncState>,
+    synced: Condvar,
+    upload_gate: tokio::sync::Mutex<()>,
+    uploaded: watch::Sender<u64>,
+    /// Wakes the notification connections of the disk: after a commit, a recall or a flush
+    /// asked of the writers.
+    watchers: watch::Sender<()>,
+}
+
+/// A connection's place among a disk's connections, given back when it is dropped.
+pub struct Connected {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The table of a disk at `seq`: the body of a checkpoint or snapshot object. `writers` is
+/// filled in checkpoints only.
+#[derive(Deserialize, Serialize)]
+pub struct Dump {
+    pub format: u32,
+    pub seq: u64,
+    pub writers: Writers,
+    pub table: Table,
+}
+
+/// The content of one file at one moment, for reading without holding the disk lock. `kept` is
+/// a local copy of the `source` object, which bucket bytes are then read from.
+#[derive(Clone)]
+pub struct FileView {
+    pub size: u64,
+    disks: Vector<String>,
+    extents: ExtentMap,
+    kept: Option<Arc<File>>,
+    source: Option<Box<Source>>,
+}
+
+/// What every disk of this server shares. `local_store` is the directory of a `file://` store.
+/// `pending_pins` holds, per disk, the segments that branches not yet in the store point into.
+/// `plain_quiet` and `plain_relist` time the bucket mirror of plain disks.
+/// The most a disk may hold, set by the operator. None is no limit.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct DiskLimits {
+    pub bytes: Option<u64>,
+    pub inodes: Option<u64>,
+}
+
+pub struct Shared {
+    pub cache: SegCache,
+    pub checkpoint_every: Duration,
+    pub instance: String,
+    pub local_store: Option<PathBuf>,
+    pub pending_pins: Mutex<HashMap<String, HashMap<String, HashSet<u64>>>>,
+    pub plain_quiet: Duration,
+    pub plain_relist: Duration,
+    /// Bytes a plain disk may hold that its bucket does not have yet.
+    pub plain_backlog_cap: u64,
+    /// How long a client must have been gone before its commit ids may be forgotten.
+    pub evict_after: Duration,
+    pub store: Arc<dyn ObjectStore>,
+    pub upload_delay: Duration,
+    /// Where disks keep their logs, and the free space below which no commit is taken.
+    pub data_dir: PathBuf,
+    pub min_free: u64,
+    /// The free space of `data_dir` and when it was read.
+    pub free: Mutex<Option<(Instant, u64)>>,
+}
+
+impl Shared {
+    /// True while the data dir has `min_free` bytes free, read at most once a second.
+    pub fn has_room(&self) -> bool {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let bytes = match *free {
+            Some((at, bytes)) if now.duration_since(at) < FREE_SPACE_EVERY => bytes,
+            _ => {
+                let bytes = free_bytes(&self.data_dir).unwrap_or(u64::MAX);
+                *free = Some((now, bytes));
+                bytes
+            }
+        };
+
+        bytes >= self.min_free
+    }
+}
+
+/// Bytes an unprivileged process may still write in the filesystem of `path`.
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(name.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[derive(Serialize)]
+pub struct SnapshotInfo {
+    pub name: String,
+    pub created: String,
+    pub in_store: bool,
+}
+
+/// `in_store` is true when the store holds everything this disk was asked to keep.
+#[derive(Serialize)]
+pub struct Status {
+    pub id: String,
+    pub head_seq: u64,
+    pub uploaded_seq: u64,
+    pub in_store: bool,
+    pub gc_horizon: u64,
+    pub inodes: usize,
+    pub bytes: u64,
+    pub next_ino: Ino,
+    /// The client that holds the whole lease. None while the disk is shared or not mounted.
+    pub lease_holder: Option<String>,
+    pub writers: usize,
+    /// How many directory subtrees a shared writer changes alone.
+    pub delegations: usize,
+    pub fenced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<DiskLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plain: Option<plain::Status>,
+}
+
+/// What a disk remembers about the clients that wrote it: per client the id and seq of its
+/// last commit, so a resend is spotted, and who changed the tree last, so a client that comes
+/// back with changes made on an older tree is spotted. `other_seq` is the latest change by
+/// anyone but `changed_by`. `pools` are the inode
+/// numbers set aside for each client. `restored` and `latest_ns`, the time of the latest
+/// record, are not in checkpoints, so after a restart only replayed records count.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Writers {
+    changed_by: Option<String>,
+    changed_seq: u64,
+    last: HashMap<String, (u64, u64)>,
+    other_seq: u64,
+    pools: HashMap<String, BTreeMap<Ino, Ino>>,
+    #[serde(skip)]
+    restored: Option<Restored>,
+    #[serde(skip)]
+    latest_ns: i64,
+}
+
+/// The log file that commits are appended to.
+struct Active {
+    obj: u64,
+    file: Arc<File>,
+    len: u64,
+}
+
+/// A snapshot put or delete that the store has not seen yet. It may run once the store has
+/// the log up to `seq`.
+#[derive(Clone)]
+struct Lifecycle {
+    seq: u64,
+    name: String,
+    put: bool,
+}
+
+/// Held by everything that decides which segments are alive: snapshot, branch, restore and
+/// garbage collection. `condemned` are segments the last collection found dead; they are
+/// deleted when the next one still finds them dead, which gives running reads time to finish.
+#[derive(Default)]
+struct Maintenance {
+    condemned: HashSet<u64>,
+    snapshot_segments: HashMap<String, HashSet<u64>>,
+}
+
+/// Which server instance may write the disk. A newer epoch in the store fences this one.
+/// `origin` is drawn when the disk is created and tells it from another disk of the same id.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct OwnerRecord {
+    instance: String,
+    epoch: u64,
+    origin: String,
+}
+
+/// The state of a disk after some record: what recovery rebuilds and a checkpoint stores.
+#[derive(Clone)]
+struct Point {
+    seq: u64,
+    table: Table,
+    writers: Writers,
+}
+
+/// What recovery has rebuilt so far.
+#[derive(Clone)]
+struct Recovered {
+    head: Point,
+    lifecycle: VecDeque<Lifecycle>,
+    snapshots: BTreeMap<String, Snapshot>,
+}
+
+/// A closed log file waiting for upload, with the disk as it was at its last record.
+struct Sealed {
+    obj: u64,
+    file: Arc<File>,
+    point: Point,
+}
+
+/// The start of a disk that is not in the store yet: a new disk or a branch. It lives in the
+/// `seed` file of the disk's local directory until the uploader has published it.
+#[derive(Clone, Deserialize, Serialize)]
+struct Seed {
+    origin: String,
+    seq: u64,
+    table: Table,
+}
+
+/// The label of a disk as the store keeps it.
+#[derive(Deserialize, Serialize)]
+struct LabelRecord {
+    label: String,
+}
+
+/// The revocation of a disk as the store keeps it: tokens issued before `before`, and every
+/// token of the sessions in `subs`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Revocation {
+    pub before: u64,
+    #[serde(default)]
+    pub subs: BTreeSet<String>,
+}
+
+impl Revocation {
+    /// True when a token issued at `iat` for session `sub` is refused.
+    pub fn refuses(&self, iat: u64, sub: Option<&str>) -> bool {
+        iat < self.before || sub.is_some_and(|sub| self.subs.contains(sub))
+    }
+}
+
+/// One snapshot. `table` is held while the store does not have the snapshot object yet.
+#[derive(Clone)]
+struct Snapshot {
+    created_ns: i64,
+    seq: Option<u64>,
+    table: Option<Table>,
+}
+
+struct State {
+    active: Option<Active>,
+    changes: Changes,
+    /// The time of the latest record. The next one is later, even when the wall clock went
+    /// back, so a changed inode always gets a new ctime: its version for the file API.
+    clock_ns: i64,
+    closed: bool,
+    /// Set while the disk is being deleted: no writable mount may join.
+    deleting: bool,
+    /// Why the disk takes no more commits: another server took it over, or the log could not
+    /// be made durable. None while it is healthy.
+    fenced: Option<Refusal>,
+    gc_horizon: u64,
+    head: Point,
+    leases: LeaseTable,
+    lifecycle: VecDeque<Lifecycle>,
+    orphans: Orphans,
+    /// The sum of all file sizes in the head's tree, kept up to date by each record.
+    usage_bytes: u64,
+    /// Per client: its live connections, and when the last one ended.
+    connected: HashMap<String, (usize, Instant)>,
+    /// Where a plain disk's excluded prefixes sit in the head's tree, once a commit asked.
+    placed: Option<Placed>,
+    sealed: VecDeque<Sealed>,
+    snapshots: BTreeMap<String, Snapshot>,
+    unpublished: Option<Seed>,
+    /// When the oldest commit that the uploader has not picked up yet was made.
+    waiting_since: Option<Instant>,
+}
+
+impl State {
+    /// After a checkpoint at `covered`: forgets the commit ids of clients it holds that have no
+    /// live connection and have been gone for `gone`, so the remembered clients stay few. A
+    /// client back later than that gets `last_commit` 0, as a new one does.
+    fn evict_clients(&mut self, covered: u64, gone: Duration) {
+        let now = Instant::now();
+        let connected = &mut self.connected;
+        connected.retain(|_, (count, left)| *count > 0 || now.saturating_duration_since(*left) < gone);
+        let writers = &self.leases;
+        let keep = |client_id: &str| connected.contains_key(client_id) || writers.knows(client_id);
+        self.head.writers.evict(covered, keep);
+    }
+}
+
+/// `failed` once an fsync of the log failed: no later sync can tell what reached the disk.
+struct SyncState {
+    failed: bool,
+    leader: bool,
+    synced_seq: u64,
+}
+
+impl Disk {
+    /// Makes a new disk that starts as a copy of this one, at a snapshot or at the head. No file
+    /// data is copied: the new table points at this disk's segments. The branch is durable on
+    /// local disk when this returns and reaches the store in the background. Returns its
+    /// starting seq.
+    pub async fn branch(&self, new_id: &str, from_snapshot: Option<&str>) -> Result<u64, Refusal> {
+        if from_snapshot.is_none() {
+            self.flush_mounts().await?;
+        }
+        let _maintenance = self.maintenance.lock().await;
+        let (table, seq) = match from_snapshot {
+            Some(name) => self.snapshot_table(name).await?,
+            None => self.head(),
+        };
+        block_in_place(|| self.wait_durable(seq.min(self.head().1))).map_err(storage)?;
+        let seed = Seed {
+            origin: super::random_id().map_err(storage)?,
+            seq: seq,
+            table: table.branch(new_id),
+        };
+        block_in_place(|| {
+            pin_seed(&self.shared, new_id, &seed.table);
+            match write_seed(&self.shared, new_id, &seed) {
+                Ok(true) => Ok(seq),
+                Ok(false) => Err(Refusal::new(libc::EEXIST, "disk already exists")),
+                Err(error) => {
+                    unpin(&self.shared, new_id);
+                    Err(storage(error))
+                }
+            }
+        })
+    }
+
+    /// Starts a delete: refused while a writable mount is connected or within its grace, and
+    /// from then on no writable mount may join. `cancel_delete` undoes it when the delete fails.
+    pub fn begin_delete(&self) -> Result<(), Refusal> {
+        let mut state = self.lock();
+        if state.leases.busy(Instant::now()) {
+            return Err(Refusal::new(libc::EBUSY, "a client has the disk mounted"));
+        }
+        state.deleting = true;
+
+        Ok(())
+    }
+
+    /// Lets writable mounts join again after a delete that did not go through.
+    pub fn cancel_delete(&self) {
+        self.lock().deleting = false;
+    }
+
+    /// Deletes segment objects that nothing points into any more: not the head, not a snapshot,
+    /// not a branch. A segment goes only when two rounds in a row found it dead and a checkpoint
+    /// covers it, so recovery never needs to replay it. Nothing is compacted.
+    pub async fn collect(&self) -> Result<Collected, Refusal> {
+        let maintenance = self.maintenance.lock().await;
+
+        self.sweep(maintenance).await
+    }
+
+    /// Validates, logs and applies one change. `build` runs under the disk lock: it checks the
+    /// caller's lease and may read the table to decide what to change. `origin` is the mount
+    /// client and its commit id: an id that was applied before is answered and not applied
+    /// again. `seen` is the seq the mount's tree stands at: a change it made before it took in
+    /// the latest restore is refused with ESTALE. Call from blocking context.
+    pub fn commit<'a>(
+        &self,
+        durable: bool,
+        origin: Option<(&str, u64)>,
+        seen: Option<u64>,
+        build: impl FnOnce(&LeaseTable, &Table) -> Result<Change<'a>, Refusal>,
+    ) -> Result<Committed, Refusal> {
+        self.commit_with(durable, origin, |state| {
+            let restored = state
+                .head
+                .writers
+                .restored
+                .map_or(0, |restored| restored.seq);
+            if seen.is_some_and(|seen| seen < restored) {
+                return Err(Refusal::new(
+                    libc::ESTALE,
+                    "the disk was restored after this mount last looked",
+                ));
+            }
+
+            build(&state.leases, &state.head.table)
+        })
+    }
+
+    /// Commits a change that does not come from a mount as one more shared writer: waits until
+    /// no mount holds the whole lease or a delegation the change reaches into, and asks again
+    /// when a mount took one between that wait and the commit.
+    pub async fn commit_shared<'a>(
+        &self,
+        origin: Option<(&str, u64)>,
+        build: impl Fn(&Table) -> Result<Change<'a>, Refusal>,
+    ) -> Result<Committed, Refusal> {
+        let give_up = Instant::now() + JOIN_TIMEOUT;
+        loop {
+            self.share().await?;
+            let changed = self.lease_kick.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let committed = block_in_place(|| {
+                self.commit(true, origin, None, |leases, table| match leases.whole() {
+                    Some(_) => Err(Refusal::new(libc::EAGAIN, "a client holds the whole lease")),
+                    None => build(table),
+                })
+            });
+            match committed {
+                Err(refusal) if refusal.code == libc::EAGAIN && Instant::now() < give_up => {
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = tokio::time::sleep(RECALL_POLL) => {}
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Deletes a snapshot. Durable on local disk when this returns; the object leaves the store
+    /// in the background.
+    pub async fn delete_snapshot(&self, name: &str) -> Result<(), Refusal> {
+        let mut maintenance = self.maintenance.lock().await;
+        block_in_place(|| {
+            self.commit_with(true, None, |state| {
+                match state.snapshots.contains_key(name) {
+                    true => Ok(Change::DropSnapshot(name.to_string())),
+                    false => Err(Refusal::new(libc::ENOENT, "no such snapshot")),
+                }
+            })
+        })?;
+        maintenance.snapshot_segments.remove(name);
+
+        Ok(())
+    }
+
+    /// Deletes the disk from the store and from local disk. The caller checks leases and children.
+    /// The disk is closed from the start, and stays closed when this fails partway: calling it
+    /// again removes what is left.
+    pub async fn destroy(&self) -> Result<(), Refusal> {
+        let ancestors: Vec<String> = {
+            let mut state = self.lock();
+            state.closed = true;
+            let own = state.head.table.own_disk() as usize;
+
+            state.head.table.disks.iter().take(own).cloned().collect()
+        };
+        self.flush_kick.notify_one();
+        let _gate = self.upload_gate.lock().await;
+        let store = &self.store;
+        let checkpoints = store::ckpts(&self.id);
+        let mut objects = store::list(store.as_ref(), &store::disk_root(&self.id))
+            .await
+            .map_err(storage)?;
+        objects.sort_by_key(|meta| meta.location.prefix_matches(&checkpoints));
+        for meta in objects {
+            store.delete(&meta.location).await.map_err(storage)?;
+        }
+        for ancestor in ancestors {
+            let _ = store.delete(&store::child(&ancestor, &self.id)).await;
+        }
+        unpin(&self.shared, &self.id);
+        let _ = std::fs::remove_dir_all(self.shared.cache.disk_dir(&self.id));
+        self.shared.cache.drop_disk(&self.id);
+
+        Ok(())
+    }
+
+    /// Pushes everything to the store now and waits for it, and for a plain disk every file to
+    /// its bucket too. For shutdown and for deleting a plain disk, so removed files that mounts
+    /// held go now: they do not outlive the process anyway.
+    pub async fn flush(&self) -> Result<(), Refusal> {
+        {
+            let mut state = self.lock();
+            state.orphans = Orphans::default();
+            seal(&mut state);
+        }
+        self.flush_kick.notify_one();
+        if let Some(plain) = &self.plain {
+            plain.hurry();
+        }
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        while !self.status().in_store || self.plain_pending() > 0 {
+            if Instant::now() > deadline || self.lock().fenced.is_some() {
+                return Err(Refusal::new(
+                    libc::EAGAIN,
+                    "the store did not take everything in time",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        Ok(())
+    }
+
+    /// True when a branch still reads this disk's segments.
+    pub async fn has_children(&self) -> Result<bool, Refusal> {
+        if self.pending_pins().is_some() {
+            return Ok(true);
+        }
+        let children = store::list(self.store.as_ref(), &store::children(&self.id))
+            .await
+            .map_err(storage)?;
+
+        Ok(!children.is_empty())
+    }
+
+    /// The table and seq right now. Cheap: the table shares structure with the live one.
+    pub fn head(&self) -> (Table, u64) {
+        let state = self.lock();
+
+        (state.head.table.clone(), state.head.seq)
+    }
+
+    /// Notes that a request or connection asked for the disk.
+    pub fn used(&self) {
+        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// When a request or connection last asked for the disk.
+    pub fn last_used(&self) -> Instant {
+        *self.last_used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// True when the disk can be closed and opened again later losing nothing: no connection,
+    /// no writer within its grace, no removed file kept, everything in the store and, for a
+    /// plain disk, in the bucket.
+    pub fn quiet(&self) -> bool {
+        if self.connections.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        {
+            let mut state = self.lock();
+            if state.leases.busy(Instant::now()) || !state.orphans.is_empty() || state.closed {
+                return false;
+            }
+        }
+
+        self.status().in_store && self.plain_pending() == 0
+    }
+
+    /// Stops the disk's tasks and waits for them. Called once it is out of the server's map.
+    pub async fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.flush_kick.notify_one();
+        if let Some(plain) = &self.plain {
+            plain.changed();
+        }
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    /// A place for one more connection, or None when the disk has `max` already.
+    pub fn connect(&self, max: usize) -> Option<Connected> {
+        if self.connections.fetch_add(1, Ordering::SeqCst) >= max {
+            self.connections.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+
+        Some(Connected {
+            count: self.connections.clone(),
+        })
+    }
+
+    /// How many connections the disk has now.
+    pub fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Notes a new connection of a mount, writable or not, so files removed from now on stay
+    /// readable for it while it may hold them.
+    pub fn arrive(&self, client_id: &str) {
+        let mut state = self.lock();
+        let head = state.head.seq;
+        state.orphans.joined(client_id, head);
+        let connected = state.connected.entry(client_id.to_string()).or_insert((0, Instant::now()));
+        connected.0 += 1;
+    }
+
+    /// Admits a writable mount and says which lease it gets. A newcomer waits here while the
+    /// holder of the whole lease flushes and shares it, or until that holder has been silent
+    /// for the grace. `resume_at` is set by a client that reconnects as the holder of the
+    /// whole lease or of the delegations in `delegated`: it gets `Lease::ReadOnly` when it
+    /// cannot have them back, which `LeaseTable::join` decides, or when one of them is not a
+    /// directory of the disk.
+    pub async fn join(
+        &self,
+        client_id: &str,
+        connection: u64,
+        resume_at: Option<u64>,
+        delegated: &[Ino],
+    ) -> Result<Lease, Refusal> {
+        let resume = match (resume_at, delegated.is_empty()) {
+            (None, _) => Resume::Nothing,
+            (Some(_), true) => Resume::Whole,
+            (Some(_), false) => Resume::Delegations(delegated),
+        };
+        let give_up = Instant::now() + JOIN_TIMEOUT;
+        loop {
+            let changed = self.lease_kick.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let until = {
+                let mut state = self.lock();
+                if state.deleting || state.closed {
+                    return Err(Refusal::new(libc::EBUSY, "the disk is being deleted"));
+                }
+                let now = Instant::now();
+                let not_dirs = delegated
+                    .iter()
+                    .any(|ino| state.head.table.dir(*ino).is_err());
+                let stale = not_dirs
+                    || resume_at.is_some_and(|seq| state.head.writers.stale(seq, client_id))
+                    || state.leases.nests(client_id, delegated, &state.head.table);
+                match state.leases.join(client_id, connection, resume, stale, now) {
+                    Join::Lease(lease) => return Ok(lease),
+                    Join::Wait(until) => until,
+                }
+            };
+            self.watchers.send_replace(());
+            if Instant::now() >= give_up {
+                return Err(Refusal::new(
+                    libc::EAGAIN,
+                    "the holder of the whole lease is still flushing, try again",
+                ));
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = tokio::time::sleep_until(until.min(give_up).into()) => {}
+            }
+        }
+    }
+
+    /// Gives removed file `ino` a local copy of the bucket object `source`, see `Orphans::keep`.
+    pub fn keep_orphan(&self, ino: Ino, source: &Source, kept: Option<Arc<File>>) {
+        self.lock().orphans.keep(ino, source, kept);
+    }
+
+    /// The highest commit id applied for `client_id`, 0 for none.
+    pub fn last_commit(&self, client_id: &str) -> u64 {
+        self.lock().head.writers.last_commit(client_id)
+    }
+
+    /// Ends the place of a connection among the mounts, and among the writers when `write`: at
+    /// once after a clean goodbye, after the grace otherwise.
+    pub fn leave(&self, client_id: &str, connection: u64, clean: bool, write: bool) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        if let Some(connected) = state.connected.get_mut(client_id) {
+            *connected = (connected.0.saturating_sub(1), now);
+        }
+        if state.orphans.left(client_id, clean, now) {
+            self.orphans_released();
+        }
+        if !write {
+            return;
+        }
+        state.leases.leave(client_id, connection, clean, now);
+        drop(state);
+        self.lease_kick.notify_waiters();
+        if let Some(plain) = self.plain.as_ref().filter(|_| clean) {
+            plain.hurry();
+        }
+    }
+
+    /// The head seq and what a notification connection of `client_id` sends now: whether the
+    /// server waits for that mount. With `since`, nothing when the server does not wait for it
+    /// and only its own commits came after that seq.
+    pub fn notice(&self, client_id: &str, since: Option<u64>) -> (u64, Option<Response>) {
+        let state = self.lock();
+        let wanted = state.leases.wanted(client_id);
+        let moved = since.is_none_or(|since| state.changes.foreign_since(since, client_id));
+        let notice = Response::Notify {
+            head_seq: state.head.seq,
+            wanted: wanted,
+        };
+
+        (state.head.seq, (wanted || moved).then_some(notice))
+    }
+
+    /// Opens an existing disk: recovers its state and starts its uploader. A disk with a local
+    /// seed opens without asking the store; any other is looked up there and this server takes
+    /// its ownership. None when there is no such disk.
+    pub async fn open(shared: &Arc<Shared>, id: &str) -> anyhow::Result<Option<Arc<Disk>>> {
+        let plain = block_in_place(|| Plain::load(shared, id))?;
+        let (store, local_store) = match &plain {
+            Some(_) => plain::local_store(shared, id)?,
+            None => (shared.store.clone(), shared.local_store.clone()),
+        };
+        let seed = block_in_place(|| read_seed(shared, id))?;
+        let from_store = async {
+            match &seed {
+                Some(_) => Ok(None),
+                None => recover_from_store(shared, &store, id).await,
+            }
+        };
+        let (revoked, label, limits, from_store) = tokio::try_join!(
+            read_revoked(store.as_ref(), id),
+            read_label(store.as_ref(), id),
+            read_limits(store.as_ref(), id),
+            from_store
+        )?;
+        let owner = OnceLock::new();
+        let mut gc_horizon = 0;
+        let mut recovered = match (&seed, from_store) {
+            (Some(seed), _) => Recovered {
+                head: Point {
+                    seq: seed.seq,
+                    table: seed.table.clone(),
+                    writers: Writers::default(),
+                },
+                lifecycle: VecDeque::new(),
+                snapshots: BTreeMap::new(),
+            },
+            (None, Some((claimed, horizon, recovered))) => {
+                let _ = owner.set(claimed);
+                gc_horizon = horizon;
+                recovered
+            }
+            (None, None) => return Ok(None),
+        };
+        let uploaded_seq = recovered.head.seq;
+
+        let dir = shared.cache.disk_dir(id);
+        std::fs::create_dir_all(dir.join("seg"))?;
+        std::fs::create_dir_all(dir.join("wal"))?;
+        let _ = std::fs::remove_dir_all(dir.join(KEPT_DIR));
+        let mut local = Vec::new();
+        for file in std::fs::read_dir(dir.join("wal"))? {
+            local.extend(file?.file_name().to_string_lossy().parse::<u64>().ok());
+        }
+        local.sort_unstable();
+        let mut sealed = VecDeque::new();
+        for obj in local {
+            let path = shared.cache.wal_path(id, obj);
+            if obj <= uploaded_seq {
+                std::fs::remove_file(&path)?;
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            let Ok((next, good)) = block_in_place(|| replay(recovered.clone(), obj, &bytes)) else {
+                eprintln!(
+                    "byeol: disk {id}: local log {obj} does not follow seq {}, set aside as .stale",
+                    recovered.head.seq
+                );
+                std::fs::rename(&path, path.with_extension("stale"))?;
+                continue;
+            };
+            if good == 0 {
+                std::fs::remove_file(&path)?;
+                continue;
+            }
+            let file = File::options().read(true).write(true).open(&path)?;
+            if good < bytes.len() {
+                file.set_len(good as u64)?;
+            }
+            file.sync_all()?;
+            recovered = next;
+            sealed.push_back(Sealed {
+                obj: obj,
+                file: Arc::new(file),
+                point: recovered.head.clone(),
+            });
+        }
+
+        File::open(dir.join("wal"))?.sync_all()?;
+        let usage_bytes = block_in_place(|| recovered.head.table.bytes());
+        let clock_ns = block_in_place(|| recovered.head.table.latest_ctime())
+            .max(recovered.head.writers.latest_ns);
+        let mut leases = LeaseTable::default();
+        leases.set_guarded(
+            plain
+                .as_ref()
+                .is_some_and(|plain| !plain.config().exclude.is_empty()),
+        );
+        let disk = Arc::new(Disk {
+            id: id.to_string(),
+            plain: plain,
+            commit_kick: Notify::new(),
+            connections: Arc::new(AtomicUsize::new(0)),
+            flush_kick: Notify::new(),
+            label: Mutex::new(label),
+            last_used: Mutex::new(Instant::now()),
+            retired: AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
+            limits: Mutex::new(limits),
+            lease_kick: Notify::new(),
+            local_store: local_store,
+            maintenance: tokio::sync::Mutex::new(Maintenance::default()),
+            owner: owner,
+            revoked: watch::Sender::new(Arc::new(revoked)),
+            revoking: tokio::sync::Mutex::new(()),
+            shared: shared.clone(),
+            sync: Mutex::new(SyncState {
+                failed: false,
+                leader: false,
+                synced_seq: recovered.head.seq,
+            }),
+            state: Mutex::new(State {
+                active: None,
+                changes: Changes::starting_at(recovered.head.seq),
+                clock_ns: clock_ns,
+                closed: false,
+                deleting: false,
+                fenced: None,
+                gc_horizon: gc_horizon,
+                head: recovered.head,
+                leases: leases,
+                lifecycle: recovered.lifecycle,
+                orphans: Orphans::default(),
+                usage_bytes: usage_bytes,
+                connected: HashMap::new(),
+                placed: None,
+                sealed: sealed,
+                snapshots: recovered.snapshots,
+                unpublished: seed,
+                waiting_since: Some(Instant::now()),
+            }),
+            store: store,
+            synced: Condvar::new(),
+            upload_gate: tokio::sync::Mutex::new(()),
+            uploaded: watch::Sender::new(uploaded_seq),
+            watchers: watch::Sender::new(()),
+        });
+        let mut tasks = vec![tokio::spawn(disk.clone().run_uploader())];
+        if disk.plain.is_some() {
+            tasks.push(tokio::spawn(plain::run(disk.clone())));
+        }
+        *disk.tasks.lock().unwrap_or_else(PoisonError::into_inner) = tasks;
+
+        Ok(Some(disk))
+    }
+
+    /// The removed files that still read bytes from a bucket object, with that object.
+    pub fn orphan_sources(&self) -> Vec<(Ino, Source)> {
+        self.lock().orphans.bucket_sources()
+    }
+
+    /// Answers `Request::Pull`: what other clients changed after `since`, as the inodes are
+    /// now, and the lease of the asking connection. With `release` the caller gives up the
+    /// whole lease first, and the delegations in `released`; `flushed` is the latest flush it
+    /// answered; `holding` lists the removed files its kernel still holds. The last writer
+    /// left gets the whole lease back here, in the same answer that brings it up to date.
+    pub fn pull(
+        &self,
+        client_id: &str,
+        connection: u64,
+        since: u64,
+        release: bool,
+        flushed: u64,
+        released: &[Ino],
+        holding: &[Ino],
+    ) -> Response {
+        let mut state = self.lock();
+        let now = Instant::now();
+        if state.orphans.pulled(client_id, since, holding, now) {
+            self.orphans_released();
+        }
+        if release {
+            state.leases.share(client_id, connection, now);
+            self.lease_kick.notify_waiters();
+        }
+        if !released.is_empty() {
+            state.leases.release(client_id, connection, released);
+            self.lease_kick.notify_waiters();
+        }
+        if flushed > 0 {
+            state.leases.flushed(client_id, connection, flushed);
+            self.lease_kick.notify_waiters();
+        }
+        let flush = state.leases.flush_due(client_id, connection);
+        let (lease, recall) = state.leases.poll(client_id, connection, now);
+        let table = &state.head.table;
+        let changes = state.changes.since(since, state.head.seq, client_id);
+        let changes = changes.map(|changed| {
+            let changed = changed.into_iter().map(|(ino, data)| Changed {
+                ino: ino,
+                node: table.node(ino),
+                data: data,
+            });
+
+            changed.collect()
+        });
+
+        Response::Pulled {
+            head_seq: state.head.seq,
+            lease: lease,
+            recall: recall,
+            next_ino: table.next_ino,
+            changes: changes,
+            flush: flush,
+            recalled: state.leases.recalled(client_id),
+        }
+    }
+
+    /// Bytes of a file by inode, for `Request::Read`. A removed file that a mount may still
+    /// hold reads as it was when it was removed.
+    pub async fn read(&self, ino: Ino, offset: u64, len: u64) -> Result<Vec<u8>, Refusal> {
+        let view = {
+            let state = self.lock();
+            match FileView::of(&state.head.table, ino) {
+                Err(refusal) if refusal.code == libc::ENOENT => {
+                    state.orphans.view(ino).ok_or(refusal)
+                }
+                found => found,
+            }
+        }?;
+        let read = self.read_view(&view, offset, len).await;
+        if read.is_err() && view.bucket_source().is_some() {
+            let moved = self
+                .lock()
+                .orphans
+                .view(ino)
+                .filter(|now| now.kept.is_some());
+            if let Some(kept) = moved {
+                return self.read_view(&kept, offset, len).await;
+            }
+        }
+
+        read
+    }
+
+    /// Bytes `[offset, offset + len)` of a file, shorter at end of file. Local files first; what
+    /// is missing comes from the store, several pieces at a time.
+    pub async fn read_view(
+        &self,
+        view: &FileView,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, Refusal> {
+        let len = len.min(view.size.saturating_sub(offset));
+        let mut data = vec![0u8; len as usize];
+        let pieces: Vec<Piece> = view
+            .extents
+            .resolve(offset, len)
+            .into_iter()
+            .flat_map(split_bucket_piece)
+            .collect();
+        let slot = |piece: &Piece| {
+            (piece.at - offset) as usize..(piece.at - offset + piece.extent.len) as usize
+        };
+        let missing: Vec<Piece> = block_in_place(|| {
+            pieces
+                .into_iter()
+                .filter(|piece| match (piece.extent.disk, &view.kept) {
+                    (BUCKET, Some(kept)) => kept
+                        .read_exact_at(&mut data[slot(piece)], piece.extent.off)
+                        .is_err(),
+                    (BUCKET, None) => true,
+                    (disk, _) => !self.read_local(
+                        &view.disks[disk as usize],
+                        &piece.extent,
+                        &mut data[slot(piece)],
+                    ),
+                })
+                .collect()
+        });
+        let mut fetches = futures_util::stream::iter(missing)
+            .map(|piece| async move {
+                let fetched = match (piece.extent.disk, &self.plain, &view.source) {
+                    (BUCKET, Some(plain), Some(source)) => {
+                        plain.read(&self.id, source, &piece.extent).await
+                    }
+                    (BUCKET, _, _) => Err(storage(format!(
+                        "disk {}: a file points into a bucket it does not have",
+                        self.id
+                    ))),
+                    (disk, _, _) => self.fetch(&view.disks[disk as usize], &piece.extent).await,
+                };
+                (piece, fetched)
+            })
+            .buffer_unordered(FETCHES_AT_ONCE);
+        while let Some((piece, fetched)) = fetches.next().await {
+            data[slot(&piece)].copy_from_slice(&fetched?);
+        }
+
+        Ok(data)
+    }
+
+    /// Replaces the live tree with a snapshot's, as one new commit, while mounts stay. Like an
+    /// API write it first recalls the whole lease, so what the holder kept back lands before
+    /// the restore. Mounts take the restored tree in with their next pull. With `save_as` the
+    /// mounts first flush, as for a snapshot, and the head is saved as that snapshot right
+    /// before the restore, under the same hold of the disk lock, so no commit falls between.
+    pub async fn restore(&self, name: &str, save_as: Option<&str>) -> Result<u64, Refusal> {
+        if let Some(save_as) = save_as {
+            if self.lock().snapshots.contains_key(save_as) {
+                return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
+            }
+            self.flush_mounts().await?;
+        }
+        let mut maintenance = self.maintenance.lock().await;
+        let (table, _) = self.snapshot_table(name).await?;
+        let save_as = save_as.map(str::to_string);
+        let committed = self
+            .commit_shared(None, |_| {
+                Ok(Change::Restore(table.clone(), save_as.clone()))
+            })
+            .await?;
+        if let Some(save_as) = &save_as {
+            maintenance.snapshot_segments.remove(save_as);
+        }
+
+        Ok(committed.seq)
+    }
+
+    /// Refuses tokens for this disk issued before `before`, in Unix seconds, and every token of
+    /// session `sub`, from now on and after restarts: new connections at once, live ones after
+    /// the token grace. The cut only moves forward and a revoked session stays revoked.
+    /// Returns the revocation in force.
+    pub async fn revoke(&self, before: Option<u64>, sub: Option<&str>) -> Result<Revocation, Refusal> {
+        let _revoking = self.revoking.lock().await;
+        if let Some(refusal) = &self.lock().fenced {
+            return Err(refusal.clone());
+        }
+        let current = self.revoked.borrow().clone();
+        let mut next = (*current).clone();
+        next.before = next.before.max(before.unwrap_or(0));
+        if let Some(sub) = sub {
+            next.subs.insert(sub.to_string());
+        }
+        if next == *current {
+            return Ok(next);
+        }
+        let record = serde_json::to_vec(&next).map_err(storage)?;
+        self.store
+            .put(&store::revoked(&self.id), record.into())
+            .await
+            .map_err(storage)?;
+        self.revoked.send_replace(Arc::new(next.clone()));
+
+        Ok(next)
+    }
+
+    /// The most the disk may hold.
+    pub fn limits(&self) -> DiskLimits {
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the most the disk may hold, durably in its store, from the next commit on.
+    pub async fn set_limits(&self, limits: DiskLimits) -> Result<(), Refusal> {
+        let bytes = serde_json::to_vec(&limits).map_err(storage)?;
+        self.store
+            .put(&store::limits(&self.id), bytes.into())
+            .await
+            .map_err(storage)?;
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
+
+        Ok(())
+    }
+
+    /// What the operator calls the disk.
+    pub fn label(&self) -> Option<String> {
+        self.label.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Names the disk `label`, durably in its store, from now on and after restarts.
+    pub async fn set_label(&self, label: &str) -> Result<(), Refusal> {
+        let record = LabelRecord {
+            label: label.to_string(),
+        };
+        let bytes = serde_json::to_vec(&record).map_err(storage)?;
+        self.store
+            .put(&store::label(&self.id), bytes.into())
+            .await
+            .map_err(storage)?;
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = Some(label.to_string());
+
+        Ok(())
+    }
+
+    /// Changes whenever the disk revokes tokens. Holds the revocation in force.
+    pub fn revocations(&self) -> watch::Receiver<Arc<Revocation>> {
+        self.revoked.subscribe()
+    }
+
+    /// Changes the key prefixes a plain disk keeps out of to what `change` makes of the list in
+    /// force, and returns the new list. Changes run one at a time, so two never lose each
+    /// other's entries. While any prefix is set no writer works ahead, so a change into one
+    /// is refused before its caller is answered: the whole lease and every delegation are
+    /// recalled first, and a mirror round in flight finishes before the list changes.
+    pub async fn change_exclude(
+        &self,
+        change: impl FnOnce(&[String]) -> Vec<String>,
+    ) -> Result<Vec<String>, Refusal> {
+        let plain = self
+            .plain
+            .as_ref()
+            .ok_or_else(|| Refusal::new(libc::EINVAL, "not a plain disk"))?;
+        let _changing = plain.exclude_lock().await;
+        let exclude = change(&plain.config().exclude);
+        plain::check_exclude(&exclude)?;
+        self.lock().leases.set_guarded(!exclude.is_empty());
+        let give_up = Instant::now() + JOIN_TIMEOUT;
+        loop {
+            if let Err(refusal) = self.share().await {
+                let kept = !plain.config().exclude.is_empty();
+                self.lock().leases.set_guarded(kept);
+                return Err(refusal);
+            }
+            let changed = self.lease_kick.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.lock().leases.conflicts_all(Instant::now()) {
+                break;
+            }
+            self.watchers.send_replace(());
+            if Instant::now() >= give_up {
+                let kept = !plain.config().exclude.is_empty();
+                self.lock().leases.set_guarded(kept);
+                return Err(Refusal::new(
+                    libc::EAGAIN,
+                    "a mount is still giving up a directory it changes alone, try again",
+                ));
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = tokio::time::sleep(RECALL_POLL) => {}
+            }
+        }
+        plain.set_exclude(exclude.clone()).await.map_err(storage)?;
+
+        Ok(exclude)
+    }
+
+    /// An unlinked file in the disk's data dir, for bytes kept only while this process runs.
+    pub fn scratch_file(&self) -> std::io::Result<File> {
+        let dir = self.shared.cache.disk_dir(&self.id).join(KEPT_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(super::random_id().map_err(std::io::Error::other)?);
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+
+        Ok(file)
+    }
+
+    /// Makes room for a write that does not come from a mount: asks the holder of the whole
+    /// lease to share it and waits until it has, or until it has been silent for the grace.
+    pub async fn share(&self) -> Result<(), Refusal> {
+        let give_up = Instant::now() + JOIN_TIMEOUT;
+        loop {
+            let changed = self.lease_kick.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let Some(until) = self.lock().leases.recall(Instant::now()) else {
+                return Ok(());
+            };
+            self.watchers.send_replace(());
+            if Instant::now() >= give_up {
+                return Err(Refusal::new(
+                    libc::EAGAIN,
+                    "the holder of the whole lease is still flushing, try again",
+                ));
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = tokio::time::sleep_until(until.min(give_up).into()) => {}
+            }
+        }
+    }
+
+    /// Names the current tree `name`, with everything the mounts had written when it was
+    /// called. It is one small record in the log: durable on local disk when this returns,
+    /// and no file data or table is copied. The snapshot object reaches the store in the
+    /// background, after the segments it points into.
+    pub async fn snapshot(&self, name: &str) -> Result<u64, Refusal> {
+        if self.lock().snapshots.contains_key(name) {
+            return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
+        }
+        self.flush_mounts().await?;
+        let mut maintenance = self.maintenance.lock().await;
+        let committed = block_in_place(|| {
+            self.commit_with(true, None, |state| {
+                match state.snapshots.contains_key(name) {
+                    true => Err(Refusal::new(libc::EEXIST, "snapshot already exists")),
+                    false => Ok(Change::Snapshot(name.to_string())),
+                }
+            })
+        })?;
+        maintenance.snapshot_segments.remove(name);
+
+        Ok(committed.seq)
+    }
+
+    /// The tree a snapshot holds and the seq it was taken at.
+    pub async fn snapshot_table(&self, name: &str) -> Result<(Table, u64), Refusal> {
+        let known = self
+            .lock()
+            .snapshots
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such snapshot"))?;
+        if let (Some(table), Some(seq)) = (known.table, known.seq) {
+            return Ok((table, seq));
+        }
+        let found = self
+            .store
+            .get(&store::snap(&self.id, name))
+            .await
+            .map_err(storage)?;
+        let bytes = found.bytes().await.map_err(storage)?;
+        let dump = block_in_place(|| decode_dump(&bytes)).map_err(storage)?;
+
+        Ok((dump.table, dump.seq))
+    }
+
+    pub fn snapshots(&self) -> Vec<SnapshotInfo> {
+        let state = self.lock();
+        let listed = state.snapshots.iter().map(|(name, snapshot)| SnapshotInfo {
+            name: name.clone(),
+            created: chrono::DateTime::from_timestamp_nanos(snapshot.created_ns).to_rfc3339(),
+            in_store: snapshot.table.is_none(),
+        });
+
+        listed.collect()
+    }
+
+    /// Notes that a writer sent something, so a recall does not take it for dead. With
+    /// `shipping` it is sending a commit, which a recalled holder gets more time for.
+    pub fn touch(&self, client_id: &str, connection: u64, shipping: bool) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        state.leases.touch(client_id, connection, now);
+        if shipping && state.leases.writes(client_id, connection) {
+            state.leases.shipped(client_id, now);
+        }
+    }
+
+    /// The table and seq right now, and the latest restore, for a `Tree` answer.
+    pub fn tree(&self) -> (Table, u64, Option<Restored>) {
+        let state = self.lock();
+
+        (
+            state.head.table.clone(),
+            state.head.seq,
+            state.head.writers.restored,
+        )
+    }
+
+    /// The disk's state. The bucket part of a plain disk is worked out after the lock is let go.
+    pub fn status(&self) -> Status {
+        let (mut status, table) = {
+            let mut state = self.lock();
+            state.leases.busy(Instant::now());
+            let uploaded_seq = *self.uploaded.borrow();
+            let status = Status {
+                id: self.id.clone(),
+                head_seq: state.head.seq,
+                uploaded_seq: uploaded_seq,
+                in_store: state.unpublished.is_none()
+                    && state.lifecycle.is_empty()
+                    && uploaded_seq == state.head.seq,
+                gc_horizon: state.gc_horizon,
+                inodes: state.head.table.inodes.len(),
+                bytes: state.usage_bytes,
+                next_ino: state.head.table.next_ino,
+                lease_holder: state.leases.whole().map(str::to_string),
+                writers: state.leases.writers(),
+                delegations: state.leases.delegations(),
+                fenced: state.fenced.is_some(),
+                label: self.label(),
+                limits: Some(self.limits()).filter(|limits| *limits != DiskLimits::default()),
+                plain: None,
+            };
+
+            (status, state.head.table.clone())
+        };
+        status.plain = self.plain.as_ref().map(|plain| plain.status(&table));
+
+        status
+    }
+
+    /// True once the disk was deleted or another server took it over.
+    pub fn stopped(&self) -> bool {
+        let state = self.lock();
+
+        state.closed || state.fenced.is_some() || self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Changes whenever the mounts of the disk should hear from the server, for a notification
+    /// connection.
+    pub fn watch(&self) -> watch::Receiver<()> {
+        self.watchers.subscribe()
+    }
+
+    /// Writes one record to the log and makes its result the new head. Returns the inode
+    /// numbers it picked for `Create` ops that came with `ino` 0.
+    fn append(
+        &self,
+        state: &mut State,
+        mut change: Change<'_>,
+        origin: Option<(&str, u64)>,
+        quota: bool,
+    ) -> Result<(Vec<Ino>, Option<(Ino, Ino)>), Refusal> {
+        let seq = state.head.seq + 1;
+        let time_ns = now_ns().max(state.clock_ns + 1);
+        let (created, reserved) = match &mut change {
+            Change::Ops(ops, _) => number_creates(ops, state.head.table.next_ino),
+            Change::Restore(..) | Change::Snapshot(_) | Change::DropSnapshot(_) => {
+                (Vec::new(), None)
+            }
+        };
+        let dump;
+        let (body, parts, restored) = match change {
+            Change::Ops(_, data)
+                if data.iter().map(|part| part.len()).sum::<usize>() > MAX_COMMIT_BYTES =>
+            {
+                return Err(Refusal::new(
+                    libc::E2BIG,
+                    "commit carries more data than the limit",
+                ));
+            }
+            Change::Ops(ops, data) => (Body::Ops(ops), data, None),
+            Change::Restore(table, save_as) => {
+                if super::fault("restore-append") {
+                    return Err(storage("injected fault"));
+                }
+                dump = bincode::serialize(&table).map_err(storage)?;
+                let body = match save_as {
+                    Some(name) => Body::RestoreAs { name: name },
+                    None => Body::Restore,
+                };
+                (body, vec![dump.as_slice()], Some(table))
+            }
+            Change::Snapshot(name) => (Body::Snapshot { name: name }, Vec::new(), None),
+            Change::DropSnapshot(name) => (Body::DropSnapshot { name: name }, Vec::new(), None),
+        };
+        let writer = origin.map(|(client_id, id)| Writer {
+            client_id: client_id.to_string(),
+            id: id,
+        });
+        let header = Header {
+            seq: seq,
+            time_ns: time_ns,
+            writer: writer,
+            body: body,
+        };
+        let head = segment::encode(&header, &parts).map_err(storage)?;
+        let (obj, at) = state
+            .active
+            .as_ref()
+            .map_or((seq, 0), |active| (active.obj, active.len));
+        let place = Place {
+            time_ns: time_ns,
+            obj: obj,
+            data_base: at + head.len() as u64,
+        };
+        let mut entry = Entry::new(seq, origin.map(|(client_id, _)| client_id.to_string()));
+        let table = next_table(
+            &state.head.table,
+            &header.body,
+            &place,
+            restored,
+            Some(&mut entry),
+        )?;
+        let usage_bytes = match &header.body {
+            Body::Ops(_) => usage_after(state.usage_bytes, &state.head.table, &table, entry.touched()),
+            Body::Restore | Body::RestoreAs { .. } => block_in_place(|| table.bytes()),
+            Body::Snapshot { .. } | Body::DropSnapshot { .. } => state.usage_bytes,
+        };
+        if quota {
+            let limits = self.limits();
+            let grows_over = |max: Option<u64>, before: u64, after: u64| {
+                max.is_some_and(|max| after > max && after > before)
+            };
+            let (inodes_before, inodes_after) =
+                (state.head.table.inodes.len() as u64, table.inodes.len() as u64);
+            if grows_over(limits.bytes, state.usage_bytes, usage_bytes)
+                || grows_over(limits.inodes, inodes_before, inodes_after)
+            {
+                return Err(Refusal::new(libc::EDQUOT, "the disk is over its limit"));
+            }
+        }
+        let file = match &state.active {
+            Some(active) => active.file.clone(),
+            None => Arc::new(self.new_log(obj).map_err(storage)?),
+        };
+        state.active = Some(Active {
+            obj: obj,
+            file: file.clone(),
+            len: at,
+        });
+        let end = match write_record(&file, at, head, &parts) {
+            Ok(end) => end,
+            Err(error) => {
+                let _ = file.set_len(at);
+                return Err(storage(error));
+            }
+        };
+        state.active = Some(Active {
+            obj: obj,
+            file: file,
+            len: end,
+        });
+        state.clock_ns = time_ns;
+        state.usage_bytes = usage_bytes;
+        for ino in entry.touched() {
+            if !table.inodes.contains_key(ino)
+                && let Ok(view) = FileView::of(&state.head.table, *ino)
+            {
+                state.orphans.removed(*ino, view, seq, Instant::now());
+            }
+        }
+        let mut writers = std::mem::take(&mut state.head.writers);
+        writers.note(&header);
+        let before = std::mem::replace(
+            &mut state.head,
+            Point {
+                seq: seq,
+                table: table,
+                writers: writers,
+            },
+        );
+        match &header.body {
+            Body::Ops(_) => state.changes.push(entry),
+            Body::Restore | Body::RestoreAs { .. } => state.changes.reset(seq),
+            Body::Snapshot { .. } | Body::DropSnapshot { .. } => {}
+        }
+        state.waiting_since.get_or_insert_with(Instant::now);
+        note_lifecycle(
+            seq,
+            &before.table,
+            &header.body,
+            time_ns,
+            &mut state.snapshots,
+            &mut state.lifecycle,
+        );
+        if end >= ROLL_BYTES {
+            seal(state);
+        }
+
+        Ok((created, reserved))
+    }
+
+    /// Applies a change that is not a resend. A change that reaches into a delegation of
+    /// another mount recalls it and is refused with EAGAIN until it is given up. A shared
+    /// writer that makes a directory gets a delegation on it, with inode numbers when it needs
+    /// them.
+    fn apply(
+        &self,
+        state: &mut State,
+        mut change: Change<'_>,
+        origin: Option<(&str, u64)>,
+    ) -> Result<Committed, Refusal> {
+        let client = origin.map(|(client_id, _)| client_id);
+        if let (Some(client_id), Change::Ops(ops, _)) = (client, &change) {
+            check_inos(state, client_id, ops)?;
+        }
+        let mut placed = None;
+        if let (Some(plain), Change::Ops(ops, _)) = (&self.plain, &change) {
+            let mut numbered = ops.clone();
+            number_creates(&mut numbered, state.head.table.next_ino);
+            placed = plain.check_namespace(state.placed.as_ref(), &state.head.table, &numbered)?;
+        }
+        let now = Instant::now();
+        let waiting = match &change {
+            Change::Ops(ops, _) => state.leases.conflicts(client, ops, &state.head.table, now),
+            Change::Restore(..) => state.leases.conflicts_all(now),
+            Change::Snapshot(_) | Change::DropSnapshot(_) => false,
+        };
+        if waiting {
+            self.watchers.send_replace(());
+            return Err(Refusal::new(
+                libc::EAGAIN,
+                "another mount is giving up a directory it changes alone, try again",
+            ));
+        }
+        let grants = match (client, &mut change) {
+            (Some(client_id), Change::Ops(ops, _)) => {
+                let grants = state.leases.grants(client_id, ops, &state.head.table);
+                if grants.as_ref().is_some_and(|grants| grants.reserve) {
+                    ops.push(LogOp::Reserve {
+                        first: 0,
+                        count: INO_POOL,
+                    });
+                }
+                grants
+            }
+            _ => None,
+        };
+        if let Change::Restore(_, Some(name)) = &change
+            && state.snapshots.contains_key(name)
+        {
+            return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
+        }
+        let quota = matches!(change, Change::Ops(..)) && client != Some(plain::BUCKET_WRITER);
+        let data_bytes: u64 = match &change {
+            Change::Ops(_, data) => data.iter().map(|part| part.len() as u64).sum(),
+            _ => 0,
+        };
+        if let Some(plain) = self.plain.as_ref().filter(|_| quota) {
+            plain.admit(data_bytes)?;
+        }
+        let (created, inos) = self.append(state, change, origin, quota)?;
+        if let Some(plain) = &self.plain {
+            plain.accepted(data_bytes);
+        }
+        if placed.is_some() {
+            state.placed = placed;
+        }
+        if let Some(client_id) = client {
+            state.leases.shipped(client_id, now);
+        }
+        let mut delegated: Vec<Ino> = Vec::new();
+        if let (Some(client_id), Some(grants)) = (client, grants) {
+            delegated.extend(grants.made.iter().filter_map(|index| created.get(*index)));
+            state.leases.grant(client_id, &delegated);
+            delegated.extend(grants.held);
+            if inos.is_some() {
+                state.leases.pooled(client_id);
+            }
+        }
+
+        Ok(Committed {
+            seq: state.head.seq,
+            created: created,
+            delegated: delegated,
+            inos: inos,
+            time_ns: state.clock_ns,
+        })
+    }
+
+    /// Writes a checkpoint and drops all but the newest few. Returns the seq below which every
+    /// kept checkpoint already covers the log, or None when the disk was taken over.
+    async fn checkpoint(&self, point: Point) -> anyhow::Result<Option<u64>> {
+        let store = self.store.as_ref();
+        if !self.still_owner().await? {
+            return Ok(None);
+        }
+        let bytes = encode_dump(point.seq, point.table, point.writers)
+            .map_err(|refusal| anyhow::anyhow!(refusal.message))?;
+        store
+            .put(&store::ckpt(&self.id, point.seq), bytes.into())
+            .await?;
+        let mut all: Vec<u64> = store::list(store, &store::ckpts(&self.id))
+            .await?
+            .iter()
+            .filter_map(|meta| store::tail_number(&meta.location))
+            .collect();
+        all.sort_unstable();
+        let kept = all.split_off(all.len().saturating_sub(CHECKPOINTS_KEPT));
+        for seq in all {
+            store.delete(&store::ckpt(&self.id, seq)).await?;
+        }
+
+        Ok(Some(if kept.len() == CHECKPOINTS_KEPT {
+            kept[0]
+        } else {
+            0
+        }))
+    }
+
+    /// `commit` for callers inside this file, whose `build` may look at the whole state.
+    fn commit_with<'a>(
+        &self,
+        durable: bool,
+        origin: Option<(&str, u64)>,
+        build: impl FnOnce(&State) -> Result<Change<'a>, Refusal>,
+    ) -> Result<Committed, Refusal> {
+        let committed = {
+            let mut state = self.lock();
+            if state.closed {
+                return Err(Refusal::new(libc::ENOENT, "disk was deleted"));
+            }
+            if self.retired.load(Ordering::SeqCst) {
+                return Err(Refusal::new(libc::EAGAIN, "the disk is closing, try again"));
+            }
+            if let Some(refusal) = &state.fenced {
+                return Err(refusal.clone());
+            }
+            state.leases.tick(Instant::now());
+            if !self.shared.has_room() {
+                return Err(Refusal::new(
+                    libc::ENOSPC,
+                    "the server's data dir is nearly full: no commit is taken until there is room",
+                ));
+            }
+            let change = build(&state)?;
+            let resent = origin
+                .is_some_and(|(client_id, id)| id <= state.head.writers.last_commit(client_id));
+            match resent {
+                true => Committed {
+                    seq: state.head.seq,
+                    created: Vec::new(),
+                    delegated: Vec::new(),
+                    inos: None,
+                    time_ns: 0,
+                },
+                false => self.apply(&mut state, change, origin)?,
+            }
+        };
+        self.commit_kick.notify_one();
+        self.watchers.send_replace(());
+        if let Some(plain) = &self.plain {
+            plain.changed();
+        }
+        if durable {
+            self.wait_durable(committed.seq).map_err(storage)?;
+        }
+
+        Ok(committed)
+    }
+
+    /// Stops the disk taking commits until the server restarts, for the reason `refusal` gives
+    /// each later commit.
+    fn fence(&self, refusal: Refusal) {
+        eprintln!(
+            "byeol: disk {}: {}, it takes no more commits",
+            self.id, refusal.message
+        );
+        self.lock().fenced = Some(refusal);
+    }
+
+    /// Bytes of one extent that no local file had. Reads behind a running download of the
+    /// segment when that is close, so a file read front to back costs one GET per segment;
+    /// asks the store for just the range otherwise.
+    async fn fetch(&self, disk: &str, extent: &Extent) -> Result<Vec<u8>, Refusal> {
+        let cache = &self.shared.cache;
+        let end = extent.off + extent.len;
+        fill_cache(&self.shared, &self.store, disk, extent.obj);
+        let mut out = vec![0u8; extent.len as usize];
+        if let Some(mut progress) = cache
+            .fill(disk, extent.obj)
+            .filter(|progress| end <= progress.borrow().done + WAIT_AHEAD_BYTES)
+        {
+            let _ = progress
+                .wait_for(|fill| fill.ended || fill.done >= end)
+                .await;
+            let paths = [
+                cache.seg_path(disk, extent.obj),
+                cache.part_path(disk, extent.obj),
+                cache.seg_path(disk, extent.obj),
+            ];
+            let read = |path: &PathBuf| {
+                File::open(path).is_ok_and(|file| file.read_exact_at(&mut out, extent.off).is_ok())
+            };
+            if block_in_place(|| paths.iter().any(read)) {
+                return Ok(out);
+            }
+        }
+        let bytes = self
+            .store
+            .get_range(&store::seg(disk, extent.obj), extent.off..end)
+            .await
+            .map_err(storage)?;
+        if bytes.len() as u64 != extent.len {
+            return Err(storage(format!(
+                "segment {} of disk {disk} is shorter than its extents",
+                extent.obj
+            )));
+        }
+        out.copy_from_slice(&bytes);
+
+        Ok(out)
+    }
+
+    /// Makes every writable mount commit what it holds before a snapshot: asks each to flush
+    /// through its pull and waits for its answer. A mount silent for the grace is passed over
+    /// and loses its place. After `JOIN_TIMEOUT` the caller is refused, so a snapshot never
+    /// leaves out what a live mount kept back.
+    async fn flush_mounts(&self) -> Result<(), Refusal> {
+        let give_up = Instant::now() + JOIN_TIMEOUT;
+        let flush = self.lock().leases.ask_flush();
+        self.watchers.send_replace(());
+        loop {
+            let changed = self.lease_kick.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let Some(until) = self.lock().leases.unflushed(flush, Instant::now()) else {
+                return Ok(());
+            };
+            if Instant::now() >= give_up {
+                return Err(Refusal::new(
+                    libc::EAGAIN,
+                    "a mount did not flush in time, try again",
+                ));
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = tokio::time::sleep_until(until.min(give_up).into()) => {}
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mark_synced(&self, seq: u64) {
+        let mut sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        sync.synced_seq = sync.synced_seq.max(seq);
+        self.synced.notify_all();
+    }
+
+    /// Creates the log file for commits from seq `obj` on and makes its name durable. On failure
+    /// the file is removed again, so the next commit can create it.
+    fn new_log(&self, obj: u64) -> std::io::Result<File> {
+        let path = self.shared.cache.wal_path(&self.id, obj);
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let named = match (super::fault("new-log"), path.parent()) {
+            (true, _) => Err(std::io::Error::other("injected fault")),
+            (false, Some(dir)) => File::open(dir).and_then(|dir| dir.sync_all()),
+            (false, None) => Ok(()),
+        };
+        if let Err(error) = named {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+
+        Ok(file)
+    }
+
+    /// Asks the bucket mirror to look again once removed files are let go, so objects they held
+    /// are deleted.
+    fn orphans_released(&self) {
+        if let Some(plain) = &self.plain {
+            plain.changed();
+        }
+    }
+
+    /// Segments of this disk that branches not yet in the store point into.
+    fn pending_pins(&self) -> Option<HashSet<u64>> {
+        let pins = self
+            .shared
+            .pending_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        pins.get(&self.id)
+            .map(|children| children.values().flatten().copied().collect())
+    }
+
+    /// How many bucket objects of a plain disk are behind its tree. 0 for other disks.
+    fn plain_pending(&self) -> usize {
+        self.plain
+            .as_ref()
+            .map_or(0, |plain| plain.status(&self.head().0).pending)
+    }
+
+    /// Puts a new disk or branch in the store: the markers that pin its parents' segments, the
+    /// owner object, then its first checkpoint. Safe to repeat. `Some(false)` when the id
+    /// belongs to another disk in the store; None when a parent has not uploaded what the
+    /// branch points into yet.
+    async fn publish(&self, seed: &Seed) -> anyhow::Result<Option<bool>> {
+        let store = self.store.as_ref();
+        let own = seed.table.own_disk() as usize;
+        for (index, ancestor) in seed.table.disks.iter().enumerate().take(own) {
+            let pins = block_in_place(|| seed.table.segments(index as u32));
+            let stored: HashSet<u64> = store::list(store, &store::segs(ancestor))
+                .await?
+                .iter()
+                .filter_map(|meta| store::tail_number(&meta.location))
+                .collect();
+            if !pins.is_subset(&stored) {
+                return Ok(None);
+            }
+            let marker = bincode::serialize(&pins.into_iter().collect::<Vec<u64>>())?;
+            store
+                .put(&store::child(ancestor, &self.id), marker.into())
+                .await?;
+        }
+        let first = store.get(&store::owner(&self.id)).await;
+        let claimed = claim(&self.shared, store, &self.id, Some(&seed.origin), first).await?;
+        let Some(owner) = claimed else {
+            return Ok(Some(false));
+        };
+        let bytes = encode_dump(seed.seq, seed.table.clone(), Writers::default())
+            .map_err(|refusal| anyhow::anyhow!(refusal.message))?;
+        match store
+            .put_opts(
+                &store::ckpt(&self.id, seed.seq),
+                bytes.into(),
+                PutMode::Create.into(),
+            )
+            .await
+        {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let _ = self.owner.set(owner);
+        block_in_place(|| remove_seed(&self.shared, &self.id))?;
+        unpin(&self.shared, &self.id);
+
+        Ok(Some(true))
+    }
+
+    /// Reads one extent from a local file into `out`: the log of the disk that owns the
+    /// segment, which a branch may read before its parent has uploaded, or the read cache.
+    /// False when no local file has it.
+    fn read_local(&self, disk: &str, extent: &Extent, out: &mut [u8]) -> bool {
+        let cache = &self.shared.cache;
+        if File::open(cache.wal_path(disk, extent.obj))
+            .is_ok_and(|file| file.read_exact_at(out, extent.off).is_ok())
+        {
+            return true;
+        }
+        let cached = File::open(cache.seg_path(disk, extent.obj))
+            .is_ok_and(|file| file.read_exact_at(out, extent.off).is_ok());
+        if cached {
+            cache.touch(disk, extent.obj);
+        }
+
+        cached
+    }
+
+    /// Brings the store up to date, round after round, until the disk closes: publishes a new
+    /// disk, uploads sealed segments in order, puts and deletes snapshot objects, writes
+    /// checkpoints and collects garbage after each. A round starts at most the upload delay
+    /// after the oldest commit that no round has picked up, however many commits follow it,
+    /// and takes everything committed until then as one segment.
+    async fn run_uploader(self: Arc<Self>) {
+        let mut backoff = MIN_BACKOFF;
+        let mut last_checkpoint = Instant::now();
+        let mut since_checkpoint = 0u32;
+        let mut uploaded_point: Option<Point> = None;
+        loop {
+            let due = self
+                .lock()
+                .waiting_since
+                .map(|since| since + self.shared.upload_delay);
+            tokio::select! {
+                _ = self.flush_kick.notified() => {}
+                _ = self.commit_kick.notified(), if due.is_none() => continue,
+                _ = tokio::time::sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some() => {}
+                _ = tokio::time::sleep(self.shared.checkpoint_every) => {}
+            }
+            let gate = self.upload_gate.lock().await;
+            let seed = {
+                let state = self.lock();
+                if state.closed || state.fenced.is_some() || self.retired.load(Ordering::SeqCst) {
+                    return;
+                }
+
+                state.unpublished.clone()
+            };
+            if let Some(seed) = seed {
+                match self.publish(&seed).await {
+                    Ok(Some(true)) => self.lock().unpublished = None,
+                    Ok(Some(false)) => {
+                        let _ = block_in_place(|| set_seed_aside(&self.shared, &self.id));
+                        return self.fence(taken_over());
+                    }
+                    outcome => {
+                        if let Err(error) = outcome {
+                            eprintln!(
+                                "byeol: disk {}: could not put the new disk in the store, will retry: {error:#}",
+                                self.id
+                            );
+                        }
+                        drop(gate);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        self.flush_kick.notify_one();
+                        continue;
+                    }
+                }
+            }
+            {
+                let mut state = self.lock();
+                state.waiting_since = None;
+                seal(&mut state);
+            }
+            loop {
+                let next = {
+                    let state = self.lock();
+                    if state.closed || state.fenced.is_some() || self.retired.load(Ordering::SeqCst) {
+                        return;
+                    }
+
+                    state
+                        .sealed
+                        .front()
+                        .map(|sealed| (sealed.obj, sealed.file.clone(), sealed.point.clone()))
+                };
+                let Some((obj, file, point)) = next else {
+                    break;
+                };
+                match self.upload(obj, file).await {
+                    Ok(true) => {
+                        self.lock().sealed.pop_front();
+                        self.mark_synced(point.seq);
+                        self.uploaded.send_replace(point.seq);
+                        uploaded_point = Some(point);
+                        since_checkpoint += 1;
+                        backoff = MIN_BACKOFF;
+                    }
+                    Ok(false) => return self.fence(taken_over()),
+                    Err(error) => {
+                        eprintln!(
+                            "byeol: disk {}: upload of segment {obj} failed, will retry: {error:#}",
+                            self.id
+                        );
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                    }
+                }
+            }
+            if let Err(error) = self.settle_lifecycle().await {
+                eprintln!(
+                    "byeol: disk {}: snapshot objects are behind, will retry: {error:#}",
+                    self.id
+                );
+                continue;
+            }
+            let due = since_checkpoint >= CHECKPOINT_SEGMENTS
+                || last_checkpoint.elapsed() >= self.shared.checkpoint_every;
+            let Some(point) = uploaded_point.take_if(|_| due) else {
+                continue;
+            };
+            match self.checkpoint(point.clone()).await {
+                Ok(Some(horizon)) => {
+                    (last_checkpoint, since_checkpoint) = (Instant::now(), 0);
+                    let mut state = self.lock();
+                    state.gc_horizon = horizon;
+                    state.evict_clients(point.seq, self.shared.evict_after);
+                }
+                Ok(None) => return self.fence(taken_over()),
+                Err(error) => {
+                    eprintln!(
+                        "byeol: disk {}: checkpoint at seq {} failed, will retry: {error:#}",
+                        self.id, point.seq
+                    );
+                    uploaded_point = Some(point);
+                    continue;
+                }
+            }
+            drop(gate);
+            let Ok(maintenance) = self.maintenance.try_lock() else {
+                continue;
+            };
+            if let Err(refusal) = self.sweep(maintenance).await {
+                eprintln!(
+                    "byeol: disk {}: garbage collection failed: {}",
+                    self.id, refusal.message
+                );
+            }
+        }
+    }
+
+    /// Puts and deletes snapshot objects for the records the store already has the log of, in
+    /// log order. A checkpoint is only written after this, so recovery always replays a
+    /// snapshot record whose object is not in the store yet.
+    async fn settle_lifecycle(&self) -> anyhow::Result<()> {
+        let store = self.store.as_ref();
+        loop {
+            let uploaded = *self.uploaded.borrow();
+            let next = {
+                let state = self.lock();
+                let due = state
+                    .lifecycle
+                    .front()
+                    .filter(|event| event.seq <= uploaded)
+                    .cloned();
+
+                due.map(|event| {
+                    let pending = state
+                        .snapshots
+                        .get(&event.name)
+                        .filter(|snapshot| snapshot.seq == Some(event.seq));
+                    let table = pending
+                        .and_then(|snapshot| snapshot.table.clone())
+                        .filter(|_| event.put);
+                    (event, table)
+                })
+            };
+            let Some((event, table)) = next else {
+                return Ok(());
+            };
+            let path = store::snap(&self.id, &event.name);
+            match (event.put, table) {
+                (true, Some(table)) => {
+                    let bytes = encode_dump(event.seq, table, Writers::default())
+                        .map_err(|refusal| anyhow::anyhow!(refusal.message))?;
+                    store.put(&path, bytes.into()).await?;
+                }
+                (true, None) => {}
+                (false, _) => match store.delete(&path).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                },
+            }
+            let mut state = self.lock();
+            state.lifecycle.pop_front();
+            if let Some(snapshot) = state
+                .snapshots
+                .get_mut(&event.name)
+                .filter(|snapshot| snapshot.seq == Some(event.seq))
+            {
+                snapshot.table = None;
+            }
+        }
+    }
+
+    /// True while the owner object in the store still names this server instance.
+    async fn still_owner(&self) -> anyhow::Result<bool> {
+        let bytes = self
+            .store
+            .get(&store::owner(&self.id))
+            .await?
+            .bytes()
+            .await?;
+        let current: OwnerRecord = serde_json::from_slice(&bytes)?;
+
+        Ok(self.owner.get() == Some(&current))
+    }
+
+    /// One garbage collection round, under the maintenance lock.
+    async fn sweep(
+        &self,
+        mut maintenance: tokio::sync::MutexGuard<'_, Maintenance>,
+    ) -> Result<Collected, Refusal> {
+        let store = self.store.as_ref();
+        if self.owner.get().is_none() {
+            return Ok(Collected::default());
+        }
+        if !self.still_owner().await.map_err(storage)? {
+            return Err(Refusal::new(
+                libc::ESTALE,
+                "another server took over this disk",
+            ));
+        }
+        let stored: Vec<u64> = store::list(store, &store::segs(&self.id))
+            .await
+            .map_err(storage)?
+            .iter()
+            .filter_map(|meta| store::tail_number(&meta.location))
+            .collect();
+        let (table, horizon, snapshots, orphaned) = {
+            let state = self.lock();
+
+            (
+                state.head.table.clone(),
+                state.gc_horizon,
+                state.snapshots.keys().cloned().collect::<Vec<String>>(),
+                state.orphans.segments(&self.id),
+            )
+        };
+        let mut live = block_in_place(|| table.segments(table.own_disk()));
+        live.extend(orphaned);
+        maintenance
+            .snapshot_segments
+            .retain(|name, _| snapshots.contains(name));
+        for name in snapshots {
+            if !maintenance.snapshot_segments.contains_key(&name) {
+                let (table, _) = self.snapshot_table(&name).await?;
+                let segments = block_in_place(|| table.segments(table.own_disk()));
+                maintenance.snapshot_segments.insert(name.clone(), segments);
+            }
+            live.extend(
+                maintenance
+                    .snapshot_segments
+                    .get(&name)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        for marker in store::list(store, &store::children(&self.id))
+            .await
+            .map_err(storage)?
+        {
+            let bytes = store
+                .get(&marker.location)
+                .await
+                .map_err(storage)?
+                .bytes()
+                .await
+                .map_err(storage)?;
+            live.extend(bincode::deserialize::<Vec<u64>>(&bytes).map_err(storage)?);
+        }
+        live.extend(self.pending_pins().into_iter().flatten());
+        let dead: HashSet<u64> = stored
+            .iter()
+            .copied()
+            .filter(|obj| *obj <= horizon && !live.contains(obj))
+            .collect();
+        let doomed: Vec<u64> = dead.intersection(&maintenance.condemned).copied().collect();
+        for obj in &doomed {
+            store
+                .delete(&store::seg(&self.id, *obj))
+                .await
+                .map_err(storage)?;
+            self.shared.cache.remove(&self.id, *obj);
+        }
+        maintenance.condemned = dead
+            .into_iter()
+            .filter(|obj| !doomed.contains(obj))
+            .collect();
+
+        Ok(Collected {
+            deleted: doomed.len(),
+            condemned: maintenance.condemned.len(),
+            segments: stored.len() - doomed.len(),
+        })
+    }
+
+    /// Puts one sealed log file in the store and moves it into the read cache. A `file://`
+    /// store on the same filesystem gets a hard link instead of a copy. False when another
+    /// server owns the disk now.
+    async fn upload(&self, obj: u64, file: Arc<File>) -> anyhow::Result<bool> {
+        let store = &self.store;
+        if !self.still_owner().await? {
+            return Ok(false);
+        }
+        let path = self.shared.cache.wal_path(&self.id, obj);
+        let target = store::seg(&self.id, obj);
+        let linked = match &self.local_store {
+            Some(root) => block_in_place(|| link_into(&file, &path, &root.join(target.as_ref())))?,
+            None => false,
+        };
+        if !linked {
+            let bytes = bytes::Bytes::from(tokio::fs::read(&path).await?);
+            match store
+                .put_opts(&target, bytes.clone().into(), PutMode::Create.into())
+                .await
+            {
+                Ok(_) => {}
+                Err(object_store::Error::AlreadyExists { .. }) => {
+                    if store.get(&target).await?.bytes().await? != bytes {
+                        return Ok(false);
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        tokio::fs::rename(&path, self.shared.cache.seg_path(&self.id, obj)).await?;
+        self.shared
+            .cache
+            .insert(&self.id, obj, file.metadata()?.len());
+
+        Ok(true)
+    }
+
+    /// Blocks until commit `seq` is on stable storage. One waiter syncs for all that queue up
+    /// behind it. After a failed sync the kernel may have dropped the pages it could not write
+    /// and a later sync can succeed without them, so every waiter from then on fails and the
+    /// disk is fenced: only a restart, which replays what the log really holds, lifts it.
+    fn wait_durable(&self, seq: u64) -> std::io::Result<()> {
+        let mut sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if sync.failed {
+                return Err(std::io::Error::other("an earlier fsync of the log failed"));
+            }
+            if sync.synced_seq >= seq {
+                return Ok(());
+            }
+            if sync.leader {
+                sync = self
+                    .synced
+                    .wait(sync)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            sync.leader = true;
+            drop(sync);
+            let (head_seq, files): (u64, Vec<Arc<File>>) = {
+                let state = self.lock();
+                let sealed = state.sealed.iter().map(|sealed| sealed.file.clone());
+
+                (
+                    state.head.seq,
+                    sealed
+                        .chain(state.active.as_ref().map(|active| active.file.clone()))
+                        .collect(),
+                )
+            };
+            let result = match super::fault("sync-data") {
+                true => Err(std::io::Error::other("injected fault")),
+                false => files.iter().try_for_each(|file| file.sync_data()),
+            };
+            sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
+            sync.leader = false;
+            match &result {
+                Ok(()) => sync.synced_seq = sync.synced_seq.max(head_seq),
+                Err(_) => sync.failed = true,
+            }
+            self.synced.notify_all();
+            if let Err(error) = result {
+                drop(sync);
+                self.fence(Refusal::new(
+                    libc::EIO,
+                    "an fsync of the log failed: the disk is read-only until the server restarts",
+                ));
+                return Err(error);
+            }
+        }
+    }
+}
+
+impl Default for Writers {
+    /// A disk nobody wrote yet.
+    fn default() -> Self {
+        Writers {
+            changed_by: None,
+            changed_seq: 0,
+            last: HashMap::new(),
+            other_seq: 0,
+            pools: HashMap::new(),
+            restored: None,
+            latest_ns: 0,
+        }
+    }
+}
+
+impl Writers {
+    /// The highest commit id applied for `client_id`, 0 for none.
+    fn last_commit(&self, client_id: &str) -> u64 {
+        self.last.get(client_id).map_or(0, |(id, _)| *id)
+    }
+
+    /// Takes in one record. Every client that ever committed is remembered, so a resend after
+    /// any number of other writers is still spotted.
+    fn note(&mut self, header: &Header) {
+        let (seq, body) = (header.seq, &header.body);
+        self.latest_ns = self.latest_ns.max(header.time_ns);
+        let changes_tree = match body {
+            Body::Ops(ops) => ops.is_empty() || !ops.iter().all(LogOp::is_bookkeeping),
+            Body::Restore | Body::RestoreAs { .. } => true,
+            Body::Snapshot { .. } | Body::DropSnapshot { .. } => false,
+        };
+        let by = header
+            .writer
+            .as_ref()
+            .map(|writer| writer.client_id.clone());
+        if changes_tree {
+            if by != self.changed_by {
+                self.other_seq = self.changed_seq;
+            }
+            self.changed_by = by;
+            self.changed_seq = seq;
+        }
+        if matches!(body, Body::Restore | Body::RestoreAs { .. }) {
+            self.restored = Some(Restored {
+                seq: seq,
+                time_ns: header.time_ns,
+            });
+        }
+        let Some(writer) = &header.writer else {
+            return;
+        };
+        if let Body::Ops(ops) = body {
+            let reserved = ops.iter().filter_map(|op| match op {
+                LogOp::Reserve { first, count } => Some((*first, first.saturating_add(*count))),
+                _ => None,
+            });
+            let pools = self.pools.entry(writer.client_id.clone()).or_default();
+            pools.extend(reserved);
+            if pools.is_empty() {
+                self.pools.remove(&writer.client_id);
+            }
+        }
+        self.last.insert(writer.client_id.clone(), (writer.id, seq));
+    }
+
+    /// True when `ino` lies in a range of inode numbers set aside for `client_id`: the range
+    /// starting at or before it, found in a sorted map.
+    fn pooled(&self, client_id: &str, ino: Ino) -> bool {
+        let pools = self.pools.get(client_id);
+        let below = pools.and_then(|pools| pools.range(..=ino).next_back());
+
+        below.is_some_and(|(_, end)| ino < *end)
+    }
+
+    /// Forgets the clients `keep` lets go whose last commit is at or below `covered`: what a
+    /// checkpoint holds.
+    fn evict(&mut self, covered: u64, keep: impl Fn(&str) -> bool) {
+        self.last
+            .retain(|client_id, (_, seq)| *seq > covered || keep(client_id));
+        let last = &self.last;
+        self.pools.retain(|client_id, _| last.contains_key(client_id));
+    }
+
+    /// True when someone other than `client_id` changed the tree after `seq`.
+    fn stale(&self, seq: u64, client_id: &str) -> bool {
+        match self.changed_by.as_deref() == Some(client_id) {
+            true => self.other_seq > seq,
+            false => self.changed_seq > seq,
+        }
+    }
+}
+
+impl FileView {
+    /// The bucket object this content still reads bytes from. None when it reads none, or reads
+    /// them from a local copy.
+    pub fn bucket_source(&self) -> Option<&Source> {
+        let reads =
+            self.kept.is_none() && self.extents.extents().any(|extent| extent.disk == BUCKET);
+
+        self.source.as_deref().filter(|_| reads)
+    }
+
+    /// Reads bucket bytes from `kept`, a local copy of the source object, from now on. None means
+    /// the object is gone and nothing stands in for it.
+    pub fn keep(&mut self, kept: Option<Arc<File>>) {
+        match kept {
+            Some(kept) => self.kept = Some(kept),
+            None => self.source = None,
+        }
+    }
+
+    /// The content of file `ino` as `table` has it.
+    pub fn of(table: &Table, ino: Ino) -> Result<FileView, Refusal> {
+        match table.inodes.get(&ino).map(|inode| &inode.body) {
+            Some(table::Body::File {
+                extents,
+                size,
+                source,
+            }) => Ok(FileView {
+                size: *size,
+                disks: table.disks.clone(),
+                extents: extents.clone(),
+                kept: None,
+                source: source.clone(),
+            }),
+            Some(table::Body::Dir { .. }) => Err(Refusal::new(libc::EISDIR, "is a directory")),
+            Some(table::Body::Symlink { .. }) => Err(Refusal::new(libc::EINVAL, "is a symlink")),
+            None => Err(Refusal::new(libc::ENOENT, "no such inode")),
+        }
+    }
+
+    /// The segment objects of disk `disk` that this content points into.
+    pub fn segments(&self, disk: &str) -> impl Iterator<Item = u64> {
+        let own = move |extent: &&Extent| {
+            let named = self.disks.get(extent.disk as usize);
+
+            named.is_some_and(|name| name == disk)
+        };
+
+        self.extents.extents().filter(own).map(|extent| extent.obj)
+    }
+}
+
+/// Makes a new, empty disk: a seed file in the data dir, durable when this returns. The disk
+/// reaches the store in the background. False when the disk already exists locally.
+pub fn create(shared: &Shared, id: &str, root: Owner) -> Result<bool, Refusal> {
+    let seed = Seed {
+        origin: super::random_id().map_err(storage)?,
+        seq: 0,
+        table: Table::fresh(id, root, now_ns()),
+    };
+
+    block_in_place(|| write_seed(shared, id, &seed)).map_err(storage)
+}
+
+/// Finds what an earlier run left in the data dir. Returns the disks the server's store does
+/// not list: those not in it yet, after pinning the segments they point into, and plain disks.
+/// Also returns the disks that have local work, which are opened without waiting for a client:
+/// those and the disks with log files to upload.
+pub fn local_work(shared: &Shared) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let (mut local_only, mut unfinished) = (Vec::new(), Vec::new());
+    for id in shared.cache.disks()? {
+        let has_log = std::fs::read_dir(shared.cache.disk_dir(&id).join("wal"))
+            .is_ok_and(|mut files| files.next().is_some());
+        let seed = read_seed(shared, &id)?;
+        if let Some(seed) = &seed {
+            pin_seed(shared, &id, &seed.table);
+        }
+        if seed.is_some() || plain::is_plain(shared, &id) {
+            local_only.push(id.clone());
+            unfinished.push(id);
+        } else if has_log {
+            unfinished.push(id);
+        }
+    }
+
+    Ok((local_only, unfinished))
+}
+
+/// Logs a storage or internal failure and turns it into the errno a caller sees. The detail
+/// stays in the server log.
+pub fn storage(error: impl Display) -> Refusal {
+    eprintln!("byeol: storage error: {error}");
+
+    Refusal::new(libc::EIO, "storage error")
+}
+
+/// Takes ownership of a disk in the store: a conditional put that raises the epoch, so the
+/// previous owner sees it moved and stops uploading. `first` is the owner object as it was
+/// just read. With `origin`, the disk is one this server created: the owner object is made
+/// when it is missing, and None is returned when it belongs to a disk of another origin.
+async fn claim(
+    shared: &Shared,
+    store: &dyn ObjectStore,
+    id: &str,
+    origin: Option<&str>,
+    first: object_store::Result<GetResult>,
+) -> anyhow::Result<Option<OwnerRecord>> {
+    let path = store::owner(id);
+    let mut found = first;
+    for _ in 0..5 {
+        let (epoch, mode, kept_origin) = match found {
+            Ok(found) => {
+                let version = UpdateVersion {
+                    e_tag: found.meta.e_tag.clone(),
+                    version: found.meta.version.clone(),
+                };
+                let previous: OwnerRecord = serde_json::from_slice(&found.bytes().await?)?;
+                if origin.is_some_and(|origin| origin != previous.origin) {
+                    return Ok(None);
+                }
+                (
+                    previous.epoch + 1,
+                    PutMode::Update(version),
+                    previous.origin,
+                )
+            }
+            Err(object_store::Error::NotFound { .. }) => (
+                1,
+                PutMode::Create,
+                origin.map_or_else(super::random_id, |origin| Ok(origin.to_string()))?,
+            ),
+            Err(error) => return Err(error.into()),
+        };
+        let owner = OwnerRecord {
+            instance: shared.instance.clone(),
+            epoch: epoch,
+            origin: kept_origin,
+        };
+        let body = serde_json::to_vec(&owner)?;
+        match store
+            .put_opts(&path, body.clone().into(), mode.into())
+            .await
+        {
+            Ok(_) => return Ok(Some(owner)),
+            Err(object_store::Error::NotImplemented { .. }) => {
+                store.put(&path, body.into()).await?;
+                return Ok(Some(owner));
+            }
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => {}
+            Err(error) => return Err(error.into()),
+        }
+        found = store.get(&path).await;
+    }
+
+    bail!("could not take ownership of disk {id}: the owner object keeps changing")
+}
+
+/// Reads a checkpoint or snapshot. Only `FORMAT` is read: nothing older was ever deployed.
+fn decode_dump(bytes: &[u8]) -> anyhow::Result<Dump> {
+    let format: u32 = bincode::deserialize(bytes)?;
+    ensure!(
+        format == FORMAT,
+        "format {format} is not supported, this server reads format {FORMAT}"
+    );
+
+    Ok(bincode::deserialize(bytes)?)
+}
+
+/// Serializes a checkpoint or snapshot in one pass over the table.
+fn encode_dump(seq: u64, table: Table, writers: Writers) -> Result<Vec<u8>, Refusal> {
+    let mut bytes = Vec::with_capacity(table.inodes.len() * DUMP_BYTES_PER_INODE);
+    let dump = Dump {
+        format: FORMAT,
+        seq: seq,
+        writers: writers,
+        table: table,
+    };
+    block_in_place(|| bincode::serialize_into(&mut bytes, &dump)).map_err(storage)?;
+
+    Ok(bytes)
+}
+
+/// Downloads a whole segment into the read cache in the background, once per segment, and
+/// reports how far it is so reads can be served from the part that has arrived.
+fn fill_cache(shared: &Arc<Shared>, store: &Arc<dyn ObjectStore>, disk: &str, obj: u64) {
+    let Some(progress) = shared.cache.begin_fill(disk, obj) else {
+        return;
+    };
+    let (shared, store, disk) = (shared.clone(), store.clone(), disk.to_string());
+    tokio::spawn(async move {
+        let fetched: anyhow::Result<()> = async {
+            let path = shared.cache.seg_path(&disk, obj);
+            let partial = shared.cache.part_path(&disk, obj);
+            std::fs::create_dir_all(path.parent().context("segment path has no parent")?)?;
+            let mut file = File::create(&partial)?;
+            let mut chunks = store.get(&store::seg(&disk, obj)).await?.into_stream();
+            let mut done = 0u64;
+            while let Some(chunk) = chunks.try_next().await? {
+                block_in_place(|| file.write_all(&chunk))?;
+                done += chunk.len() as u64;
+                progress.send_replace(super::cache::Fill {
+                    done: done,
+                    ended: false,
+                });
+            }
+            std::fs::rename(&partial, &path)?;
+            shared.cache.insert(&disk, obj, done);
+
+            Ok(())
+        }
+        .await;
+        if let Err(error) = fetched {
+            eprintln!("byeol: disk {disk}: caching segment {obj} failed: {error:#}");
+        }
+        shared.cache.end_fill(&disk, obj);
+        progress.send_modify(|fill| fill.ended = true);
+    });
+}
+
+/// Makes a synced log file appear in a `file://` store as a hard link. False when the store is
+/// on another filesystem and the caller has to copy. An existing target with other bytes is an
+/// error: it is another server's segment.
+fn link_into(file: &File, path: &Path, target: &Path) -> anyhow::Result<bool> {
+    file.sync_all()?;
+    let folder = target.parent().context("segment path has no parent")?;
+    std::fs::create_dir_all(folder)?;
+    match std::fs::hard_link(path, target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(
+                std::fs::read(target)? == std::fs::read(path)?,
+                "segment {} already exists with other content",
+                target.display()
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    File::open(folder)?.sync_all()?;
+
+    Ok(true)
+}
+
+/// The table after one record. `restored` is the table a `Restore` record carries. `entry`
+/// collects what the ops touch, for the change history.
+fn next_table(
+    current: &Table,
+    body: &Body,
+    place: &Place,
+    restored: Option<Table>,
+    mut entry: Option<&mut Entry>,
+) -> Result<Table, Refusal> {
+    match (body, restored) {
+        (Body::Ops(ops), _) => {
+            let mut table = current.clone();
+            for op in ops {
+                if let Some(entry) = &mut entry {
+                    entry.note(&table, op);
+                }
+                table.apply(op, place)?;
+            }
+
+            Ok(table)
+        }
+        (Body::Restore | Body::RestoreAs { .. }, Some(mut table)) => {
+            table.next_ino = table.next_ino.max(current.next_ino);
+            table.stamp_changed(current, place.time_ns);
+
+            Ok(table)
+        }
+        (Body::Restore | Body::RestoreAs { .. }, None) => {
+            Err(Refusal::new(libc::EINVAL, "restore record without a table"))
+        }
+        (Body::Snapshot { .. } | Body::DropSnapshot { .. }, _) => Ok(current.clone()),
+    }
+}
+
+/// Keeps the snapshot list in step with a record that was just applied, and
+/// queues what the store still has to be told. `before` is the tree as it was before record
+/// `seq`: what a snapshot or the `save_as` of a restore names.
+fn note_lifecycle(
+    seq: u64,
+    before: &Table,
+    body: &Body,
+    time_ns: i64,
+    snapshots: &mut BTreeMap<String, Snapshot>,
+    lifecycle: &mut VecDeque<Lifecycle>,
+) {
+    let (name, put) = match body {
+        Body::Snapshot { name } | Body::RestoreAs { name } => (name, true),
+        Body::DropSnapshot { name } => (name, false),
+        Body::Ops(_) | Body::Restore => return,
+    };
+    if put {
+        snapshots.insert(
+            name.clone(),
+            Snapshot {
+                created_ns: time_ns,
+                seq: Some(seq),
+                table: Some(before.clone()),
+            },
+        );
+    } else {
+        snapshots.remove(name);
+    }
+    lifecycle.push_back(Lifecycle {
+        seq: seq,
+        name: name.clone(),
+        put: put,
+    });
+}
+
+/// The sum of all file sizes after a record that changed the inodes in `touched`.
+fn usage_after(before: u64, old: &Table, new: &Table, touched: &[Ino]) -> u64 {
+    let size = |table: &Table, ino: &Ino| match table.inodes.get(ino).map(|inode| &inode.body) {
+        Some(table::Body::File { size, .. }) => *size,
+        _ => 0,
+    };
+    let unique: HashSet<&Ino> = touched.iter().collect();
+    let (removed, added) = unique.into_iter().fold((0u64, 0u64), |(removed, added), ino| {
+        (removed + size(old, ino), added + size(new, ino))
+    });
+
+    (before + added).saturating_sub(removed)
+}
+
+/// Refuses inode numbers a mount picked that are not its to pick: one kept for a removed file,
+/// one below `next_ino` outside the ranges set aside for it, or one so large that `next_ino`
+/// would run out. The whole-lease holder picks from `next_ino` up. 0 asks the server to pick,
+/// and a number in use is left to the table, which answers EEXIST.
+fn check_inos(state: &State, client_id: &str, ops: &[LogOp]) -> Result<(), Refusal> {
+    let table = &state.head.table;
+    for op in ops {
+        let LogOp::Change(Op::Create { ino, .. }) = op else {
+            continue;
+        };
+        let ino = *ino;
+        if ino <= ROOT_INO || table.inodes.contains_key(&ino) {
+            continue;
+        }
+        let fresh = ino >= table.next_ino;
+        let pooled = state.head.writers.pooled(client_id, ino);
+        if ino >= MAX_CLIENT_INO || state.orphans.view(ino).is_some() || !(fresh || pooled) {
+            return Err(Refusal::new(
+                libc::EINVAL,
+                "that inode number was not set aside for this mount",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Gives every `Create` that came with `ino` 0 the next free inode number, counting up from
+/// `next_ino`, and returns the numbers it gave. A `Reserve` with `first` 0 is placed the same
+/// way, and its range `[first, end)` is returned too.
+fn number_creates(ops: &mut [LogOp], next_ino: Ino) -> (Vec<Ino>, Option<(Ino, Ino)>) {
+    let mut next = next_ino;
+    let mut created = Vec::new();
+    let mut reserved = None;
+    for op in ops {
+        match op {
+            LogOp::Change(Op::Create { ino, .. }) => {
+                if *ino == 0 {
+                    *ino = next;
+                    created.push(next);
+                }
+                next = next.max(ino.saturating_add(1));
+            }
+            LogOp::Reserve { first, count } => {
+                if *first == 0 {
+                    *first = next;
+                    reserved = Some((next, next.saturating_add(*count)));
+                }
+                next = next.max(first.saturating_add(*count));
+            }
+            _ => {}
+        }
+    }
+
+    (created, reserved)
+}
+
+/// The wall clock. The `clock-behind` test hook makes its first reading 0, as after a clock
+/// that stepped back.
+fn now_ns() -> i64 {
+    if super::fault("clock-behind") {
+        return 0;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as i64)
+}
+
+/// Records, until a branch is in the store, which segments of each parent it points into, so
+/// their garbage collection keeps them.
+fn pin_seed(shared: &Shared, id: &str, table: &Table) {
+    let own = table.own_disk() as usize;
+    let mut pins = shared
+        .pending_pins
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for (index, ancestor) in table.disks.iter().enumerate().take(own) {
+        pins.entry(ancestor.clone())
+            .or_default()
+            .insert(id.to_string(), table.segments(index as u32));
+    }
+}
+
+/// The revocation cut of disk `id` in its store, 0 when it has none.
+/// The limits of disk `id` in `store`, none when it has none.
+async fn read_limits(store: &dyn ObjectStore, id: &str) -> anyhow::Result<DiskLimits> {
+    let bytes = match store.get(&store::limits(id)).await {
+        Ok(found) => found.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(DiskLimits::default()),
+        Err(error) => return Err(error.into()),
+    };
+
+    serde_json::from_slice(&bytes).context("bad limits")
+}
+
+/// The label of disk `id` in `store`, None when it has none.
+pub async fn read_label(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Option<String>> {
+    let bytes = match store.get(&store::label(id)).await {
+        Ok(found) => found.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let record: LabelRecord = serde_json::from_slice(&bytes).context("bad label")?;
+
+    Ok(Some(record.label))
+}
+
+async fn read_revoked(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Revocation> {
+    let bytes = match store.get(&store::revoked(id)).await {
+        Ok(found) => found.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(Revocation::default()),
+        Err(error) => return Err(error.into()),
+    };
+
+    serde_json::from_slice(&bytes).context("bad revocation")
+}
+
+fn read_seed(shared: &Shared, id: &str) -> anyhow::Result<Option<Seed>> {
+    match std::fs::read(seed_path(shared, id)) {
+        Ok(bytes) => Ok(Some(bincode::deserialize(&bytes).context("bad seed file")?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Loads a disk from the store: takes its ownership, reads the newest checkpoint and replays
+/// the segments after it. Those segments are fetched together and kept as read cache. Returns
+/// the owner record, the garbage collection horizon and the state; None when the store has no
+/// such disk.
+async fn recover_from_store(
+    shared: &Arc<Shared>,
+    store: &Arc<dyn ObjectStore>,
+    id: &str,
+) -> anyhow::Result<Option<(OwnerRecord, u64, Recovered)>> {
+    let store = store.as_ref();
+    let (owner_path, checkpoint_prefix) = (store::owner(id), store::ckpts(id));
+    let (listed, first) = tokio::join!(
+        store::list(store, &checkpoint_prefix),
+        store.get(&owner_path)
+    );
+    let mut checkpoints: Vec<u64> = listed?
+        .iter()
+        .filter_map(|meta| store::tail_number(&meta.location))
+        .collect();
+    checkpoints.sort_unstable();
+    let Some(newest) = checkpoints.last().copied() else {
+        return Ok(None);
+    };
+    let owner = claim(shared, store, id, None, first)
+        .await?
+        .context("owner claim without an origin cannot conflict")?;
+    let (checkpoint_path, segment_prefix, snapshot_prefix) =
+        (store::ckpt(id, newest), store::segs(id), store::snaps(id));
+    let (checkpoint, segments, snapshots) = tokio::try_join!(
+        async { store.get(&checkpoint_path).await?.bytes().await },
+        store::list(store, &segment_prefix),
+        store::list(store, &snapshot_prefix),
+    )?;
+    let dump = block_in_place(|| decode_dump(&checkpoint)).context("bad checkpoint")?;
+    let listed_snapshots = snapshots.iter().filter_map(|meta| {
+        let snapshot = Snapshot {
+            created_ns: meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
+            seq: None,
+            table: None,
+        };
+        Some((meta.location.filename()?.to_string(), snapshot))
+    });
+    let mut recovered = Recovered {
+        head: Point {
+            seq: dump.seq,
+            table: dump.table,
+            writers: dump.writers,
+        },
+        lifecycle: VecDeque::new(),
+        snapshots: listed_snapshots.collect(),
+    };
+
+    let mut later: Vec<u64> = segments
+        .iter()
+        .filter_map(|meta| store::tail_number(&meta.location))
+        .filter(|obj| *obj > dump.seq)
+        .collect();
+    later.sort_unstable();
+    std::fs::create_dir_all(shared.cache.disk_dir(id).join("seg"))?;
+    let mut fetched = futures_util::stream::iter(later)
+        .map(|obj| async move {
+            anyhow::Ok((obj, store.get(&store::seg(id, obj)).await?.bytes().await?))
+        })
+        .buffered(FETCHES_AT_ONCE);
+    while let Some((obj, bytes)) = fetched.try_next().await? {
+        let good;
+        (recovered, good) = block_in_place(|| replay(recovered, obj, &bytes))?;
+        ensure!(good == bytes.len(), "segment {obj} of disk {id} is damaged");
+        block_in_place(|| std::fs::write(shared.cache.seg_path(id, obj), &bytes))?;
+        shared.cache.insert(id, obj, bytes.len() as u64);
+    }
+    let horizon = checkpoints
+        .iter()
+        .rev()
+        .nth(CHECKPOINTS_KEPT - 1)
+        .copied()
+        .unwrap_or(0);
+
+    Ok(Some((owner, horizon, recovered)))
+}
+
+fn remove_seed(shared: &Shared, id: &str) -> std::io::Result<()> {
+    std::fs::remove_file(seed_path(shared, id))?;
+
+    File::open(shared.cache.disk_dir(id))?.sync_all()
+}
+
+/// Applies the records of segment `obj`, which must follow what was recovered so far. Returns
+/// the new state and how many bytes of the segment were good.
+fn replay(mut recovered: Recovered, obj: u64, bytes: &[u8]) -> anyhow::Result<(Recovered, usize)> {
+    let (records, good) = segment::parse(bytes);
+    for record in records {
+        let (header, head) = (record.header, &recovered.head);
+        ensure!(
+            header.seq == head.seq + 1,
+            "segment {obj} holds seq {} after seq {}",
+            header.seq,
+            head.seq
+        );
+        let place = Place {
+            time_ns: header.time_ns,
+            obj: obj,
+            data_base: record.data_base,
+        };
+        let restored = match header.body {
+            Body::Restore | Body::RestoreAs { .. } => Some(bincode::deserialize(
+                &bytes[record.data_base as usize..][..record.data_len as usize],
+            )?),
+            Body::Ops(_) | Body::Snapshot { .. } | Body::DropSnapshot { .. } => None,
+        };
+        let table = next_table(&head.table, &header.body, &place, restored, None)
+            .map_err(|refusal| anyhow::anyhow!(refusal.message))?;
+        let mut writers = std::mem::take(&mut recovered.head.writers);
+        writers.note(&header);
+        let before = std::mem::replace(
+            &mut recovered.head,
+            Point {
+                seq: header.seq,
+                table: table,
+                writers: writers,
+            },
+        );
+        note_lifecycle(
+            header.seq,
+            &before.table,
+            &header.body,
+            header.time_ns,
+            &mut recovered.snapshots,
+            &mut recovered.lifecycle,
+        );
+    }
+
+    Ok((recovered, good))
+}
+
+/// Closes the active log file so the uploader can take it.
+fn seal(state: &mut State) {
+    let Some(active) = state.active.take_if(|active| active.len > 0) else {
+        return;
+    };
+    state.sealed.push_back(Sealed {
+        obj: active.obj,
+        file: active.file,
+        point: state.head.clone(),
+    });
+}
+
+fn seed_path(shared: &Shared, id: &str) -> PathBuf {
+    shared.cache.disk_dir(id).join("seed")
+}
+
+/// Takes the seed of a disk whose id turned out to belong to another disk out of the way, so
+/// the next open reads the one in the store.
+fn set_seed_aside(shared: &Shared, id: &str) -> std::io::Result<()> {
+    unpin(shared, id);
+
+    std::fs::rename(
+        seed_path(shared, id),
+        seed_path(shared, id).with_extension("conflict"),
+    )
+}
+
+/// Cuts a piece in a plain disk's bucket into ranges that can be fetched side by side. Other
+/// pieces stay whole.
+fn split_bucket_piece(piece: Piece) -> Vec<Piece> {
+    if piece.extent.disk != BUCKET {
+        return vec![piece];
+    }
+    let starts = (0..piece.extent.len).step_by(BUCKET_RANGE_BYTES as usize);
+
+    starts
+        .map(|skip| Piece {
+            at: piece.at + skip,
+            extent: Extent {
+                off: piece.extent.off + skip,
+                len: (piece.extent.len - skip).min(BUCKET_RANGE_BYTES),
+                ..piece.extent
+            },
+        })
+        .collect()
+}
+
+/// Why a disk another server took over refuses commits.
+fn taken_over() -> Refusal {
+    Refusal::new(libc::ESTALE, "another server took over this disk")
+}
+
+fn unpin(shared: &Shared, id: &str) {
+    let mut pins = shared
+        .pending_pins
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    pins.retain(|_, children| {
+        children.remove(id);
+        !children.is_empty()
+    });
+}
+
+/// Writes a record at `at`: `head`, then the data parts. Small parts are joined into one write.
+/// Returns the offset after the record.
+fn write_record(file: &File, mut at: u64, head: Vec<u8>, parts: &[&[u8]]) -> std::io::Result<u64> {
+    let mut buffer = head;
+    for part in parts {
+        if part.len() < SMALL_WRITE {
+            buffer.extend_from_slice(part);
+            continue;
+        }
+        file.write_all_at(&buffer, at)?;
+        at += buffer.len() as u64;
+        buffer.clear();
+        file.write_all_at(part, at)?;
+        at += part.len() as u64;
+    }
+    file.write_all_at(&buffer, at)?;
+
+    Ok(at + buffer.len() as u64)
+}
+
+/// Writes the seed of a new disk so that it survives a crash: the file, then its directory,
+/// then the directory that lists the disk. False when the disk already has a local directory
+/// with a seed.
+fn write_seed(shared: &Shared, id: &str, seed: &Seed) -> anyhow::Result<bool> {
+    let dir = shared.cache.disk_dir(id);
+    let path = seed_path(shared, id);
+    if path.exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let partial = path.with_extension("part");
+    let mut file = File::create(&partial)?;
+    let mut bytes = Vec::with_capacity(seed.table.inodes.len() * DUMP_BYTES_PER_INODE);
+    bincode::serialize_into(&mut bytes, seed)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&partial, &path)?;
+    File::open(&dir)?.sync_all()?;
+    File::open(dir.parent().context("disk directory has no parent")?)?.sync_all()?;
+
+    Ok(true)
+}

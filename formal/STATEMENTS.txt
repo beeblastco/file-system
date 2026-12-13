@@ -1,0 +1,387 @@
+AUDIT PASSED: 2016 declarations, 849 theorems, standard axioms only
+Byeol.Controls.F1_was_acked_survives_fails
+  ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
+    (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
+      (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs) keep).log.length
+
+Byeol.Controls.F1_was_resend_after_restart_not_durable
+  have w :=
+  Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty
+    [Byeol.Wal.Input.commit 7 false, Byeol.Wal.Input.processCrash, Byeol.Wal.Input.resend true];
+w.acked = 1 ∧ (Byeol.Wal.recoverAfterPowerLoss w 0).log = []
+
+Byeol.Controls.F2_was_if_version_accepts_another_file
+  Byeol.Reach { table := Byeol.Controls.abaT1, seq := 1 } { table := Byeol.Controls.abaT3, seq := 3 } ∧
+  Byeol.versionCtimeOnly Byeol.Controls.abaT1 [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] = some 1 ∧
+    Byeol.versionCtimeOnly Byeol.Controls.abaT3 [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] = some 1 ∧
+      Byeol.Controls.abaT1.resolve [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] = Except.ok 4 ∧
+        Byeol.Controls.abaT3.resolve [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] = Except.ok 5 ∧
+          Option.map (fun x => x.data) (Byeol.Controls.abaT3.get 5) = some [66] ∧
+            Option.map (fun x => x.data) (Byeol.Controls.abaT1.get 4) = some [65] ∧
+              Byeol.version Byeol.Controls.abaT1 [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] ≠
+                Byeol.version Byeol.Controls.abaT3 [Byeol.Controls.nm "d", Byeol.Controls.nm "f"]
+
+Byeol.Controls.F3_was_exclude_bypass
+  Byeol.Plain.checkBefore Byeol.Controls.exT1 [Byeol.Op.create 2 (Byeol.Controls.nm "y") 0 Byeol.Kind.file 420 none]
+      [[Byeol.Controls.nm "agent"]] =
+    Except.error Byeol.Errno.EACCES ∧
+  Byeol.Plain.checkBefore Byeol.Controls.exT1
+        [Byeol.Op.create 1 (Byeol.Controls.nm "x") 0 Byeol.Kind.file 420 none,
+          Byeol.Op.create 2 (Byeol.Controls.nm "evil") 0 Byeol.Kind.file 420 none]
+        [[Byeol.Controls.nm "agent"]] =
+      Except.ok () ∧
+    Byeol.Plain.checkNamespace Byeol.Controls.exT1
+        [Byeol.Op.create 1 (Byeol.Controls.nm "x") 0 Byeol.Kind.file 420 none,
+          Byeol.Op.create 2 (Byeol.Controls.nm "evil") 0 Byeol.Kind.file 420 none]
+        [[Byeol.Controls.nm "agent"]] =
+      Except.error Byeol.Errno.EACCES
+
+Byeol.Controls.F4_gate_holds_the_exclude
+  (Byeol.Plain.mrun true
+      [Byeol.Plain.MInput.plan ["agent/x".toList], Byeol.Plain.MInput.setExclude ["agent/".toList],
+        Byeol.Plain.MInput.act]).exclude =
+  []
+
+Byeol.Controls.F4_was_mirror_writes_newly_excluded_key
+  have m :=
+  Byeol.Plain.mrun false
+    [Byeol.Plain.MInput.plan ["agent/x".toList], Byeol.Plain.MInput.setExclude ["agent/".toList],
+      Byeol.Plain.MInput.act];
+∃ p, p ∈ m.done ∧ Byeol.Plain.hidden p.snd p.fst = true
+
+Byeol.Controls.F5_was_record_time_repeats_after_restart
+  List.map (fun x => x.time)
+      (Byeol.Clock.run false
+          [Byeol.Clock.Input.record 5 true, Byeol.Clock.Input.record 6 false, Byeol.Clock.Input.restart,
+            Byeol.Clock.Input.record 0 true]).recs =
+    [5, 6, 6] ∧
+  List.map (fun x => x.time)
+      (Byeol.Clock.run true
+          [Byeol.Clock.Input.record 5 true, Byeol.Clock.Input.record 6 false, Byeol.Clock.Input.restart,
+            Byeol.Clock.Input.record 0 true]).recs =
+    [5, 6, 7]
+
+Byeol.Controls.F6_was_blind_resume_nests_delegations
+  have s := (Byeol.Controls.nestBefore.join 1 10 (Byeol.Lease.Resume.delegations [3]) false 0).fst;
+{ dir := 3, holder := 1, recalled := false } ∈ s.delegs ∧
+  { dir := 2, holder := 2, recalled := false } ∈ s.delegs ∧
+    Byeol.Lease.Leases.inside (Byeol.Lease.parentIn Byeol.Controls.nestTree) 3 2 Byeol.Lease.FUEL = true ∧
+      Byeol.Controls.nestBefore.nests (Byeol.Lease.parentIn Byeol.Controls.nestTree) Byeol.Lease.FUEL 1 [3] = true ∧
+        (Byeol.Controls.nestBefore.join 1 10 (Byeol.Lease.Resume.delegations [3]) true 0).snd =
+          Byeol.Lease.Join.lease Byeol.Lease.Lease.readOnly
+
+Byeol.Controls.F6_was_disjointness_fails
+  ¬Byeol.Lease.Disjoint (Byeol.Lease.parentIn Byeol.Controls.nestTree)
+    (Byeol.Controls.nestBefore.join 1 10 (Byeol.Lease.Resume.delegations [3]) false 0).fst
+
+Byeol.Controls.F6_was_stale_misses_an_earlier_foreign_change
+  Byeol.Stale.code [(6, some 1), (5, some 2)] 4 1 = false ∧
+  Byeol.Stale.spec [(6, some 1), (5, some 2)] 4 1 = true ∧ Byeol.Stale.fixed [(6, some 1), (5, some 2)] 4 1 = true
+
+Byeol.Controls.F7_was_restore_half_done
+  have first :=
+  Byeol.Controls.restoreTwoRecords Byeol.Controls.restDisk (Byeol.Controls.nm "s") (Byeol.Controls.nm "keep") true;
+first.snd = Byeol.Errno.EIO ∧
+  (first.fst.snaps (Byeol.Controls.nm "keep")).isSome = true ∧
+    first.fst.head.seq = 1 ∧
+      (Byeol.Snap.step first.fst
+              (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) false)).snd =
+          Byeol.Errno.EEXIST ∧
+        have now :=
+          Byeol.Snap.step Byeol.Controls.restDisk
+            (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) true);
+        (now.fst.snaps (Byeol.Controls.nm "keep")).isSome = false ∧
+          (Byeol.Snap.step now.fst
+                (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) false)).snd =
+            0
+
+Byeol.Controls.K1_ack_before_sync_loses_commit
+  have w := Byeol.Wal.run { syncAtOpen := true, ackEarly := true } Byeol.Wal.empty [Byeol.Wal.Input.commit 7 true];
+w.acked = 1 ∧ (Byeol.Wal.recoverAfterPowerLoss w 0).log = []
+
+Byeol.Controls.K2_without_intents_own_upload_wins
+  Byeol.Controls.takesBucketNoIntent { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } =
+    true ∧
+  Byeol.Plain.takesBucket { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } = false
+
+Byeol.Controls.K3_revocation_or_equal_refuses_a_valid_token
+  Byeol.Token.admit true { aud := Byeol.Token.Aud.mount, exp := 100, iat := 50, write := true } 10 50 true = 13 ∧
+  Byeol.Token.admit true { aud := Byeol.Token.Aud.mount, exp := 100, iat := 50, write := true } 10 50 = 0
+
+Byeol.Controls.K4_no_recall_breaks_whole_exclusivity
+  ¬(Byeol.Controls.joinNoRecall (Byeol.Controls.joinNoRecall Byeol.Lease.empty 1 1 0) 2 2 0).Inv
+
+Byeol.Controls.K5_silent_holder_keeps_writing
+  have s := (Byeol.Lease.empty.join 1 1 Byeol.Lease.Resume.nothing false 0).fst;
+(Byeol.Controls.recallForever s 60000).fst.writes 1 1 = true ∧ (s.recall 60000).fst.writes 1 1 = false
+
+Byeol.Controls.K6_read_only_commit_without_check
+  (Byeol.Controls.serveAll (Byeol.Token.open_ { aud := Byeol.Token.Aud.mount, exp := 100, iat := 0, write := false } 0 0)
+        (Byeol.Token.Input.request Byeol.Token.Kind.commit)).served =
+    [(Byeol.Token.Kind.commit, 0)] ∧
+  (Byeol.Token.step (Byeol.Token.open_ { aud := Byeol.Token.Aud.mount, exp := 100, iat := 0, write := false } 0 0)
+        (Byeol.Token.Input.request Byeol.Token.Kind.commit)).served =
+    []
+
+Byeol.Controls.K7_prune_frees_a_held_file
+  have s :=
+  { files := [(5, 3)], mounts := [{ client := 1, connections := 1, holding := [5], left := none, since := 4 }] };
+¬(5, 3) ∈ (Byeol.Controls.pruneIgnoringHolding s 0).files ∧ (5, 3) ∈ (s.prune 0).files
+
+Byeol.Controls.K8_unchecked_path_has_dotdot
+  ['.', '.'] ∈ Byeol.Controls.componentsUnchecked "/a/../b".toList ∧
+  Byeol.components "/a/../b".toList = Except.error Byeol.Errno.EINVAL
+
+Byeol.Controls.K9_overwrite_changes_a_snapshot
+  have d1 :=
+  (Byeol.Snap.step Byeol.Controls.restDisk
+      (Byeol.Snap.Input.commit [Byeol.Op.create 1 (Byeol.Controls.nm "n") 2 Byeol.Kind.file 420 none])).fst;
+Option.map (fun t => (t.get 2).isSome)
+      ((Byeol.Controls.snapshotOverwrite d1 (Byeol.Controls.nm "s")).snaps (Byeol.Controls.nm "s")) =
+    some true ∧
+  Option.map (fun t => (t.get 2).isSome)
+      ((Byeol.Snap.step d1 (Byeol.Snap.Input.snapshot (Byeol.Controls.nm "s"))).fst.snaps (Byeol.Controls.nm "s")) =
+    some false
+
+Byeol.Controls.K_bucket_clock_ahead_loses_local_write
+  Byeol.Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true
+
+Byeol.Controls.N2_was_live_holder_keeps_lease
+  have s :=
+  have __src := Byeol.Lease.empty;
+  { writers := [{ client := 1, conn := 1, connected := true, seen := 6000, asked := 0, flushed := 0 }], whole := some 1,
+    delegs := __src.delegs, recalled := true, guarded := __src.guarded, flushes := __src.flushes,
+    otherAt := __src.otherAt, recallDeadline := some (0, Byeol.Lease.GRACE) };
+(Byeol.Controls.expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false
+
+Byeol.Controls.aba_ok1
+  Byeol.Controls.abaT0.applyOps Byeol.Controls.abaOps 1 = Except.ok Byeol.Controls.abaT1
+
+Byeol.Controls.aba_ok2
+  Byeol.Controls.abaT1.applyOps [Byeol.Op.rename 1 (Byeol.Controls.nm "d") 1 (Byeol.Controls.nm "x")] 2 =
+  Except.ok Byeol.Controls.abaT2
+
+Byeol.Controls.aba_ok3
+  Byeol.Controls.abaT2.applyOps [Byeol.Op.rename 1 (Byeol.Controls.nm "e") 1 (Byeol.Controls.nm "d")] 3 =
+  Except.ok Byeol.Controls.abaT3
+
+Byeol.Theorems.acked_fsync_survives_crash
+  ∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
+  (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs).acked ≤
+      (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs) keep).log.length ∧
+    ∃ n,
+      (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs) keep).log =
+        List.take n (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs).log
+
+Byeol.Theorems.api_paths_stay_inside
+  ∀ {path : List Char} {names : List Byeol.Name},
+  Byeol.components path = Except.ok names →
+    names ≠ [] →
+      Byeol.splitSlash (Byeol.joinSlash names) = names ∧
+        ∀ (n : Byeol.Name),
+          n ∈ names →
+            n ≠ [] ∧
+              n ≠ ['.'] ∧
+                n ≠ ['.', '.'] ∧
+                  List.contains n '/' = false ∧ List.contains n (Char.ofNat 0) = false ∧ Byeol.utf8Len n ≤ 255
+
+Byeol.Theorems.branch_never_affects_source
+  ∀ (f : Byeol.Snap.Fleet) (src : Nat) (inputs : List Byeol.Snap.FleetInput),
+  (∀ (i : Byeol.Snap.FleetInput),
+      i ∈ inputs →
+        match i with
+        | Byeol.Snap.FleetInput.on k i => k ≠ src
+        | Byeol.Snap.FleetInput.branch src_1 dst fromSnap => dst ≠ src) →
+    (Byeol.Snap.fleetRun f inputs).disks src = f.disks src
+
+Byeol.Theorems.checkpoint_immutable
+  ∀ (d : Byeol.Snap.Disk) (n : Byeol.Name) (t : Byeol.Table),
+  d.snaps n = some t →
+    ∀ (inputs : List Byeol.Snap.Input),
+      (∀ (i : Byeol.Snap.Input),
+          i ∈ inputs →
+            ∀ (m : Byeol.Name),
+              (match i, m with
+                | Byeol.Snap.Input.drop m', m => m' = m
+                | x, m => False) →
+                m ≠ n) →
+        (Byeol.Snap.run d inputs).snaps n = some t
+
+Byeol.Theorems.commit_clock_beats_every_ctime
+  ∀ (inputs : List Byeol.Clock.Input) (now : Nat) (stamps : Bool) (r : Byeol.Clock.Rec),
+  r ∈ (Byeol.Clock.run false inputs).recs →
+    r.stamps = true →
+      r.time < (Byeol.Clock.step false (Byeol.Clock.run false inputs) (Byeol.Clock.Input.record now stamps)).clock
+
+Byeol.Theorems.commit_clock_strictly_monotonic
+  ∀ (inputs : List Byeol.Clock.Input) (now : Nat) (stamps : Bool) (r : Byeol.Clock.Rec),
+  r ∈ (Byeol.Clock.run true inputs).recs →
+    r.time < (Byeol.Clock.step true (Byeol.Clock.run true inputs) (Byeol.Clock.Input.record now stamps)).clock
+
+Byeol.Theorems.delegation_blocks_foreign_commits
+  ∀ {s s' : Byeol.Lease.Leases} {cl : Option Nat} {parent : Nat → Option Nat} {fuel : Nat} {dirs subs : List Nat}
+  {now : Nat},
+  s.conflicts cl parent fuel dirs subs now = (s', false) →
+    ∀ (d : Byeol.Lease.Deleg), d ∈ s'.delegs → ¬d.dir ∈ s.wanted cl parent fuel dirs subs
+
+Byeol.Theorems.delegations_disjoint
+  ∀ (tree : List (Nat × Nat)) (inputs : List Byeol.Lease.TInput),
+  Byeol.Lease.Disjoint (Byeol.Lease.parentIn tree) (List.foldl (Byeol.Lease.tstep tree) Byeol.Lease.empty inputs)
+
+Byeol.Theorems.exclude_change_members
+  ∀ {cur add remove : List Byeol.Plain.Key} {k : Byeol.Plain.Key},
+  k ∈ Byeol.Plain.changeExclude cur add remove ↔ (k ∈ cur ∨ k ∈ add) ∧ ¬k ∈ remove
+
+Byeol.Theorems.exclude_changes_commute
+  ∀ {cur a1 r1 a2 r2 : List Byeol.Plain.Key},
+  (∀ (k : Byeol.Plain.Key), k ∈ a1 → ¬k ∈ r2) →
+    (∀ (k : Byeol.Plain.Key), k ∈ a2 → ¬k ∈ r1) →
+      ∀ (k : Byeol.Plain.Key),
+        k ∈ Byeol.Plain.changeExclude (Byeol.Plain.changeExclude cur a1 r1) a2 r2 ↔
+          k ∈ Byeol.Plain.changeExclude (Byeol.Plain.changeExclude cur a2 r2) a1 r1
+
+Byeol.Theorems.if_version_ctime_only_refuses_change_to_same_inode
+  ∀ {a b : Byeol.Head},
+  Byeol.Reach a b →
+    a.table.CtimeLe a.seq →
+      ∀ {names : List Byeol.Name} {x : Byeol.Ino} {v : Nat},
+        a.table.resolve names = Except.ok x →
+          b.table.resolve names = Except.ok x →
+            Byeol.versionCtimeOnly a.table names = some v →
+              Byeol.versionCtimeOnly b.table names = some v → b.table.get x = a.table.get x
+
+Byeol.Theorems.if_version_refuses_after_change
+  ∀ {a b : Byeol.Head},
+  Byeol.Reach a b →
+    a.table.CtimeLe a.seq →
+      ∀ {names : List Byeol.Name} {v : Byeol.Ino × Nat},
+        Byeol.version a.table names = some v →
+          Byeol.version b.table names = some v →
+            ∃ x,
+              a.table.resolve names = Except.ok x ∧ b.table.resolve names = Except.ok x ∧ b.table.get x = a.table.get x
+
+Byeol.Theorems.live_connection_bounded
+  ∀ (c : Byeol.Token.Claims) (now before : Nat) (inputs : List Byeol.Token.Input) (k : Byeol.Token.Kind) (t : Nat),
+  (k, t) ∈ (Byeol.Token.run (Byeol.Token.open_ c now before) inputs).served →
+    t < c.exp + Byeol.Token.GRACE ∧
+      (k = Byeol.Token.Kind.commit → c.write = true) ∧
+        ∀ (r : Nat),
+          (Byeol.Token.run (Byeol.Token.open_ c now before) inputs).revokedAt = some r → t < r + Byeol.Token.GRACE
+
+Byeol.Theorems.localize_writes_only_unchanged_file
+  ∀ {a b : Byeol.Head},
+  Byeol.Reach a b →
+    a.table.CtimeLe a.seq →
+      ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
+        a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n' = n
+
+Byeol.Theorems.orphan_freed_when_released
+  ∀ (s : Byeol.Orphans.State) (now ino r : Nat),
+  (∀ (m : Byeol.Orphans.Mount), m ∈ s.mounts → Byeol.Orphans.alive now m = true → Byeol.Orphans.holds ino r m = false) →
+    ¬(ino, r) ∈ (s.prune now).files
+
+Byeol.Theorems.orphan_readable_while_held
+  ∀ (s : Byeol.Orphans.State) (m : Byeol.Orphans.Mount),
+  m ∈ s.mounts →
+    m.left = none →
+      ∀ (ino r : Nat),
+        (ino, r) ∈ s.files →
+          Byeol.Orphans.holds ino r m = true →
+            ∀ (i : Byeol.Orphans.Input) (other : Byeol.Orphans.client i ≠ some m.client),
+              (match i, other with
+                | Byeol.Orphans.Input.removed ino' seq now, other => ino' ≠ ino
+                | x, other => True) →
+                (ino, r) ∈ (Byeol.Orphans.step s i).files ∧ m ∈ (Byeol.Orphans.step s i).mounts
+
+Byeol.Theorems.plain_exclude_check_sees_every_op
+  ∀ {prefixes : List Byeol.Plain.Prefix} {bs : List (Option Byeol.Ino)} {t : Byeol.Table} {ops : List Byeol.Op},
+  Byeol.Plain.checkLoop false prefixes bs t ops = Except.ok () →
+    ∀ (k : Nat) (hk : k < ops.length),
+      ∃ tk,
+        t.applyOps (List.take k ops) 0 = Except.ok tk ∧
+          (prefixes.all fun pre => !Byeol.Plain.intoPrefix tk pre ops[k]) = true
+
+Byeol.Theorems.plain_import_keeps_newer_local
+  ∀ (s : Byeol.Plain.Seen), Byeol.Plain.takesBucket s = true → s.dirty = true → s.ctime ≤ s.modified
+
+Byeol.Theorems.plain_never_touches_excluded
+  ∀ (inputs : List Byeol.Plain.MInput) (p : Byeol.Plain.Key × List Byeol.Plain.Key),
+  p ∈ (Byeol.Plain.mrun true inputs).done → Byeol.Plain.hidden p.snd p.fst = false
+
+Byeol.Theorems.plain_own_upload_never_wins
+  ∀ (s : Byeol.Plain.Seen) (t : Nat), s.intent = some t → s.localTag ≠ t → Byeol.Plain.takesBucket s = false
+
+Byeol.Theorems.recalled_holder_bounded
+  ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h r d now : Nat},
+  (Byeol.Lease.run parent inputs).whole = some h →
+    (Byeol.Lease.run parent inputs).recallDeadline = some (r, d) →
+      r + Byeol.Lease.SHIP_LIMIT ≤ now →
+        ∀ (conn : Nat), ((Byeol.Lease.run parent inputs).expire now).writes h conn = false
+
+Byeol.Theorems.recalled_holder_loses_at_deadline
+  ∀ {s : Byeol.Lease.Leases} {h r d now : Nat},
+  s.whole = some h → s.recallDeadline = some (r, d) → d ≤ now → ∀ (conn : Nat), (s.expire now).writes h conn = false
+
+Byeol.Theorems.recalled_lease_commits_nothing_after_it_is_taken
+  ∀ {s : Byeol.Lease.Leases},
+  s.Inv →
+    ∀ {h now : Nat},
+      s.whole = some h → (s.recall now).snd = none → ∀ (conn : Nat), (s.recall now).fst.writes h conn = false
+
+Byeol.Theorems.recovery_reachable_without_crash
+  ∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
+  ∃ plain,
+    (∀ (i : Byeol.Wal.Input), i ∈ plain → ∃ r, i = Byeol.Wal.Input.commit r false) ∧
+      (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty plain).log =
+        (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs) keep).log
+
+Byeol.Theorems.restore_all_or_nothing
+  ∀ (d : Byeol.Snap.Disk) (n : Byeol.Name) (saveAs : Option Byeol.Name),
+  (Byeol.Snap.step d (Byeol.Snap.Input.restore n saveAs true)).fst.head.seq = d.head.seq ∧
+    ∀ (m : Byeol.Name), (Byeol.Snap.step d (Byeol.Snap.Input.restore n saveAs true)).fst.snaps m = d.snaps m
+
+Byeol.Theorems.restore_save_as_existing_refused
+  ∀ (d : Byeol.Snap.Disk) (n m : Byeol.Name) (fail : Bool) (snap t : Byeol.Table),
+  d.snaps n = some snap →
+    d.snaps m = some t → Byeol.Snap.step d (Byeol.Snap.Input.restore n (some m) fail) = (d, Byeol.Errno.EEXIST)
+
+Byeol.Theorems.restore_save_as_keeps_head
+  ∀ (d : Byeol.Snap.Disk) (n m : Byeol.Name) (snap : Byeol.Table),
+  d.snaps n = some snap →
+    d.snaps m = none → (Byeol.Snap.step d (Byeol.Snap.Input.restore n (some m) false)).fst.snaps m = some d.head.table
+
+Byeol.Theorems.restore_yields_checkpoint
+  ∀ (d : Byeol.Snap.Disk) (n : Byeol.Name) (snap : Byeol.Table),
+  d.snaps n = some snap →
+    ∀ (j : Byeol.Ino),
+      Option.map Byeol.Snap.erase ((Byeol.Snap.step d (Byeol.Snap.Input.restore n none false)).fst.head.table.get j) =
+        Option.map Byeol.Snap.erase (snap.get j)
+
+Byeol.Theorems.same_ctime_means_unchanged
+  ∀ {a b : Byeol.Head},
+  Byeol.Reach a b →
+    a.table.CtimeLe a.seq →
+      ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
+        a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n' = n
+
+Byeol.Theorems.snapshot_waits_for_writers
+  ∀ {s : Byeol.Lease.Leases} {f now : Nat},
+  (s.unflushed f now).snd = none →
+    ∀ (w : Byeol.Lease.Writer), w ∈ (s.unflushed f now).fst.writers → f ≤ w.asked → f ≤ w.flushed
+
+Byeol.Theorems.stale_fixed_matches_doc
+  ∀ (h : Byeol.Stale.History),
+  Byeol.Stale.Sorted h → ∀ (seq c : Nat), Byeol.Stale.fixed h seq c = Byeol.Stale.spec h seq c
+
+Byeol.Theorems.token_admission_complete
+  ∀ {c : Byeol.Token.Claims} {now before : Nat},
+  c.aud = Byeol.Token.Aud.mount → now ≤ c.exp → before ≤ c.iat → Byeol.Token.admit true c now before = 0
+
+Byeol.Theorems.token_admission_sound
+  ∀ {sigOk : Bool} {c : Byeol.Token.Claims} {now before : Nat},
+  Byeol.Token.admit sigOk c now before = 0 → sigOk = true ∧ c.aud = Byeol.Token.Aud.mount ∧ now ≤ c.exp ∧ before ≤ c.iat
+
+Byeol.Theorems.whole_lease_single_writer
+  ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h c conn : Nat},
+  (Byeol.Lease.run parent inputs).whole = some h → (Byeol.Lease.run parent inputs).writes c conn = true → c = h
+

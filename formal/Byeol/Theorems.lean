@@ -1,0 +1,265 @@
+import Byeol.Controls
+
+/-!
+The claims, in one place, as short statements. Proof bodies only call the lemmas of each model.
+`STATEMENTS.txt` holds them as the kernel prints them (`lake env lean Audit.lean`).
+-/
+
+namespace Byeol.Theorems
+
+open Byeol
+
+/-! ## Durability and recovery (`Wal.lean`) -/
+
+/-- An fsync the server acknowledged survives any crash: after any run of commits, resends,
+uploads, failed syncs, process crashes and power losses, a further power loss keeps every seq
+answered as durable, and what it keeps is a prefix of what was committed. Recovery syncs the
+log it replays (`syncAtOpen`, the F1 fix); `Controls.F1_was_*` shows the claim failing without. -/
+theorem acked_fsync_survives_crash (inputs : List Wal.Input) (keep : Nat) :
+    (Wal.run { syncAtOpen := true } Wal.empty inputs).acked ≤
+        (Wal.recoverAfterPowerLoss (Wal.run { syncAtOpen := true } Wal.empty inputs) keep).log.length ∧
+      ∃ n, (Wal.recoverAfterPowerLoss (Wal.run { syncAtOpen := true } Wal.empty inputs) keep).log =
+        (Wal.run { syncAtOpen := true } Wal.empty inputs).log.take n :=
+  Wal.acked_survives inputs keep
+
+/-- Recovery yields a state reachable without the crash: commits alone produce the same log. -/
+theorem recovery_reachable_without_crash (inputs : List Wal.Input) (keep : Nat) :
+    ∃ plain : List Wal.Input, (∀ i ∈ plain, ∃ r, i = .commit r false) ∧
+      (Wal.run { syncAtOpen := true } Wal.empty plain).log =
+        (Wal.recoverAfterPowerLoss (Wal.run { syncAtOpen := true } Wal.empty inputs) keep).log :=
+  Wal.recovery_reachable inputs keep
+
+/-! ## Commit clock and versions (`TableProofs.lean`, `Wal.lean`) -/
+
+/-- The commit clock is strictly monotonic where it matters: a record made after any run of
+records and restarts is later than every ctime the table holds. -/
+theorem commit_clock_beats_every_ctime (inputs : List Clock.Input) (now : Nat) (stamps : Bool) :
+    ∀ r ∈ (Clock.run false inputs).recs, r.stamps = true →
+      r.time < (Clock.step false (Clock.run false inputs) (.record now stamps)).clock :=
+  Clock.new_record_after_every_ctime inputs now stamps
+
+/-- With the clock restarted from the latest record of any kind (the F5 fix), every record is
+later than all before it, across restarts. The code knows the times of replayed records only:
+records a checkpoint covers count through the ctimes they stamped (README, A8). -/
+theorem commit_clock_strictly_monotonic (inputs : List Clock.Input) (now : Nat) (stamps : Bool) :
+    ∀ r ∈ (Clock.run true inputs).recs, r.time < (Clock.step true (Clock.run true inputs) (.record now stamps)).clock :=
+  Clock.fixed_clock_strictly_monotonic inputs now stamps
+
+/-- An inode that has the same ctime later is the same inode value: nothing changed it. -/
+theorem same_ctime_means_unchanged {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.table a.seq)
+    {x : Ino} {n n' : Inode} (hn : a.table.get x = some n) (hn' : b.table.get x = some n')
+    (hc : n'.ctime = n.ctime) : n' = n :=
+  same_ctime_same_inode r inv hn hn' hc
+
+/-! ## File API (`Api.lean`) -/
+
+/-- No path the API accepts escapes the disk: every name is real (no empty, `.`, `..`, `/` or
+NUL, at most 255 bytes), and a plain disk's key made from them splits back into them. -/
+theorem api_paths_stay_inside {path : List Char} {names : List Name} (h : components path = .ok names)
+    (hne : names ≠ []) :
+    splitSlash (joinSlash names) = names ∧
+      ∀ n ∈ names, n ≠ [] ∧ n ≠ ['.'] ∧ n ≠ ['.', '.'] ∧ n.contains '/' = false ∧
+        n.contains (Char.ofNat 0) = false ∧ utf8Len n ≤ 255 :=
+  ⟨(api_path_stays_inside h hne).1, components_safe h⟩
+
+/-- `if_version` (the version names the inode, the F2 fix) refuses a write after any change to
+the file read, and after the path came to name another file. -/
+theorem if_version_refuses_after_change {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.table a.seq)
+    {names : List Name} {v : Ino × Nat} (read : version a.table names = some v)
+    (now : version b.table names = some v) :
+    ∃ x, a.table.resolve names = .ok x ∧ b.table.resolve names = .ok x ∧ b.table.get x = a.table.get x :=
+  if_version_sound r inv read now
+
+/-- The ctime-only `if_version` of before F2 was right while the path named the inode that was
+read; it was not when the path came to name another inode (`Controls.F2_was_*`). -/
+theorem if_version_ctime_only_refuses_change_to_same_inode {a b : Head} (r : Reach a b)
+    (inv : Table.CtimeLe a.table a.seq) {names : List Name} {x : Ino} {v : Nat}
+    (ra : a.table.resolve names = .ok x) (rb : b.table.resolve names = .ok x)
+    (read : versionCtimeOnly a.table names = some v) (now : versionCtimeOnly b.table names = some v) :
+    b.table.get x = a.table.get x :=
+  if_version_ctime_only_same_inode r inv ra rb read now
+
+/-! ## Leases (`LeaseProofs.lean`, `LeaseTree.lean`) -/
+
+/-- At most one writer while the whole lease is held: after any run of joins, polls, recalls,
+shares, goodbyes, delegation moves and flushes, only the holder's connections may commit. -/
+theorem whole_lease_single_writer (parent : Nat → Option Nat) (inputs : List Lease.Input)
+    {h c conn : Nat} (hw : (Lease.run parent inputs).whole = some h)
+    (wr : (Lease.run parent inputs).writes c conn = true) : c = h :=
+  Lease.Leases.whole_only_holder_writes (Lease.Leases.inv_run parent inputs) hw wr
+
+/-- A commit gets past `conflicts` only when no other writer's delegation is left at or above a
+directory it changes, or at or below one it moves or removes. -/
+theorem delegation_blocks_foreign_commits {s s' : Lease.Leases} {cl : Option Nat}
+    {parent : Nat → Option Nat} {fuel : Nat} {dirs subs : List Nat} {now : Nat}
+    (h : s.conflicts cl parent fuel dirs subs now = (s', false)) :
+    ∀ d ∈ s'.delegs, d.dir ∉ s.wanted cl parent fuel dirs subs :=
+  Lease.Leases.conflicts_clear h
+
+/-- Delegations never overlap between writers, over any run, writers that come back claiming
+delegations included (the F6 fix). -/
+theorem delegations_disjoint (tree : List (Nat × Nat)) (inputs : List Lease.TInput) :
+    Lease.Disjoint (Lease.parentIn tree) (inputs.foldl (Lease.tstep tree) Lease.empty) :=
+  Lease.delegations_disjoint tree inputs
+
+/-- When a recall passes over the holder of the whole lease (silent for the grace, or past the
+recall's deadline), that holder commits nothing after it. -/
+theorem recalled_lease_commits_nothing_after_it_is_taken {s : Lease.Leases} (inv : Lease.Leases.Inv s)
+    {h now : Nat} (hw : s.whole = some h) (taken : (s.recall now).2 = none) (conn : Nat) :
+    (s.recall now).1.writes h conn = false :=
+  Lease.Leases.recall_none_holder_out inv hw taken conn
+
+/-- A recalled holder past its deadline loses the whole lease at the expiry every commit runs
+first, alive or not (N2). -/
+theorem recalled_holder_loses_at_deadline {s : Lease.Leases} {h r d now : Nat}
+    (hw : s.whole = some h) (hd : s.recallDeadline = some (r, d)) (late : d ≤ now) (conn : Nat) :
+    (s.expire now).writes h conn = false :=
+  Lease.Leases.overdue_holder_loses hw hd late conn
+
+/-- Over any run, a holder recalled at `r` commits nothing from `r + SHIP_LIMIT` on, however
+much it ships. -/
+theorem recalled_holder_bounded (parent : Nat → Option Nat) (inputs : List Lease.Input)
+    {h r d now : Nat} (hw : (Lease.run parent inputs).whole = some h)
+    (hd : (Lease.run parent inputs).recallDeadline = some (r, d)) (late : r + Lease.SHIP_LIMIT ≤ now)
+    (conn : Nat) : ((Lease.run parent inputs).expire now).writes h conn = false :=
+  Lease.Leases.recalled_holder_bounded parent inputs hw hd late conn
+
+/-- A snapshot is taken only once every writer asked to ship has shipped or lost its place. -/
+theorem snapshot_waits_for_writers {s : Lease.Leases} {f now : Nat}
+    (h : (s.unflushed f now).2 = none) :
+    ∀ w ∈ (s.unflushed f now).1.writers, f ≤ w.asked → f ≤ w.flushed :=
+  Lease.Leases.unflushed_none_all_answered h
+
+/-! ## Checkpoints, branches, restore (`Snapshot.lean`) -/
+
+/-- A checkpoint never changes under later writes, snapshots or restores, until dropped. -/
+theorem checkpoint_immutable (d : Snap.Disk) (n : Name) (t : Table) (h : d.snaps n = some t)
+    (inputs : List Snap.Input)
+    (noDrop : ∀ i ∈ inputs, ∀ m, (match i with | .drop m' => m' = m | _ => False) → m ≠ n) :
+    (Snap.run d inputs).snaps n = some t :=
+  Snap.snapshot_immutable d n t h inputs noDrop
+
+/-- A branch never affects its source. -/
+theorem branch_never_affects_source (f : Snap.Fleet) (src : Nat) (inputs : List Snap.FleetInput)
+    (notSrc : ∀ i ∈ inputs, match i with | .on k _ => k ≠ src | .branch _ dst _ => dst ≠ src) :
+    (Snap.fleetRun f inputs).disks src = f.disks src :=
+  Snap.branch_isolated f src inputs notSrc
+
+/-- Restore yields exactly the checkpoint's tree (up to the ctimes that mark what it changed). -/
+theorem restore_yields_checkpoint (d : Snap.Disk) (n : Name) (snap : Table) (h : d.snaps n = some snap) :
+    ∀ j, ((Snap.step d (.restore n none false)).1.head.table.get j).map Snap.erase = (snap.get j).map Snap.erase :=
+  (Snap.restore_exact d n snap h).1
+
+/-- `save_as` keeps the tree as it was right before the restore, in the same record. -/
+theorem restore_save_as_keeps_head (d : Snap.Disk) (n m : Name) (snap : Table) (h : d.snaps n = some snap)
+    (free : d.snaps m = none) :
+    (Snap.step d (.restore n (some m) false)).1.snaps m = some d.head.table :=
+  (Snap.restore_save_as d n m snap h free).1
+
+/-- A restore whose record cannot be written changes nothing, `save_as` included (F7). -/
+theorem restore_all_or_nothing (d : Snap.Disk) (n : Name) (saveAs : Option Name) :
+    (Snap.step d (.restore n saveAs true)).1.head.seq = d.head.seq ∧
+      ∀ m, (Snap.step d (.restore n saveAs true)).1.snaps m = d.snaps m :=
+  Snap.restore_all_or_nothing d n saveAs
+
+/-- A `save_as` that names an existing snapshot is refused with 409 and changes nothing. -/
+theorem restore_save_as_existing_refused (d : Snap.Disk) (n m : Name) (fail : Bool) (snap t : Table)
+    (h : d.snaps n = some snap) (taken : d.snaps m = some t) :
+    Snap.step d (.restore n (some m) fail) = (d, Errno.EEXIST) :=
+  Snap.restore_save_as_taken d n m fail snap t h taken
+
+/-! ## Tokens (`Token.lean`) -/
+
+/-- Only a signed, unexpired, unrevoked mount token gets in. -/
+theorem token_admission_sound {sigOk : Bool} {c : Token.Claims} {now before : Nat}
+    (h : Token.admit sigOk c now before = 0) :
+    sigOk = true ∧ c.aud = .mount ∧ now ≤ c.exp ∧ before ≤ c.iat :=
+  Token.admitted_valid h
+
+/-- Every such token gets in (the control `K3` shows `<=` breaks this). -/
+theorem token_admission_complete {c : Token.Claims} {now before : Nat} (aud : c.aud = .mount)
+    (fresh : now ≤ c.exp) (after : before ≤ c.iat) : Token.admit true c now before = 0 :=
+  Token.valid_admitted aud fresh after
+
+/-- A live connection answers nothing at or after `exp + 5`, nothing `5` after a revocation of its
+token reached it, and commits nothing with a read-only token. -/
+theorem live_connection_bounded (c : Token.Claims) (now before : Nat) (inputs : List Token.Input) :
+    ∀ k t, (k, t) ∈ (Token.run (Token.open_ c now before) inputs).served →
+      t < c.exp + Token.GRACE ∧ (k = .commit → c.write = true) ∧
+      ∀ r, (Token.run (Token.open_ c now before) inputs).revokedAt = some r → t < r + Token.GRACE :=
+  Token.served_within_grace c now before inputs
+
+/-! ## Orphans (`Orphans.lean`) -/
+
+/-- A removed file stays readable while a connected mount holds it, whatever others do. -/
+theorem orphan_readable_while_held (s : Orphans.State) (m : Orphans.Mount) (hm : m ∈ s.mounts)
+    (conn : m.left = none) (ino r : Nat) (hf : (ino, r) ∈ s.files) (hold : Orphans.holds ino r m = true)
+    (i : Orphans.Input) (other : Orphans.client i ≠ some m.client)
+    (fresh : match i with | .removed ino' _ _ => ino' ≠ ino | _ => True) :
+    (ino, r) ∈ (Orphans.step s i).files ∧ m ∈ (Orphans.step s i).mounts :=
+  Orphans.held_survives s m hm conn ino r hf hold i other fresh
+
+/-- Once no mount still around holds it, a removed file is freed at the next prune. -/
+theorem orphan_freed_when_released (s : Orphans.State) (now ino r : Nat)
+    (none_hold : ∀ m ∈ s.mounts, Orphans.alive now m = true → Orphans.holds ino r m = false) :
+    (ino, r) ∉ (s.prune now).files :=
+  Orphans.freed_when_unheld s now ino r none_hold
+
+/-! ## Plain disks (`Plain.lean`) -/
+
+/-- With `set_exclude` waiting for the round in flight (the F4 fix), the mirror never writes or
+deletes a key under a prefix excluded at that moment. -/
+theorem plain_never_touches_excluded (inputs : List Plain.MInput) :
+    ∀ p ∈ (Plain.mrun true inputs).done, Plain.hidden p.2 p.1 = false :=
+  Plain.mirror_respects_exclude inputs
+
+/-- The exclude check examines every op of a commit (before F3 it stopped early). -/
+theorem plain_exclude_check_sees_every_op {prefixes : List Plain.Prefix} {bs : List (Option Ino)}
+    {t : Table} {ops : List Op} (h : Plain.checkLoop false prefixes bs t ops = .ok ()) :
+    ∀ k (hk : k < ops.length), ∃ tk, t.applyOps (ops.take k) 0 = .ok tk ∧
+      prefixes.all (fun pre => !Plain.intoPrefix tk pre ops[k]) = true :=
+  Plain.checkLoop_examines_all h
+
+/-- A listing replaces a file that has local changes only with an object stamped no earlier
+than the change. With the bucket's clock in step with the server's, the server never trades an
+acknowledged write for older bytes from someone else (assumption A7). -/
+theorem plain_import_keeps_newer_local (s : Plain.Seen) (h : Plain.takesBucket s = true)
+    (dirty : s.dirty = true) : s.ctime ≤ s.modified :=
+  Plain.takes_only_newer s h dirty
+
+/-- This server's own unsettled upload never replaces a change made after it started. -/
+theorem plain_own_upload_never_wins (s : Plain.Seen) (t : Nat) (h : s.intent = some t)
+    (changed : s.localTag ≠ t) : Plain.takesBucket s = false :=
+  Plain.own_upload_never_wins s t h changed
+
+/-- `localize` commits each part only while the file keeps the ctime it read: it then writes
+onto the very inode value it copied from. -/
+theorem localize_writes_only_unchanged_file {a b : Head} (r : Reach a b)
+    (inv : Table.CtimeLe a.table a.seq) {x : Ino} {n n' : Inode} (hn : a.table.get x = some n)
+    (hn' : b.table.get x = some n') (guard : n'.ctime = n.ctime) : n' = n :=
+  same_ctime_same_inode r inv hn hn' guard
+
+/-! ## Staleness on reconnect (`Stale.lean`) -/
+
+/-- `Writers::stale`, keeping one more seq (the F6 fix), answers what its doc says. -/
+theorem stale_fixed_matches_doc (h : Stale.History) (hs : Stale.Sorted h) (seq c : Nat) :
+    Stale.fixed h seq c = Stale.spec h seq c :=
+  Stale.fixed_eq_spec h hs seq c
+
+/-! ## Exclude changes (`Plain.lean`) -/
+
+/-- `POST /v1/disks/{id}/exclude`: an entry is in the new list exactly when it was there or
+added, and was not removed. -/
+theorem exclude_change_members {cur add remove : List Plain.Key} {k : Plain.Key} :
+    k ∈ Plain.changeExclude cur add remove ↔ (k ∈ cur ∨ k ∈ add) ∧ k ∉ remove :=
+  Plain.changeExclude_mem
+
+/-- Two exclude changes that do not undo each other land the same in either order, so two
+callers adding at once both get their entries (the code runs changes one at a time). -/
+theorem exclude_changes_commute {cur a1 r1 a2 r2 : List Plain.Key} (d1 : ∀ k ∈ a1, k ∉ r2)
+    (d2 : ∀ k ∈ a2, k ∉ r1) (k : Plain.Key) :
+    k ∈ Plain.changeExclude (Plain.changeExclude cur a1 r1) a2 r2 ↔
+      k ∈ Plain.changeExclude (Plain.changeExclude cur a2 r2) a1 r1 :=
+  Plain.changes_commute d1 d2 k
+
+end Byeol.Theorems

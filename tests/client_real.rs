@@ -1,0 +1,638 @@
+//! One `byeol mount` against the real `byeol serve`: what a lone writer leaves on the server,
+//! over TLS with a private certificate, and through a proxy that keeps cutting the connection.
+//! Needs /dev/fuse, fusermount3, curl and openssl.
+//! Set BYEOL_TEST_REPO to a git repository to also clone it while the connection is cut.
+
+mod support;
+
+use byeol::proto::{Audience, Claims, mint_token, unix_now};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use support::{Mount, Server, digest, manifest};
+
+/// Forwards TCP to the server and can cut every open connection.
+struct Proxy {
+    address: String,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Proxy {
+    fn start(upstream: String) -> Proxy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let streams = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&streams);
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = TcpStream::connect(&upstream) else {
+                    continue;
+                };
+                let _ = (client.set_nodelay(true), server.set_nodelay(true));
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let (Ok(mut from), Ok(mut to)) = (from.try_clone(), to.try_clone()) else {
+                        continue;
+                    };
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+                    });
+                }
+                shared.lock().unwrap().extend([client, server]);
+            }
+        });
+
+        Proxy {
+            address: address,
+            streams: streams,
+        }
+    }
+
+    fn cut(&self) {
+        for stream in self.streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// How long the server keeps a connection open after its token expired.
+const TOKEN_GRACE_SECS: u64 = 5;
+
+/// Replaces the token file the way a refresher should: a new file renamed over the old one.
+fn put_token(path: &Path, token: &str) {
+    let next = path.with_extension("next");
+    fs::write(&next, token).unwrap();
+    fs::rename(next, path).unwrap();
+}
+
+/// The reconnect count from the line a mount prints when it unmounts.
+fn reconnects(printed: &str) -> u64 {
+    printed
+        .rsplit_once(", ")
+        .and_then(|(_, tail)| tail.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Writes a file and fsyncs it, which under the whole lease returns once the server has it.
+fn write_synced(path: &Path, body: &[u8]) {
+    let mut file = File::create(path).unwrap();
+    file.write_all(body).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn cut_connections_lose_nothing_and_apply_nothing_twice() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let proxy = Arc::new(Proxy::start(server.mounts.clone()));
+    let mount = Mount::start(&proxy.address, &server.token(), &[]).unwrap();
+    let root = mount.path();
+    let done = Arc::new(AtomicBool::new(false));
+    let cuts_made = Arc::new(AtomicU64::new(0));
+    let (cutter_proxy, cutter_done) = (Arc::clone(&proxy), Arc::clone(&done));
+    let cutter_cuts = Arc::clone(&cuts_made);
+    let cutter = std::thread::spawn(move || {
+        let mut cuts = 0;
+        while !cutter_done.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(70 + 37 * (cuts % 5)));
+            cutter_proxy.cut();
+            cuts += 1;
+            cutter_cuts.store(cuts, Ordering::Relaxed);
+        }
+
+        cuts
+    });
+
+    if let Ok(repo) = std::env::var("BYEOL_TEST_REPO") {
+        let cloned = Command::new("git")
+            .args(["clone", "-q", "--no-hardlinks", &repo])
+            .arg(root.join("repo"))
+            .status();
+        assert!(cloned.unwrap().success());
+    }
+    fs::create_dir(root.join("loop")).unwrap();
+    let mut round = 0;
+    while round < 200 || cuts_made.load(Ordering::Relaxed) < 12 {
+        round += 1;
+        let mut file = File::create(root.join(format!("loop/file-{round}"))).unwrap();
+        file.write_all(format!("round {round} ").repeat(1 + round % 300).as_bytes())
+            .unwrap();
+        file.sync_all().unwrap();
+        if round % 3 == 0 {
+            fs::rename(
+                root.join(format!("loop/file-{round}")),
+                root.join("loop/latest"),
+            )
+            .unwrap();
+        }
+        if round % 7 == 0 {
+            fs::remove_file(root.join("loop/latest")).unwrap();
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let cuts = cutter.join().unwrap();
+    let expected = manifest(&root);
+    let (clean, printed) = mount.stop();
+    assert!(clean, "client failed: {printed}");
+    let reconnects = reconnects(&printed);
+    assert!(
+        reconnects >= 5,
+        "only {reconnects} reconnects in {cuts} cuts: {printed}"
+    );
+
+    let mut on_server = BTreeSet::new();
+    server.files("", &mut on_server);
+    let mut on_mount = BTreeSet::new();
+    for line in expected.lines().filter(|line| line.starts_with("f ")) {
+        let fields: Vec<&str> = line.splitn(7, ' ').collect();
+        let path = fields[6].trim_start_matches('.').to_string();
+        let body = server
+            .api("GET", "/v1/disks/main/file", Some(&path))
+            .unwrap_or_default();
+        let hash: String = Sha256::digest(&body)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            (body.len().to_string().as_str(), hash.as_str()),
+            (fields[3], fields[5]),
+            "{path} differs on the server"
+        );
+        on_mount.insert(path);
+    }
+    assert_eq!(
+        on_server, on_mount,
+        "the server holds other files than the mount showed"
+    );
+    let stats = printed.lines().last().unwrap_or_default();
+    eprintln!(
+        "{cuts} cuts, {} files identical through the file API; client: {stats}",
+        on_mount.len()
+    );
+}
+
+#[test]
+fn expired_token_file_waits_for_a_fresh_one() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let proxy = Proxy::start(server.mounts.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("token");
+    put_token(&token_file, &server.token());
+    let mount = Mount::start_with_token_file(&proxy.address, &token_file, &[]).unwrap();
+    let root = mount.path();
+    write_synced(&root.join("before.txt"), b"before the token expired");
+
+    let expired = server.token_until(unix_now() - 10);
+    put_token(&token_file, &expired);
+    proxy.cut();
+    fs::write(
+        root.join("waiting.txt"),
+        "written while the token had expired",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        server.api("GET", "/v1/disks/main/file", Some("/waiting.txt")),
+        None,
+        "the mount reached the server with an expired token"
+    );
+    let fresh = server.token();
+    put_token(&token_file, &fresh);
+    File::open(root.join("waiting.txt"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    assert_eq!(
+        server.api("GET", "/v1/disks/main/file", Some("/waiting.txt")),
+        Some(b"written while the token had expired".to_vec())
+    );
+
+    let (clean, printed) = mount.stop();
+    assert!(clean, "client failed: {printed}");
+    let line = printed
+        .lines()
+        .find(|line| line.contains("has expired"))
+        .unwrap_or_else(|| panic!("no line says the token expired: {printed}"));
+    assert!(
+        !printed.contains(&expired) && !printed.contains(&fresh),
+        "a token was logged: {printed}"
+    );
+    eprintln!("{line}");
+}
+
+/// FUSE refuses a directory the user may not write to, after the mount said `Hello`.
+#[test]
+fn failed_mount_frees_the_lease() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let dir = tempfile::tempdir().unwrap();
+    let mountpoint = dir.path().join("locked");
+    fs::create_dir(&mountpoint).unwrap();
+    fs::set_permissions(&mountpoint, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .args(["mount", "--server", &server.mounts, "--cache-dir"])
+        .arg(dir.path().join("cache"))
+        .arg(&mountpoint)
+        .env("BYEOL_TOKEN", server.token())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "the mount must fail: {printed}");
+    let status = server.status();
+    assert!(
+        status["lease_holder"].is_null() && status["writers"] == 0,
+        "a failed mount still holds the disk: {status}\n{printed}"
+    );
+    assert_eq!(
+        fs::read_dir(dir.path().join("cache")).unwrap().count(),
+        0,
+        "a failed mount left its cache behind"
+    );
+    eprintln!("failed mount: {}; disk status: {status}", printed.trim());
+}
+
+/// A mount on a BYEOL_TOKEN that expires: the server closes the connection, the mount says why,
+/// and what is written afterwards fails at fsync and never reaches the server.
+#[test]
+fn fixed_token_mount_stops_at_expiry() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let exp = unix_now() + 3;
+    let token = server.token_until(exp);
+    let mount = Mount::start(&server.mounts, &token, &[]).unwrap();
+    let root = mount.path();
+    write_synced(&root.join("before.txt"), b"before the token expired");
+
+    while unix_now() < exp + TOKEN_GRACE_SECS + 1 {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let mut file = File::create(root.join("after.txt")).unwrap();
+    file.write_all(b"after the token expired").unwrap();
+    let synced = file.sync_all().map_err(|error| error.raw_os_error());
+    assert_eq!(synced, Err(Some(libc::EIO)));
+    drop(file);
+    assert_eq!(
+        server.api("GET", "/v1/disks/main/file", Some("/before.txt")),
+        Some(b"before the token expired".to_vec())
+    );
+    assert_eq!(
+        server.api("GET", "/v1/disks/main/file", Some("/after.txt")),
+        None
+    );
+
+    let (clean, printed) = mount.stop();
+    assert!(!clean, "the mount lost a file and must say so: {printed}");
+    for said in [
+        "the server closed the connection: the mount token expired",
+        "BYEOL_TOKEN has expired",
+        "NOT SHIPPED",
+    ] {
+        assert!(printed.contains(said), "no line says {said:?}: {printed}");
+    }
+    assert!(!printed.contains(&token), "the token was logged: {printed}");
+    eprintln!("{printed}");
+}
+
+/// Refused before the server is contacted, so no lease is taken: nothing connects here.
+#[test]
+fn mountpoint_must_be_a_directory() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let token = mint_token(
+        b"not-the-server-secret",
+        &Claims {
+            aud: Audience::Mount,
+            disk: "main".to_string(),
+            exp: unix_now() + 600,
+            iat: unix_now(),
+            write: true,
+            sub: None,
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a-file"), "not a directory").unwrap();
+    for mountpoint in [
+        dir.path().join("missing"),
+        dir.path().join("a-file"),
+        dir.path().join("a-file/under"),
+    ] {
+        let failed = Command::new(env!("CARGO_BIN_EXE_byeol"))
+            .args(["mount", "--server", &address, "--cache-dir"])
+            .arg(dir.path().join("cache"))
+            .arg(&mountpoint)
+            .env("BYEOL_TOKEN", &token)
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success(), "the mount must fail: {printed}");
+        assert!(
+            printed.contains("must be an existing directory"),
+            "unexpected refusal: {printed}"
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "the mount on {} reached the server",
+            mountpoint.display()
+        );
+        eprintln!("refused: {}", printed.trim());
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a-file")).unwrap(),
+        "not a directory"
+    );
+    assert!(!dir.path().join("cache").exists());
+}
+
+/// A token file refreshed before its token expires: the mount moves to the new token and every
+/// operation succeeds, past the time the server would have closed the old connection.
+#[test]
+fn refreshed_token_file_works_across_expiry() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("token");
+    let exp = unix_now() + 3;
+    let first = server.token_until(exp);
+    put_token(&token_file, &first);
+    let mount = Mount::start_with_token_file(&server.mounts, &token_file, &[]).unwrap();
+    let root = mount.path();
+    std::thread::sleep(Duration::from_secs(1));
+    let second = server.token();
+    put_token(&token_file, &second);
+
+    let mut failed = Vec::new();
+    let mut last = String::new();
+    let mut count = 0;
+    while unix_now() <= exp + TOKEN_GRACE_SECS + 2 {
+        last = format!("/file-{count}.txt");
+        let body = format!("written {count}");
+        let path = root.join(last.trim_start_matches('/'));
+        let done = File::create(&path)
+            .and_then(|mut file| file.write_all(body.as_bytes()).and(file.sync_all()))
+            .and_then(|()| fs::read_to_string(&path));
+        if done.as_deref().ok() != Some(body.as_str()) {
+            failed.push(format!("{last}: {done:?}"));
+        }
+        count += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(failed.is_empty(), "failed operations: {failed:?}");
+    assert_eq!(
+        server.api("GET", "/v1/disks/main/file", Some(&last)),
+        Some(format!("written {}", count - 1).into_bytes())
+    );
+
+    let (clean, printed) = mount.stop();
+    assert!(clean, "client failed: {printed}");
+    assert!(!printed.contains("expired"), "{printed}");
+    assert_eq!(
+        printed.matches("reconnecting with the new one").count(),
+        1,
+        "{printed}"
+    );
+    assert!(
+        !printed.contains(&first) && !printed.contains(&second),
+        "a token was logged: {printed}"
+    );
+    eprintln!("{count} files written and read back across expiry; {printed}");
+}
+
+#[test]
+fn tls_mount_needs_the_private_ca() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(true);
+    let ca = server.cert.clone().unwrap();
+    let with_ca = ["--tls", "--ca", ca.to_str().unwrap()];
+    let mount = Mount::start(&server.mounts, &server.token(), &with_ca).unwrap();
+    let mut file = File::create(mount.path().join("secret.txt")).unwrap();
+    file.write_all(b"sent over TLS").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let (clean, printed) = mount.stop();
+    assert!(clean, "client failed: {printed}");
+    assert_eq!(
+        server
+            .api("GET", "/v1/disks/main/file", Some("/secret.txt"))
+            .unwrap(),
+        b"sent over TLS"
+    );
+
+    let again = Mount::start(&server.mounts, &server.token(), &with_ca).unwrap();
+    let mut read_back = String::new();
+    File::open(again.path().join("secret.txt"))
+        .unwrap()
+        .read_to_string(&mut read_back)
+        .unwrap();
+    assert_eq!(read_back, "sent over TLS");
+    assert!(again.stop().0);
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("mnt")).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .args(["mount", "--tls", "--server", &server.mounts, "--cache-dir"])
+        .arg(dir.path().join("cache"))
+        .arg(dir.path().join("mnt"))
+        .env("BYEOL_TOKEN", server.token())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success(),
+        "a mount without --ca must be refused"
+    );
+    assert!(
+        printed.contains("UnknownIssuer"),
+        "unexpected refusal: {printed}"
+    );
+    eprintln!("without --ca: {}", printed.trim());
+}
+
+#[test]
+fn token_file_is_renewed_without_a_remount() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let proxy = Proxy::start(server.mounts.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("token");
+    let first = server.token_until(unix_now() + 3);
+    put_token(&token_file, &first);
+    let mount = Mount::start_with_token_file(&proxy.address, &token_file, &[]).unwrap();
+    let root = mount.path();
+    write_synced(&root.join("first.txt"), b"with the first token");
+
+    let second = server.token();
+    put_token(&token_file, &second);
+    std::thread::sleep(Duration::from_secs(4));
+    write_synced(&root.join("second.txt"), b"after the first token expired");
+    proxy.cut();
+    write_synced(&root.join("cut.txt"), b"after a reconnect");
+    for (path, body) in [
+        ("/first.txt", "with the first token"),
+        ("/second.txt", "after the first token expired"),
+        ("/cut.txt", "after a reconnect"),
+    ] {
+        assert_eq!(
+            server.api("GET", "/v1/disks/main/file", Some(path)),
+            Some(body.as_bytes().to_vec()),
+            "{path}"
+        );
+    }
+
+    let (clean, printed) = mount.stop();
+    assert!(clean, "client failed: {printed}");
+    assert_eq!(
+        printed.matches("reconnecting with the new one").count(),
+        1,
+        "{printed}"
+    );
+    assert!(reconnects(&printed) >= 2, "{printed}");
+    assert!(
+        !printed.contains(&first) && !printed.contains(&second),
+        "a token was logged: {printed}"
+    );
+    eprintln!("{printed}");
+}
+
+#[test]
+fn whole_lease_changes_reach_the_server_and_a_new_mount() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let mount = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let root = mount.path();
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::write(root.join("a/plain"), vec![7u8; 100_000]).unwrap();
+    fs::hard_link(root.join("a/plain"), root.join("a/b/hard")).unwrap();
+    symlink("../plain", root.join("a/b/soft")).unwrap();
+    fs::write(root.join("a/old"), "old").unwrap();
+    fs::write(root.join("a/new"), "new").unwrap();
+    fs::rename(root.join("a/new"), root.join("a/old")).unwrap();
+    fs::write(root.join("a/temp"), "never shipped").unwrap();
+    fs::remove_file(root.join("a/temp")).unwrap();
+    fs::set_permissions(root.join("a/plain"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir(root.join("gone")).unwrap();
+    fs::remove_dir(root.join("gone")).unwrap();
+
+    let mut open = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(root.join("held"))
+        .unwrap();
+    open.write_all(b"still here").unwrap();
+    fs::remove_file(root.join("held")).unwrap();
+    let mut held = String::new();
+    File::open(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&open)
+    ))
+    .unwrap()
+    .read_to_string(&mut held)
+    .unwrap();
+    assert_eq!(held, "still here");
+    drop(open);
+
+    fs::write(root.join("cut"), vec![1u8; 10_000]).unwrap();
+    File::open(root.join("cut")).unwrap().sync_all().unwrap();
+    let cut = OpenOptions::new()
+        .write(true)
+        .open(root.join("cut"))
+        .unwrap();
+    cut.set_len(100).unwrap();
+    cut.set_len(5_000).unwrap();
+    drop(cut);
+    let mut append = OpenOptions::new()
+        .append(true)
+        .open(root.join("cut"))
+        .unwrap();
+    append.write_all(b"tail").unwrap();
+    drop(append);
+    let bytes = fs::read(root.join("cut")).unwrap();
+    assert_eq!(bytes.len(), 5_004);
+    assert!(
+        bytes[..100].iter().all(|byte| *byte == 1)
+            && bytes[100..5_000].iter().all(|byte| *byte == 0)
+    );
+
+    let expected = manifest(&root);
+    assert!(
+        expected.contains(" 2 100000 "),
+        "hard link count missing in {expected}"
+    );
+    let seen = digest(&root);
+    let (clean, printed) = mount.stop();
+    assert!(clean, "client failed: {printed}");
+    assert!(
+        printed.contains("lease=whole") && printed.contains("writeback_cache"),
+        "{printed}"
+    );
+    let mut on_server = BTreeMap::new();
+    server.digest("", &mut on_server);
+    let on_server: BTreeMap<String, (u64, String)> = on_server
+        .into_iter()
+        .map(|(path, (_, size, hash))| (path, (size, hash)))
+        .collect();
+    assert_eq!(on_server, seen);
+
+    let idle = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let (clean, printed) = idle.stop();
+    assert!(
+        clean && printed.contains(" 0 bytes fetched"),
+        "mounting must not fetch data: {printed}"
+    );
+    let again = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    assert_eq!(manifest(&again.path()), expected);
+    fs::write(again.path().join("a/b/later"), "added on the second mount").unwrap();
+    assert!(again.stop().0);
+    assert_eq!(
+        server.api("GET", "/v1/disks/main/file", Some("/a/b/later")),
+        Some(b"added on the second mount".to_vec())
+    );
+}
+
+/// A mount never honours set-uid bits or device files from the disk: the kernel mounts it
+/// `nosuid` and `nodev`.
+#[test]
+fn mounts_are_nosuid_and_nodev() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let path = mount.path();
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+    let line = mounts
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some(path.to_str().unwrap()))
+        .unwrap_or_else(|| panic!("{} is not in /proc/mounts", path.display()));
+    let options: Vec<&str> = line.split_whitespace().nth(3).unwrap().split(',').collect();
+    assert!(options.contains(&"nosuid") && options.contains(&"nodev"), "{line}");
+    mount.stop();
+}

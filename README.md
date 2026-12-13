@@ -1,0 +1,82 @@
+# Byeol
+
+A shared POSIX filesystem for agent sandboxes, backed by object storage. One binary:
+
+- `byeol serve` is the file server. It owns the file tree of every disk, answers mounts over its wire protocol and operators over an HTTP admin API, and keeps the data in an object store.
+- `byeol mount` is the FUSE client.
+- `byeol token` mints mount tokens.
+
+## Running `byeol serve` in production
+
+```sh
+BYEOL_TOKEN_SECRET=... BYEOL_ADMIN_SECRET=... byeol serve \
+  --listen 0.0.0.0:7070 --admin 127.0.0.1:7071 \
+  --data-dir /var/lib/byeol --store s3://bucket/prefix \
+  --tls-cert /etc/byeol/tls.crt --tls-key /etc/byeol/tls.key
+```
+
+Both secrets are at least 16 bytes. Store credentials, region and endpoint come from the provider's usual environment variables (`AWS_*` for `s3://`, `GOOGLE_*` for `gs://`).
+
+### Why the requirements below
+
+The server acknowledges a commit once it is durable in its data dir, and uploads it to the store after, within `--upload-delay-ms`. A plain disk (a workspace in the customer's own bucket) keeps its whole log in the data dir and mirrors files to the bucket seconds later. Ownership of a disk moves to whichever server opens it last: the previous server notices at its next upload and stops, and what it acknowledged but had not uploaded is lost. A `file://` store has no conditional put, so there two servers can both believe they own a disk.
+
+### Requirements
+
+- One server per store prefix: exactly one replica, never two processes on the same `--store`.
+- The data dir on a persistent volume that survives restarts and rescheduling. Not tmpfs, not an `emptyDir`.
+- Updates stop the old server before the new one starts. In Kubernetes use a Deployment with `replicas: 1` and `strategy: Recreate`, or a StatefulSet with one replica. Keep `terminationGracePeriodSeconds` at 30 or more: on SIGTERM the server spends up to 20 s pushing what is left to the store.
+- TLS on any port reachable from outside the host. `--tls-cert` and `--tls-key` cover both the mount port and the admin port. Mounts then connect with `byeol mount --tls` (and `--ca` for a private CA). Without TLS, mount tokens, the admin secret and file data travel in the clear.
+- The admin port is for the operator only: bind it to a private address.
+- `s3://` or `gs://` for the store. `file://` is for tests and single-machine setups.
+
+At startup `byeol serve` prints a warning when the store is `file://` and when the data dir is on tmpfs or ramfs.
+
+### Kubernetes sketch
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: byeol
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: byeol }
+  template:
+    metadata:
+      labels: { app: byeol }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: byeol
+          image: byeol:latest
+          args:
+            [
+              serve,
+              --listen,
+              "0.0.0.0:7070",
+              --admin,
+              "0.0.0.0:7071",
+              --data-dir,
+              /data,
+              --store,
+              "s3://bucket/prefix",
+              --tls-cert,
+              /tls/tls.crt,
+              --tls-key,
+              /tls/tls.key,
+            ]
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tls, mountPath: /tls, readOnly: true }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: byeol-data }
+        - name: tls
+          secret: { secretName: byeol-tls }
+```
+
+Expose only port 7070 outside the cluster. Keep 7071 on a cluster-internal Service.

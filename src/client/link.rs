@@ -1,0 +1,584 @@
+//! The connections to the server: one for requests, one answer each, and a reconnect when it
+//! breaks; and one on which the server tells the mount when to pull.
+
+use crate::proto::{Ino, Lease, Request, Response, read_claims, read_frame, unix_now, write_frame};
+use anyhow::{Context, anyhow, bail};
+use rustls::pki_types::ServerName;
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// How long `bye` waits for the server to close the connection.
+const BYE_WAIT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_BACKOFF: Duration = Duration::from_millis(50);
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(2);
+/// How long a request keeps retrying once the mount is going away.
+const CLOSING_RETRY: Duration = Duration::from_secs(15);
+/// How long before its token expires a mount starts to look for a new one in the token file.
+const RENEW_BEFORE: Duration = Duration::from_secs(60);
+/// How often it looks once it has started.
+const RENEW_POLL: Duration = Duration::from_secs(1);
+
+/// Counters for the line printed at unmount.
+#[derive(Default)]
+pub struct Stats {
+    pub bytes_fetched: AtomicU64,
+    pub bytes_shipped: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
+    /// Commits not sent again after a reconnect because the server had already applied them.
+    pub commits_not_resent: AtomicU64,
+    pub reconnects: AtomicU64,
+    pub round_trips: AtomicU64,
+    pub wait_micros: AtomicU64,
+}
+
+/// What a mount needs to reach its server. A token is only ever sent in `Hello` and `Watch`,
+/// never logged.
+#[derive(Clone)]
+pub struct Target {
+    /// A PEM file of certificates to trust for TLS instead of the public web roots.
+    pub ca: Option<PathBuf>,
+    pub client_id: String,
+    pub server: String,
+    pub tls: bool,
+    pub token: TokenSource,
+}
+
+/// Where the token comes from. A file is read again on every connect, so whoever writes it can
+/// replace an expiring token without a remount.
+#[derive(Clone)]
+pub enum TokenSource {
+    Fixed(String),
+    File(PathBuf),
+}
+
+/// What the server said in a `Welcome`.
+pub struct Welcome {
+    pub disk: String,
+    /// The highest commit id the server applied for this mount.
+    pub last_commit: u64,
+    pub lease: Lease,
+    pub next_ino: Ino,
+}
+
+pub struct Link {
+    /// Set when the mount is going away, so retries stop after `CLOSING_RETRY`.
+    closing: Arc<AtomicBool>,
+    /// The delegations this mount holds or has not released yet. A reconnect asks for them
+    /// back.
+    delegated: Vec<Ino>,
+    give_up_at: Option<Instant>,
+    /// The latest seq of the disk that an answer to a commit of this mount showed.
+    heard: u64,
+    /// The lease this mount works under. A reconnect asks for the whole lease back only while
+    /// this says `Whole`, and sets it to `ReadOnly` when the server does not give it back.
+    lease: Lease,
+    /// When to look in the token file for a token that replaces `token`. None for a fixed token.
+    renew_at: Option<Instant>,
+    /// The seq of the disk that the table of this mount stands at.
+    seen: u64,
+    stats: Arc<Stats>,
+    stream: Option<Box<dyn Stream>>,
+    target: Target,
+    /// The token the open connection said `Hello` with.
+    token: String,
+    welcome: Welcome,
+}
+
+enum Failure {
+    /// The connection broke or the server is not ready: connect again and resend.
+    Retry(anyhow::Error),
+    Stop(anyhow::Error),
+}
+
+trait Stream: Read + Write + Send {
+    /// The socket under the stream.
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl Stream for TcpStream {
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl Stream for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn tcp(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+
+impl Link {
+    /// Connects and says `Hello` once. A failure here ends the mount before it starts.
+    pub fn connect(
+        target: Target,
+        stats: Arc<Stats>,
+        closing: Arc<AtomicBool>,
+    ) -> anyhow::Result<Link> {
+        let token = target.token.read()?;
+        let mut stream = open(&target)?;
+        let welcome = hello(&mut stream, &target, &token, None, &[])?;
+
+        Ok(Link {
+            closing: closing,
+            delegated: Vec::new(),
+            give_up_at: None,
+            heard: 0,
+            lease: welcome.lease,
+            renew_at: target.token.renew_at(&token),
+            seen: 0,
+            stats: stats,
+            stream: Some(stream),
+            target: target,
+            token: token,
+            welcome: welcome,
+        })
+    }
+
+    /// True while the table stands before a seq that an answer to a commit showed.
+    pub fn behind(&self) -> bool {
+        self.seen < self.heard
+    }
+
+    /// Tells the server the mount is over and waits up to `BYE_WAIT` for it to close the
+    /// connection, which it does once it has freed this mount's lease. Best effort.
+    pub fn bye(&mut self) {
+        if let Some(mut stream) = self.stream.take()
+            && write_frame(&mut stream, &Request::Bye).is_ok()
+        {
+            let _ = stream.tcp().set_read_timeout(Some(BYE_WAIT));
+            let _ = stream.read(&mut [0u8; 1]);
+        }
+    }
+
+    /// Sends a request and waits for its answer. When the connection breaks it reconnects with
+    /// backoff and sends the same request again, until `deadline` or, with no deadline, forever.
+    /// A commit the server applied before the connection broke is not sent again.
+    pub fn call(
+        &mut self,
+        request: &Request,
+        deadline: Option<Instant>,
+    ) -> anyhow::Result<Response> {
+        let mut responses = self.call_many(std::slice::from_ref(request), deadline)?;
+
+        responses.pop().context("the server sent no answer")
+    }
+
+    /// Sends several requests in one go and reads their answers in the same order. Only for
+    /// requests that are safe to repeat, such as reads.
+    pub fn call_many(
+        &mut self,
+        requests: &[Request],
+        deadline: Option<Instant>,
+    ) -> anyhow::Result<Vec<Response>> {
+        let mut backoff = FIRST_BACKOFF;
+        let mut reported = String::new();
+        loop {
+            let error = match self.attempt(requests) {
+                Ok(responses) => return Ok(responses),
+                Err(Failure::Stop(error)) => return Err(error),
+                Err(Failure::Retry(error)) => error,
+            };
+            self.stream = None;
+            let now = Instant::now();
+            if self.closing.load(Ordering::Relaxed) {
+                let give_up_at = *self.give_up_at.get_or_insert(now + CLOSING_RETRY);
+                if now >= give_up_at {
+                    return Err(error.context("gave up reaching the server"));
+                }
+            }
+            if deadline.is_some_and(|deadline| now >= deadline) {
+                return Err(error.context("the server did not answer in time"));
+            }
+            let message = format!("{error:#}");
+            if message != reported {
+                eprintln!(
+                    "byeol: connection to {} lost, retrying: {message}",
+                    self.target.server
+                );
+                reported = message;
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    /// Notes the seq the disk has after a commit of this mount. False when other clients
+    /// committed in between: the mount then has to pull before its table stands at that seq.
+    pub fn follow(&mut self, seq: u64) -> bool {
+        self.heard = self.heard.max(seq);
+        let in_step = self.lease == Lease::Whole || seq <= self.seen + 1;
+        if in_step {
+            self.seen = self.seen.max(seq);
+        }
+
+        in_step
+    }
+
+    pub fn delegated(&self) -> &[Ino] {
+        &self.delegated
+    }
+
+    pub fn lease(&self) -> Lease {
+        self.lease
+    }
+
+    /// Drops the connection, so the next request says `Hello` again and gets a fresh lease.
+    pub fn rejoin(&mut self) {
+        self.stream = None;
+    }
+
+    /// Notes that the table now stands at `seq`, after a pull or a reload.
+    pub fn saw(&mut self, seq: u64) {
+        self.seen = seq;
+    }
+
+    pub fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    /// Notes the delegations this mount holds or has not released yet.
+    pub fn set_delegated(&mut self, delegated: Vec<Ino>) {
+        self.delegated = delegated;
+    }
+
+    pub fn set_lease(&mut self, lease: Lease) {
+        self.lease = lease;
+    }
+
+    pub fn welcome(&self) -> &Welcome {
+        &self.welcome
+    }
+
+    fn attempt(&mut self, requests: &[Request]) -> Result<Vec<Response>, Failure> {
+        if self.stream.is_some() && self.renewal_due() {
+            eprintln!(
+                "byeol: the token expires soon, reconnecting with the new one from the token file"
+            );
+            self.stream = None;
+        }
+        let mut stream = match self.stream.take() {
+            Some(stream) => stream,
+            None => self.reconnect()?,
+        };
+        if let [Request::Commit { id, .. }] = requests
+            && *id <= self.welcome.last_commit
+        {
+            self.stream = Some(stream);
+            self.stats
+                .commits_not_resent
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(vec![Response::Committed {
+                seq: 0,
+                created: Vec::new(),
+                delegated: Vec::new(),
+                inos: None,
+            }]);
+        }
+        let started = Instant::now();
+        let responses = exchange(&mut stream, requests).map_err(Failure::Retry)?;
+        self.stats.round_trips.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .wait_micros
+            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.stream = Some(stream);
+
+        Ok(responses)
+    }
+
+    /// Connects again with what the token source holds now. A fixed token that has expired
+    /// stops the call: nothing can replace it, and the server would refuse it.
+    fn reconnect(&mut self) -> Result<Box<dyn Stream>, Failure> {
+        let token = self
+            .target
+            .token
+            .read()
+            .map_err(|error| match self.target.token {
+                TokenSource::Fixed(_) => Failure::Stop(error),
+                TokenSource::File(_) => Failure::Retry(error),
+            })?;
+        let mut stream = open(&self.target).map_err(Failure::Retry)?;
+        let held = self.lease == Lease::Whole || !self.delegated.is_empty();
+        let resume_at = held.then_some(self.seen);
+        let welcome = hello(
+            &mut stream,
+            &self.target,
+            &token,
+            resume_at,
+            &self.delegated,
+        )
+        .map_err(Failure::Retry)?;
+        if welcome.disk != self.welcome.disk {
+            return Err(Failure::Stop(anyhow!(
+                "the server now offers disk {}, this mount had {}",
+                welcome.disk,
+                self.welcome.disk
+            )));
+        }
+        if welcome.lease == Lease::ReadOnly
+            || (self.lease == Lease::Whole && welcome.lease != Lease::Whole)
+        {
+            self.lease = Lease::ReadOnly;
+        }
+        self.welcome.last_commit = welcome.last_commit;
+        self.renew_at = self.target.token.renew_at(&token);
+        self.token = token;
+        self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+
+        Ok(stream)
+    }
+
+    /// True when the token in use expires soon and the token file holds another valid one.
+    /// From `renew_at` on it reads the file once per `RENEW_POLL`.
+    fn renewal_due(&mut self) -> bool {
+        let now = Instant::now();
+        if self.renew_at.is_none_or(|at| now < at) {
+            return false;
+        }
+        if self
+            .target
+            .token
+            .read()
+            .is_ok_and(|token| token != self.token)
+        {
+            return true;
+        }
+        self.renew_at = Some(now + RENEW_POLL);
+
+        false
+    }
+}
+
+impl Drop for Link {
+    /// Says `Bye` when the mount ends without saying it, such as when the server refuses `Tree`
+    /// after `Hello`, so the server frees the lease at once instead of after the grace. A failed
+    /// FUSE mount says it in `main`: a FUSE worker thread may drop the last reference too late.
+    fn drop(&mut self) {
+        self.bye();
+    }
+}
+
+impl TokenSource {
+    /// The token to say `Hello` with. It must not have expired.
+    pub fn read(&self) -> anyhow::Result<String> {
+        let path = match self {
+            TokenSource::Fixed(token) => {
+                if read_claims(token).is_ok_and(|claims| claims.exp <= unix_now()) {
+                    bail!("the mount token in BYEOL_TOKEN has expired; mount again with a new one");
+                }
+                return Ok(token.clone());
+            }
+            TokenSource::File(path) => path,
+        };
+        let token = std::fs::read_to_string(path)
+            .with_context(|| format!("reading the token file {}", path.display()))?;
+        let token = token.trim().to_string();
+        let claims = read_claims(&token)
+            .with_context(|| format!("the token file {} holds no byeol token", path.display()))?;
+        if claims.exp <= unix_now() {
+            bail!("the token in {} has expired", path.display());
+        }
+
+        Ok(token)
+    }
+
+    /// When to start looking for a token that replaces `token`: `RENEW_BEFORE` before it
+    /// expires. None for a fixed token, which nothing can replace.
+    fn renew_at(&self, token: &str) -> Option<Instant> {
+        let TokenSource::File(_) = self else {
+            return None;
+        };
+        let left = read_claims(token).ok()?.exp.saturating_sub(unix_now());
+
+        Some(Instant::now() + Duration::from_secs(left).saturating_sub(RENEW_BEFORE))
+    }
+}
+
+/// Keeps a notification connection to the server while the mount lives and calls `notified`
+/// with the `head_seq` and `wanted` of every `Notify`. Reads the token source again on every
+/// connect: at once when the token expired, with backoff when the connection broke or was
+/// refused. A `Notify` says how things stand, so nothing is lost in between.
+pub fn watch(target: &Target, closing: &AtomicBool, notified: impl Fn(u64, bool)) {
+    let mut backoff = FIRST_BACKOFF;
+    let mut reported = String::new();
+    while !closing.load(Ordering::Relaxed) {
+        let mut heard = false;
+        let ended = listen(target, |head_seq, wanted| {
+            heard = true;
+            notified(head_seq, wanted);
+        });
+        if heard {
+            backoff = FIRST_BACKOFF;
+            reported.clear();
+        }
+        let Err(error) = ended else {
+            continue;
+        };
+        let message = format!("{error:#}");
+        if message != reported && !closing.load(Ordering::Relaxed) {
+            eprintln!(
+                "byeol: notifications from {} stopped, retrying: {message}",
+                target.server
+            );
+            reported = message;
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// Writes every request, then reads one answer for each. The server answers frames in order.
+/// An `EKEYEXPIRED` error ends the connection: the server closes it when the token expires.
+fn exchange(stream: &mut Box<dyn Stream>, requests: &[Request]) -> anyhow::Result<Vec<Response>> {
+    if let [request] = requests {
+        write_frame(stream, request)?;
+    } else {
+        let mut frames = Vec::new();
+        for request in requests {
+            write_frame(&mut frames, request)?;
+        }
+        stream.write_all(&frames)?;
+        stream.flush()?;
+    }
+
+    let mut responses = Vec::with_capacity(requests.len());
+    for _ in requests {
+        match read_frame(stream)? {
+            Response::Error {
+                code: libc::EKEYEXPIRED,
+                message,
+            } => bail!("the server closed the connection: {message}"),
+            response => responses.push(response),
+        }
+    }
+
+    Ok(responses)
+}
+
+/// Says `Hello`. `resume_at` asks for the whole lease, or the delegations in `delegated`,
+/// back after a lost connection.
+fn hello(
+    stream: &mut Box<dyn Stream>,
+    target: &Target,
+    token: &str,
+    resume_at: Option<u64>,
+    delegated: &[Ino],
+) -> anyhow::Result<Welcome> {
+    let request = Request::Hello {
+        token: token.to_string(),
+        client_id: target.client_id.clone(),
+        resume_at: resume_at,
+        delegated: delegated.to_vec(),
+    };
+    write_frame(stream, &request)?;
+    match read_frame(stream)? {
+        Response::Welcome {
+            disk,
+            lease,
+            next_ino,
+            last_commit,
+            ..
+        } => Ok(Welcome {
+            disk: disk,
+            last_commit: last_commit,
+            lease: lease,
+            next_ino: next_ino,
+        }),
+        Response::Error { code, message } => {
+            bail!("the server refused the mount: {message} (errno {code})")
+        }
+        _ => bail!("the server answered Hello with something else"),
+    }
+}
+
+/// One notification connection, from `Watch` until it ends. Ok when the server ended it
+/// because the token expired.
+fn listen(target: &Target, mut notified: impl FnMut(u64, bool)) -> anyhow::Result<()> {
+    let token = target.token.read()?;
+    let mut stream = open(target)?;
+    let request = Request::Watch {
+        token: token,
+        client_id: target.client_id.clone(),
+    };
+    write_frame(&mut stream, &request)?;
+    loop {
+        match read_frame(&mut stream)? {
+            Response::Notify { head_seq, wanted } => notified(head_seq, wanted),
+            Response::Error {
+                code: libc::EKEYEXPIRED,
+                ..
+            } => return Ok(()),
+            Response::Error { code, message } => {
+                bail!("the server ended notifications: {message} (errno {code})")
+            }
+            _ => bail!("the server sent something other than Notify"),
+        }
+    }
+}
+
+fn open(target: &Target) -> anyhow::Result<Box<dyn Stream>> {
+    let mut last_error = anyhow!("{} resolves to no address", target.server);
+    for address in target
+        .server
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {}", target.server))?
+    {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(tcp) => {
+                tcp.set_nodelay(true)?;
+                tcp.set_read_timeout(Some(IO_TIMEOUT))?;
+                tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+                if !target.tls {
+                    return Ok(Box::new(tcp));
+                }
+
+                return Ok(Box::new(tls(target, tcp)?));
+            }
+            Err(error) => last_error = anyhow!(error).context(format!("connecting to {address}")),
+        }
+    }
+
+    Err(last_error)
+}
+
+#[allow(deprecated)]
+fn tls(
+    target: &Target,
+    tcp: TcpStream,
+) -> anyhow::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if let Some(path) = &target.ca {
+        roots = rustls::RootCertStore::empty();
+        let file = File::open(path).with_context(|| format!("opening --ca {}", path.display()))?;
+        for found in rustls_pemfile::certs(&mut BufReader::new(file)) {
+            roots
+                .add(found.context("reading --ca")?)
+                .context("bad certificate in --ca")?;
+        }
+        if roots.is_empty() {
+            bail!("--ca {} holds no certificate", path.display());
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let host = target
+        .server
+        .rsplit_once(':')
+        .map_or(target.server.as_str(), |(host, _)| host);
+    let name = ServerName::try_from(host.to_string()).context("bad server name for TLS")?;
+    let connection = rustls::ClientConnection::new(Arc::new(config), name)?;
+
+    Ok(rustls::StreamOwned::new(connection, tcp))
+}

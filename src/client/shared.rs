@@ -1,0 +1,1369 @@
+//! Everything the FUSE thread and the background threads share: the table, the connection and
+//! the queue of changes on their way to the server.
+//!
+//! Under the whole lease the table works ahead of the server and `ship` catches the server up.
+//! In shared mode a namespace change goes to the server first (`create`, `link`, `rename`,
+//! `set_attr`, `unlink` here), file data is shipped on fsync, on close and at the tick, and
+//! `pull` takes in what other clients did. Inside a directory this mount delegates, the table
+//! works ahead again: a change there is shipped like one made under the whole lease, and
+//! when another mount wants the directory, `give_up` ships everything and releases it.
+
+use crate::client::link::{Link, Stats};
+use crate::client::table::{
+    Change, Errno, Found, Item, NewInode, Stale, Table, cache_path, now_ns, slab_path,
+};
+use crate::proto::{Attr, Ino, Lease, MAX_COMMIT_BYTES, Op, Request, Response};
+use anyhow::{anyhow, bail};
+use fuser::ReplyWrite;
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// A commit is sent once it holds this much, so a read never waits long behind one.
+const COMMIT_BYTES: usize = 16 << 20;
+const COMMIT_OPS: usize = 20_000;
+/// How many lost changes a mount that lost its lease lists one by one.
+const LOST_LINES: usize = 200;
+const META_BYTES: usize = 96;
+/// How long a mount waits between pulls while a `Notify` only says that others keep
+/// committing, so a busy writer elsewhere does not turn every commit into a pull here.
+const CATCH_UP_GAP: Duration = Duration::from_millis(20);
+/// How often a writer pulls when no `Notify` asked it to. The server takes these pulls as the
+/// writer's sign of life, so this stays well under the server's grace of 5 s.
+const PULL_INTERVAL: Duration = Duration::from_secs(1);
+const PULL_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The first and the longest wait before a change that waits for another mount to give up a
+/// delegation is sent again, and when the caller gets EAGAIN instead.
+const RECALL_FIRST_NAP: Duration = Duration::from_millis(1);
+const RECALL_LONGEST_NAP: Duration = Duration::from_millis(20);
+const RECALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// How often a read-only mount pulls when no `Notify` asked it to, in case one was lost.
+const READER_PULL_INTERVAL: Duration = Duration::from_secs(5);
+const SHIP_INTERVAL: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_millis(200);
+const WRITE_OP_BYTES: u64 = 4 << 20;
+
+const _: () =
+    assert!(COMMIT_BYTES + WRITE_OP_BYTES as usize + COMMIT_OPS * 1024 < MAX_COMMIT_BYTES);
+
+pub struct Shared {
+    /// Also the lock that puts every exchange which changes the disk or learns its state in
+    /// one order: a ship, a namespace change in shared mode, a pull.
+    backlog: Mutex<Backlog>,
+    /// Set when the disk moved past what this mount has seen; pulled within `CATCH_UP_GAP`.
+    behind: AtomicBool,
+    cache_dir: PathBuf,
+    /// Set when the mount is going away.
+    closing: Arc<AtomicBool>,
+    /// Dirty bytes taken from the table that the server has not confirmed yet.
+    in_flight_bytes: AtomicU64,
+    link: Mutex<Link>,
+    /// Set when the lease was lost while changes had not reached the server.
+    lost: AtomicBool,
+    max_dirty_bytes: u64,
+    /// What the kernel must forget. A thread of its own tells the kernel, because the kernel
+    /// may make that wait for a request this mount has to answer first.
+    notices: Sender<Stale>,
+    /// Write replies held back while too much is waiting to be shipped.
+    parked: Mutex<Vec<(ReplyWrite, u32)>>,
+    pull_wanted: AtomicBool,
+    /// True for a read-only mount and after the lease was lost.
+    read_only: AtomicBool,
+    /// Reads waiting for the connection. The shipper lets them go first between commits.
+    readers_waiting: AtomicUsize,
+    reload_wanted: AtomicBool,
+    ship_wanted: AtomicBool,
+    pub stats: Arc<Stats>,
+    table: Mutex<Table>,
+    wake: Condvar,
+    woken: Mutex<bool>,
+    /// True under the whole lease. Mirrors the table for callers that do not hold it.
+    works_ahead: AtomicBool,
+}
+
+/// Changes taken from the table and not confirmed by the server yet, oldest first.
+struct Backlog {
+    /// The commit made from the front of `items` that the server has not confirmed. It is sent
+    /// again unchanged, with the same id, until it is.
+    built: Option<Built>,
+    /// False while the server holds commits it did not have to make durable.
+    durable: bool,
+    /// The latest flush the server asked for that this mount has answered.
+    flushed: u64,
+    items: VecDeque<Item>,
+    last_error: String,
+    /// Commit ids count up from 1 for one mount.
+    next_id: u64,
+    /// Delegations given up in the table whose release the server has not heard yet. The
+    /// release goes with the first pull after everything in `items` is confirmed.
+    releasing: Vec<Ino>,
+}
+
+/// One commit and what it covers: `done` whole items and the next data item up to `partial`.
+struct Built {
+    done: usize,
+    id: u64,
+    ops: Vec<Op>,
+    partial: u64,
+}
+
+/// Why a commit did not go through.
+enum Failed {
+    /// The connection: nobody knows whether the server applied it.
+    Broken(anyhow::Error),
+    /// The server said no, with a Linux errno.
+    Refused(i32, String),
+}
+
+/// What is left when the last ship fails.
+pub struct Unshipped {
+    pub bytes: u64,
+    pub ops: usize,
+}
+
+impl Shared {
+    pub fn new(
+        table: Table,
+        link: Link,
+        stats: Arc<Stats>,
+        closing: Arc<AtomicBool>,
+        cache_dir: PathBuf,
+        max_dirty_bytes: u64,
+        read_only: bool,
+        notices: Sender<Stale>,
+    ) -> Shared {
+        let works_ahead = !table.is_shared();
+
+        Shared {
+            backlog: Mutex::new(Backlog {
+                built: None,
+                durable: true,
+                flushed: 0,
+                items: VecDeque::new(),
+                last_error: String::new(),
+                next_id: 1,
+                releasing: Vec::new(),
+            }),
+            behind: AtomicBool::new(false),
+            cache_dir: cache_dir,
+            closing: closing,
+            in_flight_bytes: AtomicU64::new(0),
+            link: Mutex::new(link),
+            lost: AtomicBool::new(false),
+            max_dirty_bytes: max_dirty_bytes,
+            notices: notices,
+            parked: Mutex::new(Vec::new()),
+            pull_wanted: AtomicBool::new(false),
+            read_only: AtomicBool::new(read_only),
+            readers_waiting: AtomicUsize::new(0),
+            reload_wanted: AtomicBool::new(false),
+            ship_wanted: AtomicBool::new(false),
+            stats: stats,
+            table: Mutex::new(table),
+            wake: Condvar::new(),
+            woken: Mutex::new(false),
+            works_ahead: AtomicBool::new(works_ahead),
+        }
+    }
+
+    /// Ends the session with the server after the last ship.
+    pub fn bye(&self) {
+        lock(&self.link).bye();
+    }
+
+    /// Makes a file, directory or symlink. Without `exclusive`, a name that another client made
+    /// first is opened instead of refused.
+    pub fn create(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        new: &NewInode,
+        exclusive: bool,
+    ) -> Result<Found, Errno> {
+        let local = |table: &Table| table.may_create(parent);
+        let ahead = |table: &mut Table| table.create(parent, name, new, None);
+        let mut backlog = match self.turn(local, ahead) {
+            Ok(backlog) => backlog,
+            Err(done) => return done,
+        };
+        let op = Op::Create {
+            parent: parent,
+            name: name.to_vec(),
+            ino: 0,
+            kind: new.kind,
+            mode: new.mode & 0o7777,
+            uid: new.uid,
+            gid: new.gid,
+            target: new.target.map(<[u8]>::to_vec),
+            mtime_ns: new.mtime_ns,
+        };
+        let made = match self.settle(&mut backlog, op) {
+            Ok(created) => match created.first() {
+                Some(ino) => self.applied(self.table().create(parent, name, new, Some(*ino))),
+                None => {
+                    self.reload(&mut backlog);
+                    self.table().lookup(parent, name)
+                }
+            },
+            Err(libc::EEXIST) if !exclusive => {
+                self.pull(&mut backlog, false);
+                self.table().lookup(parent, name)
+            }
+            Err(code) => Err(code),
+        };
+        self.catch_up(&mut backlog);
+
+        made
+    }
+
+    /// Answers a write now, or later when too much is waiting to be shipped. Holding the answer
+    /// back is what slows the writer down.
+    pub fn finish_write(&self, table: MutexGuard<Table>, reply: ReplyWrite, written: u32) {
+        let waiting = table.unshipped_bytes() + self.in_flight_bytes.load(Ordering::Relaxed);
+        drop(table);
+        if waiting > self.max_dirty_bytes {
+            lock(&self.parked).push((reply, written));
+            self.ship_soon();
+        } else {
+            if waiting > self.max_dirty_bytes / 2 {
+                self.ship_soon();
+            }
+            reply.written(written);
+        }
+    }
+
+    /// Wakes the background loop before its next tick.
+    pub fn kick(&self) {
+        *lock(&self.woken) = true;
+        self.wake.notify_all();
+    }
+
+    /// Adds a hard link.
+    pub fn link(&self, ino: Ino, parent: Ino, name: &[u8]) -> Result<Found, Errno> {
+        self.table().attr(ino)?;
+        let local = |table: &Table| table.owns(parent) && table.owns(ino);
+        let ahead = |table: &mut Table| table.link(ino, parent, name, true);
+        let mut backlog = match self.turn(local, ahead) {
+            Ok(backlog) => backlog,
+            Err(done) => return done,
+        };
+        let op = Op::Link {
+            parent: parent,
+            name: name.to_vec(),
+            ino: ino,
+        };
+        self.settle(&mut backlog, op)?;
+        let linked = self.applied(self.table().link(ino, parent, name, false));
+        self.catch_up(&mut backlog);
+
+        linked
+    }
+
+    /// True when the lease was lost while changes had not reached the server.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Acts on a `Notify` from the server: pulls now when the server waits for this mount, and
+    /// soon when the disk moved past what its table has seen.
+    pub fn notified(&self, head_seq: u64, wanted: bool) {
+        if wanted {
+            self.pull_soon();
+        } else if head_seq > lock(&self.link).seen() {
+            self.behind.store(true, Ordering::Relaxed);
+            self.kick();
+        }
+    }
+
+    /// Reads `offset..offset + size` of a file, asking the server for what the cache lacks. One
+    /// exchange also brings what is likely to be read next: the next chunks of a big file, or
+    /// the small files that follow in the same directory.
+    pub fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
+        loop {
+            if let Some(data) = self.table().read_local(ino, offset, size)? {
+                return Ok(data);
+            }
+            self.readers_waiting.fetch_add(1, Ordering::Relaxed);
+            let mut link = lock(&self.link);
+            self.readers_waiting.fetch_sub(1, Ordering::Relaxed);
+            let (plan, epoch) = {
+                let table = self.table();
+
+                (table.fetch_plan(ino, offset, size)?, table.data_epoch())
+            };
+            if plan.is_empty() {
+                continue;
+            }
+            let requests: Vec<Request> = plan
+                .iter()
+                .map(|(ino, start, length)| Request::Read {
+                    ino: *ino,
+                    offset: *start,
+                    len: *length,
+                })
+                .collect();
+            let responses = link.call_many(&requests, Some(Instant::now() + READ_TIMEOUT));
+            drop(link);
+            let responses = responses.map_err(|error| {
+                eprintln!("byeol: read of inode {ino} failed: {error:#}");
+                libc::EIO
+            })?;
+            let mut table = self.table();
+            if table.data_epoch() != epoch {
+                continue;
+            }
+            for (index, ((wanted, start, length), response)) in
+                plan.into_iter().zip(responses).enumerate()
+            {
+                match response {
+                    Response::Data { data } => {
+                        self.stats
+                            .bytes_fetched
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        let filled = table.fill(wanted, start, length, &data);
+                        if index == 0 {
+                            filled?;
+                        }
+                    }
+                    Response::Error {
+                        code: libc::ENOENT, ..
+                    } if index == 0 => return Err(libc::ESTALE),
+                    Response::Error { code, .. } if index == 0 => return Err(code),
+                    _ if index == 0 => return Err(libc::EIO),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// True for a read-only mount and after the lease was lost.
+    pub fn read_only(&self) -> bool {
+        self.read_only.load(Ordering::Relaxed)
+    }
+
+    /// Moves an entry, replacing what is at the destination unless `no_replace` is set. In
+    /// shared mode `no_replace` is checked against what this mount knows, not on the server.
+    pub fn rename(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        new_parent: Ino,
+        new_name: &[u8],
+        no_replace: bool,
+    ) -> Result<(), Errno> {
+        let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
+        let ahead =
+            |table: &mut Table| table.rename(parent, name, new_parent, new_name, no_replace, true);
+        let mut backlog = match self.turn(local, ahead) {
+            Ok(backlog) => backlog,
+            Err(done) => return done,
+        };
+        if no_replace && self.table().names(new_parent, new_name) {
+            return Err(libc::EEXIST);
+        }
+        let op = Op::Rename {
+            parent: parent,
+            name: name.to_vec(),
+            new_parent: new_parent,
+            new_name: new_name.to_vec(),
+        };
+        self.settle(&mut backlog, op)?;
+        let _ = self.applied(
+            self.table()
+                .rename(parent, name, new_parent, new_name, false, false),
+        );
+        self.catch_up(&mut backlog);
+
+        Ok(())
+    }
+
+    /// The background loop of every mount: ships about once a second or sooner when asked,
+    /// and pulls when a `Notify` asks for it, a writer at least once a second.
+    pub fn run(&self) {
+        let mut shipped = Instant::now();
+        let mut pulled = Instant::now();
+        let mut nap = TICK;
+        while !self.sleep(nap) {
+            let ship = self.ship_wanted.swap(false, Ordering::Relaxed);
+            if ship || shipped.elapsed() >= SHIP_INTERVAL {
+                let _ = self.ship(false);
+                shipped = Instant::now();
+            }
+            let every = match self.read_only() {
+                true => READER_PULL_INTERVAL,
+                false => PULL_INTERVAL,
+            };
+            let pull = self.pull_wanted.swap(false, Ordering::Relaxed)
+                || self.reload_wanted.load(Ordering::Relaxed)
+                || (self.behind.load(Ordering::Relaxed) && pulled.elapsed() >= CATCH_UP_GAP);
+            if pull || pulled.elapsed() >= every {
+                self.behind.store(false, Ordering::Relaxed);
+                self.pull(&mut lock(&self.backlog), false);
+                pulled = Instant::now();
+            }
+            nap = match self.behind.load(Ordering::Relaxed) {
+                true => CATCH_UP_GAP.saturating_sub(pulled.elapsed()),
+                false => TICK,
+            };
+        }
+    }
+
+    /// True while file data taken from the table is on its way and not confirmed yet.
+    pub fn sending(&self) -> bool {
+        self.in_flight_bytes.load(Ordering::Relaxed) > 0
+    }
+
+    /// Applies chmod, chown, truncate and utimens. In shared mode a change of file times alone
+    /// is kept back like file data; anything else goes to the server first. A new size comes
+    /// with a new time, and the server is told that time so every mount shows the same.
+    pub fn set_attr(&self, ino: Ino, mut change: Change) -> Result<Attr, Errno> {
+        self.table().attr(ino)?;
+        let kept_back = change.mode.is_none()
+            && change.uid.is_none()
+            && change.gid.is_none()
+            && change.size.is_none();
+        if kept_back && !self.read_only() {
+            return self.table().set_attr(ino, &change, false);
+        }
+        change.mtime_ns = change.mtime_ns.or(change.size.map(|_| now_ns()));
+        let change = &change;
+        let ahead = |table: &mut Table| table.set_attr(ino, change, false);
+        let mut backlog = match self.turn(|_| false, ahead) {
+            Ok(backlog) => backlog,
+            Err(done) => return done,
+        };
+        let op = Op::SetAttr {
+            ino: ino,
+            mode: change.mode,
+            uid: change.uid,
+            gid: change.gid,
+            size: change.size,
+            mtime_ns: change.mtime_ns,
+        };
+        self.settle(&mut backlog, op)?;
+        let attr = self.applied(self.table().set_attr(ino, change, true));
+        self.catch_up(&mut backlog);
+
+        attr
+    }
+
+    /// Sends everything that changed to the server. With `durable` it returns only when the
+    /// server has it on stable storage. On failure the changes stay queued for the next call.
+    /// Fails once the lease was lost with changes dropped, checked under the backlog, which a
+    /// loss holds: an fsync queued before the loss must not succeed after it.
+    pub fn ship(&self, durable: bool) -> anyhow::Result<()> {
+        let mut backlog = lock(&self.backlog);
+        if self.lost() {
+            bail!("the lease was lost and changes of this mount were dropped");
+        }
+        if self.read_only() {
+            return Ok(());
+        }
+        let result = self.ship_all(&mut backlog, durable);
+        if let Err(error) = &result {
+            let message = format!("{error:#}");
+            if backlog.last_error != message {
+                eprintln!("byeol: ship failed, will retry: {message}");
+                backlog.last_error = message;
+            }
+        }
+        drop(backlog);
+        self.release_parked();
+
+        result
+    }
+
+    /// Asks the background loop to ship now.
+    pub fn ship_soon(&self) {
+        self.ship_wanted.store(true, Ordering::Relaxed);
+        self.kick();
+    }
+
+    pub fn table(&self) -> MutexGuard<'_, Table> {
+        lock(&self.table)
+    }
+
+    /// Removes a name. `dir` tells `rmdir` from `unlink`.
+    pub fn unlink(&self, parent: Ino, name: &[u8], dir: bool) -> Result<(), Errno> {
+        let local = |table: &Table| table.owns(parent);
+        let ahead = |table: &mut Table| table.unlink(parent, name, dir, true);
+        let mut backlog = match self.turn(local, ahead) {
+            Ok(backlog) => backlog,
+            Err(done) => return done,
+        };
+        let op = Op::Unlink {
+            parent: parent,
+            name: name.to_vec(),
+        };
+        self.settle(&mut backlog, op)?;
+        match self.table().unlink(parent, name, dir, false) {
+            Ok(()) | Err(libc::ENOENT) => {}
+            Err(_) => self.reload_soon(),
+        }
+        self.catch_up(&mut backlog);
+
+        Ok(())
+    }
+
+    /// What the server never confirmed. Call after the last `ship`.
+    pub fn unshipped(&self) -> Unshipped {
+        let backlog = lock(&self.backlog);
+        let queued = backlog
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::Meta(_)))
+            .count();
+        let built = backlog.built.as_ref().map_or(0, |built| built.ops.len());
+        let ops = queued.max(built);
+
+        Unshipped {
+            bytes: self.in_flight_bytes.load(Ordering::Relaxed),
+            ops: ops,
+        }
+    }
+
+    /// True under the whole lease: a change is made in the table and shipped later.
+    pub fn works_ahead(&self) -> bool {
+        self.works_ahead.load(Ordering::Relaxed)
+    }
+
+    /// Passes on the result of making a change in the table that the server already took.
+    /// When the table could not follow, it is reloaded from the server.
+    fn applied<T>(&self, result: Result<T, Errno>) -> Result<T, Errno> {
+        if result.is_err() {
+            self.reload_soon();
+        }
+
+        result
+    }
+
+    /// Builds one commit from the front of the backlog. Returns the ops, how many items they
+    /// cover whole, and how far into the next data item they reach.
+    fn build_commit(&self, backlog: &Backlog) -> (Vec<Op>, usize, u64) {
+        let mut ops = Vec::new();
+        let mut bytes = 0;
+        let mut done = 0;
+        for item in &backlog.items {
+            if bytes >= COMMIT_BYTES || ops.len() >= COMMIT_OPS {
+                break;
+            }
+            match item {
+                Item::Meta(op) => {
+                    bytes += META_BYTES;
+                    ops.push(op.clone());
+                }
+                Item::Data {
+                    ino,
+                    slab,
+                    start,
+                    end,
+                } => {
+                    let path = if slab.is_some() {
+                        slab_path(&self.cache_dir)
+                    } else {
+                        cache_path(&self.cache_dir, *ino)
+                    };
+                    let shift = slab.unwrap_or(0);
+                    let Ok(file) = File::open(path) else {
+                        done += 1;
+                        continue;
+                    };
+                    let mut cursor = *start;
+                    while cursor < *end && bytes < COMMIT_BYTES {
+                        let stop = (*end).min(cursor + WRITE_OP_BYTES);
+                        let data = read_range(&file, shift + cursor, shift + stop);
+                        bytes += data.len();
+                        if !data.is_empty() {
+                            ops.push(Op::Write {
+                                ino: *ino,
+                                offset: cursor,
+                                data: data,
+                            });
+                        }
+                        cursor = stop;
+                    }
+                    if cursor < *end {
+                        return (ops, done, cursor);
+                    }
+                }
+            }
+            done += 1;
+        }
+
+        (ops, done, 0)
+    }
+
+    /// Pulls now when a change this mount just made showed that others committed before it,
+    /// so what the caller does next sees their changes, as a lock file protocol expects. The
+    /// link knows that even when the background loop took `pull_wanted` first.
+    fn catch_up(&self, backlog: &mut Backlog) {
+        let wanted = self.pull_wanted.swap(false, Ordering::Relaxed);
+        if wanted || lock(&self.link).behind() {
+            self.pull(backlog, false);
+        }
+    }
+
+    /// Drops what a confirmed commit covered: `done` whole items and the next data item up to
+    /// `partial`.
+    fn confirm(&self, backlog: &mut Backlog, done: usize, partial: u64) {
+        let mut confirmed = 0;
+        for item in backlog.items.drain(..done) {
+            if let Item::Data { start, end, .. } = item {
+                confirmed += end - start;
+            }
+        }
+        if let Some(Item::Data { start, .. }) = backlog.items.front_mut()
+            && partial > *start
+        {
+            confirmed += partial - *start;
+            *start = partial;
+        }
+        self.in_flight_bytes.fetch_sub(confirmed, Ordering::Relaxed);
+        self.release_parked();
+    }
+
+    /// Drops what the backlog holds for inodes a restore replaced, and the commit built from
+    /// its front, which is built again from what is left.
+    fn drop_replaced(&self, backlog: &mut Backlog, replaced: &HashSet<Ino>) {
+        backlog.built = None;
+        let mut dropped = 0;
+        backlog.items.retain(|item| {
+            let ino = match item {
+                Item::Data { ino, .. } => Some(*ino),
+                Item::Meta(op) => named_ino(op),
+            };
+            let keep = ino.is_none_or(|ino| !replaced.contains(&ino));
+            if let (false, Item::Data { start, end, .. }) = (keep, item) {
+                dropped += end - start;
+            }
+
+            keep
+        });
+        self.in_flight_bytes.fetch_sub(dropped, Ordering::Relaxed);
+        self.release_parked();
+    }
+
+    /// One commit round trip. Ok holds the inode numbers the server picked. Asks for a pull
+    /// when the answer shows that other clients committed in between.
+    fn exchange(&self, request: &Request, deadline: Option<Instant>) -> Result<Vec<Ino>, Failed> {
+        while self.readers_waiting.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let mut link = lock(&self.link);
+        match link.call(request, deadline) {
+            Ok(Response::Committed {
+                seq,
+                created,
+                delegated,
+                inos,
+            }) => {
+                if !link.follow(seq) {
+                    self.pull_soon();
+                }
+                if !delegated.is_empty() || inos.is_some() {
+                    let mut held = link.delegated().to_vec();
+                    for dir in &delegated {
+                        if !held.contains(dir) {
+                            held.push(*dir);
+                        }
+                    }
+                    link.set_delegated(held);
+                    drop(link);
+                    self.table().delegate(&delegated, inos);
+                }
+
+                Ok(created)
+            }
+            Ok(Response::Error { code, message }) => {
+                if code == libc::ESTALE {
+                    self.pull_soon();
+                }
+
+                Err(Failed::Refused(code, message))
+            }
+            Ok(_) => Err(Failed::Broken(anyhow!(
+                "the server answered a commit with something else"
+            ))),
+            Err(error) => Err(Failed::Broken(error)),
+        }
+    }
+
+    /// Acts on the lease the server says this mount has. The caller holds the backlog.
+    fn follow_lease(&self, backlog: &mut Backlog, lease: Lease, recall: bool, next_ino: Ino) {
+        let mine = lock(&self.link).lease();
+        match (mine, lease) {
+            (Lease::Whole | Lease::Shared, Lease::Whole) if recall => self.share(backlog),
+            (Lease::Shared, Lease::Whole) if !self.reload_wanted.load(Ordering::Relaxed) => {
+                self.work_ahead(backlog, next_ino);
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves everything that changed from the table to the end of the backlog.
+    fn gather(&self, backlog: &mut Backlog) {
+        let (items, bytes) = self.table().take();
+        self.in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
+        backlog.items.extend(items);
+    }
+
+    /// Gives up the delegations on `dirs`: a change inside goes to the server from now on,
+    /// everything made so far is shipped, and the next pull releases them. False when the ship
+    /// failed; the release then waits for a later one.
+    fn give_up(&self, backlog: &mut Backlog, dirs: &[Ino]) -> bool {
+        {
+            let mut table = self.table();
+            table.undelegate(dirs);
+            let (items, bytes) = table.take();
+            self.in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
+            backlog.items.extend(items);
+        }
+        for dir in dirs {
+            if !backlog.releasing.contains(dir) {
+                backlog.releasing.push(*dir);
+            }
+        }
+        let shipped = self.ship_backlog(backlog, false);
+        self.release_parked();
+        if let Err(error) = &shipped {
+            eprintln!(
+                "byeol: could not flush a directory another writer wants yet, will retry: {error:#}"
+            );
+        }
+
+        shipped.is_ok()
+    }
+
+    /// The server no longer counts this mount as the writer it thinks it is: it was silent for
+    /// too long while someone else wanted to write, or the server restarted. What it kept back
+    /// was made on a tree that others have changed since, so it is dropped, listed in the log,
+    /// and the mount turns read-only; fsync and the close of a file it dropped say EIO. A mount
+    /// that kept nothing back just joins again.
+    fn lose_lease(&self, backlog: &mut Backlog) {
+        let lost: Vec<String> = {
+            let mut table = self.table();
+            let (items, _) = table.take();
+            backlog.items.extend(items);
+            table.set_shared(true);
+            table.forget_delegations();
+            self.works_ahead.store(false, Ordering::Relaxed);
+            let lost = backlog.items.iter().map(|item| table.describe(item));
+            let lost = lost.collect();
+            let dropped = backlog.items.iter().filter_map(|item| match item {
+                Item::Data { ino, .. } | Item::Meta(Op::Create { ino, .. }) => Some(*ino),
+                Item::Meta(op) => named_ino(op),
+            });
+            table.note_dropped(dropped);
+            let made: Vec<Ino> = backlog
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Meta(Op::Create { ino, .. }) => Some(*ino),
+                    _ => None,
+                })
+                .collect();
+            table.disown(&made);
+
+            lost
+        };
+        backlog.items.clear();
+        backlog.built = None;
+        backlog.durable = true;
+        backlog.releasing.clear();
+        self.in_flight_bytes.store(0, Ordering::Relaxed);
+        let mut link = lock(&self.link);
+        link.set_delegated(Vec::new());
+        if lost.is_empty() {
+            link.set_lease(Lease::Shared);
+            link.rejoin();
+        } else {
+            link.set_lease(Lease::ReadOnly);
+            self.read_only.store(true, Ordering::Relaxed);
+            self.lost.store(true, Ordering::Relaxed);
+            eprintln!(
+                "byeol: LEASE LOST: other writers took over this disk while {} changes of this mount had \
+                 not reached the server. They are dropped and the mount is now read-only:",
+                lost.len()
+            );
+            for line in lost.iter().take(LOST_LINES) {
+                eprintln!("byeol: lost: {line}");
+            }
+            if lost.len() > LOST_LINES {
+                eprintln!("byeol: lost: and {} more", lost.len() - LOST_LINES);
+            }
+        }
+        drop(link);
+        self.reload(backlog);
+        self.release_parked();
+    }
+
+    /// Queues what the kernel must forget.
+    fn notice(&self, stale: Vec<Stale>) {
+        for entry in stale {
+            let _ = self.notices.send(entry);
+        }
+    }
+
+    /// Asks the server what other clients changed and which lease this mount has, and acts on
+    /// both. With `release` it gives up the whole lease first. Delegations given up in the
+    /// table are released once everything is confirmed. The caller holds the backlog, so no
+    /// change of this mount is on its way while the table takes the answer in. When the
+    /// server asks for a flush, for a snapshot, it ships everything and says so at once; when
+    /// it recalls delegations, it gives them up. Returns true when it took in a restore this
+    /// mount had not seen.
+    fn pull(&self, backlog: &mut Backlog, release: bool) -> bool {
+        let mut restored = false;
+        if self.reload_wanted.swap(false, Ordering::Relaxed) {
+            restored = self.reload(backlog);
+        }
+        let released = match backlog.items.is_empty() && backlog.built.is_none() {
+            true => std::mem::take(&mut backlog.releasing),
+            false => Vec::new(),
+        };
+        let holding = self.table().holding();
+        let response = {
+            let mut link = lock(&self.link);
+            let request = Request::Pull {
+                since: link.seen(),
+                release: release,
+                flushed: backlog.flushed,
+                released: released.clone(),
+                holding: holding,
+            };
+            let response = link.call(&request, Some(Instant::now() + PULL_TIMEOUT));
+            if response.is_ok() && !released.is_empty() {
+                let held = link
+                    .delegated()
+                    .iter()
+                    .filter(|dir| !released.contains(dir));
+                let held = held.copied().collect();
+                link.set_delegated(held);
+            }
+
+            response
+        };
+        let Ok(Response::Pulled {
+            head_seq,
+            lease,
+            recall,
+            next_ino,
+            changes,
+            flush,
+            recalled,
+        }) = response
+        else {
+            backlog.releasing.extend(released);
+            return restored;
+        };
+        let mine = lock(&self.link).lease();
+        let lost = !self.read_only()
+            && matches!(
+                (mine, lease),
+                (_, Lease::ReadOnly) | (Lease::Whole, Lease::Shared)
+            );
+        if lost {
+            self.lose_lease(backlog);
+            return restored;
+        }
+        match changes {
+            Some(changes) => {
+                let (stale, complete) = self.table().adopt(changes);
+                self.notice(stale);
+                lock(&self.link).saw(head_seq);
+                if !complete {
+                    restored |= self.reload(backlog);
+                }
+            }
+            None if self.works_ahead() => lock(&self.link).saw(head_seq),
+            None => restored |= self.reload(backlog),
+        }
+        if !release {
+            self.follow_lease(backlog, lease, recall, next_ino);
+        }
+        if let Some(flush) = flush.filter(|flush| *flush > backlog.flushed)
+            && !self.read_only()
+            && self.ship_all(backlog, false).is_ok()
+        {
+            backlog.flushed = flush;
+            self.release_parked();
+            restored |= self.pull(backlog, false);
+        } else if !recalled.is_empty() && !self.read_only() && self.give_up(backlog, &recalled) {
+            restored |= self.pull(backlog, false);
+        }
+
+        restored
+    }
+
+    /// Asks the background loop to pull now.
+    fn pull_soon(&self) {
+        self.pull_wanted.store(true, Ordering::Relaxed);
+        self.kick();
+    }
+
+    fn release_parked(&self) {
+        let waiting = self.table().unshipped_bytes() + self.in_flight_bytes.load(Ordering::Relaxed);
+        if waiting <= self.max_dirty_bytes {
+            for (reply, written) in lock(&self.parked).drain(..) {
+                reply.written(written);
+            }
+        }
+    }
+
+    /// Loads the whole tree again, when the server cannot say what changed since the last
+    /// pull or the table no longer adds up. Returns true when the tree comes from a restore
+    /// this mount had not seen; what it kept back for the files the restore replaced is then
+    /// dropped. The caller holds the backlog.
+    fn reload(&self, backlog: &mut Backlog) -> bool {
+        let held = self.table().delegations();
+        if !held.is_empty() && !self.give_up(backlog, &held) {
+            self.reload_wanted.store(true, Ordering::Relaxed);
+            return false;
+        }
+        let seen = lock(&self.link).seen();
+        let response = lock(&self.link).call(&Request::Tree, Some(Instant::now() + READ_TIMEOUT));
+        let Ok(Response::Tree {
+            head_seq,
+            restored,
+            nodes,
+        }) = response
+        else {
+            self.reload_wanted.store(true, Ordering::Relaxed);
+            return false;
+        };
+        let restored = restored.filter(|restored| restored.seq > seen);
+        let stale = match restored {
+            Some(restored) => {
+                let (stale, replaced) = self.table().restore(nodes, restored.time_ns);
+                self.drop_replaced(backlog, &replaced);
+                eprintln!(
+                    "byeol: the disk was restored at seq {}: {} files replaced",
+                    restored.seq,
+                    replaced.len()
+                );
+                stale
+            }
+            None => self.table().resync(nodes),
+        };
+        self.notice(stale);
+        lock(&self.link).saw(head_seq);
+
+        restored.is_some()
+    }
+
+    /// Asks the background loop to load the whole tree again.
+    fn reload_soon(&self) {
+        self.reload_wanted.store(true, Ordering::Relaxed);
+        self.kick();
+    }
+
+    /// Sends one namespace change to the server and waits for its answer: the errno for the
+    /// caller, or the inode numbers the server picked. A change refused because the disk was
+    /// restored meanwhile is sent once more onto the restored tree, unless it names an inode
+    /// the restore replaced. A change that waits for another mount to give up a delegation is
+    /// sent again until it goes through; meanwhile this mount pulls, so it gives up what
+    /// others wait for and stays alive. A refused change catches up with what others did, as
+    /// the caller does after applying one that went through. The caller holds the backlog.
+    fn settle(&self, backlog: &mut Backlog, op: Op) -> Result<Vec<Ino>, Errno> {
+        let give_up = Instant::now() + RECALL_TIMEOUT;
+        let mut nap = RECALL_FIRST_NAP;
+        let settled = loop {
+            match self.settle_once(backlog, op.clone()) {
+                Err(libc::ESTALE) if self.pull(backlog, false) => {
+                    let named = named_ino(&op).map(|ino| self.table().attr(ino));
+                    match named {
+                        Some(Err(code)) => break Err(code),
+                        _ => break self.settle_once(backlog, op),
+                    }
+                }
+                Err(libc::EAGAIN) if Instant::now() < give_up => {
+                    self.pull(backlog, false);
+                    std::thread::sleep(nap);
+                    nap = (nap * 2).min(RECALL_LONGEST_NAP);
+                }
+                other => break other,
+            }
+        };
+        if settled.is_err() {
+            self.catch_up(backlog);
+        }
+
+        settled
+    }
+
+    /// One try of `settle`. What the backlog holds goes in the same commit, before the change,
+    /// when it fits in one and makes no inode: the server applies a commit in order, all or
+    /// nothing. When the server refuses that commit, the backlog goes alone and then the
+    /// change, so the caller gets the errno of the change. When the connection breaks, the
+    /// backlog is sent again under the same commit id without the change, which the server
+    /// applies only if it did not have that id yet.
+    fn settle_once(&self, backlog: &mut Backlog, op: Op) -> Result<Vec<Ino>, Errno> {
+        let (mut ops, mut done, partial) = self.build_commit(backlog);
+        let fits = backlog.built.is_none()
+            && done == backlog.items.len()
+            && partial == 0
+            && !ops.iter().any(|op| matches!(op, Op::Create { .. }));
+        if !fits {
+            if self.ship_backlog(backlog, false).is_err() {
+                return Err(libc::EIO);
+            }
+            (ops, done) = (Vec::new(), 0);
+        }
+        let id = backlog.next_id;
+        ops.push(op.clone());
+        let request = Request::Commit {
+            id: id,
+            seen: lock(&self.link).seen(),
+            ops: ops,
+            durable: false,
+        };
+        backlog.next_id += 1;
+        backlog.durable = false;
+        let result = self.exchange(&request, Some(Instant::now() + READ_TIMEOUT));
+        let Request::Commit { mut ops, .. } = request else {
+            return Err(libc::EIO);
+        };
+        ops.pop();
+        match result {
+            Ok(created) => {
+                self.confirm(backlog, done, 0);
+                Ok(created)
+            }
+            Err(Failed::Refused(..)) if done > 0 => match self.ship_backlog(backlog, false) {
+                Ok(()) => self.settle_once(backlog, op),
+                Err(_) => Err(libc::EIO),
+            },
+            Err(Failed::Refused(code, _)) => {
+                self.pull_soon();
+                Err(code)
+            }
+            Err(Failed::Broken(error)) => {
+                if done > 0 {
+                    backlog.built = Some(Built {
+                        done: done,
+                        id: id,
+                        ops: ops,
+                        partial: 0,
+                    });
+                }
+                eprintln!("byeol: a change did not reach the server: {error:#}");
+                self.reload_soon();
+                Err(libc::EIO)
+            }
+        }
+    }
+
+    /// Gives up the whole lease because someone else wants to write: switches the table to
+    /// shared mode, ships everything that was kept back, then tells the server.
+    fn share(&self, backlog: &mut Backlog) {
+        let started = Instant::now();
+        {
+            let mut table = self.table();
+            let (items, bytes) = table.take();
+            table.set_shared(true);
+            self.works_ahead.store(false, Ordering::Relaxed);
+            self.in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
+            backlog.items.extend(items);
+        }
+        if let Err(error) = self.ship_backlog(backlog, false) {
+            eprintln!("byeol: could not flush for another writer yet, will retry: {error:#}");
+            return;
+        }
+        lock(&self.link).set_lease(Lease::Shared);
+        self.pull(backlog, true);
+        self.release_parked();
+        eprintln!(
+            "byeol: another writer joined: lease is now shared, flushed in {} ms",
+            started.elapsed().as_millis()
+        );
+    }
+
+    /// Takes everything that changed from the table and ships it with what is queued.
+    fn ship_all(&self, backlog: &mut Backlog, durable: bool) -> anyhow::Result<()> {
+        self.gather(backlog);
+
+        self.ship_backlog(backlog, durable)
+    }
+
+    fn ship_backlog(&self, backlog: &mut Backlog, durable: bool) -> anyhow::Result<()> {
+        loop {
+            if backlog.built.is_none() {
+                let (ops, done, partial) = self.build_commit(backlog);
+                if ops.is_empty() && (done > 0 || partial > 0) {
+                    self.confirm(backlog, done, partial);
+                    continue;
+                }
+                if ops.is_empty() && (!durable || backlog.durable) {
+                    break;
+                }
+                backlog.built = Some(Built {
+                    done: done,
+                    id: backlog.next_id,
+                    ops: ops,
+                    partial: partial,
+                });
+                backlog.next_id += 1;
+            }
+            let Some(built) = backlog.built.take() else {
+                break;
+            };
+            let last = built.done == backlog.items.len();
+            let request = Request::Commit {
+                id: built.id,
+                seen: lock(&self.link).seen(),
+                ops: built.ops,
+                durable: durable && last,
+            };
+            let reconnects = self.stats.reconnects.load(Ordering::Relaxed);
+            let result = self.exchange(&request, None);
+            let Request::Commit { ops, .. } = request else {
+                break;
+            };
+            match result {
+                Ok(_) => {}
+                Err(Failed::Broken(error)) => {
+                    backlog.built = Some(Built { ops: ops, ..built });
+                    return Err(error);
+                }
+                Err(Failed::Refused(code, message)) => {
+                    backlog.built = Some(Built { ops: ops, ..built });
+                    if code == libc::ESTALE && self.pull(backlog, false) {
+                        continue;
+                    }
+                    bail!("the server refused a commit: {message} (errno {code})");
+                }
+            }
+            let resent = self.stats.reconnects.load(Ordering::Relaxed) != reconnects;
+            backlog.durable = durable && last && !resent;
+            let shipped: usize = ops
+                .iter()
+                .map(|op| {
+                    if let Op::Write { data, .. } = op {
+                        data.len()
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            self.stats
+                .bytes_shipped
+                .fetch_add(shipped as u64, Ordering::Relaxed);
+            self.confirm(backlog, built.done, built.partial);
+        }
+        backlog.last_error.clear();
+
+        Ok(())
+    }
+
+    /// Waits for `interval` or a kick. Returns true when the mount is going away.
+    fn sleep(&self, interval: Duration) -> bool {
+        let woken = lock(&self.woken);
+        let (mut woken, _) = self
+            .wake
+            .wait_timeout_while(woken, interval, |woken| !*woken)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *woken = false;
+
+        self.closing.load(Ordering::Relaxed)
+    }
+
+    /// Decides who makes a namespace change. Under the whole lease, and in shared mode where
+    /// `local` says the change stays inside this mount's delegations, the table does, with
+    /// `ahead`, and Err holds the result. Otherwise Ok holds the backlog, with everything kept
+    /// back in it: the caller sends the change to the server under it, after or with that, so
+    /// the server sees the changes of this mount in the order they were made.
+    fn turn<T>(
+        &self,
+        local: impl Fn(&Table) -> bool,
+        ahead: impl Fn(&mut Table) -> Result<T, Errno>,
+    ) -> Result<MutexGuard<'_, Backlog>, Result<T, Errno>> {
+        if self.read_only() {
+            return Err(Err(libc::EROFS));
+        }
+        let here = |table: &mut Table| (!table.is_shared() || local(table)).then(|| ahead(table));
+        let done = here(&mut self.table());
+        if let Some(done) = done {
+            return Err(done);
+        }
+        let mut backlog = lock(&self.backlog);
+        let done = here(&mut self.table());
+        if let Some(done) = done {
+            return Err(done);
+        }
+        self.gather(&mut backlog);
+
+        Ok(backlog)
+    }
+
+    /// Goes back to working ahead of the server: the other writers left and the server gave
+    /// this mount the whole lease, in the answer that brought its table up to date. The whole
+    /// lease takes the place of its delegations.
+    fn work_ahead(&self, backlog: &mut Backlog, next_ino: Ino) {
+        {
+            let mut table = self.table();
+            table.raise_next_ino(next_ino);
+            table.set_shared(false);
+            table.forget_delegations();
+        }
+        backlog.releasing.clear();
+        let mut link = lock(&self.link);
+        link.set_delegated(Vec::new());
+        link.set_lease(Lease::Whole);
+        drop(link);
+        self.works_ahead.store(true, Ordering::Relaxed);
+        eprintln!("byeol: the other writers left: lease is now whole");
+    }
+}
+
+/// The inode an op changes by number: its data, attributes or a new link to it.
+fn named_ino(op: &Op) -> Option<Ino> {
+    match op {
+        Op::Link { ino, .. } | Op::SetAttr { ino, .. } | Op::Write { ino, .. } => Some(*ino),
+        Op::Create { .. } | Op::Rename { .. } | Op::Unlink { .. } => None,
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reads `start..end` of a cache file. Shorter when the file was cut since; a hole reads as zeros.
+fn read_range(file: &File, start: u64, end: u64) -> Vec<u8> {
+    let mut data = vec![0u8; (end - start) as usize];
+    let mut filled = 0;
+    while filled < data.len() {
+        match file.read_at(&mut data[filled..], start + filled as u64) {
+            Ok(count) if count > 0 => filled += count,
+            _ => break,
+        }
+    }
+    data.truncate(filled);
+
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::link::{Target, TokenSource};
+    use crate::proto::{
+        Audience, Claims, Kind, Node, ROOT_INO, mint_token, read_frame, unix_now, write_frame,
+    };
+    use std::net::TcpListener;
+
+    /// A server that hands out the whole lease, then says at the first pull that it was lost.
+    fn losing_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Ok(request) = read_frame::<Request>(&mut stream) {
+                let response = match request {
+                    Request::Hello { .. } => Response::Welcome {
+                        disk: "d".to_string(),
+                        lease: Lease::Whole,
+                        next_ino: 2,
+                        head_seq: 0,
+                        last_commit: 0,
+                    },
+                    Request::Pull { .. } => Response::Pulled {
+                        head_seq: 1,
+                        lease: Lease::ReadOnly,
+                        recall: false,
+                        next_ino: 2,
+                        changes: Some(Vec::new()),
+                        flush: None,
+                        recalled: Vec::new(),
+                    },
+                    Request::Tree => Response::Tree {
+                        head_seq: 1,
+                        restored: None,
+                        nodes: vec![root()],
+                    },
+                    Request::Bye => return,
+                    _ => Response::Error {
+                        code: libc::EPROTO,
+                        message: "not in this test".to_string(),
+                    },
+                };
+                write_frame(&mut stream, &response).unwrap();
+            }
+        });
+
+        address
+    }
+
+    fn root() -> Node {
+        Node {
+            attr: Attr {
+                ino: ROOT_INO,
+                kind: Kind::Dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                nlink: 2,
+                mtime_ns: 0,
+                ctime_ns: 0,
+            },
+            entries: Some(Vec::new()),
+            target: None,
+        }
+    }
+
+    /// An fsync that was queued while the lease was held and runs after the background pull
+    /// dropped this mount's changes fails instead of saying they are durable.
+    #[test]
+    fn a_queued_fsync_fails_after_the_lease_was_lost() {
+        let claims = Claims {
+            aud: Audience::Mount,
+            disk: "d".to_string(),
+            exp: unix_now() + 60,
+            iat: unix_now(),
+            write: true,
+            sub: None,
+        };
+        let target = Target {
+            ca: None,
+            client_id: "c".to_string(),
+            server: losing_server(),
+            tls: false,
+            token: TokenSource::Fixed(mint_token(b"secret", &claims)),
+        };
+        let (stats, closing) = (Arc::new(Stats::default()), Arc::new(AtomicBool::new(false)));
+        let link = Link::connect(target, stats.clone(), closing.clone()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let table = Table::load(vec![root()], 2, cache.path().join("cache"), false).unwrap();
+        let (notices, _stale) = std::sync::mpsc::channel();
+        let shared = Shared::new(
+            table,
+            link,
+            stats,
+            closing,
+            cache.path().to_path_buf(),
+            1 << 20,
+            false,
+            notices,
+        );
+        let file = NewInode {
+            gid: 0,
+            kind: Kind::File,
+            mode: 0o644,
+            mtime_ns: now_ns(),
+            target: None,
+            uid: 0,
+        };
+        shared.create(ROOT_INO, b"kept-back", &file, true).unwrap();
+
+        shared.pull(&mut lock(&shared.backlog), false);
+        assert!(shared.lost() && shared.read_only());
+        assert!(shared.ship(true).is_err());
+    }
+}

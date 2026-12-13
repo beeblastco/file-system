@@ -1,0 +1,519 @@
+//! Shared by the client tests: a running `byeol serve`, a running `byeol mount` and a listing
+//! of what a mount shows.
+
+#![allow(dead_code)]
+
+use byeol::proto::{Audience, Claims, mint_token, unix_now};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const ADMIN_SECRET: &str = "admin-secret-for-client-tests-32-bytes";
+/// How many files `Server::digest_of` reads at once.
+const DIGEST_THREADS: usize = 16;
+const TOKEN_SECRET: &str = "token-secret-for-client-tests-32-bytes";
+/// How often `Mount::unmount` tries, 50 ms apart, before it unmounts lazily.
+const UNMOUNT_TRIES: usize = 200;
+
+/// One running `byeol mount`. Dropping it unmounts, so a failed test leaves nothing behind.
+pub struct Mount {
+    child: Option<Child>,
+    /// Holds `mnt` and `cache`.
+    dir: tempfile::TempDir,
+}
+
+/// A running `byeol serve` on a file store with one disk `main` that anyone may write.
+pub struct Server {
+    pub admin: String,
+    pub cert: Option<PathBuf>,
+    child: Child,
+    _dir: tempfile::TempDir,
+    pub mounts: String,
+}
+
+impl Mount {
+    /// SIGKILL, no flush and no goodbye, then takes the dead mount point away.
+    pub fn kill(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = Command::new("fusermount3")
+            .arg("-uz")
+            .arg(self.path())
+            .status();
+    }
+
+    pub fn start(server: &str, token: &str, extra: &[&str]) -> Option<Mount> {
+        Mount::launch(server, Some(token), extra)
+    }
+
+    /// Starts a mount that reads its token from `token_file` instead of BYEOL_TOKEN.
+    pub fn start_with_token_file(server: &str, token_file: &Path, extra: &[&str]) -> Option<Mount> {
+        let mut args = vec!["--token-file", token_file.to_str().unwrap()];
+        args.extend_from_slice(extra);
+
+        Mount::launch(server, None, &args)
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.dir.path().join("mnt")
+    }
+
+    /// Sends a signal to the client process, such as SIGSTOP to freeze it.
+    pub fn signal(&self, signal: i32) {
+        if let Some(child) = &self.child {
+            unsafe { libc::kill(child.id() as i32, signal) };
+        }
+    }
+
+    /// Unmounts and returns whether the client exited 0, and what it printed.
+    pub fn stop(mut self) -> (bool, String) {
+        self.unmount()
+    }
+
+    /// Spawns `byeol mount` with BYEOL_TOKEN set to `token`, or unset, and waits until it is up.
+    fn launch(server: &str, token: Option<&str>, extra: &[&str]) -> Option<Mount> {
+        if !Path::new("/dev/fuse").exists() {
+            eprintln!("skipped: no /dev/fuse");
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("mnt")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        command
+            .args(["mount", "--server", server, "--cache-dir"])
+            .arg(dir.path().join("cache"))
+            .args(extra)
+            .arg(dir.path().join("mnt"))
+            .env_remove("BYEOL_TOKEN")
+            .stderr(Stdio::piped());
+        if let Some(token) = token {
+            command.env("BYEOL_TOKEN", token);
+        }
+        let child = command.spawn().unwrap();
+        let mount = Mount {
+            child: Some(child),
+            dir: dir,
+        };
+        let root_device = fs::metadata(mount.dir.path()).unwrap().dev();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fs::metadata(mount.path())
+            .map(|meta| meta.dev())
+            .unwrap_or(root_device)
+            == root_device
+        {
+            assert!(Instant::now() < deadline, "the mount did not come up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        Some(mount)
+    }
+
+    /// Unmounts, trying again while the mount is busy for a moment, as when another test's
+    /// child process has not closed the files it inherited yet; lazily after `UNMOUNT_TRIES`.
+    fn unmount(&mut self) -> (bool, String) {
+        let Some(mut child) = self.child.take() else {
+            return (false, String::new());
+        };
+        let fusermount = |flag: &str| {
+            let status = Command::new("fusermount3")
+                .arg(flag)
+                .arg(self.path())
+                .stderr(Stdio::null())
+                .status();
+
+            status.is_ok_and(|status| status.success())
+        };
+        let unmounted = (0..UNMOUNT_TRIES).any(|_| {
+            let done = fusermount("-u");
+            if !done {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            done
+        });
+        if !unmounted {
+            fusermount("-uz");
+        }
+        let mut printed = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut printed);
+        }
+        let status = child.wait().unwrap();
+
+        (status.success(), printed)
+    }
+}
+
+impl Server {
+    /// With `tls` the server gets a self-signed certificate for `localhost`.
+    pub fn start(tls: bool) -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        let (mounts, admin) = (free_address(), free_address());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        command
+            .args([
+                "serve",
+                "--listen",
+                &mounts,
+                "--admin",
+                &admin,
+                "--data-dir",
+            ])
+            .arg(dir.path().join("data"))
+            .args([
+                "--store",
+                &format!("file://{}", dir.path().join("store").display()),
+            ])
+            .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
+            .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if tls {
+            let made = Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                ])
+                .args([
+                    "-addext",
+                    "subjectAltName=DNS:localhost",
+                    "-addext",
+                    "basicConstraints=critical,CA:FALSE",
+                ])
+                .arg("-keyout")
+                .arg(&key)
+                .arg("-out")
+                .arg(&cert)
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(made.success(), "openssl could not make a certificate");
+            command
+                .arg("--tls-cert")
+                .arg(&cert)
+                .arg("--tls-key")
+                .arg(&key);
+        }
+        let server = Server {
+            admin: admin,
+            cert: tls.then_some(cert),
+            child: command.spawn().unwrap(),
+            _dir: dir,
+            mounts: mounts,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.api("PUT", "/v1/disks/main?mode=511", None).is_none() {
+            assert!(Instant::now() < deadline, "the server did not come up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        server
+    }
+
+    /// Calls the admin API with curl. `file` goes in the query as `path`. `None` when the call
+    /// fails or the status is an error.
+    pub fn api(&self, method: &str, path: &str, file: Option<&str>) -> Option<Vec<u8>> {
+        let scheme = if self.cert.is_some() { "https" } else { "http" };
+        let mut command = Command::new("curl");
+        command.args([
+            "-sf",
+            "-X",
+            method,
+            "-H",
+            &format!("Authorization: Bearer {ADMIN_SECRET}"),
+        ]);
+        if let Some(cert) = &self.cert {
+            command.arg("--cacert").arg(cert);
+        }
+        if let Some(file) = file {
+            command.args(["-G", "--data-urlencode", &format!("path={file}")]);
+        }
+        let output = command
+            .arg(format!("{scheme}://{}{path}", self.admin))
+            .output()
+            .unwrap();
+
+        output.status.success().then_some(output.stdout)
+    }
+
+    /// Every file on disk `main` under `dir` with its inode number, size and sha256, read
+    /// through the file API.
+    pub fn digest(&self, dir: &str, found: &mut BTreeMap<String, (u64, u64, String)>) {
+        self.digest_of("main", dir, found);
+    }
+
+    /// `digest` of any disk. Files are read several at a time.
+    pub fn digest_of(
+        &self,
+        disk: &str,
+        dir: &str,
+        found: &mut BTreeMap<String, (u64, u64, String)>,
+    ) {
+        let mut files = Vec::new();
+        self.list_files(disk, dir, &mut files);
+        let chunk = files.len().div_ceil(DIGEST_THREADS).max(1);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = files
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        let read = part.iter().map(|(path, ino)| {
+                            let file = format!("/v1/disks/{disk}/file");
+                            let body = self.api("GET", &file, Some(path)).unwrap_or_default();
+                            let hash = Sha256::digest(&body)
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect();
+                            (path.clone(), (*ino, body.len() as u64, hash))
+                        });
+                        read.collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for reader in readers {
+                found.extend(reader.join().unwrap());
+            }
+        });
+    }
+
+    /// Every file path on the disk under `dir`, from the file listing API.
+    pub fn files(&self, dir: &str, found: &mut BTreeSet<String>) {
+        let listing = self.api(
+            "GET",
+            "/v1/disks/main/files",
+            Some(if dir.is_empty() { "/" } else { dir }),
+        );
+        let listing: serde_json::Value = serde_json::from_slice(&listing.unwrap()).unwrap();
+        for entry in listing["files"].as_array().unwrap() {
+            let path = format!("{dir}/{}", entry["name"].as_str().unwrap());
+            match entry["kind"].as_str().unwrap() {
+                "dir" => self.files(&path, found),
+                "file" => drop(found.insert(path)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends a JSON body to the admin API. `None` when the call fails or the status is an error.
+    pub fn post_json(&self, path: &str, body: &serde_json::Value) -> Option<Vec<u8>> {
+        let output = Command::new("curl")
+            .args([
+                "-sf",
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+                "-H",
+            ])
+            .arg(format!("Authorization: Bearer {ADMIN_SECRET}"))
+            .args(["--data-binary", &body.to_string()])
+            .arg(format!("http://{}{path}", self.admin))
+            .output()
+            .unwrap();
+
+        output.status.success().then_some(output.stdout)
+    }
+
+    /// Appends to a file through the file API. False when the server refused.
+    pub fn append(&self, file: &str, body: &[u8]) -> bool {
+        self.send_file("POST", &format!("{file}&append=1"), body)
+    }
+
+    /// Writes a whole file through the file API. False when the server refused.
+    pub fn put(&self, file: &str, body: &[u8]) -> bool {
+        self.send_file("PUT", file, body)
+    }
+
+    /// Reads a file of disk `main` through the file API from this process, so a read can follow
+    /// a close within a millisecond, which a curl process cannot. `None` when the call fails.
+    pub fn read(&self, file: &str) -> Option<Vec<u8>> {
+        let response = ureq::get(&format!("http://{}/v1/disks/main/file", self.admin))
+            .set("Authorization", &format!("Bearer {ADMIN_SECRET}"))
+            .query("path", file)
+            .call()
+            .ok()?;
+        let mut body = Vec::new();
+        response.into_reader().read_to_end(&mut body).ok()?;
+
+        Some(body)
+    }
+
+    /// A token that may only read.
+    pub fn read_token(&self) -> String {
+        self.mint(false, unix_now() + 600)
+    }
+
+    /// The status of the disk: `lease_holder`, `writers`, `head_seq` and so on.
+    pub fn status(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.api("GET", "/v1/disks/main", None).unwrap()).unwrap()
+    }
+
+    pub fn token(&self) -> String {
+        self.mint(true, unix_now() + 600)
+    }
+
+    /// A token that may write and expires at `exp`, in Unix seconds.
+    pub fn token_until(&self, exp: u64) -> String {
+        self.mint(true, exp)
+    }
+
+    /// Every file path under `dir` of a disk with its inode number, from the listing API.
+    fn list_files(&self, disk: &str, dir: &str, files: &mut Vec<(String, u64)>) {
+        let listing = self.api(
+            "GET",
+            &format!("/v1/disks/{disk}/files"),
+            Some(if dir.is_empty() { "/" } else { dir }),
+        );
+        let listing: serde_json::Value = serde_json::from_slice(&listing.unwrap()).unwrap();
+        for entry in listing["files"].as_array().unwrap() {
+            let path = format!("{dir}/{}", entry["name"].as_str().unwrap());
+            match entry["kind"].as_str().unwrap() {
+                "dir" => self.list_files(disk, &path, files),
+                "file" => files.push((path, entry["ino"].as_u64().unwrap())),
+                _ => {}
+            }
+        }
+    }
+
+    fn mint(&self, write: bool, exp: u64) -> String {
+        mint_token(
+            TOKEN_SECRET.as_bytes(),
+            &Claims {
+                aud: Audience::Mount,
+                disk: "main".to_string(),
+                exp: exp,
+                iat: unix_now(),
+                write: write,
+                sub: None,
+            },
+        )
+    }
+
+    /// Sends `body` to the file API of disk `main`; `query` is the path and any flags after it.
+    fn send_file(&self, method: &str, query: &str, body: &[u8]) -> bool {
+        let mut curl = Command::new("curl")
+            .args([
+                "-sf",
+                "-o",
+                "/dev/null",
+                "-X",
+                method,
+                "--data-binary",
+                "@-",
+                "-H",
+            ])
+            .arg(format!("Authorization: Bearer {ADMIN_SECRET}"))
+            .arg(format!(
+                "http://{}/v1/disks/main/file?path={query}",
+                self.admin
+            ))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        curl.stdin.take().unwrap().write_all(body).unwrap();
+
+        curl.wait().unwrap().success()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        self.unmount();
+    }
+}
+
+/// Every file under `root` with its size and sha256, keyed like `Server::digest`.
+pub fn digest(root: &Path) -> BTreeMap<String, (u64, String)> {
+    let mut found = BTreeMap::new();
+    for line in manifest(root).lines().filter(|line| line.starts_with("f ")) {
+        let fields: Vec<&str> = line.splitn(7, ' ').collect();
+        let path = fields[6].trim_start_matches('.').to_string();
+        found.insert(path, (fields[3].parse().unwrap(), fields[5].to_string()));
+    }
+
+    found
+}
+
+/// One line per path, sorted: `d <mode> <path>`,
+/// `f <mode> <nlink> <size> <mtime_ns> <sha256> <path>`, `l <target> <path>`.
+pub fn manifest(root: &Path) -> String {
+    try_manifest(root).unwrap()
+}
+
+/// `manifest` for a mount that other writers are changing: a path that goes away while the
+/// tree is walked is an error here, and the caller walks again.
+pub fn try_manifest(root: &Path) -> io::Result<String> {
+    let mut lines = Vec::new();
+    walk(root, ".", &mut lines)?;
+    lines.sort();
+
+    Ok(lines.join("\n") + "\n")
+}
+
+fn walk(path: &Path, shown: &str, lines: &mut Vec<String>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    let mode = meta.mode() & 0o7777;
+    if meta.is_dir() {
+        lines.push(format!("d {mode:o} {shown}"));
+        for entry in fs::read_dir(path)? {
+            let name = entry?.file_name();
+            walk(
+                &path.join(&name),
+                &format!("{shown}/{}", name.to_string_lossy()),
+                lines,
+            )?;
+        }
+    } else if meta.is_symlink() {
+        lines.push(format!(
+            "l {} {shown}",
+            fs::read_link(path)?.to_string_lossy()
+        ));
+    } else {
+        let hash: String = Sha256::digest(fs::read(path)?)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
+        lines.push(format!(
+            "f {mode:o} {} {} {mtime_ns} {hash} {shown}",
+            meta.nlink(),
+            meta.len()
+        ));
+    }
+
+    Ok(())
+}
+
+fn free_address() -> String {
+    format!(
+        "localhost:{}",
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    )
+}

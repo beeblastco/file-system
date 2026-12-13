@@ -1,0 +1,2540 @@
+//! End-to-end tests of `byeol serve`: the real binary, the real protocol over TCP, the admin API.
+//! Set `BYEOL_TEST_STORE=s3://bucket/prefix` to run them against a real object store.
+
+mod common;
+
+use byeol::proto::{
+    Audience, Claims, Kind, Lease, MAX_FRAME_BYTES, Op, ROOT_INO, Request, Response, mint_token,
+    read_claims, read_frame, unix_now, write_frame,
+};
+use common::{ADMIN_SECRET, Harness, TOKEN_SECRET, create, find, write};
+use serde_json::json;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// What the file API lists for `name` in `dir`: inode, kind, mode, uid, gid.
+fn listed(server: &Harness, disk: &str, dir: &str, name: &str) -> (u64, String, u64, u64, u64) {
+    let (status, listing) = server.json("GET", &format!("/v1/disks/{disk}/files?path={dir}"), None);
+    assert_eq!(status, 200, "{dir}");
+    let entry = listing["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("{dir} has no {name}: {listing}"));
+
+    (
+        entry["ino"].as_u64().unwrap(),
+        entry["kind"].as_str().unwrap().to_string(),
+        entry["mode"].as_u64().unwrap(),
+        entry["uid"].as_u64().unwrap(),
+        entry["gid"].as_u64().unwrap(),
+    )
+}
+
+/// An admin call that also returns the `x-byeol-version` header.
+fn versioned(server: &Harness, method: &str, path: &str) -> (u16, Option<String>) {
+    let url = format!("http://{}{path}", server.admin_address());
+    let request =
+        ureq::request(method, &url).set("Authorization", &format!("Bearer {ADMIN_SECRET}"));
+    let response = match request.call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{method} {path}: {error}"),
+    };
+
+    (
+        response.status(),
+        response.header("x-byeol-version").map(str::to_string),
+    )
+}
+
+fn paths(diff: &serde_json::Value) -> Vec<(String, String)> {
+    let changes = diff["changes"].as_array().unwrap();
+
+    changes
+        .iter()
+        .map(|change| {
+            (
+                change["path"].as_str().unwrap().to_string(),
+                change["change"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A token for `disk` issued at `iat`, valid for ten minutes.
+fn token_for(disk: &str, aud: Audience, iat: u64, write: bool) -> String {
+    mint_token(
+        TOKEN_SECRET.as_bytes(),
+        &Claims {
+            aud: aud,
+            disk: disk.to_string(),
+            exp: unix_now() + 600,
+            iat: iat,
+            write: write,
+            sub: None,
+        },
+    )
+}
+
+#[test]
+fn core_path() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 200);
+
+    // Tree changes and reads through the wire protocol.
+    let mut client = server
+        .connect(&server.token("main", true), "mount-a")
+        .unwrap();
+    assert_eq!(
+        (client.lease, client.next_ino, client.head_seq),
+        (Lease::Whole, 2, 0)
+    );
+    let hello = b"hello byeol, this is the first version".to_vec();
+    client.commit(
+        vec![
+            create(ROOT_INO, "docs", 2, Kind::Dir),
+            create(2, "draft", 3, Kind::File),
+            write(3, 0, &hello),
+            create(ROOT_INO, "scratch", 4, Kind::File),
+            write(4, 0, b"temporary"),
+        ],
+        true,
+    );
+    let seq = client.commit(
+        vec![
+            Op::Rename {
+                parent: 2,
+                name: b"draft".to_vec(),
+                new_parent: 2,
+                new_name: b"readme".to_vec(),
+            },
+            Op::Link {
+                parent: ROOT_INO,
+                name: b"readme-link".to_vec(),
+                ino: 3,
+            },
+            create(ROOT_INO, "shortcut", 5, Kind::Symlink),
+            Op::Unlink {
+                parent: ROOT_INO,
+                name: b"scratch".to_vec(),
+            },
+            write(3, 6, b"BYEOL"),
+            Op::SetAttr {
+                ino: 3,
+                mode: Some(0o600),
+                uid: None,
+                gid: None,
+                size: Some(20),
+                mtime_ns: Some(77),
+            },
+            write(3, 30, b"tail"),
+        ],
+        false,
+    );
+    assert_eq!(seq, 2);
+    let nodes = client.tree();
+    assert_eq!(nodes.len(), 4);
+    let root = find(&nodes, ROOT_INO).unwrap();
+    let names: Vec<&[u8]> = root
+        .entries
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(name, _)| name.as_slice())
+        .collect();
+    assert_eq!(names, vec![&b"docs"[..], b"readme-link", b"shortcut"]);
+    assert_eq!(root.attr.nlink, 3);
+    assert_eq!(
+        find(&nodes, 2).unwrap().entries,
+        Some(vec![(b"readme".to_vec(), 3)])
+    );
+    let file = &find(&nodes, 3).unwrap().attr;
+    assert_eq!(
+        (file.size, file.nlink, file.mode, file.uid),
+        (34, 2, 0o600, 1000)
+    );
+    assert_eq!(
+        find(&nodes, 5).unwrap().target.as_deref(),
+        Some(&b"docs/readme"[..])
+    );
+    assert!(find(&nodes, 4).is_none());
+    let mut expected = b"hello BYEOL, this is".to_vec();
+    expected.extend([0u8; 10]);
+    expected.extend(b"tail");
+    assert_eq!(client.read(3, 0, 1000), expected);
+    assert_eq!(client.read(3, 6, 5), b"BYEOL");
+    assert_eq!(client.read(3, 28, 100), b"\0\0tail");
+    assert_eq!(client.read(3, 500, 10), b"");
+
+    // Read-only tokens read and cannot commit.
+    let mut reader = server
+        .connect(&server.token("main", false), "viewer")
+        .unwrap();
+    assert_eq!(reader.lease, Lease::ReadOnly);
+    assert_eq!(reader.read(3, 0, 5), b"hello");
+    assert_eq!(reader.commit_error(vec![write(3, 0, b"nope")]), libc::EROFS);
+
+    // Tokens: wrong secret, expired, tampered, unknown disk.
+    let expired = mint_token(
+        TOKEN_SECRET.as_bytes(),
+        &Claims {
+            aud: Audience::Mount,
+            disk: "main".to_string(),
+            exp: 1,
+            iat: unix_now(),
+            write: true,
+            sub: None,
+        },
+    );
+    let forged = mint_token(
+        b"some-other-secret-value",
+        &Claims {
+            aud: Audience::Mount,
+            disk: "main".to_string(),
+            exp: u64::MAX,
+            iat: unix_now(),
+            write: true,
+            sub: None,
+        },
+    );
+    let tampered = server.token("main", false).replacen("v1.", "v1.A", 1);
+    for bad in [
+        expired.as_str(),
+        forged.as_str(),
+        tampered.as_str(),
+        "",
+        "v1.x.y",
+    ] {
+        assert_eq!(
+            server.connect(bad, "mount-c").err(),
+            Some(libc::EACCES),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        server.connect(&server.token("nope", true), "mount-c").err(),
+        Some(libc::ENOENT)
+    );
+
+    // The file API reads the latest commit and refuses writes while the lease is held.
+    assert_eq!(
+        server.http("GET", "/v1/disks/main/file?path=/docs/readme", None, &[]),
+        (200, expected.clone())
+    );
+    assert_eq!(
+        server.http(
+            "GET",
+            "/v1/disks/main/file?path=/readme-link",
+            None,
+            &[("Range", "bytes=6-10")]
+        ),
+        (206, b"BYEOL".to_vec())
+    );
+    assert_eq!(
+        server.http(
+            "GET",
+            "/v1/disks/main/file?path=/docs/readme",
+            None,
+            &[("Range", "bytes=-4")]
+        ),
+        (206, b"tail".to_vec())
+    );
+    assert_eq!(
+        server
+            .http(
+                "GET",
+                "/v1/disks/main/file?path=/docs/readme",
+                None,
+                &[("Range", "bytes=99-")]
+            )
+            .0,
+        416
+    );
+    assert_eq!(
+        server
+            .json("POST", "/v1/disks/main/snapshots/none/restore", None)
+            .0,
+        404
+    );
+
+    // Snapshot, more writes, diff. The snapshot waits for the writer to flush.
+    let (status, snapshot) = std::thread::scope(|scope| {
+        let body = Some(serde_json::json!({ "name": "v1" }));
+        let taking = scope.spawn(|| server.json("POST", "/v1/disks/main/snapshots", body));
+        client.answer_flush();
+
+        taking.join().unwrap()
+    });
+    assert_eq!((status, snapshot["seq"].as_u64()), (201, Some(3)));
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/main/snapshots",
+                Some(serde_json::json!({ "name": "v1" }))
+            )
+            .0,
+        409
+    );
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/main/snapshots",
+                Some(serde_json::json!({ "name": "../v2" }))
+            )
+            .0,
+        400
+    );
+    client.commit(
+        vec![
+            write(3, 0, b"HELLO"),
+            create(2, "new", 6, Kind::File),
+            write(6, 0, b"added after the snapshot"),
+            Op::Unlink {
+                parent: ROOT_INO,
+                name: b"shortcut".to_vec(),
+            },
+        ],
+        true,
+    );
+    assert_eq!(client.read(3, 0, 5), b"HELLO");
+    let (status, diff) = server.json("GET", "/v1/disks/main/diff?from=v1&to=head", None);
+    assert_eq!(status, 200);
+    let wanted = [
+        ("/docs/new", "added"),
+        ("/docs/readme", "changed"),
+        ("/readme-link", "changed"),
+        ("/shortcut", "removed"),
+    ];
+    assert_eq!(
+        paths(&diff),
+        wanted.map(|(path, change)| (path.to_string(), change.to_string()))
+    );
+    assert_eq!(
+        paths(
+            &server
+                .json("GET", "/v1/disks/main/diff?from=v1&to=v1", None)
+                .1
+        ),
+        vec![]
+    );
+    let (_, listed) = server.json("GET", "/v1/disks/main/snapshots", None);
+    assert_eq!(listed["snapshots"][0]["name"], "v1");
+
+    // Restore goes ahead once the holder of the whole lease shares it. A commit the writer
+    // made before it took the restore in is refused, and its next pull says reload.
+    assert_eq!(client.pull(4, true).0, Lease::Shared);
+    let (status, restored) = server.json("POST", "/v1/disks/main/snapshots/v1/restore", None);
+    assert_eq!((status, restored["seq"].as_u64()), (200, Some(5)));
+    assert_eq!(
+        client.commit_error(vec![write(3, 0, b"late")]),
+        libc::ESTALE
+    );
+    assert_eq!(client.pull(4, false).2, None);
+    client.bye();
+    assert_eq!(
+        server.http("GET", "/v1/disks/main/file?path=/docs/readme", None, &[]),
+        (200, expected.clone())
+    );
+    assert_eq!(
+        server
+            .http("GET", "/v1/disks/main/file?path=/docs/new", None, &[])
+            .0,
+        404
+    );
+    assert_eq!(reader.read(3, 0, 5), b"hello");
+    assert_eq!(reader.tree().len(), 4);
+    let again = server
+        .connect(&server.token("main", true), "mount-b")
+        .unwrap();
+    assert_eq!((again.next_ino, again.head_seq), (7, 5));
+    again.bye();
+
+    // A branch starts as the parent and diverges without changing it.
+    let (status, branch) = server.json(
+        "POST",
+        "/v1/disks/main/branches",
+        Some(serde_json::json!({ "new_disk": "fork" })),
+    );
+    assert_eq!((status, branch["head_seq"].as_u64()), (201, Some(5)));
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/main/branches",
+                Some(serde_json::json!({ "new_disk": "fork" }))
+            )
+            .0,
+        409
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/fork/file?path=/docs/readme", None, &[]),
+        (200, expected.clone())
+    );
+    let mut fork = server
+        .connect(&server.token("fork", true), "mount-f")
+        .unwrap();
+    fork.commit(
+        vec![
+            write(3, 0, b"FORK!"),
+            create(ROOT_INO, "only-in-fork", fork.next_ino, Kind::File),
+        ],
+        true,
+    );
+    assert_eq!(fork.read(3, 0, 11), b"FORK! BYEOL");
+    fork.bye();
+    assert_eq!(
+        server.http("GET", "/v1/disks/main/file?path=/docs/readme", None, &[]),
+        (200, expected.clone())
+    );
+    assert_eq!(
+        server
+            .http("GET", "/v1/disks/main/file?path=/only-in-fork", None, &[])
+            .0,
+        404
+    );
+    let (status, old_branch) = server.json(
+        "POST",
+        "/v1/disks/main/branches",
+        Some(serde_json::json!({ "new_disk": "fork-v1", "from_snapshot": "v1" })),
+    );
+    assert_eq!((status, old_branch["head_seq"].as_u64()), (201, Some(3)));
+    assert_eq!(
+        server.http("GET", "/v1/disks/fork-v1/file?path=/docs/readme", None, &[]),
+        (200, expected.clone())
+    );
+    assert_eq!(server.json("DELETE", "/v1/disks/main", None).0, 409);
+
+    // File API round trip: write with parents, list, overwrite, range, delete.
+    let body = vec![7u8; 300_000];
+    assert_eq!(
+        server
+            .http(
+                "PUT",
+                "/v1/disks/main/file?path=/a/b/c.bin&uid=1000&gid=1000&mode=384",
+                Some(&body),
+                &[]
+            )
+            .0,
+        200
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/main/file?path=/a/b/c.bin", None, &[]),
+        (200, body.clone())
+    );
+    let (_, listing) = server.json("GET", "/v1/disks/main/files?path=/a/b", None);
+    let entry = &listing["files"][0];
+    assert_eq!(
+        (
+            entry["name"].as_str(),
+            entry["size"].as_u64(),
+            entry["mode"].as_u64(),
+            entry["uid"].as_u64()
+        ),
+        (Some("c.bin"), Some(300_000), Some(0o600), Some(1000))
+    );
+    assert_eq!(
+        server
+            .http(
+                "PUT",
+                "/v1/disks/main/file?path=/a/b/c.bin",
+                Some(b"short"),
+                &[]
+            )
+            .0,
+        200
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/main/file?path=/a/b/c.bin", None, &[]),
+        (200, b"short".to_vec())
+    );
+    assert_eq!(
+        server
+            .http("PUT", "/v1/disks/main/file?path=/a/b", Some(b"x"), &[])
+            .0,
+        400
+    );
+    assert_eq!(
+        server
+            .http(
+                "PUT",
+                "/v1/disks/main/file?path=/a/../../etc/passwd",
+                Some(b"x"),
+                &[]
+            )
+            .0,
+        400
+    );
+    assert_eq!(
+        server
+            .http(
+                "GET",
+                "/v1/disks/main/file?path=/../../../etc/passwd",
+                None,
+                &[]
+            )
+            .0,
+        400
+    );
+    assert_eq!(
+        server
+            .http("GET", "/v1/disks/main/files?path=/a/./b", None, &[])
+            .0,
+        400
+    );
+    assert_eq!(
+        server
+            .http("DELETE", "/v1/disks/main/file?path=/a/b", None, &[])
+            .0,
+        409
+    );
+    assert_eq!(
+        server
+            .http("DELETE", "/v1/disks/main/file?path=/a/b/c.bin", None, &[])
+            .0,
+        200
+    );
+    assert_eq!(
+        server
+            .http("GET", "/v1/disks/main/file?path=/a/b/c.bin", None, &[])
+            .0,
+        404
+    );
+
+    // Disk listing, status, bad ids, auth, delete.
+    let (_, disks) = server.json("GET", "/v1/disks", None);
+    assert_eq!(
+        disks["disks"],
+        serde_json::json!(["fork", "fork-v1", "main"])
+    );
+    let (_, status) = server.json("GET", "/v1/disks/fork", None);
+    assert_eq!(
+        (
+            status["head_seq"].as_u64(),
+            status["inodes"].as_u64(),
+            status["lease_holder"].as_str()
+        ),
+        (Some(6), Some(5), None)
+    );
+    assert_eq!(server.json("PUT", "/v1/disks/Bad_Id", None).0, 400);
+    assert_eq!(server.json("GET", "/v1/disks/missing", None).0, 404);
+    let unauthorized = ureq::get(&format!("http://{}/v1/disks", server.admin_address()))
+        .set("Authorization", "Bearer wrong-secret-wrong")
+        .call();
+    assert!(matches!(unauthorized, Err(ureq::Error::Status(401, _))));
+    assert_eq!(server.json("DELETE", "/v1/disks/fork", None).0, 204);
+    assert_eq!(server.json("GET", "/v1/disks/fork", None).0, 404);
+    assert_eq!(server.json("DELETE", "/v1/disks/fork-v1", None).0, 204);
+    assert_eq!(server.json("DELETE", "/v1/disks/main", None).0, 204);
+    assert_eq!(
+        server.json("GET", "/v1/disks", None).1["disks"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn crash_recovery() {
+    let mut server = Harness::start(&["--checkpoint-secs", "1"]);
+    assert_eq!(server.json("PUT", "/v1/disks/crash", None).0, 201);
+    let mut client = server
+        .connect(&server.token("crash", true), "mount-a")
+        .unwrap();
+    let first = vec![1u8; 100_000];
+    client.commit(
+        vec![
+            create(ROOT_INO, "first", 2, Kind::File),
+            write(2, 0, &first),
+        ],
+        true,
+    );
+    server.wait_uploaded("crash");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    client.commit(vec![write(2, 50_000, b"checkpointed")], true);
+    server.wait_uploaded("crash");
+
+    // kill -9 right after a durable commit: the commit is only in the local log.
+    let second = vec![2u8; 70_000];
+    let seq = client.commit(
+        vec![
+            create(ROOT_INO, "second", 3, Kind::File),
+            write(3, 10, &second),
+            write(2, 0, b"durable"),
+        ],
+        true,
+    );
+    server.kill();
+    assert!(
+        std::fs::read_dir(server.data_dir.join("disks/crash/wal"))
+            .unwrap()
+            .count()
+            > 0,
+        "the commit should still be local only"
+    );
+    server.restart();
+    let mut client = server
+        .connect(&server.token("crash", true), "mount-a")
+        .unwrap();
+    assert_eq!((client.head_seq, client.next_ino), (seq, 4));
+    let mut expected_first = first.clone();
+    expected_first[..7].copy_from_slice(b"durable");
+    expected_first[50_000..50_012].copy_from_slice(b"checkpointed");
+    assert_eq!(client.read(2, 0, 200_000), expected_first);
+    let mut expected_second = vec![0u8; 10];
+    expected_second.extend(&second);
+    assert_eq!(client.read(3, 0, 200_000), expected_second);
+
+    // A torn tail from an unsynced commit is cut off, not replayed.
+    server.wait_uploaded("crash");
+    let seq = client.commit(vec![write(3, 0, b"kept")], true);
+    server.kill();
+    let wal = std::fs::read_dir(server.data_dir.join("disks/crash/wal"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)
+        .unwrap()
+        .write_all(&[0x42; 33])
+        .unwrap();
+    server.restart();
+    let mut client = server
+        .connect(&server.token("crash", true), "mount-a")
+        .unwrap();
+    assert_eq!(client.head_seq, seq);
+    assert_eq!(client.read(3, 0, 4), b"kept");
+
+    // Lose the whole data dir after uploads finished: everything comes back from the store.
+    server.wait_uploaded("crash");
+    server.kill();
+    if let Some(store) = server.store.strip_prefix("file://") {
+        let checkpoints: Vec<String> = std::fs::read_dir(format!("{store}/disks/crash/ckpt"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            checkpoints
+                .iter()
+                .any(|name| name.parse::<u64>().unwrap() > 0),
+            "recovery should start from a later checkpoint: {checkpoints:?}"
+        );
+    }
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    let mut client = server
+        .connect(&server.token("crash", true), "mount-b")
+        .unwrap();
+    assert_eq!((client.head_seq, client.next_ino), (seq, 4));
+    assert_eq!(client.tree().len(), 3);
+    assert_eq!(client.read(2, 0, 200_000), expected_first);
+    expected_second[..4].copy_from_slice(b"kept");
+    assert_eq!(client.read(3, 0, 200_000), expected_second);
+    client.commit(vec![write(3, 0, b"more")], true);
+    assert_eq!(client.read(3, 0, 4), b"more");
+}
+
+/// A writer that keeps asking, a reader that stays silent and a notification connection, all on
+/// a token that expires in 3 s: the server ends each 5 s after that, and nothing goes through
+/// afterwards.
+#[test]
+fn expired_token_ends_the_connection() {
+    const TOKEN_GRACE_SECS: u64 = 5;
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/one", None).0, 201);
+    let exp = unix_now() + 3;
+    let token = |write: bool| {
+        mint_token(
+            TOKEN_SECRET.as_bytes(),
+            &Claims {
+                aud: Audience::Mount,
+                disk: "one".to_string(),
+                exp: exp,
+                iat: unix_now(),
+                write: write,
+                sub: None,
+            },
+        )
+    };
+    let mut writer = server.connect(&token(true), "writer").unwrap();
+    let mut reader = server.connect(&token(false), "reader").unwrap();
+    let mut watcher = server.watch(&token(true), "writer");
+    writer.commit(vec![create(ROOT_INO, "before", 2, Kind::File)], true);
+
+    let pull = Request::Pull {
+        since: 0,
+        release: false,
+        flushed: 0,
+        released: Vec::new(),
+        holding: Vec::new(),
+    };
+    let writer_end = loop {
+        match writer.try_request(&pull) {
+            Some(Response::Pulled { .. }) => std::thread::sleep(Duration::from_millis(200)),
+            other => break other,
+        }
+    };
+    let writer_at = unix_now();
+    let reader_end = reader.listen();
+    let reader_at = unix_now();
+    let watcher_end = loop {
+        match watcher.listen() {
+            Some(Response::Notify { .. }) => {}
+            other => break other,
+        }
+    };
+    let watcher_at = unix_now();
+    for (who, end, at) in [
+        ("writer", writer_end, writer_at),
+        ("reader", reader_end, reader_at),
+        ("watcher", watcher_end, watcher_at),
+    ] {
+        assert!(
+            matches!(
+                &end,
+                Some(Response::Error {
+                    code: libc::EKEYEXPIRED,
+                    ..
+                })
+            ),
+            "{who} got {end:?}"
+        );
+        let after = at as i64 - exp as i64;
+        assert!(
+            (TOKEN_GRACE_SECS as i64..=TOKEN_GRACE_SECS as i64 + 1).contains(&after),
+            "{who} was cut {after} s after exp"
+        );
+        eprintln!("{who}: cut {after} s after exp with {end:?}");
+    }
+
+    let late = Request::Commit {
+        id: 2,
+        seen: 0,
+        ops: vec![create(ROOT_INO, "after", 3, Kind::File)],
+        durable: true,
+    };
+    assert_eq!(writer.try_request(&late), None);
+    assert_eq!(reader.try_request(&Request::Tree), None);
+    assert_eq!(
+        server.connect(&token(true), "writer").err(),
+        Some(libc::EACCES)
+    );
+    let mut checker = server
+        .connect(&server.token("one", false), "checker")
+        .unwrap();
+    let names: Vec<Vec<u8>> = checker
+        .tree()
+        .into_iter()
+        .filter_map(|node| node.entries)
+        .flatten()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, vec![b"before".to_vec()]);
+}
+
+#[test]
+fn hostile_clients_are_refused() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/one", None).0, 201);
+    assert_eq!(server.json("PUT", "/v1/disks/two", None).0, 201);
+    let mut client = server
+        .connect(&server.token("one", true), "mount-a")
+        .unwrap();
+    client.commit(
+        vec![
+            create(ROOT_INO, "file", 2, Kind::File),
+            write(2, 0, b"safe"),
+        ],
+        true,
+    );
+
+    // Bad ops are refused whole: nothing of the commit lands.
+    let bad_ops = [
+        (create(ROOT_INO, "..", 9, Kind::File), libc::EINVAL),
+        (create(ROOT_INO, "a/b", 9, Kind::File), libc::EINVAL),
+        (create(ROOT_INO, "nul\0", 9, Kind::File), libc::EINVAL),
+        (
+            create(ROOT_INO, &"n".repeat(256), 9, Kind::File),
+            libc::ENAMETOOLONG,
+        ),
+        (create(2, "under-a-file", 9, Kind::File), libc::ENOTDIR),
+        (create(999, "orphan", 9, Kind::File), libc::ENOENT),
+        (
+            create(ROOT_INO, "root-again", ROOT_INO, Kind::Dir),
+            libc::EEXIST,
+        ),
+        (write(999, 0, b"x"), libc::ENOENT),
+        (write(ROOT_INO, 0, b"x"), libc::EISDIR),
+        (write(2, u64::MAX, b"xx"), libc::EFBIG),
+        (
+            Op::Link {
+                parent: ROOT_INO,
+                name: b"root-link".to_vec(),
+                ino: ROOT_INO,
+            },
+            libc::EPERM,
+        ),
+        (
+            Op::Unlink {
+                parent: ROOT_INO,
+                name: b"missing".to_vec(),
+            },
+            libc::ENOENT,
+        ),
+        (
+            Op::Rename {
+                parent: ROOT_INO,
+                name: b"file".to_vec(),
+                new_parent: 2,
+                new_name: b"x".to_vec(),
+            },
+            libc::ENOTDIR,
+        ),
+    ];
+    for (op, code) in bad_ops {
+        let ops = vec![
+            create(ROOT_INO, "must-not-appear", 50, Kind::File),
+            op.clone(),
+        ];
+        assert_eq!(client.commit_error(ops), code, "{op:?}");
+    }
+    assert_eq!(client.tree().len(), 2);
+    assert!(matches!(
+        client.request(&Request::Read {
+            ino: 2,
+            offset: 0,
+            len: u32::MAX
+        }),
+        Response::Error {
+            code: libc::E2BIG,
+            ..
+        }
+    ));
+    assert!(matches!(
+        client.request(&Request::Hello {
+            token: String::new(),
+            client_id: String::new(),
+            resume_at: None,
+            delegated: Vec::new(),
+        }),
+        Response::Error {
+            code: libc::EPROTO,
+            ..
+        }
+    ));
+
+    // A token is for one disk: the other disk's inodes are out of reach.
+    let mut other = server
+        .connect(&server.token("two", true), "mount-b")
+        .unwrap();
+    assert!(matches!(
+        other.request(&Request::Read {
+            ino: 2,
+            offset: 0,
+            len: 4
+        }),
+        Response::Error {
+            code: libc::ENOENT,
+            ..
+        }
+    ));
+    assert_eq!(other.commit_error(vec![write(2, 0, b"evil")]), libc::ENOENT);
+    assert_eq!(client.read(2, 0, 4), b"safe");
+
+    // Garbage, a frame before Hello, and oversized frames close that connection only.
+    let mut raw = server.raw();
+    write_frame(&mut raw, &Request::Tree).unwrap();
+    assert!(matches!(
+        read_frame::<Response>(&mut raw).unwrap(),
+        Response::Error {
+            code: libc::EPROTO,
+            ..
+        }
+    ));
+    let mut raw = server.raw();
+    raw.write_all(&u32::MAX.to_le_bytes()).unwrap();
+    assert!(read_frame::<Response>(&mut raw).is_err());
+    let mut raw = server.raw();
+    raw.write_all(&[
+        9, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ])
+    .unwrap();
+    assert!(matches!(
+        read_frame::<Response>(&mut raw).unwrap(),
+        Response::Error {
+            code: libc::EPROTO,
+            ..
+        }
+    ));
+    let mut raw = server.raw();
+    write_frame(
+        &mut raw,
+        &Request::Hello {
+            token: server.token("two", false),
+            client_id: "mount-c".to_string(),
+            resume_at: None,
+            delegated: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_frame::<Response>(&mut raw).unwrap(),
+        Response::Welcome { .. }
+    ));
+    raw.write_all(&((MAX_FRAME_BYTES + 1) as u32).to_le_bytes())
+        .unwrap();
+    assert!(matches!(
+        read_frame::<Response>(&mut raw).unwrap(),
+        Response::Error {
+            code: libc::EPROTO,
+            ..
+        }
+    ));
+    assert_eq!(client.read(2, 0, 4), b"safe");
+
+    // A dropped writer keeps its lease for the grace period, and its client id can resume.
+    client.pull(0, false);
+    let head_seq = client.head_seq;
+    drop(client);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let resumed = server
+        .connect_at(&server.token("one", true), "mount-a", Some(head_seq))
+        .unwrap();
+    assert_eq!(resumed.lease, Lease::Whole);
+    drop(resumed);
+
+    // An API write and a new mount both wait out the grace of the holder that went away.
+    let dropped = std::time::Instant::now();
+    assert_eq!(
+        server
+            .http("PUT", "/v1/disks/one/file?path=/api", Some(b"x"), &[])
+            .0,
+        200
+    );
+    let waited = dropped.elapsed();
+    assert!(
+        waited > std::time::Duration::from_secs(4) && waited < std::time::Duration::from_secs(7),
+        "the API write waited {waited:?}"
+    );
+    assert_eq!(
+        server
+            .connect(&server.token("one", true), "mount-z")
+            .map(|client| client.lease),
+        Ok(Lease::Whole)
+    );
+
+    // The holder that went away comes back too late: the API write changed the tree.
+    let late = server
+        .connect_at(&server.token("one", true), "mount-a", Some(head_seq))
+        .unwrap();
+    assert_eq!(late.lease, Lease::ReadOnly);
+}
+
+#[test]
+fn resent_commit_is_applied_once() {
+    let mut server = Harness::start(&["--checkpoint-secs", "1"]);
+    assert_eq!(server.json("PUT", "/v1/disks/idem", None).0, 201);
+    let mut client = server
+        .connect(&server.token("idem", true), "mount-a")
+        .unwrap();
+    assert_eq!(client.last_commit, 0);
+    let first = vec![create(ROOT_INO, "file", 2, Kind::File), write(2, 0, b"one")];
+    let seq = client.commit_as(1, first.clone(), true);
+    assert_eq!(client.commit_as(1, first.clone(), true), seq);
+    let seq = client.commit_as(2, vec![write(2, 3, b"two")], true);
+    assert_eq!(client.commit_as(1, first.clone(), false), seq);
+    assert_eq!(client.commit_as(2, vec![write(2, 0, b"XXXXXX")], true), seq);
+    assert_eq!(client.read(2, 0, 100), b"onetwo");
+    assert!(matches!(
+        client.request(&Request::Commit {
+            id: 0,
+            seen: 0,
+            ops: Vec::new(),
+            durable: false
+        }),
+        Response::Error {
+            code: libc::EINVAL,
+            ..
+        }
+    ));
+
+    // The id survives kill -9: it is replayed from the local log.
+    server.kill();
+    server.restart();
+    let mut client = server
+        .connect(&server.token("idem", true), "mount-a")
+        .unwrap();
+    assert_eq!((client.last_commit, client.head_seq), (2, seq));
+    assert_eq!(client.commit_as(2, vec![write(2, 0, b"XXXXXX")], true), seq);
+    assert_eq!(client.read(2, 0, 100), b"onetwo");
+    assert_eq!(
+        client.commit_as(3, vec![write(2, 6, b"three")], true),
+        seq + 1
+    );
+
+    // It survives losing the data dir: it comes back from a checkpoint and the segments after it.
+    server.wait_uploaded("idem");
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert_eq!(
+        client.commit_as(4, vec![write(2, 11, b"four")], true),
+        seq + 2
+    );
+    server.wait_uploaded("idem");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        client.commit_as(5, vec![write(2, 15, b"five")], true),
+        seq + 3
+    );
+    server.wait_uploaded("idem");
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    let mut client = server
+        .connect(&server.token("idem", true), "mount-a")
+        .unwrap();
+    assert_eq!((client.last_commit, client.head_seq), (5, seq + 3));
+    assert_eq!(
+        client.commit_as(5, vec![write(2, 0, b"XXXXXX")], true),
+        seq + 3
+    );
+    assert_eq!(
+        client.commit_as(4, vec![write(2, 0, b"XXXXXX")], true),
+        seq + 3
+    );
+    assert_eq!(client.read(2, 0, 100), b"onetwothreefourfive");
+    client.bye();
+
+    // Ids are per client: another mount starts from 0 and its first commit is applied.
+    let mut other = server
+        .connect(&server.token("idem", true), "mount-b")
+        .unwrap();
+    assert_eq!(other.last_commit, 0);
+    assert_eq!(other.commit_as(1, vec![write(2, 0, b"ONE")], true), seq + 4);
+    assert_eq!(other.read(2, 0, 6), b"ONEtwo");
+}
+
+#[test]
+fn garbage_collection_deletes_dead_segments() {
+    let mut server = Harness::start(&["--checkpoint-secs", "1"]);
+    assert_eq!(server.json("PUT", "/v1/disks/gc", None).0, 201);
+    let mut client = server
+        .connect(&server.token("gc", true), "mount-a")
+        .unwrap();
+    let (ones, twos, threes) = (vec![1u8; 100_000], vec![2u8; 100_000], vec![3u8; 100_000]);
+    client.commit(
+        vec![create(ROOT_INO, "a", 2, Kind::File), write(2, 0, &ones)],
+        true,
+    );
+    server.wait_uploaded("gc");
+    client.commit(
+        vec![create(ROOT_INO, "b", 3, Kind::File), write(3, 0, &twos)],
+        true,
+    );
+    server.wait_uploaded("gc");
+    let taken = std::thread::scope(|scope| {
+        let body = Some(serde_json::json!({ "name": "keep" }));
+        let taking = scope.spawn(|| server.json("POST", "/v1/disks/gc/snapshots", body));
+        client.answer_flush();
+
+        taking.join().unwrap().0
+    });
+    assert_eq!(taken, 201);
+    client.commit(vec![write(2, 0, &threes)], true);
+    server.wait_uploaded("gc");
+    let unlinked = client.commit(
+        vec![
+            Op::Unlink {
+                parent: ROOT_INO,
+                name: b"b".to_vec(),
+            },
+            create(ROOT_INO, "tick", 4, Kind::File),
+        ],
+        true,
+    );
+    // The mount pulls past the unlink and does not hold b, so the server lets b's bytes go.
+    client.pull(unlinked, false);
+    server.wait_uploaded("gc");
+    let branch = serde_json::json!({ "new_disk": "gc-old", "from_snapshot": "keep" });
+    assert_eq!(
+        server.json("POST", "/v1/disks/gc/branches", Some(branch)).0,
+        201
+    );
+
+    // Checkpoints have to pass the dead segments before they may go.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while server.json("GET", "/v1/disks/gc", None).1["gc_horizon"]
+        .as_u64()
+        .unwrap()
+        < 4
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "checkpoints never passed seq 4"
+        );
+        client.commit(vec![write(4, 0, b"tick")], true);
+        server.wait_uploaded("gc");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let collect = |server: &Harness| {
+        server.json("POST", "/v1/disks/gc/gc", None);
+        let (status, collected) = server.json("POST", "/v1/disks/gc/gc", None);
+        assert_eq!(status, 200);
+
+        collected["segments"].as_u64().unwrap()
+    };
+    let segment = |server: &Harness, obj: u64| {
+        server
+            .store
+            .strip_prefix("file://")
+            .map(|store| std::path::Path::new(&format!("{store}/disks/gc/seg/{obj:020}")).exists())
+    };
+
+    // Pinned by the snapshot and by the branch made from it: segments 1 and 2 stay.
+    let pinned = collect(&server);
+    assert_ne!(segment(&server, 1), Some(false));
+    assert_ne!(segment(&server, 2), Some(false));
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/gc/snapshots/keep", None).0,
+        204
+    );
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/gc/snapshots/keep", None).0,
+        404
+    );
+    server.wait_uploaded("gc");
+    collect(&server);
+    assert_ne!(segment(&server, 1), Some(false));
+    assert_ne!(segment(&server, 2), Some(false));
+    assert_eq!(
+        server.http("GET", "/v1/disks/gc-old/file?path=/a", None, &[]),
+        (200, ones.clone())
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/gc-old/file?path=/b", None, &[]),
+        (200, twos.clone())
+    );
+
+    // Nothing points into them once the branch is gone: they are deleted, the rest still reads.
+    assert_eq!(server.json("DELETE", "/v1/disks/gc-old", None).0, 204);
+    assert!(
+        collect(&server) < pinned,
+        "the store holds no fewer segments than before"
+    );
+    assert_ne!(segment(&server, 1), Some(true));
+    assert_ne!(segment(&server, 2), Some(true));
+    assert_ne!(segment(&server, 3), Some(false));
+    assert!(
+        !server
+            .data_dir
+            .join("disks/gc/seg/00000000000000000001")
+            .exists()
+    );
+    assert_eq!(client.read(2, 0, 200_000), threes);
+    assert_eq!(client.read(4, 0, 10), b"tick");
+    assert_eq!(client.tree().len(), 3);
+
+    // Recovery from the store alone does not need the deleted segments.
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    let mut client = server
+        .connect(&server.token("gc", true), "mount-a")
+        .unwrap();
+    assert_eq!(client.read(2, 0, 200_000), threes);
+    assert_eq!(client.read(4, 0, 10), b"tick");
+    assert_eq!(client.tree().len(), 3);
+}
+
+/// Create, snapshot, branch, restore and snapshot delete are acknowledged from the data dir.
+/// The server here never uploads on its own, so every kill -9 hits before the store saw a thing.
+#[test]
+fn lifecycle_survives_a_crash_before_upload() {
+    const NEVER: &[&str] = &["--upload-delay-ms", "3600000"];
+    let mut server = Harness::start(NEVER);
+    let stored = |server: &Harness, disk: &str| {
+        server
+            .store
+            .strip_prefix("file://")
+            .map(|store| std::path::Path::new(&format!("{store}/disks/{disk}")).exists())
+    };
+
+    // A new disk and its first commits.
+    assert_eq!(server.json("PUT", "/v1/disks/local", None).0, 201);
+    let mut client = server
+        .connect(&server.token("local", true), "mount-a")
+        .unwrap();
+    client.commit(
+        vec![
+            create(ROOT_INO, "file", 2, Kind::File),
+            write(2, 0, b"version one"),
+        ],
+        true,
+    );
+    client.bye();
+    assert_ne!(stored(&server, "local"), Some(true));
+    server.kill();
+    server.restart();
+    assert_eq!(
+        server.json("GET", "/v1/disks", None).1["disks"],
+        serde_json::json!(["local"])
+    );
+    assert_eq!(server.json("PUT", "/v1/disks/local", None).0, 200);
+    assert_eq!(
+        server.http("GET", "/v1/disks/local/file?path=/file", None, &[]),
+        (200, b"version one".to_vec())
+    );
+
+    // A snapshot, then a change after it.
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/local/snapshots",
+                Some(serde_json::json!({ "name": "one" }))
+            )
+            .0,
+        201
+    );
+    assert_eq!(
+        server
+            .http(
+                "PUT",
+                "/v1/disks/local/file?path=/file",
+                Some(b"version two"),
+                &[]
+            )
+            .0,
+        200
+    );
+    server.kill();
+    server.restart();
+    let (_, listed) = server.json("GET", "/v1/disks/local/snapshots", None);
+    assert_eq!(
+        (
+            listed["snapshots"][0]["name"].as_str(),
+            listed["snapshots"][0]["in_store"].as_bool()
+        ),
+        (Some("one"), Some(false))
+    );
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/local/snapshots",
+                Some(serde_json::json!({ "name": "one" }))
+            )
+            .0,
+        409
+    );
+    assert_eq!(
+        paths(&server.json("GET", "/v1/disks/local/diff?from=one", None).1),
+        vec![("/file".to_string(), "changed".to_string())]
+    );
+
+    // A branch of the snapshot and a branch of the head.
+    let old = serde_json::json!({ "new_disk": "branch-one", "from_snapshot": "one" });
+    assert_eq!(
+        server.json("POST", "/v1/disks/local/branches", Some(old)).0,
+        201
+    );
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/local/branches",
+                Some(serde_json::json!({ "new_disk": "branch-head" }))
+            )
+            .0,
+        201
+    );
+    server.kill();
+    server.restart();
+    assert_eq!(
+        server.json("GET", "/v1/disks", None).1["disks"],
+        serde_json::json!(["branch-head", "branch-one", "local"])
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/branch-one/file?path=/file", None, &[]),
+        (200, b"version one".to_vec())
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/branch-head/file?path=/file", None, &[]),
+        (200, b"version two".to_vec())
+    );
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/local/branches",
+                Some(serde_json::json!({ "new_disk": "branch-head" }))
+            )
+            .0,
+        409
+    );
+    assert_eq!(server.json("DELETE", "/v1/disks/local", None).0, 409);
+
+    // A restore.
+    assert_eq!(
+        server
+            .json("POST", "/v1/disks/local/snapshots/one/restore", None)
+            .0,
+        200
+    );
+    server.kill();
+    server.restart();
+    assert_eq!(
+        server.http("GET", "/v1/disks/local/file?path=/file", None, &[]),
+        (200, b"version one".to_vec())
+    );
+
+    // A snapshot delete.
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/local/snapshots",
+                Some(serde_json::json!({ "name": "two" }))
+            )
+            .0,
+        201
+    );
+    assert_eq!(
+        server
+            .json("DELETE", "/v1/disks/local/snapshots/one", None)
+            .0,
+        204
+    );
+    server.kill();
+    server.restart();
+    let (_, listed) = server.json("GET", "/v1/disks/local/snapshots", None);
+    assert_eq!(listed["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["snapshots"][0]["name"], "two");
+    assert_eq!(
+        server
+            .json("POST", "/v1/disks/local/snapshots/one/restore", None)
+            .0,
+        404
+    );
+    for disk in ["local", "branch-one", "branch-head"] {
+        assert_ne!(
+            stored(&server, disk),
+            Some(true),
+            "{disk} reached the store though uploads were held back"
+        );
+    }
+
+    // With uploads on, all of it reaches the store and survives losing the data dir.
+    server.kill();
+    server.restart_with(&[]);
+    for disk in ["local", "branch-one", "branch-head"] {
+        server.wait_uploaded(disk);
+    }
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    assert_eq!(
+        server.json("GET", "/v1/disks", None).1["disks"],
+        serde_json::json!(["branch-head", "branch-one", "local"])
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/local/file?path=/file", None, &[]),
+        (200, b"version one".to_vec())
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/branch-one/file?path=/file", None, &[]),
+        (200, b"version one".to_vec())
+    );
+    assert_eq!(
+        server.http("GET", "/v1/disks/branch-head/file?path=/file", None, &[]),
+        (200, b"version two".to_vec())
+    );
+    server.wait_uploaded("local");
+    let (_, listed) = server.json("GET", "/v1/disks/local/snapshots", None);
+    assert_eq!(
+        (
+            listed["snapshots"].as_array().unwrap().len(),
+            listed["snapshots"][0]["name"].as_str()
+        ),
+        (1, Some("two"))
+    );
+    assert_eq!(listed["snapshots"][0]["in_store"], true);
+    assert_eq!(
+        server
+            .json("POST", "/v1/disks/local/snapshots/two/restore", None)
+            .0,
+        200
+    );
+    assert_eq!(server.json("DELETE", "/v1/disks/local", None).0, 409);
+    assert_eq!(server.json("DELETE", "/v1/disks/branch-one", None).0, 204);
+    assert_eq!(server.json("DELETE", "/v1/disks/branch-head", None).0, 204);
+    assert_eq!(server.json("DELETE", "/v1/disks/local", None).0, 204);
+}
+
+/// A disk id is reserved in the store by its owner object. A disk made locally whose id turns
+/// out to be taken there never uploads and stops taking writes.
+#[test]
+fn new_disk_loses_to_an_owner_already_in_the_store() {
+    let mut server = Harness::start(&["--upload-delay-ms", "3600000"]);
+    let Some(store) = server.store.strip_prefix("file://").map(str::to_string) else {
+        return;
+    };
+    assert_eq!(server.json("PUT", "/v1/disks/taken", None).0, 201);
+    let mut client = server
+        .connect(&server.token("taken", true), "mount-a")
+        .unwrap();
+    client.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], true);
+    server.kill();
+    std::fs::create_dir_all(format!("{store}/disks/taken")).unwrap();
+    std::fs::write(
+        format!("{store}/disks/taken/owner"),
+        r#"{"instance":"another-server","epoch":1,"origin":"another-disk"}"#,
+    )
+    .unwrap();
+    server.restart_with(&[]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while server.json("GET", "/v1/disks/taken", None).1["fenced"] != true {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the disk was never fenced"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut client = server
+        .connect(&server.token("taken", true), "mount-a")
+        .unwrap();
+    assert_eq!(
+        client.commit_error(vec![create(ROOT_INO, "more", 3, Kind::File)]),
+        libc::ESTALE
+    );
+    assert!(!std::path::Path::new(&format!("{store}/disks/taken/ckpt")).exists());
+    assert!(!std::path::Path::new(&format!("{store}/disks/taken/seg")).exists());
+}
+
+#[test]
+fn upload_starts_within_a_second_under_continuous_commits() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/busy", None).0, 201);
+    let mut client = server
+        .connect(&server.token("busy", true), "mount-a")
+        .unwrap();
+    client.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], false);
+    let started = std::time::Instant::now();
+    let mut first_upload = None;
+    let mut offset = 0;
+    while started.elapsed() < std::time::Duration::from_secs(4) {
+        client.commit(vec![write(2, offset, b"tick")], false);
+        offset += 4;
+        let uploaded = server.json("GET", "/v1/disks/busy", None).1["uploaded_seq"]
+            .as_u64()
+            .unwrap();
+        if uploaded > 0 && first_upload.is_none() {
+            first_upload = Some(started.elapsed());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let first_upload = first_upload.expect("nothing was uploaded while commits kept arriving");
+    eprintln!("first upload {first_upload:?} after the first commit");
+    assert!(
+        first_upload < std::time::Duration::from_millis(1500),
+        "the first upload took {first_upload:?}"
+    );
+}
+
+/// A notification connection hears the commits of others, a recall of its own whole lease and
+/// a flush that a snapshot asks for, without asking. It is refused for a bad token like
+/// `Hello` is.
+#[test]
+fn watchers_are_told_when_to_pull() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/told", None).0, 201);
+    let token = server.token("told", true);
+    let mut first = server.connect(&token, "mount-a").unwrap();
+    let mut first_hears = server.watch(&token, "mount-a");
+    let mut reader_hears = server.watch(&server.token("told", false), "reader");
+    assert_eq!(first_hears.until(false), first.head_seq);
+    assert_eq!(reader_hears.until(false), first.head_seq);
+
+    // A commit is news to every other mount, not to the one that made it.
+    let seq = first.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], false);
+    assert_eq!(reader_hears.until(false), seq);
+
+    // A second writer: the holder hears at once that it is wanted, and shares.
+    let asked = std::time::Instant::now();
+    let mut second = std::thread::scope(|scope| {
+        let joining = scope.spawn(|| server.connect(&token, "mount-b").unwrap());
+        first_hears.until(true);
+        assert!(first.pull(first.head_seq, false).1);
+        assert_eq!(first.pull(first.head_seq, true).0, Lease::Shared);
+
+        joining.join().unwrap()
+    });
+    assert_eq!(second.lease, Lease::Shared);
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        asked.elapsed()
+    );
+    let theirs = second.commit(vec![write(2, 0, b"from b")], false);
+    assert_eq!(first_hears.until(false), theirs);
+
+    // A snapshot asks every writer to flush and waits for both.
+    let mut second_hears = server.watch(&token, "mount-b");
+    second_hears.until(false);
+    let status = std::thread::scope(|scope| {
+        let body = Some(serde_json::json!({ "name": "told" }));
+        let taking = scope.spawn(|| server.json("POST", "/v1/disks/told/snapshots", body).0);
+        second_hears.until(true);
+        first.answer_flush();
+        second.answer_flush();
+
+        taking.join().unwrap()
+    });
+    assert_eq!(status, 201);
+
+    let forged = mint_token(
+        b"not the secret",
+        &Claims {
+            aud: Audience::Mount,
+            disk: "told".to_string(),
+            exp: unix_now() + 60,
+            iat: unix_now(),
+            write: true,
+            sub: None,
+        },
+    );
+    assert!(matches!(
+        server.watch(&forged, "mount-c").listen(),
+        Some(Response::Error {
+            code: libc::EACCES,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn writers_share_a_disk() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/duo", None).0, 201);
+    let token = server.token("duo", true);
+    let mut first = server.connect(&token, "mount-a").unwrap();
+    assert_eq!(first.lease, Lease::Whole);
+    first.commit(
+        vec![
+            create(ROOT_INO, "file", 2, Kind::File),
+            write(2, 0, b"from a"),
+        ],
+        false,
+    );
+
+    // A second writer waits in Hello until the holder of the whole lease has shared it.
+    let asked = std::time::Instant::now();
+    let joined = std::thread::scope(|scope| {
+        let joining = scope.spawn(|| server.connect(&token, "mount-b").unwrap());
+        let mut recalled = false;
+        while !recalled {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            recalled = first.pull(first.head_seq, false).1;
+        }
+        assert!(!joining.is_finished());
+        first.commit(vec![write(2, 6, b", flushed")], false);
+        assert_eq!(first.pull(first.head_seq, true).0, Lease::Shared);
+
+        joining.join().unwrap()
+    });
+    let mut second = joined;
+    assert_eq!(second.lease, Lease::Shared);
+    assert!(asked.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(second.read(2, 0, 100), b"from a, flushed");
+    let status = server.json("GET", "/v1/disks/duo", None).1;
+    assert_eq!(
+        (status["lease_holder"].as_str(), status["writers"].as_u64()),
+        (None, Some(2))
+    );
+
+    // The server picks inode numbers, so two writers never pick the same one, and the second
+    // to make a name gets EEXIST.
+    let ours = first.commit_create(ROOT_INO, "ours", Kind::File);
+    let theirs = second.commit_create(ROOT_INO, "theirs", Kind::Dir);
+    assert_eq!((ours, theirs), (3, 4));
+    assert_eq!(
+        second.commit_error(vec![create(ROOT_INO, "ours", 0, Kind::File)]),
+        libc::EEXIST
+    );
+
+    // A pull names what the others changed, as it is now, and not the caller's own changes.
+    second.commit(vec![write(2, 0, b"FROM B")], false);
+    let seen = first.head_seq;
+    let (lease, recall, changes) = first.pull(seen, false);
+    let changes = changes.unwrap();
+    assert_eq!((lease, recall), (Lease::Shared, false));
+    let inos: Vec<u64> = changes.iter().map(|changed| changed.ino).collect();
+    assert_eq!(inos, vec![ROOT_INO, 2, 4]);
+    let root = changes[0].node.as_ref().unwrap().entries.as_ref().unwrap();
+    assert_eq!(root.len(), 3);
+    assert_eq!(
+        changes[1].data,
+        byeol::proto::Overwrite::Ranges(vec![(0, 6)])
+    );
+    assert_eq!(changes[1].node.as_ref().unwrap().attr.size, 15);
+    assert_eq!(first.pull(first.head_seq, false).2, Some(Vec::new()));
+    assert_eq!(first.pull(u64::MAX, false).2, None);
+
+    // Data that a writer kept back for a file someone else has removed is dropped, not refused.
+    second.commit(
+        vec![Op::Unlink {
+            parent: ROOT_INO,
+            name: b"file".to_vec(),
+        }],
+        false,
+    );
+    first.commit(vec![write(2, 0, b"too late"), write(3, 0, b"kept")], false);
+    assert_eq!(first.read(3, 0, 10), b"kept");
+    let changes = first.pull(first.head_seq, false).2.unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|changed| changed.ino == 2 && changed.node.is_none())
+    );
+
+    // An API write goes in as one more shared writer, and API reads see every commit. The
+    // directory the second writer made is delegated to it: the write waits until it is given up.
+    let delegations =
+        |server: &Harness| server.json("GET", "/v1/disks/duo", None).1["delegations"].as_u64();
+    assert_eq!(delegations(&server), Some(1));
+    let started = std::time::Instant::now();
+    let (put, recalled) = std::thread::scope(|scope| {
+        let api = scope.spawn(|| {
+            server
+                .http(
+                    "PUT",
+                    "/v1/disks/duo/file?path=/theirs/api",
+                    Some(b"api"),
+                    &[],
+                )
+                .0
+        });
+        let recalled = second.answer_recall();
+
+        (api.join().unwrap(), recalled)
+    });
+    assert_eq!((put, recalled), (200, vec![theirs]));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(delegations(&server), Some(0));
+    assert_eq!(
+        server.http("GET", "/v1/disks/duo/file?path=/ours", None, &[]),
+        (200, b"kept".to_vec())
+    );
+    let api_ino = listed(&server, "duo", "/theirs", "api").0;
+    let changes = second.pull(second.head_seq, false).2.unwrap();
+    assert!(changes.iter().any(|changed| changed.ino == api_ino));
+
+    // Ten seconds after the other writer left, the one that stayed has the whole lease again.
+    second.bye();
+    let left = std::time::Instant::now();
+    while first.pull(first.head_seq, false).0 != Lease::Whole {
+        assert!(left.elapsed() < std::time::Duration::from_secs(15));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let waited = left.elapsed();
+    assert!(waited > std::time::Duration::from_secs(9), "{waited:?}");
+    let status = server.json("GET", "/v1/disks/duo", None).1;
+    assert_eq!(status["lease_holder"].as_str(), Some("mount-a"));
+
+    // A holder that stops answering is passed over after the grace. What it sends later is
+    // refused, and it cannot have the whole lease back once someone else changed the tree.
+    // An open notification connection of the holder is no sign of life.
+    let _first_hears = server.watch(&token, "mount-a");
+    let stale_at = first.head_seq;
+    let asked = std::time::Instant::now();
+    let mut third = server.connect(&token, "mount-c").unwrap();
+    let waited = asked.elapsed();
+    assert_eq!(third.lease, Lease::Whole);
+    assert!(
+        waited > std::time::Duration::from_secs(4) && waited < std::time::Duration::from_secs(7),
+        "{waited:?}"
+    );
+    assert_eq!(
+        first.commit_error(vec![write(3, 0, b"stale")]),
+        libc::ESTALE
+    );
+    assert_eq!(first.pull(first.head_seq, false).0, Lease::ReadOnly);
+    third.commit(vec![write(3, 0, b"new!")], true);
+    drop(first);
+    let back = server
+        .connect_at(&token, "mount-a", Some(stale_at))
+        .unwrap();
+    assert_eq!(back.lease, Lease::ReadOnly);
+    assert_eq!(third.read(3, 0, 10), b"new!");
+}
+
+#[test]
+fn api_creates_take_the_owner_of_their_parent() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/own?mode=511", None).0, 201);
+    let put = |path: &str| {
+        server
+            .http(
+                "PUT",
+                &format!("/v1/disks/own/file?path={path}"),
+                Some(b"x"),
+                &[],
+            )
+            .0
+    };
+
+    // Under a 0777 root every new directory is 0777 too, so a mount user can write in it.
+    assert_eq!(put("/open/deep/file"), 200);
+    assert_eq!(listed(&server, "own", "/", "open").2, 0o777);
+    assert_eq!(
+        listed(&server, "own", "/open", "deep"),
+        (3, "dir".to_string(), 0o777, 0, 0)
+    );
+    assert_eq!(
+        listed(&server, "own", "/open/deep", "file"),
+        (4, "file".to_string(), 0o644, 0, 0)
+    );
+
+    // A directory a mount user made hands its owner and mode to what the API puts in it.
+    let mut mount = server
+        .connect(&server.token("own", true), "mount-a")
+        .unwrap();
+    mount.commit(
+        vec![Op::Create {
+            parent: ROOT_INO,
+            name: b"team".to_vec(),
+            ino: 0,
+            kind: Kind::Dir,
+            mode: 0o750,
+            uid: 1000,
+            gid: 2000,
+            target: None,
+            mtime_ns: 1,
+        }],
+        true,
+    );
+    mount.bye();
+    assert_eq!(put("/team/sub/file"), 200);
+    assert_eq!(
+        listed(&server, "own", "/team", "sub"),
+        (6, "dir".to_string(), 0o750, 1000, 2000)
+    );
+    assert_eq!(
+        listed(&server, "own", "/team/sub", "file"),
+        (7, "file".to_string(), 0o644, 1000, 2000)
+    );
+
+    // Values in the request win: the owner for everything it creates, the mode for the file.
+    assert_eq!(put("/team/mine/file&uid=7&gid=8&mode=384"), 200);
+    assert_eq!(
+        listed(&server, "own", "/team", "mine"),
+        (8, "dir".to_string(), 0o750, 7, 8)
+    );
+    assert_eq!(
+        listed(&server, "own", "/team/mine", "file"),
+        (9, "file".to_string(), 0o600, 7, 8)
+    );
+
+    // Writing a file again keeps its owner and mode.
+    assert_eq!(put("/team/mine/file"), 200);
+    assert_eq!(
+        listed(&server, "own", "/team/mine", "file"),
+        (9, "file".to_string(), 0o600, 7, 8)
+    );
+}
+
+#[test]
+fn api_renames_files_and_directories() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/moves?mode=511", None).0, 201);
+    let put = |path: &str, body: &[u8]| {
+        let path = format!("/v1/disks/moves/file?path={path}");
+        assert_eq!(server.http("PUT", &path, Some(body), &[]).0, 200);
+    };
+    let get = |path: &str| {
+        server.http(
+            "GET",
+            &format!("/v1/disks/moves/file?path={path}"),
+            None,
+            &[],
+        )
+    };
+    let rename = |from: &str, to: &str| {
+        server
+            .json(
+                "POST",
+                "/v1/disks/moves/rename",
+                Some(serde_json::json!({ "from": from, "to": to })),
+            )
+            .0
+    };
+    put("/docs/a.txt&mode=384&uid=1000&gid=1000", b"first");
+    put("/docs/b.txt", b"second");
+    let moved = listed(&server, "moves", "/docs", "a.txt");
+
+    // A rename a mount is holding the whole lease for waits until the mount has shared it, and
+    // the mount then learns of it like any other writer's change.
+    let mut mount = server
+        .connect(&server.token("moves", true), "mount-a")
+        .unwrap();
+    assert_eq!(mount.lease, Lease::Whole);
+    std::thread::scope(|scope| {
+        let renaming = scope.spawn(|| rename("/docs/a.txt", "/docs/c.txt"));
+        while !mount.pull(mount.head_seq, false).1 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!renaming.is_finished());
+        assert_eq!(mount.pull(mount.head_seq, true).0, Lease::Shared);
+        assert_eq!(renaming.join().unwrap(), 200);
+    });
+    let changes = mount.pull(mount.head_seq, false).2.unwrap();
+    let docs = listed(&server, "moves", "/", "docs").0;
+    let entries = changes
+        .iter()
+        .find(|changed| changed.ino == docs)
+        .and_then(|changed| changed.node.as_ref()?.entries.clone())
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|(name, ino)| name == b"c.txt" && *ino == moved.0)
+    );
+    assert!(!entries.iter().any(|(name, _)| name == b"a.txt"));
+
+    // The file keeps its inode, mode and owner, and its bytes.
+    assert_eq!(listed(&server, "moves", "/docs", "c.txt"), moved);
+    assert_eq!(get("/docs/c.txt"), (200, b"first".to_vec()));
+    assert_eq!(get("/docs/a.txt").0, 404);
+
+    // A file at the destination is replaced, in the same commit.
+    assert_eq!(rename("/docs/c.txt", "/docs/b.txt"), 200);
+    assert_eq!(listed(&server, "moves", "/docs", "b.txt"), moved);
+    assert_eq!(get("/docs/b.txt"), (200, b"first".to_vec()));
+    assert_eq!(get("/docs/c.txt").0, 404);
+
+    // A directory moves with what is in it, and missing directories above the destination are
+    // created the way an upload creates them.
+    let docs_before = listed(&server, "moves", "/", "docs");
+    assert_eq!(rename("/docs", "/archive/2026/docs"), 200);
+    assert_eq!(
+        listed(&server, "moves", "/archive/2026", "docs"),
+        docs_before
+    );
+    assert_eq!(listed(&server, "moves", "/", "archive").2, 0o777);
+    assert_eq!(get("/archive/2026/docs/b.txt"), (200, b"first".to_vec()));
+    assert_eq!(get("/docs/b.txt").0, 404);
+
+    // Refusals leave nothing behind: no source, into itself, onto a full directory, a file
+    // onto a directory, the root, and names that climb out.
+    assert_eq!(rename("/missing", "/new/place/x"), 404);
+    assert_eq!(
+        server
+            .json("GET", "/v1/disks/moves/files?path=/new", None)
+            .0,
+        404
+    );
+    assert_eq!(rename("/archive", "/archive/2026/inside"), 400);
+    put("/full/keep", b"k");
+    assert_eq!(rename("/full", "/archive/2026"), 409);
+    assert_eq!(rename("/full/keep", "/archive"), 400);
+    assert_eq!(rename("/", "/anywhere"), 400);
+    assert_eq!(rename("/full", "/"), 400);
+    assert_eq!(rename("/full/keep", "/full/../escape"), 400);
+    assert_eq!(rename("/full/keep", "/full/keep"), 200);
+    assert_eq!(get("/full/keep"), (200, b"k".to_vec()));
+    assert_eq!(
+        server
+            .json(
+                "POST",
+                "/v1/disks/missing/rename",
+                Some(serde_json::json!({ "from": "/a", "to": "/b" }))
+            )
+            .0,
+        404
+    );
+    mount.bye();
+}
+
+/// Appends through the API land at the end the server has, in one commit each: two appenders
+/// never lose each other's bytes, and a mount holding the whole lease shares it first. A mode
+/// change leaves the bytes alone.
+#[test]
+fn api_appends_and_mode_changes() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/logs?mode=511", None).0, 201);
+    let append = |query: &str, body: &[u8]| {
+        let path = format!("/v1/disks/logs/file?path={query}&append=1");
+        let (status, answer) = server.http("POST", &path, Some(body), &[]);
+
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&answer).unwrap_or_default(),
+        )
+    };
+    let get = |path: &str| {
+        server.http(
+            "GET",
+            &format!("/v1/disks/logs/file?path={path}"),
+            None,
+            &[],
+        )
+    };
+    let chmod = |query: &str| {
+        let path = format!("/v1/disks/logs/file?path={query}");
+
+        server.http("PATCH", &path, None, &[]).0
+    };
+
+    // A missing file is refused unless the append may create it, which it does as a PUT would.
+    assert_eq!(append("/var/log/app.log", b"lost").0, 404);
+    let created = append(
+        "/var/log/app.log&create=1&mode=416&uid=1000&gid=1000",
+        b"start\n",
+    );
+    assert_eq!((created.0, created.1["size"].as_u64()), (200, Some(6)));
+    let put = "/v1/disks/logs/file?path=/var/log/put.log&mode=416&uid=1000&gid=1000";
+    assert_eq!(server.http("PUT", put, Some(b"start\n"), &[]).0, 200);
+    let made = listed(&server, "logs", "/var/log", "app.log");
+    let like = listed(&server, "logs", "/var/log", "put.log");
+    assert_eq!(
+        (&made.1, made.2, made.3, made.4),
+        (&like.1, like.2, like.3, like.4)
+    );
+    assert_eq!(made.2, 0o640);
+    assert_eq!(append("/var/log", b"x").0, 400);
+    assert_eq!(
+        server
+            .http(
+                "POST",
+                "/v1/disks/logs/file?path=/var/log/app.log",
+                Some(b"x"),
+                &[]
+            )
+            .0,
+        400
+    );
+
+    // Two appenders at once: every line lands whole, each appender's lines in its order.
+    const LINES: usize = 200;
+    std::thread::scope(|scope| {
+        for writer in ["a", "b"] {
+            scope.spawn(move || {
+                for line in 0..LINES {
+                    let body = format!("{writer}-{line:04}\n");
+                    assert_eq!(append("/var/log/app.log", body.as_bytes()).0, 200);
+                }
+            });
+        }
+    });
+    let (status, body) = get("/var/log/app.log");
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1 + 2 * LINES, "{text}");
+    for writer in ["a", "b"] {
+        let own: Vec<String> = lines
+            .iter()
+            .filter(|line| line.starts_with(writer))
+            .map(|line| line.to_string())
+            .collect();
+        let wanted: Vec<String> = (0..LINES)
+            .map(|line| format!("{writer}-{line:04}"))
+            .collect();
+        assert_eq!(own, wanted);
+    }
+
+    // An append while a mount holds the whole lease waits until the mount has shared it.
+    let mut mount = server
+        .connect(&server.token("logs", true), "mount-a")
+        .unwrap();
+    assert_eq!(mount.lease, Lease::Whole);
+    std::thread::scope(|scope| {
+        let appending = scope.spawn(|| append("/var/log/app.log", b"after the recall\n"));
+        while !mount.pull(mount.head_seq, false).1 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!appending.is_finished());
+        assert_eq!(mount.pull(mount.head_seq, true).0, Lease::Shared);
+        let (status, answer) = appending.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(answer["size"].as_u64(), Some(text.len() as u64 + 17));
+    });
+    mount.bye();
+
+    // A mode change touches the mode only.
+    let before = get("/var/log/app.log");
+    assert_eq!(chmod("/var/log/app.log&mode=384"), 200);
+    assert_eq!(listed(&server, "logs", "/var/log", "app.log").2, 0o600);
+    assert_eq!(get("/var/log/app.log"), before);
+    assert_eq!(chmod("/var/log/missing&mode=384"), 404);
+    assert_eq!(chmod("/var/log/app.log"), 400);
+    assert_eq!(chmod("/var/log/app.log&mode=65536"), 400);
+}
+
+/// A log file that could not be set up after it was created does not block the commits after.
+#[test]
+fn failed_log_setup_does_not_block_the_next_commit() {
+    let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "new-log")]);
+    assert_eq!(server.json("PUT", "/v1/disks/logs", None).0, 201);
+    let put = |body: &[u8]| {
+        server
+            .http("PUT", "/v1/disks/logs/file?path=/a.txt", Some(body), &[])
+            .0
+    };
+    assert_eq!(put(b"refused by the fault"), 500);
+    assert_eq!(put(b"written after the failure"), 200);
+    assert_eq!(
+        server.http("GET", "/v1/disks/logs/file?path=/a.txt", None, &[]),
+        (200, b"written after the failure".to_vec())
+    );
+}
+
+/// `byeol serve` warns at startup when its store cannot keep a second server out and when its
+/// data dir is in memory.
+#[test]
+fn serve_warns_about_unsafe_storage() {
+    let scratch = tempfile::tempdir().unwrap();
+    let memory = Path::new("/dev/shm")
+        .exists()
+        .then(|| tempfile::tempdir_in("/dev/shm").unwrap());
+    let data_dir = memory
+        .as_ref()
+        .map_or(scratch.path().join("data"), |dir| dir.path().join("data"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--admin", "127.0.0.1:0"])
+        .arg("--store")
+        .arg(format!("file://{}", scratch.path().join("store").display()))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
+        .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut serving = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut serving)
+        .unwrap();
+    assert!(serving.contains("serving mounts"), "{serving}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mut printed = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut printed)
+        .unwrap();
+    assert!(printed.contains("warning: --store is file://"), "{printed}");
+    assert_eq!(
+        printed.contains("warning: --data-dir is in memory"),
+        memory.is_some(),
+        "{printed}"
+    );
+}
+
+/// The mount port takes mount tokens only, and `byeol token` mints one issued now.
+#[test]
+fn mount_port_takes_only_mount_tokens() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let files = token_for("main", Audience::Files, unix_now(), true);
+    assert_eq!(server.connect(&files, "mount-a").err(), Some(libc::EACCES));
+    assert!(matches!(
+        server.watch(&files, "mount-a").listen(),
+        Some(Response::Error {
+            code: libc::EACCES,
+            ..
+        })
+    ));
+
+    let printed = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .args(["token", "main", "60"])
+        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
+        .output()
+        .unwrap();
+    let minted = String::from_utf8(printed.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let claims = read_claims(&minted).unwrap();
+    assert_eq!(claims.aud, Audience::Mount);
+    assert!(claims.iat.abs_diff(unix_now()) <= 1, "{claims:?}");
+    assert_eq!(
+        server.connect(&minted, "mount-a").unwrap().lease,
+        Lease::Whole
+    );
+}
+
+/// A revocation refuses the disk's tokens issued before it: new connections at once, live
+/// writer, reader and notification connections after the token grace, and after a restart too.
+/// Other disks and tokens issued from the cut on are not touched, and the cut only moves forward.
+#[test]
+fn revoked_tokens_are_refused_and_their_connections_end() {
+    const TOKEN_GRACE_SECS: u64 = 5;
+    let mut server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/one", None).0, 201);
+    assert_eq!(server.json("PUT", "/v1/disks/two", None).0, 201);
+    let now = unix_now();
+    let old = |disk: &str, write: bool| token_for(disk, Audience::Mount, now - 100, write);
+    let mut writer = server.connect(&old("one", true), "writer").unwrap();
+    let mut reader = server.connect(&old("one", false), "reader").unwrap();
+    let mut watcher = server.watch(&old("one", true), "writer");
+    let mut other = server.connect(&old("two", false), "other").unwrap();
+
+    let cut = json!({ "before": now - 50 });
+    let revoked = server.json("POST", "/v1/disks/one/revoke", Some(cut.clone()));
+    let revoked_at = Instant::now();
+    assert_eq!(revoked, (200, cut.clone()));
+    assert_eq!(
+        server.connect(&old("one", false), "late").err(),
+        Some(libc::EACCES)
+    );
+    let at_cut = token_for("one", Audience::Mount, now - 50, false);
+    assert!(server.connect(&at_cut, "fresh").is_ok());
+
+    let pull = Request::Pull {
+        since: 0,
+        release: false,
+        flushed: 0,
+        released: Vec::new(),
+        holding: Vec::new(),
+    };
+    let writer_end = loop {
+        match writer.try_request(&pull) {
+            Some(Response::Pulled { .. }) => std::thread::sleep(Duration::from_millis(200)),
+            other => break other,
+        }
+    };
+    let writer_after = revoked_at.elapsed();
+    let reader_end = reader.listen();
+    let watcher_end = loop {
+        match watcher.listen() {
+            Some(Response::Notify { .. }) => {}
+            other => break other,
+        }
+    };
+    let grace = Duration::from_secs(TOKEN_GRACE_SECS);
+    assert!(
+        (grace - Duration::from_millis(300)..grace + Duration::from_secs(1))
+            .contains(&writer_after),
+        "the writer was cut {writer_after:?} after the revocation"
+    );
+    for (who, end) in [
+        ("writer", writer_end),
+        ("reader", reader_end),
+        ("watcher", watcher_end),
+    ] {
+        assert!(
+            matches!(
+                &end,
+                Some(Response::Error {
+                    code: libc::EKEYEXPIRED,
+                    ..
+                })
+            ),
+            "{who} got {end:?}"
+        );
+    }
+    assert!(revoked_at.elapsed() < grace + Duration::from_secs(1));
+    assert!(matches!(
+        other.try_request(&Request::Tree),
+        Some(Response::Tree { .. })
+    ));
+    let (_, kept) = server.json(
+        "POST",
+        "/v1/disks/one/revoke",
+        Some(json!({ "before": now - 80 })),
+    );
+    assert_eq!(kept, cut);
+
+    server.kill();
+    server.restart();
+    assert_eq!(
+        server.connect(&old("one", false), "late").err(),
+        Some(libc::EACCES)
+    );
+    assert!(server.connect(&at_cut, "fresh").is_ok());
+    assert!(server.connect(&old("two", false), "other").is_ok());
+    eprintln!("the writer was cut {writer_after:?} after the revocation");
+}
+
+/// A restore with `save_as` saves the head as that snapshot in the same step: every append
+/// acknowledged before the restore is in the saved snapshot. A `save_as` that exists is refused
+/// before anything happens.
+#[test]
+fn restore_saves_the_head_first() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let put = server.http(
+        "PUT",
+        "/v1/disks/main/file?path=/log.txt",
+        Some(b"base\n"),
+        &[],
+    );
+    assert_eq!(put.0, 200);
+    let start = Some(json!({ "name": "start" }));
+    assert_eq!(
+        server.json("POST", "/v1/disks/main/snapshots", start).0,
+        201
+    );
+
+    let acked: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+    let stop = AtomicBool::new(false);
+    let restored = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut line = 0;
+            while !stop.load(Ordering::Relaxed) {
+                line += 1;
+                let text = format!("line {line}\n");
+                let path = "/v1/disks/main/file?path=/log.txt&append=1";
+                let (status, body) = server.http("POST", path, Some(text.as_bytes()), &[]);
+                assert_eq!(status, 200);
+                let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                acked
+                    .lock()
+                    .unwrap()
+                    .push((answer["seq"].as_u64().unwrap(), text));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let restored = server.json(
+            "POST",
+            "/v1/disks/main/snapshots/start/restore?save_as=saved",
+            None,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Relaxed);
+
+        restored
+    });
+    let (status, answer) = restored;
+    assert_eq!(
+        (status, &answer["saved_as"]),
+        (200, &json!("saved")),
+        "{answer}"
+    );
+    let seq = answer["seq"].as_u64().unwrap();
+
+    let branch = Some(json!({ "new_disk": "check", "from_snapshot": "saved" }));
+    assert_eq!(
+        server.json("POST", "/v1/disks/main/branches", branch).0,
+        201
+    );
+    let (_, saved) = server.http("GET", "/v1/disks/check/file?path=/log.txt", None, &[]);
+    let (_, head) = server.http("GET", "/v1/disks/main/file?path=/log.txt", None, &[]);
+    let (saved, head) = (
+        String::from_utf8(saved).unwrap(),
+        String::from_utf8(head).unwrap(),
+    );
+    let acked = acked.into_inner().unwrap();
+    let before = acked.iter().filter(|(at, _)| *at < seq).count();
+    assert!(
+        before > 0 && before < acked.len(),
+        "{before} of {}",
+        acked.len()
+    );
+    for (at, line) in &acked {
+        let (kept_in, other) = match *at < seq {
+            true => (&saved, &head),
+            false => (&head, &saved),
+        };
+        assert!(kept_in.contains(line.as_str()), "{line:?} at seq {at}");
+        assert!(!other.contains(line.as_str()), "{line:?} at seq {at}");
+    }
+
+    let head_seq =
+        |server: &Harness| server.json("GET", "/v1/disks/main", None).1["head_seq"].clone();
+    let seq_before = head_seq(&server);
+    let again = server.json(
+        "POST",
+        "/v1/disks/main/snapshots/start/restore?save_as=saved",
+        None,
+    );
+    assert_eq!(again, (409, json!({ "error": "snapshot already exists" })));
+    assert_eq!(head_seq(&server), seq_before);
+    let bad = "/v1/disks/main/snapshots/start/restore?save_as=..";
+    assert_eq!(server.json("POST", bad, None).0, 400);
+    let (status, answer) = server.json("POST", "/v1/disks/main/snapshots/saved/restore", None);
+    assert_eq!((status, &answer["saved_as"]), (200, &json!(null)));
+    let (_, now) = server.http("GET", "/v1/disks/main/file?path=/log.txt", None, &[]);
+    assert_eq!(String::from_utf8(now).unwrap(), saved);
+}
+
+/// A file delete through the API removes a directory only when it is empty.
+#[test]
+fn api_deletes_only_empty_directories() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let path = "/v1/disks/main/file?path=/dir/a.txt";
+    assert_eq!(server.http("PUT", path, Some(b"a"), &[]).0, 200);
+    let delete =
+        |path: &str| server.json("DELETE", &format!("/v1/disks/main/file?path={path}"), None);
+
+    assert_eq!(
+        delete("/dir"),
+        (409, json!({ "error": "directory not empty" }))
+    );
+    assert_eq!(server.http("GET", path, None, &[]), (200, b"a".to_vec()));
+    assert_eq!(delete("/dir/a.txt").0, 200);
+    assert_eq!(delete("/dir").0, 200);
+    assert_eq!(delete("/dir").0, 404);
+    assert_eq!(
+        server.json("GET", "/v1/disks/main/files?path=/dir", None).0,
+        404
+    );
+}
+
+/// Reads answer with the file's version, writes answer with the version they made, and a write
+/// with `if_version` goes through only while the file still has it. A mount's change moves the
+/// version too.
+#[test]
+fn conditional_writes_check_the_file_version() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/cas?mode=511", None).0, 201);
+    let call = |method: &str, query: &str, body: Option<&[u8]>| {
+        let path = format!("/v1/disks/cas/file?path={query}");
+        let (status, answer) = server.http(method, &path, body, &[]);
+
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&answer).unwrap_or_default(),
+        )
+    };
+    let changed = |version: &serde_json::Value| json!({ "error": "changed", "version": version });
+    let header = |path: &str| {
+        let (_, got) = versioned(&server, "GET", &format!("/v1/disks/cas/file?path={path}"));
+        let (_, head) = versioned(&server, "HEAD", &format!("/v1/disks/cas/file?path={path}"));
+        assert_eq!(got, head);
+
+        json!(got)
+    };
+
+    let (status, made) = call("PUT", "/a.txt", Some(b"one"));
+    assert_eq!(status, 200);
+    let v1 = made["version"].clone();
+    assert!(v1.is_string(), "{made}");
+    assert_eq!(header("/a.txt"), v1);
+
+    let (status, put) = call(
+        "PUT",
+        &format!("/a.txt&if_version={}", v1.as_str().unwrap()),
+        Some(b"two"),
+    );
+    let v2 = put["version"].clone();
+    assert_eq!(status, 200);
+    assert!(v2 != v1 && header("/a.txt") == v2);
+    let stale = format!("if_version={}", v1.as_str().unwrap());
+    assert_eq!(
+        call("PUT", &format!("/a.txt&{stale}"), Some(b"three")),
+        (412, changed(&v2))
+    );
+    assert_eq!(
+        server
+            .http("GET", "/v1/disks/cas/file?path=/a.txt", None, &[])
+            .1,
+        b"two"
+    );
+
+    let current = |version: &serde_json::Value| format!("if_version={}", version.as_str().unwrap());
+    assert_eq!(
+        call("PATCH", &format!("/a.txt&mode=384&{stale}"), None),
+        (412, changed(&v2))
+    );
+    let (status, chmod) = call("PATCH", &format!("/a.txt&mode=384&{}", current(&v2)), None);
+    let v3 = chmod["version"].clone();
+    assert_eq!(status, 200);
+    assert!(v3 != v2 && header("/a.txt") == v3);
+
+    let append =
+        |condition: &str| call("POST", &format!("/a.txt&append=1&{condition}"), Some(b"+"));
+    assert_eq!(append(&current(&v2)), (412, changed(&v3)));
+    let (status, appended) = append(&current(&v3));
+    let v4 = appended["version"].clone();
+    assert_eq!((status, appended["size"].as_u64()), (200, Some(4)));
+    assert!(v4 != v3 && header("/a.txt") == v4);
+
+    let rename = |condition: &str| {
+        let path = format!("/v1/disks/cas/rename?{condition}");
+        server.json(
+            "POST",
+            &path,
+            Some(json!({ "from": "/a.txt", "to": "/b.txt" })),
+        )
+    };
+    assert_eq!(rename(&current(&v3)), (412, changed(&v4)));
+    let (status, moved) = rename(&current(&v4));
+    let v5 = moved["version"].clone();
+    assert_eq!(status, 200);
+    assert!(v5 != v4 && header("/b.txt") == v5);
+
+    assert_eq!(
+        call("DELETE", &format!("/b.txt&{}", current(&v4)), None),
+        (412, changed(&v5))
+    );
+    assert_eq!(
+        call("DELETE", &format!("/b.txt&{}", current(&v5)), None).0,
+        200
+    );
+    assert_eq!(
+        call("PUT", "/b.txt&if_version=1", Some(b"x")),
+        (412, changed(&json!(null)))
+    );
+    assert_eq!(
+        server
+            .http("GET", "/v1/disks/cas/file?path=/b.txt", None, &[])
+            .0,
+        404
+    );
+
+    let (_, made) = call("PUT", "/c.txt", Some(b"api"));
+    let before = made["version"].clone();
+    let mut mount = server
+        .connect(&server.token("cas", true), "mount-a")
+        .unwrap();
+    let ino = listed(&server, "cas", "/", "c.txt").0;
+    mount.commit(vec![write(ino, 0, b"MOUNT")], true);
+    let after = header("/c.txt");
+    assert!(after != before, "{after} {before}");
+    assert_eq!(
+        call("PUT", &format!("/c.txt&{}", current(&before)), Some(b"x")),
+        (412, changed(&after))
+    );
+    mount.bye();
+}
+
+/// From the start of a delete no writable mount may join the disk; once the delete stops short,
+/// one may again. The `pause-delete` hook holds the delete for 2 s after its start.
+#[test]
+fn delete_keeps_new_writers_out_until_it_stops() {
+    let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "pause-delete")]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let branch = Some(json!({ "new_disk": "kid" }));
+    assert_eq!(
+        server.json("POST", "/v1/disks/main/branches", branch).0,
+        201
+    );
+
+    let (deleted, joined) = std::thread::scope(|scope| {
+        let deleting = scope.spawn(|| server.json("DELETE", "/v1/disks/main", None));
+        std::thread::sleep(Duration::from_millis(500));
+        let joined = server.connect(&server.token("main", true), "writer").err();
+
+        (deleting.join().unwrap(), joined)
+    });
+    assert_eq!(joined, Some(libc::EBUSY));
+    assert_eq!(
+        deleted,
+        (
+            409,
+            json!({ "error": "a branch still reads this disk's data" })
+        )
+    );
+    let writer = server
+        .connect(&server.token("main", true), "writer")
+        .unwrap();
+    assert_eq!(writer.lease, Lease::Whole);
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/main", None),
+        (409, json!({ "error": "a client has the disk mounted" }))
+    );
+}
+
+/// A failed fsync of the log fences the disk: the commit that waited for it is refused, and so is
+/// every later one, although the kernel would let a second fsync succeed, until a restart
+/// replays the log. The `sync-data` hook fails the first fsync.
+#[test]
+fn failed_fsync_fences_the_disk_until_a_restart() {
+    let mut server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "sync-data")]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let mut writer = server
+        .connect(&server.token("main", true), "writer")
+        .unwrap();
+    let mut commit = |id: u64, name: &str| {
+        writer.request(&Request::Commit {
+            id: id,
+            seen: 0,
+            ops: vec![create(ROOT_INO, name, 0, Kind::File)],
+            durable: true,
+        })
+    };
+    for (id, name) in [(1, "first"), (2, "second")] {
+        let answer = commit(id, name);
+        assert!(
+            matches!(
+                answer,
+                Response::Error {
+                    code: libc::EIO,
+                    ..
+                }
+            ),
+            "{name}: {answer:?}"
+        );
+    }
+    assert_eq!(server.json("GET", "/v1/disks/main", None).1["fenced"], true);
+    let put = server.http("PUT", "/v1/disks/main/file?path=/api.txt", Some(b"x"), &[]);
+    assert_eq!(put.0, 500);
+
+    server.kill();
+    server.restart_with(&[]);
+    assert_eq!(
+        server.json("GET", "/v1/disks/main", None).1["fenced"],
+        false
+    );
+    let put = server.http("PUT", "/v1/disks/main/file?path=/api.txt", Some(b"x"), &[]);
+    assert_eq!(put.0, 200);
+}
+
+/// A disk keeps the label it is given, lists it in `GET /v1/disks`, takes a new one when the
+/// create is sent again, and still has it after a restart. Bad labels are refused.
+#[test]
+fn disk_labels_are_kept_and_listed() {
+    let mut server = Harness::start(&[]);
+    let made = server.json(
+        "PUT",
+        "/v1/disks/lab",
+        Some(json!({ "label": "agent/one/" })),
+    );
+    assert_eq!(
+        (made.0, made.1["label"].as_str()),
+        (201, Some("agent/one/"))
+    );
+    assert_eq!(server.json("PUT", "/v1/disks/bare", None).0, 201);
+    let listed = server.json("GET", "/v1/disks", None).1;
+    assert_eq!(listed["disks"], json!(["bare", "lab"]));
+    assert_eq!(listed["labels"], json!({ "lab": "agent/one/" }));
+    let again = server.json("PUT", "/v1/disks/lab", Some(json!({ "label": "renamed" })));
+    assert_eq!((again.0, again.1["label"].as_str()), (200, Some("renamed")));
+    for bad in ["tab\there", "nul\u{0}", &"x".repeat(256)] {
+        let refused = server.json("PUT", "/v1/disks/lab", Some(json!({ "label": bad })));
+        assert_eq!(refused.0, 400, "{bad:?}");
+    }
+    assert_eq!(
+        server
+            .json(
+                "PUT",
+                "/v1/disks/lab",
+                Some(json!({ "label": "ünïcode ok" }))
+            )
+            .0,
+        200
+    );
+    server.kill();
+    server.restart();
+    let listed = server.json("GET", "/v1/disks", None).1;
+    assert_eq!(listed["labels"], json!({ "lab": "ünïcode ok" }));
+    let status = server.json("GET", "/v1/disks/lab", None).1;
+    assert_eq!(status["label"].as_str(), Some("ünïcode ok"));
+    assert_eq!(server.json("DELETE", "/v1/disks/lab", None).0, 204);
+    assert_eq!(server.json("GET", "/v1/disks", None).1["labels"], json!({}));
+}

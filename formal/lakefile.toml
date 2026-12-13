@@ -1,0 +1,13 @@
+name = "byeol-formal"
+defaultTargets = ["Byeol", "byeol-replay"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "Byeol"
+
+[[lean_exe]]
+name = "byeol-replay"
+root = "ReplayMain"

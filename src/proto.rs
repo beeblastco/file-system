@@ -1,0 +1,469 @@
+//! Wire protocol between the mount client and the server, and the mount token format.
+//! A connection carries length-prefixed bincode frames: one `Request`, then one `Response`.
+//! A notification connection opens with `Watch` instead and then only carries `Notify` frames
+//! from the server.
+
+use anyhow::{Context, bail};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::io::{Read, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_COMMIT_BYTES: usize = 64 << 20;
+pub const MAX_FRAME_BYTES: usize = 256 << 20;
+pub const ROOT_INO: Ino = 1;
+
+pub type Ino = u64;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Kind {
+    Dir,
+    File,
+    Symlink,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Lease {
+    /// The client is the only writer: it may change anything locally and ship it later.
+    Whole,
+    /// Several clients write. Each sends a namespace change to the server before it answers its
+    /// caller, keeps file data until fsync, close or the next tick, and pulls what others did.
+    /// Inside a directory it delegates, a client changes the namespace locally and ships later.
+    Shared,
+    ReadOnly,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Attr {
+    pub ino: Ino,
+    pub kind: Kind,
+    /// Permission bits only (0o7777).
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub nlink: u32,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+/// One inode in a full dump of a disk. `entries` is set for directories, `target` for symlinks.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Node {
+    pub attr: Attr,
+    pub entries: Option<Vec<(Vec<u8>, Ino)>>,
+    pub target: Option<Vec<u8>>,
+}
+
+/// One inode that other clients changed, in a `Pulled` answer. `node` is the inode as it is now,
+/// None when it is gone. `data` says which bytes of a file a cache must drop.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Changed {
+    pub ino: Ino,
+    pub node: Option<Node>,
+    pub data: Overwrite,
+}
+
+/// The bytes of a file that other clients wrote or cut away.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Overwrite {
+    Nothing,
+    /// `(offset, length)` of each write.
+    Ranges(Vec<(u64, u64)>),
+    All,
+}
+
+/// A change to a disk. Ops in one commit apply in order, all or nothing.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Op {
+    /// Makes a new file, directory or symlink. The holder of the whole lease picks `ino` at or
+    /// above `next_ino`. With `ino` 0 the server picks it and says which in `Committed`.
+    Create {
+        parent: Ino,
+        name: Vec<u8>,
+        ino: Ino,
+        kind: Kind,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        target: Option<Vec<u8>>,
+        mtime_ns: i64,
+    },
+    /// Adds a hard link to an existing file.
+    Link {
+        parent: Ino,
+        name: Vec<u8>,
+        ino: Ino,
+    },
+    /// Moves an entry, replacing whatever is at the destination.
+    Rename {
+        parent: Ino,
+        name: Vec<u8>,
+        new_parent: Ino,
+        new_name: Vec<u8>,
+    },
+    /// `size` truncates or extends with zeros.
+    SetAttr {
+        ino: Ino,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        mtime_ns: Option<i64>,
+    },
+    /// Removes an entry. The inode goes away when its last link does.
+    Unlink { parent: Ino, name: Vec<u8> },
+    Write {
+        ino: Ino,
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Request {
+    /// Must be the first frame. `client_id` is stable across reconnects of one mount. A writer
+    /// that is new to the disk waits here until the holder of the whole lease has shared it.
+    /// `resume_at` is sent by a client that reconnects while it holds the whole lease, or the
+    /// delegations in `delegated`: the seq its copy of the disk stands at. It gets back what it
+    /// held when the server still knows it as that writer or nobody else changed the disk since,
+    /// and `Lease::ReadOnly` otherwise.
+    Hello {
+        token: String,
+        client_id: String,
+        resume_at: Option<u64>,
+        delegated: Vec<Ino>,
+    },
+    /// Full metadata of the disk.
+    Tree,
+    Read {
+        ino: Ino,
+        offset: u64,
+        len: u32,
+    },
+    /// With `durable` the answer waits until the commit survives a server crash. `id` counts up
+    /// from 1 per `client_id`; the server answers an `id` it already applied without applying it.
+    /// `seen` is the seq the client's tree stands at: a commit made before the client took in
+    /// the latest restore is refused with `ESTALE`.
+    Commit {
+        id: u64,
+        seen: u64,
+        ops: Vec<Op>,
+        durable: bool,
+    },
+    /// Asks what other clients changed after seq `since` and which lease the caller has now.
+    /// A mount sends it when a `Notify` says so, and a writer at least once a second: it is
+    /// how the server sees that a writer is alive. With `release` the caller gives up the whole
+    /// lease first, after it has committed everything it kept back. `flushed` is the latest
+    /// flush the caller answered: everything it had before it was asked is committed.
+    /// `released` gives up delegations, after everything made inside them is committed.
+    /// `holding` lists the removed files the caller's kernel still holds open or mapped: the
+    /// server keeps them readable until no mount holds them.
+    Pull {
+        since: u64,
+        release: bool,
+        flushed: u64,
+        released: Vec<Ino>,
+        holding: Vec<Ino>,
+    },
+    Bye,
+    /// Opens a notification connection instead of `Hello`, with the same token and client id
+    /// as the mount's own connection. The server answers with a `Notify` at once and again
+    /// whenever the mount should pull. It never counts as a sign of life of a writer.
+    Watch {
+        token: String,
+        client_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Response {
+    /// `last_commit` is the highest commit id the server applied for this `client_id`, 0 for none.
+    Welcome {
+        disk: String,
+        lease: Lease,
+        next_ino: Ino,
+        head_seq: u64,
+        last_commit: u64,
+    },
+    /// `head_seq` is the seq the nodes were read at. A client whose tree stood before the
+    /// `restored` one takes the nodes in as a restore.
+    Tree {
+        head_seq: u64,
+        restored: Option<Restored>,
+        nodes: Vec<Node>,
+    },
+    /// Shorter than asked at end of file. Holes read as zeros.
+    Data {
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// `created` holds the inode numbers the server picked for `Create` ops sent with `ino` 0,
+    /// in order. It is empty when the commit was a resend that had been applied before.
+    /// `delegated` lists the new directories the caller now changes alone, and `inos` is a
+    /// range `[first, end)` of inode numbers it may give what it makes inside them.
+    Committed {
+        seq: u64,
+        created: Vec<Ino>,
+        delegated: Vec<Ino>,
+        inos: Option<(Ino, Ino)>,
+    },
+    /// `changes` is None when `since` is too far back: the client then asks for `Tree`.
+    /// `recall` tells the holder of the whole lease that someone else wants to write.
+    /// `Lease::ReadOnly` to a client that had a write lease means it lost it. `flush` asks a
+    /// writer to commit everything it holds and then pull with that number as `flushed`: a
+    /// snapshot waits for it. `recalled` lists delegations of the caller that someone else
+    /// waits for: it commits what it made inside them and releases them.
+    Pulled {
+        head_seq: u64,
+        lease: Lease,
+        recall: bool,
+        next_ino: Ino,
+        changes: Option<Vec<Changed>>,
+        flush: Option<u64>,
+        recalled: Vec<Ino>,
+    },
+    /// `code` is a Linux errno. `EKEYEXPIRED` may come unasked: the token of the connection
+    /// expired, and the server closes it.
+    Error { code: i32, message: String },
+    /// On a notification connection: the disk stands at `head_seq`, and with `wanted` the
+    /// server waits for this mount, because its whole lease or a delegation is recalled or a
+    /// snapshot asked it to flush. A mount whose tree stands before `head_seq`, or that is wanted, pulls now.
+    Notify { head_seq: u64, wanted: bool },
+}
+
+/// The latest restore of a disk: its seq, and its commit time, which is the ctime it gave every
+/// inode it changed.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Restored {
+    pub seq: u64,
+    pub time_ns: i64,
+}
+
+/// Who a token is for. The mount port takes only `Mount`; `Files` tokens are core's own and
+/// never reach Byeol. A token without a known audience does not parse, so it is refused.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Audience {
+    Mount,
+    Files,
+}
+
+/// What a token grants. Core mints tokens; the server only verifies them. `iat` and `exp` are
+/// Unix seconds; a disk's revocation refuses tokens issued before it. `sub` names the session
+/// the token is for (Broods sends the sandbox id): a disk can revoke one session's tokens, and
+/// a session's writers are its own, apart from any other session's.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Claims {
+    pub aud: Audience,
+    pub disk: String,
+    pub exp: u64,
+    pub iat: u64,
+    pub write: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub: Option<String>,
+}
+
+/// The longest session id a token may carry.
+pub const MAX_SUB_BYTES: usize = 128;
+
+/// True for a session id a token may carry: 1 to 128 of `A-Z a-z 0-9 . _ -`.
+pub fn is_sub(sub: &str) -> bool {
+    !sub.is_empty()
+        && sub.len() <= MAX_SUB_BYTES
+        && sub
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// The shortest secret a server takes for tokens or the admin API.
+pub const MIN_SECRET_BYTES: usize = 32;
+
+/// The id of a token secret: the first 8 bytes of SHA-256 over `byeol-kid:` and the secret,
+/// in hex. A minter computes it from the secret, so a server holding two secrets knows which
+/// one signed a token without trying both.
+pub fn kid(secret: &[u8]) -> String {
+    let digest = sha2::Digest::finalize(sha2::Digest::chain_update(
+        sha2::Digest::chain_update(<Sha256 as sha2::Digest>::new(), b"byeol-kid:"),
+        secret,
+    ));
+
+    digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Token format: `v2.<kid>.<base64url(json claims)>.<base64url(hmac-sha256(secret, "v2." + kid
+/// + "." + claims part))>`, `kid` from `kid(secret)`.
+pub fn mint_token(secret: &[u8], claims: &Claims) -> String {
+    let body = format!(
+        "v2.{}.{}",
+        kid(secret),
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap())
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+    mac.update(body.as_bytes());
+
+    format!(
+        "{body}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    )
+}
+
+/// The claims of a token without checking its signature or expiry. A mount reads `exp` with
+/// this; only the server, which holds the secret, may trust them.
+pub fn read_claims(token: &str) -> anyhow::Result<Claims> {
+    let (_, encoded, _) = token_parts(token)?;
+
+    Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?)
+}
+
+/// A token's key id, claims part and signature part, and the body the signature covers.
+fn token_parts(token: &str) -> anyhow::Result<(&str, &str, &str)> {
+    let rest = token.strip_prefix("v2.").context("unknown token version")?;
+    let (kid, rest) = rest.split_once('.').context("malformed token")?;
+    let (claims, signature) = rest.split_once('.').context("malformed token")?;
+
+    Ok((kid, claims, signature))
+}
+
+pub fn read_frame<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> anyhow::Result<T> {
+    let mut length = [0u8; 4];
+    reader.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > MAX_FRAME_BYTES {
+        bail!("frame of {length} bytes is over the limit");
+    }
+    let mut payload = vec![0u8; length];
+    reader.read_exact(&mut payload)?;
+
+    bincode::deserialize(&payload).context("bad frame")
+}
+
+/// `byeol token <disk> <ttl-seconds> [ro]` prints a mount token, for tests and scripts.
+pub fn token_main(args: &[String]) -> anyhow::Result<()> {
+    let [disk, ttl, rest @ ..] = args else {
+        bail!("usage: BYEOL_TOKEN_SECRET=<secret> byeol token <disk> <ttl-seconds> [ro]");
+    };
+    let secret = std::env::var("BYEOL_TOKEN_SECRET").context("BYEOL_TOKEN_SECRET is not set")?;
+    if secret.len() < MIN_SECRET_BYTES {
+        bail!("BYEOL_TOKEN_SECRET is shorter than {MIN_SECRET_BYTES} bytes");
+    }
+    let now = unix_now();
+    let claims = Claims {
+        aud: Audience::Mount,
+        disk: disk.clone(),
+        exp: now + ttl.parse::<u64>()?,
+        iat: now,
+        write: rest.first().map(String::as_str) != Some("ro"),
+        sub: None,
+    };
+    println!("{}", mint_token(secret.as_bytes(), &claims));
+
+    Ok(())
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// The claims of a token signed with one of `secrets` (the current and the previous one),
+/// picked by its key id, and not expired.
+pub fn verify_token(secrets: &[&[u8]], token: &str) -> anyhow::Result<Claims> {
+    let (kid_part, claims_part, signature) = token_parts(token)?;
+    let secret = secrets
+        .iter()
+        .find(|secret| kid(secret) == kid_part)
+        .context("token signed with an unknown key")?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+    mac.update(format!("v2.{kid_part}.{claims_part}").as_bytes());
+    mac.verify_slice(
+        &URL_SAFE_NO_PAD
+            .decode(signature)
+            .context("malformed token")?,
+    )
+    .ok()
+    .context("bad token signature")?;
+    let claims = read_claims(token)?;
+    if claims.exp < unix_now() {
+        bail!("token expired");
+    }
+
+    Ok(claims)
+}
+
+/// Sends a frame in one write, so a peer that has closed resets the connection only after the
+/// whole frame was sent, and what it said before closing can still be read.
+pub fn write_frame<T: Serialize>(writer: &mut impl Write, message: &T) -> anyhow::Result<()> {
+    let mut frame = vec![0u8; 4];
+    bincode::serialize_into(&mut frame, message)?;
+    let length = frame.len() - 4;
+    if length > MAX_FRAME_BYTES {
+        bail!("frame of {length} bytes is over the limit");
+    }
+    frame[..4].copy_from_slice(&(length as u32).to_le_bytes());
+    writer.write_all(&frame)?;
+    writer.flush()?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_round_trip_and_tamper() {
+        let claims = Claims {
+            aud: Audience::Mount,
+            disk: "d1".to_string(),
+            exp: unix_now() + 60,
+            iat: unix_now(),
+            write: true,
+            sub: None,
+        };
+        let token = mint_token(b"secret", &claims);
+        assert!(token.starts_with(&format!("v2.{}.", kid(b"secret"))), "{token}");
+        assert_eq!(verify_token(&[b"secret"], &token).unwrap(), claims);
+        assert_eq!(verify_token(&[b"newer", b"secret"], &token).unwrap(), claims);
+        assert_eq!(read_claims(&token).unwrap(), claims);
+        assert!(verify_token(&[b"other"], &token).is_err());
+        let relabeled = token.replacen(&kid(b"secret"), &kid(b"other"), 1);
+        assert!(verify_token(&[b"other", b"secret"], &relabeled).is_err());
+        let expired = mint_token(b"secret", &Claims { exp: 1, ..claims });
+        assert!(verify_token(&[b"secret"], &expired).is_err());
+    }
+
+    #[test]
+    fn tokens_without_a_known_audience_do_not_parse() {
+        let sign = |json: &str| {
+            let body = format!("v2.{}.{}", kid(b"secret"), URL_SAFE_NO_PAD.encode(json));
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"secret").unwrap();
+            mac.update(body.as_bytes());
+
+            format!(
+                "{body}.{}",
+                URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+            )
+        };
+        let exp = unix_now() + 60;
+        let files = sign(&format!(
+            r#"{{"aud":"files","disk":"d1","exp":{exp},"iat":1,"write":true}}"#
+        ));
+        assert_eq!(
+            verify_token(&[b"secret"], &files).unwrap().aud,
+            Audience::Files
+        );
+        for json in [
+            format!(r#"{{"disk":"d1","exp":{exp},"iat":1,"write":true}}"#),
+            format!(r#"{{"aud":"other","disk":"d1","exp":{exp},"iat":1,"write":true}}"#),
+        ] {
+            assert!(verify_token(&[b"secret"], &sign(&json)).is_err(), "{json}");
+        }
+    }
+}

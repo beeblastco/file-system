@@ -1,0 +1,292 @@
+import Byeol.Api
+import Byeol.Wal
+import Byeol.LeaseTree
+import Byeol.Token
+import Byeol.Snapshot
+import Byeol.Orphans
+import Byeol.Plain
+import Byeol.Stale
+
+/-!
+Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
+real model passes, so the theorem is not true of everything and detects that fault. Each
+`F*_was` control is the code as it was before that finding was fixed (`FINDINGS.md`): the
+counterexample that found the bug, kept so the fix cannot quietly come undone in the model.
+-/
+
+namespace Byeol.Controls
+
+open Byeol
+
+/-! ### F1: recovery believed the replayed log was synced -/
+
+/-- Before F1: a commit, a process crash, a resend of that commit asking for durability, then
+a power loss. The resend is answered as durable without an fsync, and the power loss loses it. -/
+theorem F1_was_resend_after_restart_not_durable :
+    let w := Wal.run { syncAtOpen := false } Wal.empty [.commit 7 false, .processCrash, .resend true]
+    w.acked = 1 ∧ (Wal.recoverAfterPowerLoss w 0).log = [] :=
+  ⟨rfl, rfl⟩
+
+theorem F1_was_acked_survives_fails :
+    ¬ ∀ (inputs : List Wal.Input) (keep : Nat),
+      (Wal.run { syncAtOpen := false } Wal.empty inputs).acked ≤
+        (Wal.recoverAfterPowerLoss (Wal.run { syncAtOpen := false } Wal.empty inputs) keep).log.length := by
+  intro h
+  have := h [.commit 7 false, .processCrash, .resend true] 0
+  exact absurd this (by decide)
+
+/-- K1: acknowledging before the log is synced (the fault "ack before WAL durable"). -/
+theorem K1_ack_before_sync_loses_commit :
+    let w := Wal.run { syncAtOpen := true, ackEarly := true } Wal.empty [.commit 7 true]
+    w.acked = 1 ∧ (Wal.recoverAfterPowerLoss w 0).log = [] :=
+  ⟨rfl, rfl⟩
+
+/-! ### F2: `if_version` named a ctime, not an inode -/
+
+def nm (s : String) : Name := s.toList
+
+def abaT0 : Table := Table.fresh 493 0
+
+/-- One commit makes `/d/f` and `/e/f`, so both files get ctime 1. -/
+def abaOps : List Op :=
+  [.create 1 (nm "d") 2 .dir 493 none, .create 1 (nm "e") 3 .dir 493 none,
+   .create 2 (nm "f") 4 .file 420 none, .create 3 (nm "f") 5 .file 420 none,
+   .write 4 0 [65], .write 5 0 [66]]
+
+def abaT1 : Table := match abaT0.applyOps abaOps 1 with | .ok t => t | .error _ => abaT0
+def abaT2 : Table := match abaT1.applyOps [.rename 1 (nm "d") 1 (nm "x")] 2 with | .ok t => t | .error _ => abaT1
+def abaT3 : Table := match abaT2.applyOps [.rename 1 (nm "e") 1 (nm "d")] 3 with | .ok t => t | .error _ => abaT2
+
+theorem aba_ok1 : abaT0.applyOps abaOps 1 = .ok abaT1 := by
+  rfl
+
+theorem aba_ok2 : abaT1.applyOps [.rename 1 (nm "d") 1 (nm "x")] 2 = .ok abaT2 := by
+  rfl
+
+theorem aba_ok3 : abaT2.applyOps [.rename 1 (nm "e") 1 (nm "d")] 3 = .ok abaT3 := by
+  rfl
+
+/-- Read `/d/f` (inode 4, holding "A") at version 1; two renames later `/d/f` is inode 5,
+holding "B", also at version 1. The ctime-only `if_version` of before F2 lets a write through
+onto a file the writer never read; the code's version (inode and ctime) refuses it. -/
+theorem F2_was_if_version_accepts_another_file :
+    Reach ⟨abaT1, 1⟩ ⟨abaT3, 3⟩ ∧
+      versionCtimeOnly abaT1 [nm "d", nm "f"] = some 1 ∧ versionCtimeOnly abaT3 [nm "d", nm "f"] = some 1 ∧
+      abaT1.resolve [nm "d", nm "f"] = .ok 4 ∧ abaT3.resolve [nm "d", nm "f"] = .ok 5 ∧
+      (abaT3.get 5).map (·.data) = some [66] ∧ (abaT1.get 4).map (·.data) = some [65] ∧
+      version abaT1 [nm "d", nm "f"] ≠ version abaT3 [nm "d", nm "f"] := by
+  refine ⟨.step (.commit _ _ _ aba_ok2) (.step (.commit _ _ _ aba_ok3) (.refl _)), ?_⟩
+  decide
+
+/-! ### F3: the exclude check stopped at the first create without a number -/
+
+def exT1 : Table := match abaT0.applyOps [.create 1 (nm "agent") 2 .dir 493 none] 1 with
+  | .ok t => t
+  | .error _ => abaT0
+
+/-- With `agent/` excluded and `/agent` an empty mount point: one create inside it is refused,
+but before F3 the same create after a create elsewhere got through; the code refuses both. -/
+theorem F3_was_exclude_bypass :
+    Plain.checkBefore exT1 [.create 2 (nm "y") 0 .file 420 none] [[nm "agent"]] = .error Errno.EACCES ∧
+    Plain.checkBefore exT1 [.create 1 (nm "x") 0 .file 420 none, .create 2 (nm "evil") 0 .file 420 none]
+      [[nm "agent"]] = .ok () ∧
+    Plain.checkNamespace exT1 [.create 1 (nm "x") 0 .file 420 none, .create 2 (nm "evil") 0 .file 420 none]
+      [[nm "agent"]] = .error Errno.EACCES := by
+  decide
+
+/-! ### F4: `set_exclude` did not wait for the mirror round in flight -/
+
+theorem F4_was_mirror_writes_newly_excluded_key :
+    let m := Plain.mrun false [.plan ["agent/x".toList], .setExclude ["agent/".toList], .act]
+    ∃ p ∈ m.done, Plain.hidden p.2 p.1 = true := by
+  decide
+
+/-- The same inputs as the code runs them: the exclude waits, and the write happened before it. -/
+theorem F4_gate_holds_the_exclude :
+    (Plain.mrun true [.plan ["agent/x".toList], .setExclude ["agent/".toList], .act]).exclude = [] := by
+  decide
+
+/-! ### Clocks the plain import depends on -/
+
+/-- A local write at server time 10; another tool wrote the object at real time 9, but the
+bucket's clock runs 3 seconds ahead and stamps 12. The listing replaces the newer local write
+with the older object. `takes_only_newer` assumes the clocks agree (README, A7). -/
+theorem K_bucket_clock_ahead_loses_local_write :
+    Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true := by
+  decide
+
+/-- K2: without upload intents, this server's own upload of older bytes (started before a local
+write at 6, landed at 8, bookkeeping lost in a crash) replaces the newer local write. -/
+def takesBucketNoIntent (s : Plain.Seen) : Bool := !(s.dirty && decide (s.ctime > s.modified))
+
+theorem K2_without_intents_own_upload_wins :
+    takesBucketNoIntent { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } = true ∧
+    Plain.takesBucket { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } = false := by
+  decide
+
+/-! ### K3: revocation with `<=` -/
+
+theorem K3_revocation_or_equal_refuses_a_valid_token :
+    Token.admit true { aud := .mount, exp := 100, iat := 50, write := true } 10 50 (orEqual := true) = 13 ∧
+    Token.admit true { aud := .mount, exp := 100, iat := 50, write := true } 10 50 = 0 := by
+  decide
+
+/-! ### F5: the commit clock restarted from the latest ctime, not the latest record -/
+
+/-- A record that stamps an inode at 5, a snapshot record at 6, a restart with the wall clock
+behind: before F5 the next record got time 6 again; the code gives it 7. -/
+theorem F5_was_record_time_repeats_after_restart :
+    (Clock.run false [.record 5 true, .record 6 false, .restart, .record 0 true]).recs.map (·.time) = [5, 6, 6] ∧
+      (Clock.run true [.record 5 true, .record 6 false, .restart, .record 0 true]).recs.map (·.time) = [5, 6, 7] := by
+  decide
+
+/-! ### F6: a writer that came back could be given a delegation inside someone else's -/
+
+def nestTree : List (Nat × Nat) := [(3, 2), (2, 1)]
+
+/-- Client 2 holds a delegation on directory 2. Client 1, unknown to the server (it lost its
+place), reconnects saying it held directory 3, which sits inside 2, and the disk is not stale
+for it. Without the nest check `join` hands it 3; with it (`Disk::join` folds `nests` into
+`stale`) the client gets a read-only lease. -/
+def nestBefore : Lease.Leases :=
+  { Lease.empty with
+    writers := [{ client := 2, conn := 9, connected := true, seen := 0, asked := 0, flushed := 0 }],
+    delegs := [{ dir := 2, holder := 2, recalled := false }] }
+
+theorem F6_was_blind_resume_nests_delegations :
+    let s := (nestBefore.join 1 10 (.delegations [3]) false 0).1
+    ({ dir := 3, holder := 1, recalled := false } : Lease.Deleg) ∈ s.delegs ∧
+      ({ dir := 2, holder := 2, recalled := false } : Lease.Deleg) ∈ s.delegs ∧
+      Lease.Leases.inside (Lease.parentIn nestTree) 3 2 Lease.FUEL = true ∧
+      nestBefore.nests (Lease.parentIn nestTree) Lease.FUEL 1 [3] = true ∧
+      (nestBefore.join 1 10 (.delegations [3]) true 0).2 = .lease .readOnly := by
+  decide
+
+theorem F6_was_disjointness_fails :
+    ¬ Lease.Disjoint (Lease.parentIn nestTree) (nestBefore.join 1 10 (.delegations [3]) false 0).1 := by
+  intro h
+  have := h { dir := 3, holder := 1, recalled := false } (by decide)
+    { dir := 2, holder := 2, recalled := false } (by decide) (by decide)
+  exact absurd this (by decide)
+
+/-- And `stale` before F6 did not stop it when the latest change was the client's own, though
+another client changed the tree after the seq the client said it stood at. -/
+theorem F6_was_stale_misses_an_earlier_foreign_change :
+    Stale.code [(6, some 1), (5, some 2)] 4 1 = false ∧ Stale.spec [(6, some 1), (5, some 2)] 4 1 = true ∧
+      Stale.fixed [(6, some 1), (5, some 2)] 4 1 = true := by
+  decide
+
+/-! ### F7: a restore with `save_as` was two records -/
+
+def restDisk : Snap.Disk :=
+  { head := ⟨abaT0, 0⟩, snaps := fun k => if k = nm "s" then some abaT0 else none }
+
+/-- A restore with `save_as` as it was before F7: the snapshot record, then the restore record,
+which may fail to be written. -/
+def restoreTwoRecords (d : Snap.Disk) (n m : Name) (secondFails : Bool) : Snap.Disk × Nat :=
+  match d.snaps n, d.snaps m with
+  | some snap, none =>
+    let saved : Snap.Disk := { head := ⟨d.head.table, d.head.seq + 1⟩,
+                               snaps := Snap.setSnap d.snaps m (some d.head.table) }
+    if secondFails then (saved, Errno.EIO)
+    else ({ saved with head := ⟨Table.restoreFrom saved.head.table snap (saved.head.seq + 1),
+                                saved.head.seq + 1⟩ }, 0)
+  | none, _ => (d, Errno.ENOENT)
+  | _, some _ => (d, Errno.EEXIST)
+
+/-- Before F7: when the restore record could not be written after the `save_as` record was, the
+snapshot existed, the tree was not restored, and asking again got 409. The code writes one
+record, so a failure leaves nothing and asking again works. -/
+theorem F7_was_restore_half_done :
+    let first := restoreTwoRecords restDisk (nm "s") (nm "keep") true
+    first.2 = Errno.EIO ∧ (first.1.snaps (nm "keep")).isSome = true ∧ first.1.head.seq = 1 ∧
+      (Snap.step first.1 (.restore (nm "s") (some (nm "keep")) false)).2 = Errno.EEXIST ∧
+      let now := Snap.step restDisk (.restore (nm "s") (some (nm "keep")) true)
+      (now.1.snaps (nm "keep")).isSome = false ∧
+        (Snap.step now.1 (.restore (nm "s") (some (nm "keep")) false)).2 = 0 := by
+  decide
+
+/-! ### N2: a recalled holder that stays alive but does not ship -/
+
+/-- The expiry before N2, without the recall deadline. -/
+def expireWithoutDeadline (s : Lease.Leases) (now : Nat) : Lease.Leases :=
+  s.removeAll ((s.writers.filter (fun w => !w.connected && w.seen + Lease.GRACE ≤ now)).map (·.client)) now
+
+/-- A holder recalled at 0 that kept talking (seen at 6 s) but never shipped or shared: before
+N2 it kept the whole lease; the code takes it at the deadline, 5 s after the recall. -/
+theorem N2_was_live_holder_keeps_lease :
+    let s : Lease.Leases := { Lease.empty with
+      writers := [{ client := 1, conn := 1, connected := true, seen := 6000, asked := 0, flushed := 0 }],
+      whole := some 1, recalled := true, recallDeadline := some (0, Lease.GRACE) }
+    (expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false := by
+  decide
+
+/-! ### K4: a lease table that lets a second writer in without recalling the holder -/
+
+def joinNoRecall (s : Lease.Leases) (c conn now : Nat) : Lease.Leases :=
+  (s.admit c conn .nothing now).1
+
+theorem K4_no_recall_breaks_whole_exclusivity :
+    ¬ Lease.Leases.Inv (joinNoRecall (joinNoRecall Lease.empty 1 1 0) 2 2 0) := by
+  intro h
+  have := (h 1 (by decide)).1 { client := 2, conn := 2, connected := true, seen := 0, asked := 0, flushed := 0 }
+    (by decide)
+  exact absurd this (by decide)
+
+/-! ### K5: a recall that never passes over a silent holder -/
+
+def recallForever (s : Lease.Leases) (now : Nat) : Lease.Leases × Option Nat :=
+  match s.whole with
+  | some h => ({ s with recalled := true }, some (now + Lease.GRACE))
+  | none => (s, none)
+
+theorem K5_silent_holder_keeps_writing :
+    let s := (Lease.empty.join 1 1 .nothing false 0).1
+    (recallForever s 60000).1.writes 1 1 = true ∧ (s.recall 60000).1.writes 1 1 = false := by
+  decide
+
+/-! ### K6: a token check that lets a read-only token commit -/
+
+def serveAll (s : Token.Conn) : Token.Input → Token.Conn
+  | .request k => if s.closed || !decide (s.now < s.endsAt) then { s with closed := true }
+                  else { s with served := s.served ++ [(k, s.now)] }
+  | i => Token.step s i
+
+theorem K6_read_only_commit_without_check :
+    ((serveAll (Token.open_ { aud := .mount, exp := 100, iat := 0, write := false } 0 0) (.request .commit)).served
+      = [(.commit, 0)]) ∧
+    (Token.step (Token.open_ { aud := .mount, exp := 100, iat := 0, write := false } 0 0) (.request .commit)).served = [] := by
+  decide
+
+/-! ### K7: a prune that ignores what a mount holds -/
+
+def pruneIgnoringHolding (s : Orphans.State) (now : Nat) : Orphans.State :=
+  let mounts := s.mounts.filter (Orphans.alive now)
+  { mounts := mounts, files := s.files.filter (fun f => mounts.any (fun m => decide (m.since < f.2))) }
+
+theorem K7_prune_frees_a_held_file :
+    let s : Orphans.State := ⟨[(5, 3)], [Orphans.Mount.mk 1 1 [5] none 4]⟩
+    (5, 3) ∉ (pruneIgnoringHolding s 0).files ∧ (5, 3) ∈ (s.prune 0).files := by
+  decide
+
+/-! ### K8: API paths split but not checked -/
+
+def componentsUnchecked (path : List Char) : List Name :=
+  (splitSlash path).filter (fun part => !part.isEmpty)
+
+theorem K8_unchecked_path_has_dotdot :
+    ['.', '.'] ∈ componentsUnchecked "/a/../b".toList ∧ components "/a/../b".toList = .error Errno.EINVAL := by
+  decide
+
+/-! ### K9: a snapshot that overwrites a name -/
+
+def snapshotOverwrite (d : Snap.Disk) (n : Name) : Snap.Disk :=
+  { head := ⟨d.head.table, d.head.seq + 1⟩, snaps := Snap.setSnap d.snaps n (some d.head.table) }
+
+theorem K9_overwrite_changes_a_snapshot :
+    let d1 := (Snap.step restDisk (.commit [.create 1 (nm "n") 2 .file 420 none])).1
+    ((snapshotOverwrite d1 (nm "s")).snaps (nm "s")).map (fun t => (t.get 2).isSome) = some true ∧
+      (((Snap.step d1 (.snapshot (nm "s"))).1.snaps (nm "s")).map (fun t => (t.get 2).isSome)) = some false := by
+  decide
+
+end Byeol.Controls

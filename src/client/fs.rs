@@ -1,0 +1,822 @@
+//! The FUSE side of a mount. Metadata is answered from the table on the FUSE thread. Anything
+//! that may wait on the server goes to a worker thread: a read the cache lacks, an fsync, and
+//! in shared mode every namespace change and the close of a file with data not shipped yet.
+
+use crate::client::shared::Shared;
+use crate::client::table::{Change, Errno, Found, NewInode, Table, now_ns};
+use crate::proto::{Attr, Ino, Kind};
+use fuser::consts::{
+    FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_NO_OPEN_SUPPORT, FUSE_PARALLEL_DIROPS,
+    FUSE_WRITEBACK_CACHE,
+};
+use fuser::{
+    FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const BLOCK_BYTES: u32 = 4096;
+/// Under the whole lease nothing changes behind the kernel's back, so it may cache for long.
+const LEASE_TTL: Duration = Duration::from_secs(24 * 3600);
+const RENAME_NOREPLACE: u32 = 1;
+/// When other clients may change the disk the kernel is told what changed, and on top of that
+/// it does not trust what it cached for longer than this.
+const SHARED_TTL: Duration = Duration::from_secs(1);
+const STATFS_BLOCKS: u64 = 1 << 32;
+const OP_NAMES: [&str; 23] = [
+    "create",
+    "flush",
+    "forget",
+    "fsync",
+    "fsyncdir",
+    "getattr",
+    "link",
+    "lookup",
+    "mkdir",
+    "mknod",
+    "open",
+    "opendir",
+    "read",
+    "readdir",
+    "readlink",
+    "releasedir",
+    "rename",
+    "rmdir",
+    "setattr",
+    "statfs",
+    "symlink",
+    "unlink",
+    "write",
+];
+const WORKERS: usize = 4;
+
+/// What `init` needs to print the "mounted" line.
+pub struct Banner {
+    pub disk: String,
+    pub lease: &'static str,
+    pub started: Instant,
+}
+
+/// How many requests of each FUSE operation came in and how long their handlers ran. The time
+/// does not include a read or fsync that went to a worker.
+#[derive(Default)]
+pub struct OpStats {
+    counts: [AtomicU64; OP_NAMES.len()],
+    nanos: [AtomicU64; OP_NAMES.len()],
+}
+
+/// Adds its lifetime to one operation of `OpStats` when dropped.
+struct OpTimer {
+    op: usize,
+    started: Instant,
+    stats: Arc<OpStats>,
+}
+
+/// What a new inode looks like, with everything owned so it can go to a worker.
+struct New {
+    kind: Kind,
+    mode: u32,
+    target: Option<Vec<u8>>,
+}
+
+pub struct ByeolFs {
+    banner: Banner,
+    dir_handles: HashMap<u64, Vec<(Ino, Kind, Vec<u8>)>>,
+    jobs: Sender<Job>,
+    next_dir_handle: u64,
+    /// The kernel opens files without asking, which saves two round trips per file.
+    no_open: bool,
+    ops: Arc<OpStats>,
+    shared: Arc<Shared>,
+    /// Ask the kernel for its writeback cache. Only a mount that starts as the lone writer
+    /// does: with that cache the kernel keeps size and times of a file to itself, which is
+    /// fast, and wrong as soon as another client changes the file. The kernel hands the data
+    /// over before it asks the mount about a close, so a close in shared mode can still wait
+    /// for the ship.
+    writeback: bool,
+}
+
+/// Work that may wait on the server.
+enum Job {
+    /// A namespace change in shared mode.
+    Change(Box<dyn FnOnce(&Shared) + Send>),
+    Read {
+        ino: Ino,
+        offset: u64,
+        size: u32,
+        reply: ReplyData,
+    },
+    Sync {
+        durable: bool,
+        reply: ReplyEmpty,
+    },
+}
+
+impl ByeolFs {
+    pub fn new(shared: Arc<Shared>, banner: Banner, ops: Arc<OpStats>, writeback: bool) -> ByeolFs {
+        let (jobs, queue) = channel();
+        let queue = Arc::new(Mutex::new(queue));
+        for _ in 0..WORKERS {
+            let shared = Arc::clone(&shared);
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || work(&shared, &queue));
+        }
+
+        ByeolFs {
+            banner: banner,
+            dir_handles: HashMap::new(),
+            jobs: jobs,
+            next_dir_handle: 1,
+            no_open: false,
+            ops: ops,
+            shared: shared,
+            writeback: writeback,
+        }
+    }
+
+    /// Runs a namespace change: right here under the whole lease, or in shared mode when
+    /// `local` says it stays inside this mount's delegations, where it only touches the table;
+    /// on a worker otherwise, where it waits for the server.
+    fn change(
+        &self,
+        local: impl FnOnce(&Table) -> bool,
+        run: impl FnOnce(&Shared) + Send + 'static,
+    ) {
+        if self.shared.works_ahead() || local(&self.shared.table()) {
+            run(&self.shared);
+        } else {
+            let _ = self.jobs.send(Job::Change(Box::new(run)));
+        }
+    }
+
+    /// Makes a directory, symlink or file for the requests that answer with an entry.
+    fn make(&self, request: &Request, parent: Ino, name: &OsStr, new: New, reply: ReplyEntry) {
+        let (uid, gid) = (request.uid(), request.gid());
+        let name = name.as_bytes().to_vec();
+        let local = |table: &Table| table.may_create(parent);
+        self.change(local, move |shared| {
+            let new = NewInode {
+                gid: gid,
+                kind: new.kind,
+                mode: new.mode,
+                mtime_ns: now_ns(),
+                target: new.target.as_deref(),
+                uid: uid,
+            };
+            reply_entry(shared, shared.create(parent, &name, &new, true), reply);
+        });
+    }
+
+    /// Answers an fsync, or a close that waits for the ship, once the server has everything.
+    /// After a lost lease dropped changes it answers EIO, until the disk is mounted again.
+    fn sync(&self, durable: bool, reply: ReplyEmpty) {
+        let job = Job::Sync {
+            durable: durable,
+            reply: reply,
+        };
+        if self.shared.lost() {
+            if let Job::Sync { reply, .. } = job {
+                reply.error(libc::EIO);
+            }
+        } else if self.shared.read_only() {
+            if let Job::Sync { reply, .. } = job {
+                reply.ok();
+            }
+        } else if let Err(failed) = self.jobs.send(job)
+            && let Job::Sync { reply, .. } = failed.0
+        {
+            reply.error(libc::EIO);
+        }
+    }
+}
+
+impl OpStats {
+    /// One line with every operation that was used: `name count total-ms`.
+    pub fn report(&self) -> String {
+        let mut parts = Vec::new();
+        for (index, name) in OP_NAMES.iter().enumerate() {
+            let count = self.counts[index].load(Ordering::Relaxed);
+            if count > 0 {
+                let millis = self.nanos[index].load(Ordering::Relaxed) as f64 / 1e6;
+                parts.push(format!("{name} {count} {millis:.1}ms"));
+            }
+        }
+
+        parts.join(", ")
+    }
+
+    fn time(self: &Arc<Self>, op: usize) -> OpTimer {
+        OpTimer {
+            op: op,
+            started: Instant::now(),
+            stats: Arc::clone(self),
+        }
+    }
+}
+
+impl Drop for OpTimer {
+    fn drop(&mut self) {
+        self.stats.counts[self.op].fetch_add(1, Ordering::Relaxed);
+        self.stats.nanos[self.op]
+            .fetch_add(self.started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+impl Filesystem for ByeolFs {
+    fn init(&mut self, _request: &Request, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        let mut wanted = vec![
+            (FUSE_NO_OPEN_SUPPORT, "no_open"),
+            (FUSE_CACHE_SYMLINKS, "cache_symlinks"),
+            (FUSE_PARALLEL_DIROPS, "parallel_dirops"),
+            (FUSE_AUTO_INVAL_DATA, "auto_inval_data"),
+        ];
+        if self.writeback {
+            wanted.push((FUSE_WRITEBACK_CACHE, "writeback_cache"));
+        }
+        let mut enabled = vec!["big_writes", "async_read"];
+        for (capability, name) in wanted {
+            if config.add_capabilities(capability).is_ok() {
+                enabled.push(name);
+                self.no_open |= capability == FUSE_NO_OPEN_SUPPORT;
+                if capability == FUSE_WRITEBACK_CACHE {
+                    self.shared.table().trust_kernel_times();
+                }
+            }
+        }
+        eprintln!(
+            "byeol: mounted {} lease={} in {} ms ({})",
+            self.banner.disk,
+            self.banner.lease,
+            self.banner.started.elapsed().as_millis(),
+            enabled.join(" ")
+        );
+
+        Ok(())
+    }
+
+    fn create(
+        &mut self,
+        request: &Request,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let _timed = self.ops.time(0);
+        let (uid, gid) = (request.uid(), request.gid());
+        let name = name.as_bytes().to_vec();
+        let local = |table: &Table| table.may_create(parent);
+        self.change(local, move |shared| {
+            let new = NewInode {
+                gid: gid,
+                kind: Kind::File,
+                mode: mode,
+                mtime_ns: now_ns(),
+                target: None,
+                uid: uid,
+            };
+            let exclusive = flags & libc::O_EXCL != 0;
+            let made = shared
+                .create(parent, &name, &new, exclusive)
+                .and_then(|found| {
+                    let cut = Change {
+                        size: Some(0),
+                        ..Change::default()
+                    };
+                    if flags & libc::O_TRUNC != 0 && found.attr.size > 0 {
+                        shared.set_attr(found.attr.ino, cut)?;
+                    }
+
+                    Ok(found)
+                });
+            match made {
+                Ok(found) => {
+                    let attr = file_attr(&found.attr);
+                    reply.created(&ttl(shared), &attr, found.generation, 0, 0);
+                }
+                Err(code) => reply.error(code),
+            }
+        });
+    }
+
+    /// A close. The lone writer and a file in this mount's delegation answer at once, as the
+    /// lease that covers them lets them ship later. Elsewhere in shared mode a close waits
+    /// until the server has the file's data, so what is closed is what others read next.
+    fn flush(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        _lock_owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.ops.time(1);
+        if self.shared.works_ahead() {
+            reply.ok();
+            return;
+        }
+        let (attr, dropped, waits) = {
+            let table = self.shared.table();
+            let waits = !table.owns(ino) && (table.unshipped(ino) || self.shared.sending());
+
+            (table.attr(ino), table.dropped(ino), waits)
+        };
+        match attr {
+            Err(code) => reply.error(code),
+            Ok(_) if dropped => reply.error(libc::EIO),
+            Ok(_) if waits => self.sync(false, reply),
+            Ok(_) => reply.ok(),
+        }
+    }
+
+    fn forget(&mut self, _request: &Request, ino: u64, count: u64) {
+        let _timed = self.ops.time(2);
+        self.shared.table().forget(ino, count);
+    }
+
+    fn fsync(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.ops.time(3);
+        let attr = self.shared.table().attr(ino);
+        match attr {
+            Ok(_) => self.sync(true, reply),
+            Err(code) => reply.error(code),
+        }
+    }
+
+    fn fsyncdir(
+        &mut self,
+        _request: &Request,
+        _ino: u64,
+        _handle: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.ops.time(4);
+        self.sync(true, reply);
+    }
+
+    fn getattr(&mut self, _request: &Request, ino: u64, _handle: Option<u64>, reply: ReplyAttr) {
+        let _timed = self.ops.time(5);
+        let attr = self.shared.table().attr(ino);
+        match attr {
+            Ok(attr) => reply.attr(&ttl(&self.shared), &file_attr(&attr)),
+            Err(code) => reply.error(code),
+        }
+    }
+
+    fn link(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        new_parent: u64,
+        new_name: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let _timed = self.ops.time(6);
+        let new_name = new_name.as_bytes().to_vec();
+        let local = |table: &Table| table.owns(new_parent) && table.owns(ino);
+        self.change(local, move |shared| {
+            reply_entry(shared, shared.link(ino, new_parent, &new_name), reply);
+        });
+    }
+
+    fn lookup(&mut self, _request: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let _timed = self.ops.time(7);
+        let result = self.shared.table().lookup(parent, name.as_bytes());
+        match result {
+            Err(libc::ENOENT) if self.shared.works_ahead() => {
+                reply.entry(&LEASE_TTL, &file_attr(&no_inode()), 0)
+            }
+            result => reply_entry(&self.shared, result, reply),
+        }
+    }
+
+    fn mkdir(
+        &mut self,
+        request: &Request,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let _timed = self.ops.time(8);
+        self.make(
+            request,
+            parent,
+            name,
+            new_inode(Kind::Dir, mode, None),
+            reply,
+        );
+    }
+
+    fn mknod(
+        &mut self,
+        request: &Request,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        _device: u32,
+        reply: ReplyEntry,
+    ) {
+        let _timed = self.ops.time(9);
+        if mode & libc::S_IFMT != libc::S_IFREG {
+            reply.error(libc::EPERM);
+            return;
+        }
+        self.make(
+            request,
+            parent,
+            name,
+            new_inode(Kind::File, mode, None),
+            reply,
+        );
+    }
+
+    fn open(&mut self, _request: &Request, _ino: u64, _flags: i32, reply: ReplyOpen) {
+        let _timed = self.ops.time(10);
+        if self.no_open {
+            reply.error(libc::ENOSYS);
+        } else {
+            reply.opened(0, fuser::consts::FOPEN_KEEP_CACHE);
+        }
+    }
+
+    fn opendir(&mut self, _request: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
+        let _timed = self.ops.time(11);
+        let entries = self.shared.table().entries(ino);
+        match entries {
+            Ok(entries) => {
+                let handle = self.next_dir_handle;
+                self.next_dir_handle += 1;
+                self.dir_handles.insert(handle, entries);
+                reply.opened(handle, 0);
+            }
+            Err(code) => reply.error(code),
+        }
+    }
+
+    fn read(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        offset: i64,
+        size: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyData,
+    ) {
+        let _timed = self.ops.time(12);
+        let local = self.shared.table().read_local(ino, offset as u64, size);
+        match local {
+            Ok(Some(data)) => {
+                self.shared.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                reply.data(&data);
+            }
+            Ok(None) => {
+                self.shared
+                    .stats
+                    .cache_misses
+                    .fetch_add(1, Ordering::Relaxed);
+                let job = Job::Read {
+                    ino: ino,
+                    offset: offset as u64,
+                    size: size,
+                    reply: reply,
+                };
+                if let Err(failed) = self.jobs.send(job)
+                    && let Job::Read { reply, .. } = failed.0
+                {
+                    reply.error(libc::EIO);
+                }
+            }
+            Err(code) => reply.error(code),
+        }
+    }
+
+    fn readdir(
+        &mut self,
+        _request: &Request,
+        _ino: u64,
+        handle: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        let _timed = self.ops.time(13);
+        let Some(entries) = self.dir_handles.get(&handle) else {
+            reply.error(libc::EBADF);
+            return;
+        };
+        for (index, (ino, kind, name)) in entries.iter().enumerate().skip(offset as usize) {
+            if reply.add(
+                *ino,
+                index as i64 + 1,
+                file_type(*kind),
+                OsStr::from_bytes(name),
+            ) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn readlink(&mut self, _request: &Request, ino: u64, reply: ReplyData) {
+        let _timed = self.ops.time(14);
+        match self.shared.table().readlink(ino) {
+            Ok(target) => reply.data(&target),
+            Err(code) => reply.error(code),
+        }
+    }
+
+    fn releasedir(
+        &mut self,
+        _request: &Request,
+        _ino: u64,
+        handle: u64,
+        _flags: i32,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.ops.time(15);
+        self.dir_handles.remove(&handle);
+        reply.ok();
+    }
+
+    fn rename(
+        &mut self,
+        _request: &Request,
+        parent: u64,
+        name: &OsStr,
+        new_parent: u64,
+        new_name: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.ops.time(16);
+        if flags & !RENAME_NOREPLACE != 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
+        let (name, new_name) = (name.as_bytes().to_vec(), new_name.as_bytes().to_vec());
+        let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
+        self.change(local, move |shared| {
+            let no_replace = flags & RENAME_NOREPLACE != 0;
+            let result = shared.rename(parent, &name, new_parent, &new_name, no_replace);
+            reply_empty(result, reply);
+        });
+    }
+
+    fn rmdir(&mut self, _request: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let _timed = self.ops.time(17);
+        let name = name.as_bytes().to_vec();
+        let local = |table: &Table| table.owns(parent);
+        self.change(local, move |shared| {
+            reply_empty(shared.unlink(parent, &name, true), reply)
+        });
+    }
+
+    fn setattr(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        ctime: Option<SystemTime>,
+        _handle: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        let _timed = self.ops.time(18);
+        let change = Change {
+            ctime_ns: ctime.map(to_ns),
+            gid: gid,
+            mode: mode,
+            mtime_ns: mtime.map(|time| match time {
+                TimeOrNow::Now => now_ns(),
+                TimeOrNow::SpecificTime(time) => to_ns(time),
+            }),
+            size: size,
+            uid: uid,
+        };
+        let times_only = mode.is_none() && uid.is_none() && gid.is_none() && size.is_none();
+        if times_only && mtime.is_none() {
+            let attr = self.shared.table().attr(ino);
+            reply_attr(&self.shared, attr, reply);
+        } else if times_only {
+            reply_attr(&self.shared, self.shared.set_attr(ino, change), reply);
+        } else {
+            let server = |_: &Table| false;
+            self.change(server, move |shared| {
+                reply_attr(shared, shared.set_attr(ino, change), reply)
+            });
+        }
+    }
+
+    fn statfs(&mut self, _request: &Request, _ino: u64, reply: ReplyStatfs) {
+        let _timed = self.ops.time(19);
+        let files = self.shared.table().inode_count();
+        reply.statfs(
+            STATFS_BLOCKS,
+            STATFS_BLOCKS,
+            STATFS_BLOCKS,
+            files,
+            u32::MAX as u64,
+            BLOCK_BYTES,
+            255,
+            BLOCK_BYTES,
+        );
+    }
+
+    fn symlink(
+        &mut self,
+        request: &Request,
+        parent: u64,
+        name: &OsStr,
+        target: &std::path::Path,
+        reply: ReplyEntry,
+    ) {
+        let _timed = self.ops.time(20);
+        let new = new_inode(Kind::Symlink, 0o777, Some(target.as_os_str().as_bytes()));
+        self.make(request, parent, name, new, reply);
+    }
+
+    fn unlink(&mut self, _request: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let _timed = self.ops.time(21);
+        let name = name.as_bytes().to_vec();
+        let local = |table: &Table| table.owns(parent);
+        self.change(local, move |shared| {
+            reply_empty(shared.unlink(parent, &name, false), reply)
+        });
+    }
+
+    fn write(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        offset: i64,
+        data: &[u8],
+        _write_flags: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        let _timed = self.ops.time(22);
+        if self.shared.read_only() {
+            reply.error(libc::EROFS);
+            return;
+        }
+        let mut table = self.shared.table();
+        match table.write(ino, offset as u64, data) {
+            Ok(()) => self.shared.finish_write(table, reply, data.len() as u32),
+            Err(code) => reply.error(code),
+        }
+    }
+}
+
+fn file_attr(attr: &Attr) -> FileAttr {
+    let mtime = from_ns(attr.mtime_ns);
+    let ctime = from_ns(attr.ctime_ns);
+
+    FileAttr {
+        ino: attr.ino,
+        size: attr.size,
+        blocks: attr.size.div_ceil(512),
+        atime: mtime,
+        mtime: mtime,
+        ctime: ctime,
+        crtime: ctime,
+        kind: file_type(attr.kind),
+        perm: attr.mode as u16,
+        nlink: attr.nlink,
+        uid: attr.uid,
+        gid: attr.gid,
+        rdev: 0,
+        blksize: BLOCK_BYTES,
+        flags: 0,
+    }
+}
+
+fn file_type(kind: Kind) -> FileType {
+    match kind {
+        Kind::Dir => FileType::Directory,
+        Kind::File => FileType::RegularFile,
+        Kind::Symlink => FileType::Symlink,
+    }
+}
+
+fn from_ns(nanos: i64) -> SystemTime {
+    if nanos >= 0 {
+        UNIX_EPOCH + Duration::from_nanos(nanos as u64)
+    } else {
+        UNIX_EPOCH - Duration::from_nanos(nanos.unsigned_abs())
+    }
+}
+
+fn new_inode(kind: Kind, mode: u32, target: Option<&[u8]>) -> New {
+    New {
+        kind: kind,
+        mode: mode,
+        target: target.map(<[u8]>::to_vec),
+    }
+}
+
+/// Inode 0 in an entry reply tells the kernel to remember that the name does not exist.
+fn no_inode() -> Attr {
+    Attr {
+        ino: 0,
+        kind: Kind::File,
+        mode: 0,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        nlink: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+    }
+}
+
+fn reply_attr(shared: &Shared, result: Result<Attr, Errno>, reply: ReplyAttr) {
+    match result {
+        Ok(attr) => reply.attr(&ttl(shared), &file_attr(&attr)),
+        Err(code) => reply.error(code),
+    }
+}
+
+fn reply_empty(result: Result<(), Errno>, reply: ReplyEmpty) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(code) => reply.error(code),
+    }
+}
+
+fn reply_entry(shared: &Shared, result: Result<Found, Errno>, reply: ReplyEntry) {
+    match result {
+        Ok(found) => reply.entry(&ttl(shared), &file_attr(&found.attr), found.generation),
+        Err(code) => reply.error(code),
+    }
+}
+
+fn to_ns(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i64,
+        Err(before) => -(before.duration().as_nanos() as i64),
+    }
+}
+
+/// How long the kernel may trust an answer: a day while this mount is the only writer.
+fn ttl(shared: &Shared) -> Duration {
+    match shared.works_ahead() {
+        true => LEASE_TTL,
+        false => SHARED_TTL,
+    }
+}
+
+fn work(shared: &Shared, queue: &Mutex<Receiver<Job>>) {
+    loop {
+        let job = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv();
+        match job {
+            Ok(Job::Change(run)) => run(shared),
+            Ok(Job::Read {
+                ino,
+                offset,
+                size,
+                reply,
+            }) => match shared.read(ino, offset, size) {
+                Ok(data) => reply.data(&data),
+                Err(code) => reply.error(code),
+            },
+            Ok(Job::Sync { durable, reply }) => match shared.ship(durable) {
+                Ok(()) => reply.ok(),
+                Err(_) => reply.error(libc::EIO),
+            },
+            Err(_) => return,
+        }
+    }
+}

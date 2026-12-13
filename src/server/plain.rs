@@ -1,0 +1,2000 @@
+//! Plain disks: workspaces whose files live in the customer's own bucket as ordinary objects,
+//! one per file at `prefix/path`, and that have no snapshots or branches.
+//!
+//! The server keeps the tree and the log of a plain disk on the data dir as for any disk, and
+//! answers fsync from there. The mirror in `run` then brings the bucket up to date: a file goes
+//! up as a whole object once it has been quiet for a while or a mount left, deletes become
+//! object deletes and renames become copies plus deletes. A listing, at start and then every
+//! relist interval, brings objects that other tools changed back in as commits of the writer
+//! `bucket`. In the bucket an empty directory is an empty `dir/` object, a symlink is an object
+//! holding its target with the metadata `byeol-symlink: 1`, hard links are copies, and mode and
+//! owner are not kept.
+//!
+//! An object that a removed file still reads, because a mount holds that file, is not deleted
+//! until the mount lets go; before another file overwrites it, its bytes are copied to the data
+//! dir. Each round records durably which keys it is about to upload and the content tag of each,
+//! so after a crash between an upload and its bookkeeping the next listing does not take the
+//! server's own upload for a newer edit than the ones made since.
+
+use super::disk::{self, Change, Disk, FileView, Shared};
+use super::exclude::{Placed, Prefixes};
+use super::extent::{BUCKET, Extent, ExtentMap};
+use super::store;
+use super::table::{self, Body, LogOp, Owner, Place, PlainOp, Refusal, Source, Stored, Table};
+use crate::proto::{Ino, Kind, Op, ROOT_INO, unix_now};
+use anyhow::{Context, bail};
+use axum::http::{Method, StatusCode};
+use bytes::Bytes;
+use futures_util::{StreamExt, TryStreamExt};
+use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential};
+use object_store::client::{
+    ClientOptions, HttpClient, HttpConnector, HttpRequestBody, ReqwestConnector,
+};
+use object_store::local::LocalFileSystem;
+use object_store::path::Path;
+use object_store::prefix::PrefixStore;
+use object_store::{
+    Attribute, Attributes, GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutOptions, WriteMultipart,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
+use tokio::task::block_in_place;
+use zeroize::{Zeroize, Zeroizing};
+
+/// The writer a listing commits as: what it brings in reflects the bucket, so no quota stops it.
+pub const BUCKET_WRITER: &str = "bucket";
+const CONFIG_FILE: &str = "plain.json";
+/// How long the `crash-in-upload`, `pause-upload` and `pause-localize` test hooks hold an
+/// upload before its PUT, or a local copy before its first commit, to let a test act.
+const FAULT_PAUSE: Duration = Duration::from_secs(6);
+/// Changes found by one listing are committed this many objects at a time.
+const IMPORT_BATCH: usize = 2_000;
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A file that keeps changing still goes to the bucket this long after it first changed.
+const MAX_DIRTY: Duration = Duration::from_secs(600);
+/// S3 copies one object in one request up to this size.
+const MAX_COPY_BYTES: u64 = 5 << 30;
+const MAX_KEY_BYTES: usize = 1024;
+const MIN_BACKOFF: Duration = Duration::from_millis(500);
+const MIRRORS_AT_ONCE: usize = 16;
+const PART_BYTES: usize = 16 << 20;
+const PROBES_AT_ONCE: usize = 32;
+/// After a change the mirror waits this long, so that a burst of commits makes one round.
+const SETTLE: Duration = Duration::from_secs(1);
+const SINGLE_PUT_BYTES: u64 = 64 << 20;
+const SYMLINK_METADATA: &str = "byeol-symlink";
+
+/// Where a plain disk's bucket is: `store` is `s3://bucket/prefix`, or `file:///abs/path` for
+/// tests. Kept in the disk's data dir; credentials never are. `exclude` holds key prefixes
+/// below `store`, each ending in `/`, that belong to someone else: the disk neither sees nor
+/// writes keys there.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Config {
+    pub store: String,
+    pub region: Option<String>,
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+/// Keys for a plain disk's bucket as Broods sends them, as a rule short-lived role credentials.
+/// `expires_at` is in Unix seconds. They live in memory only, are never logged, and are wiped
+/// when dropped.
+#[derive(Clone, Deserialize)]
+pub struct Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub expires_at: Option<u64>,
+}
+
+/// The bucket side of one plain disk. The mirror task in `run` does the bucket work; everyone
+/// else reads through `read` and kicks the mirror.
+pub struct Plain {
+    /// Bytes of files the tree holds that the bucket does not have yet: recounted by each
+    /// round, raised by each commit in between. Writes stop at `backlog_cap`.
+    backlog: AtomicU64,
+    backlog_cap: u64,
+    config: Mutex<Config>,
+    /// `config.exclude` as a trie, replaced with it.
+    prefixes: Mutex<Arc<Prefixes>>,
+    /// Held while the exclude list is changed, so changes never interleave.
+    exclude_lock: tokio::sync::Mutex<()>,
+    config_path: PathBuf,
+    bucket: Mutex<Option<Bucket>>,
+    gate: tokio::sync::Mutex<()>,
+    hurry: AtomicBool,
+    kick: Notify,
+    listed_at: Mutex<Option<Instant>>,
+    quiet: Duration,
+    relist: AtomicBool,
+    relist_every: Duration,
+    skipped: Mutex<HashSet<String>>,
+}
+
+/// What a disk's status says about its bucket. `credentials` is `valid`, `expired` or
+/// `missing`; `pending` counts the objects that are behind the tree.
+#[derive(Serialize)]
+pub struct Status {
+    pub store: String,
+    pub region: Option<String>,
+    pub endpoint: Option<String>,
+    pub exclude: Vec<String>,
+    pub credentials: &'static str,
+    pub pending: usize,
+}
+
+/// What a listing brought: an object that is new or changed, or a known one that is gone.
+enum Arrival {
+    Arrived(String, Found),
+    Gone(String),
+}
+
+/// A client for the bucket, built from one set of credentials. `signer` is None for a
+/// `file://` bucket, which cannot hold `dir/` objects or metadata. `secrets` are the
+/// credential values, to cut out of any error text that might echo them.
+#[derive(Clone)]
+struct Bucket {
+    store: Arc<dyn ObjectStore>,
+    expires_at: Option<u64>,
+    secrets: Arc<Zeroizing<Vec<String>>>,
+    signer: Option<Signer>,
+}
+
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+        self.session_token.zeroize();
+    }
+}
+
+/// An object a listing found that the disk does not know as it is now.
+enum Found {
+    File {
+        etag: Option<String>,
+        modified_ns: i64,
+        size: u64,
+    },
+    Marker,
+    Symlink {
+        etag: Option<String>,
+        modified_ns: i64,
+        target: Vec<u8>,
+    },
+}
+
+/// What one round finds to do. `blocked` pairs a due write's inode with a file that still
+/// reads its bucket bytes from the object that write would overwrite; `keep` are removed files
+/// that do, with that object, to copy to the data dir first; `next_due` is when the next file
+/// that is not due yet will be.
+struct Plan {
+    deletes: Vec<String>,
+    writes: Vec<(String, Want)>,
+    blocked: Vec<(Ino, Ino)>,
+    keep: Vec<(Ino, Source)>,
+    next_due: Option<i64>,
+}
+
+/// Signs the requests object_store cannot make: those for `dir/` keys, which its paths cannot
+/// end in. `base` is the bucket's URL.
+#[derive(Clone)]
+struct Signer {
+    client: HttpClient,
+    credential: Arc<AwsCredential>,
+    region: String,
+    base: String,
+    prefix: String,
+}
+
+/// What the bucket should hold at one key, and the inode it comes from. Of the names of a hard
+/// linked file, the `primary` one is where the file reads its bucket bytes from.
+#[derive(Clone)]
+enum Want {
+    File { ino: Ino, primary: bool },
+    Marker { ino: Ino },
+    Symlink { ino: Ino, target: Vec<u8> },
+}
+
+impl Plain {
+    /// Notes that something was committed, so the mirror looks again.
+    pub fn changed(&self) {
+        self.kick.notify_one();
+    }
+
+    /// Refuses a change that creates, links or moves anything at or below an excluded prefix.
+    /// An empty directory at a prefix itself may be made, as a mount point: it never reaches
+    /// the bucket. `ops` come with their inode numbers given, and an op the trial table
+    /// refuses refuses the change, as applying it would. `placed` is where the prefixes were
+    /// in `table`, if known; the answer is where they are after the change, for the caller to
+    /// keep once the change is in. None when nothing is excluded or no name changes.
+    pub fn check_namespace(
+        &self,
+        placed: Option<&Placed>,
+        table: &Table,
+        ops: &[LogOp],
+    ) -> Result<Option<Placed>, Refusal> {
+        let prefixes = self.prefixes();
+        let names_change = ops.iter().any(|op| {
+            matches!(
+                op,
+                LogOp::Change(
+                    Op::Create { .. } | Op::Link { .. } | Op::Rename { .. } | Op::Unlink { .. }
+                )
+            )
+        });
+        if prefixes.is_empty() || !names_change {
+            return Ok(None);
+        }
+        let mut placed = match placed.filter(|placed| placed.is_for(&prefixes)) {
+            Some(placed) => placed.clone(),
+            None => Placed::new(prefixes, table),
+        };
+        let place = Place {
+            time_ns: 0,
+            obj: 0,
+            data_base: 0,
+        };
+        let mut trial = table.clone();
+        for op in ops {
+            placed.check(&trial, op)?;
+            trial.apply(op, &place)?;
+            placed.follow(op, &trial)?;
+        }
+
+        Ok(Some(placed))
+    }
+
+    /// Where the bucket is and which prefixes the disk keeps out of.
+    pub fn config(&self) -> Config {
+        lock(&self.config).clone()
+    }
+
+    /// Asks the mirror to put everything in the bucket now, without waiting for files to be
+    /// quiet: a mount left, the disk is being deleted or the server shuts down.
+    pub fn hurry(&self) {
+        self.hurry.store(true, Ordering::SeqCst);
+        self.kick.notify_one();
+    }
+
+    /// Lists the bucket now and brings the tree up to date with it. On a new disk this imports
+    /// what the prefix already holds.
+    pub async fn list(&self, disk: &Disk) -> anyhow::Result<()> {
+        let bucket = self
+            .bucket()
+            .map_err(|why| anyhow::anyhow!("credentials are {why}"))?;
+        let _gate = self.gate.lock().await;
+
+        self.relist(disk, &bucket)
+            .await
+            .map_err(|error| anyhow::anyhow!(bucket.scrub(format!("{error:#}"))))
+    }
+
+    /// The plain config of disk `id`, with the mirror settings of this server. None when the
+    /// disk is not a plain disk. A `file://` bucket needs no credentials and opens at once.
+    pub fn load(shared: &Shared, id: &str) -> anyhow::Result<Option<Plain>> {
+        let bytes = match std::fs::read(config_path(shared, id)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let config: Config = serde_json::from_slice(&bytes).context("bad plain.json")?;
+        let prefixes = Arc::new(Prefixes::new(&config.exclude));
+        let bucket = match config.store.starts_with("file://") {
+            true => Some(connect(&config, None)?),
+            false => None,
+        };
+
+        Ok(Some(Plain {
+            backlog: AtomicU64::new(0),
+            backlog_cap: shared.plain_backlog_cap,
+            config: Mutex::new(config),
+            prefixes: Mutex::new(prefixes),
+            exclude_lock: tokio::sync::Mutex::new(()),
+            config_path: config_path(shared, id),
+            bucket: Mutex::new(bucket),
+            gate: tokio::sync::Mutex::new(()),
+            hurry: AtomicBool::new(false),
+            kick: Notify::new(),
+            listed_at: Mutex::new(None),
+            quiet: shared.plain_quiet,
+            relist: AtomicBool::new(false),
+            relist_every: shared.plain_relist,
+            skipped: Mutex::new(HashSet::new()),
+        }))
+    }
+
+    /// Bytes of a bucket extent, from the object `source` names. Refused with EIO when the
+    /// credentials are gone or the object changed since the disk saw it; a change also asks
+    /// for a listing, which brings the new object in.
+    pub async fn read(
+        &self,
+        disk: &str,
+        source: &Source,
+        extent: &Extent,
+    ) -> Result<Vec<u8>, Refusal> {
+        let bucket = self.bucket().map_err(|why| {
+            eprintln!(
+                "byeol: disk {disk}: cannot read {} from the bucket: credentials are {why}",
+                source.key
+            );
+            Refusal::new(libc::EIO, "storage error")
+        })?;
+        let options = GetOptions {
+            if_match: source.etag.clone(),
+            range: Some(GetRange::Bounded(extent.off..extent.off + extent.len)),
+            ..GetOptions::default()
+        };
+        let path = object_path(&source.key).map_err(disk::storage)?;
+        let storage = |error: object_store::Error| disk::storage(bucket.scrub(error));
+        let found = match bucket.store.get_opts(&path, options).await {
+            Ok(found) => found.bytes().await.map_err(storage)?,
+            Err(
+                object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. },
+            ) => {
+                if !self.relist.swap(true, Ordering::SeqCst) {
+                    eprintln!(
+                        "byeol: disk {disk}: {} changed in the bucket since it was listed, reads of it fail until the listing that follows now",
+                        source.key
+                    );
+                    self.kick.notify_one();
+                }
+                return Err(Refusal::new(libc::EIO, "storage error"));
+            }
+            Err(error) => return Err(storage(error)),
+        };
+        if found.len() as u64 != extent.len {
+            return Err(disk::storage(format!(
+                "disk {disk}: {} is shorter than the file",
+                source.key
+            )));
+        }
+
+        Ok(found.to_vec())
+    }
+
+    /// Replaces the bucket credentials. Paused uploads go on with the new ones.
+    pub fn set_credentials(&self, credentials: &Credentials) -> anyhow::Result<()> {
+        let bucket = connect(&self.config(), Some(credentials))?;
+        *lock(&self.bucket) = Some(bucket);
+        self.kick.notify_one();
+
+        Ok(())
+    }
+
+    /// Keeps the disk out of the key prefixes in `exclude` from now on, durably, and lists the
+    /// bucket again at the next round. The caller has stopped writers working ahead first. It
+    /// waits for a round in flight, which plans with the list it read at its start.
+    pub async fn set_exclude(&self, exclude: Vec<String>) -> anyhow::Result<()> {
+        let _gate = self.gate.lock().await;
+        let mut config = self.config();
+        config.exclude = exclude;
+        block_in_place(|| write_config(&self.config_path, &config))?;
+        *lock(&self.prefixes) = Arc::new(Prefixes::new(&config.exclude));
+        *lock(&self.config) = config;
+        self.relist.store(true, Ordering::SeqCst);
+        self.kick.notify_one();
+
+        Ok(())
+    }
+
+    /// Refuses `bytes` more data while the bucket is `backlog_cap` behind, so one disk's
+    /// writers cannot fill the data dir faster than its bucket takes uploads.
+    pub fn admit(&self, bytes: u64) -> Result<(), Refusal> {
+        if bytes > 0 && self.backlog.load(Ordering::SeqCst).saturating_add(bytes) > self.backlog_cap {
+            return Err(Refusal::new(
+                libc::ENOSPC,
+                "the bucket is too far behind this disk: writes wait until uploads catch up",
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Notes `bytes` more data waiting for the bucket.
+    pub fn accepted(&self, bytes: u64) {
+        self.backlog.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// Bytes waiting for the bucket, as the latest round counted them plus commits since.
+    pub fn backlog(&self) -> u64 {
+        self.backlog.load(Ordering::SeqCst)
+    }
+
+    /// Serializes changes of the exclude list: held from reading the list to writing the next.
+    pub async fn exclude_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.exclude_lock.lock().await
+    }
+
+    /// The exclude list as a trie.
+    pub fn prefixes(&self) -> Arc<Prefixes> {
+        lock(&self.prefixes).clone()
+    }
+
+    pub fn status(&self, table: &Table) -> Status {
+        let config = self.config();
+        let prefixes = self.prefixes();
+        let (wants, _) = desired(table, self.markers(), &prefixes);
+        let behind = wants
+            .iter()
+            .filter(|(key, want)| !clean(table, key, want))
+            .count();
+        let extra = table
+            .objects
+            .keys()
+            .filter(|key| !wants.contains_key(*key) && !prefixes.hides(key))
+            .count();
+
+        Status {
+            store: config.store,
+            region: config.region,
+            endpoint: config.endpoint,
+            exclude: config.exclude,
+            credentials: self.bucket().err().unwrap_or("valid"),
+            pending: behind + extra,
+        }
+    }
+
+    /// The client for the bucket, or why there is none: credentials `missing` or `expired`.
+    fn bucket(&self) -> Result<Bucket, &'static str> {
+        let bucket = lock(&self.bucket).clone().ok_or("missing")?;
+        if bucket.expires_at.is_some_and(|at| at <= unix_now()) {
+            return Err("expired");
+        }
+
+        Ok(bucket)
+    }
+
+    /// Logs each path once that cannot go between the tree and the bucket.
+    fn log_skipped(&self, disk: &str, paths: Vec<(String, String)>, what: &str) {
+        let mut skipped = lock(&self.skipped);
+        for (path, why) in paths {
+            if skipped.insert(path.clone()) {
+                eprintln!("byeol: disk {disk}: {path} {what}: {why}");
+            }
+        }
+    }
+
+    /// True when the bucket keeps empty directories as `dir/` objects: every bucket but a
+    /// `file://` one.
+    fn markers(&self) -> bool {
+        !lock(&self.config).store.starts_with("file://")
+    }
+
+    /// Lists the whole bucket and commits what changed there, as the writer `bucket`. Called
+    /// under the gate.
+    async fn relist(&self, disk: &Disk, bucket: &Bucket) -> anyhow::Result<()> {
+        let prefixes = self.prefixes();
+        let listed: Vec<ObjectMeta> = bucket
+            .store
+            .list(None)
+            .try_filter(|meta| std::future::ready(!prefixes.hides(meta.location.as_ref())))
+            .try_collect()
+            .await?;
+        *lock(&self.listed_at) = Some(Instant::now());
+        self.relist.store(false, Ordering::SeqCst);
+        let (table, _) = disk.head();
+        let arrivals = arrivals(bucket, &table, listed, self.markers()).await?;
+        for batch in arrivals.chunks(IMPORT_BATCH) {
+            let (ops, skipped) = import_ops(&disk.head().0, batch, now_ns());
+            self.log_skipped(&disk.id, skipped, "was not imported");
+            if ops.is_empty() {
+                continue;
+            }
+            let id = disk.last_commit(BUCKET_WRITER) + 1;
+            disk.commit_shared(Some((BUCKET_WRITER, id)), |table| {
+                Ok(Change::Ops(
+                    import_ops(table, batch, now_ns()).0,
+                    Vec::new(),
+                ))
+            })
+            .await
+            .map_err(refused)?;
+        }
+        let settled: Vec<LogOp> = disk
+            .head()
+            .0
+            .uploads
+            .keys()
+            .map(|key| uploading(key, None))
+            .collect();
+        if !settled.is_empty() {
+            bookkeep(disk, settled)?;
+        }
+
+        Ok(())
+    }
+
+    /// One pass of the mirror: a listing when one is due, then the deletes and the writes of
+    /// one round, or first the local copies of objects those writes overwrite. A failed listing
+    /// fails the pass, so nothing goes up on a stale view of the bucket. Returns how long the
+    /// mirror may sleep, None when it should go again at once.
+    async fn step(
+        &self,
+        disk: &Disk,
+        bucket: &Bucket,
+        dirty: &mut HashMap<String, i64>,
+    ) -> anyhow::Result<Option<Duration>> {
+        let _gate = self.gate.lock().await;
+        let listed_at = *lock(&self.listed_at);
+        if self.relist.load(Ordering::SeqCst)
+            || listed_at.is_none_or(|at| at.elapsed() >= self.relist_every)
+        {
+            self.relist(disk, bucket).await?;
+        }
+        let hurry = self.hurry.swap(false, Ordering::SeqCst);
+        let (head, _) = disk.head();
+        let table = &head;
+        let now = now_ns();
+        let prefixes = self.prefixes();
+        let (wants, skipped) = desired(table, self.markers(), &prefixes);
+        self.log_skipped(&disk.id, skipped, "stays out of the bucket");
+        self.backlog.store(behind_bytes(table, &wants), Ordering::SeqCst);
+        let held = disk.orphan_sources();
+        let mut plan = plan(table, &wants, &held, dirty, self.quiet, hurry, now);
+        plan.deletes.retain(|key| !prefixes.hides(key));
+        if !plan.keep.is_empty() {
+            for (ino, source) in &plan.keep {
+                keep(disk, bucket, *ino, source).await?;
+            }
+            return Ok(None);
+        }
+        let intents: Vec<LogOp> = plan
+            .writes
+            .iter()
+            .filter_map(|(key, want)| Some(uploading(key, Some(want_tag(table, want)?))))
+            .collect();
+        if !intents.is_empty() {
+            block_in_place(|| {
+                disk.commit(true, None, None, |_, _| {
+                    Ok(Change::Ops(intents, Vec::new()))
+                })
+            })
+            .map_err(refused)?;
+        }
+        let deletes: Vec<_> = plan
+            .deletes
+            .iter()
+            .map(|key| delete(disk, bucket, key))
+            .collect();
+        let deleted: Vec<anyhow::Result<()>> = futures_util::stream::iter(deletes)
+            .buffered(MIRRORS_AT_ONCE)
+            .collect()
+            .await;
+        let writes: Vec<_> = plan
+            .writes
+            .iter()
+            .map(|(key, want)| write(disk, bucket, table, key, want))
+            .collect();
+        let written: Vec<anyhow::Result<()>> = futures_util::stream::iter(writes)
+            .buffered(MIRRORS_AT_ONCE)
+            .collect()
+            .await;
+        let keys = plan
+            .deletes
+            .iter()
+            .chain(plan.writes.iter().map(|(key, _)| key));
+        let outcomes: Vec<(&String, anyhow::Result<()>)> =
+            keys.zip(deleted.into_iter().chain(written)).collect();
+        let mut failed = 0;
+        for (key, outcome) in &outcomes {
+            if let Err(error) = outcome {
+                let error = bucket.scrub(format!("{error:#}"));
+                eprintln!("byeol: disk {}: bucket object {key}: {error}", disk.id);
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            bail!("{failed} bucket changes failed, will retry");
+        }
+        if !outcomes.is_empty() {
+            return Ok(None);
+        }
+        let cycle = plan
+            .blocked
+            .iter()
+            .find(|(_, blocker)| plan.blocked.iter().any(|(blocked, _)| blocked == blocker));
+        if let Some((_, ino)) = cycle {
+            eprintln!(
+                "byeol: disk {}: files were renamed into each other's places, keeping inode {ino} on the data dir to break the cycle",
+                disk.id
+            );
+            localize(disk, *ino).await?;
+            return Ok(None);
+        }
+        let listing = listed_at.map_or(Duration::ZERO, |at| {
+            self.relist_every.saturating_sub(at.elapsed())
+        });
+        let due = plan
+            .next_due
+            .map(|due| Duration::from_nanos(due.saturating_sub(now).max(0) as u64));
+
+        Ok(Some(due.map_or(listing, |due| due.min(listing))))
+    }
+}
+
+impl Bucket {
+    /// Error text with every credential value cut out.
+    fn scrub(&self, text: impl std::fmt::Display) -> String {
+        let mut text = text.to_string();
+        for secret in self.secrets.iter().filter(|secret| !secret.is_empty()) {
+            text = text.replace(secret.as_str(), "[redacted]");
+        }
+
+        text
+    }
+}
+
+impl Signer {
+    /// Puts or deletes the empty object `key`, which ends in `/`. A delete of a missing object
+    /// succeeds.
+    async fn send(&self, method: Method, key: &str) -> anyhow::Result<()> {
+        let full = match self.prefix.is_empty() {
+            true => key.to_string(),
+            false => format!("{}/{key}", self.prefix),
+        };
+        let mut request = axum::http::Request::builder()
+            .method(method.clone())
+            .uri(format!("{}/{}", self.base, encode_key(&full)))
+            .header(axum::http::header::CONTENT_LENGTH, 0)
+            .body(HttpRequestBody::from(Vec::new()))?;
+        AwsAuthorizer::new(&self.credential, "s3", &self.region)
+            .try_authorize(&mut request, None)?;
+        let status = self.client.execute(request).await?.status();
+        if !status.is_success() && !(method == Method::DELETE && status == StatusCode::NOT_FOUND) {
+            bail!("{method} {key} was answered {status}");
+        }
+
+        Ok(())
+    }
+}
+
+impl Want {
+    fn ino(&self) -> Ino {
+        match self {
+            Want::File { ino, .. } | Want::Marker { ino } | Want::Symlink { ino, .. } => *ino,
+        }
+    }
+}
+
+/// Checks a plain config and writes it into the data dir of the new disk `id`, durably, before
+/// the disk's seed. With credentials the bucket is listed once first, so a wrong store or wrong
+/// keys are refused before anything is made.
+pub async fn create(
+    shared: &Shared,
+    id: &str,
+    config: &Config,
+    credentials: Option<&Credentials>,
+) -> anyhow::Result<()> {
+    let bucket = connect(config, credentials)?;
+    if let Err(error) = bucket.store.list_with_delimiter(None).await {
+        bail!(
+            "the bucket cannot be listed with these credentials: {}",
+            bucket.scrub(error)
+        );
+    }
+    block_in_place(|| write_config(&config_path(shared, id), config))
+}
+
+/// Refuses an `exclude` list unless each entry is a key prefix below the store that ends in
+/// `/`, made of names a path may hold.
+pub fn check_exclude(exclude: &[String]) -> Result<(), Refusal> {
+    let bad = |prefix: &String| {
+        let names = prefix.strip_suffix('/').map(key_names);
+        prefix.len() > MAX_KEY_BYTES || !matches!(names, Some(Ok(_)))
+    };
+    match exclude.iter().any(bad) {
+        true => Err(Refusal::new(
+            libc::EINVAL,
+            "exclude holds key prefixes such as dir/ or dir/sub/",
+        )),
+        false => Ok(()),
+    }
+}
+
+/// True when disk `id` is a plain disk in this data dir.
+pub fn is_plain(shared: &Shared, id: &str) -> bool {
+    config_path(shared, id).exists()
+}
+
+/// The store a plain disk keeps its own log and checkpoints in: a directory of its data dir.
+pub fn local_store(
+    shared: &Shared,
+    id: &str,
+) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<PathBuf>)> {
+    let root = shared.cache.disk_dir(id).join("local");
+
+    store::open(&format!("file://{}", root.display()))
+}
+
+/// The mirror of one plain disk, until the disk closes. While credentials are missing or
+/// expired it waits for new ones; nothing leaves the data dir meanwhile.
+pub async fn run(disk: Arc<Disk>) {
+    let Some(plain) = &disk.plain else {
+        return;
+    };
+    let mut dirty = HashMap::new();
+    let mut backoff = MIN_BACKOFF;
+    let mut paused: Option<&'static str> = None;
+    let mut first = true;
+    loop {
+        if disk.stopped() {
+            return;
+        }
+        let wait = match plain.bucket() {
+            Err("missing") if first => MAX_BACKOFF,
+            Err(why) => {
+                if paused != Some(why) {
+                    eprintln!(
+                        "byeol: disk {}: bucket uploads are paused: credentials are {why}",
+                        disk.id
+                    );
+                    paused = Some(why);
+                }
+                MAX_BACKOFF
+            }
+            Ok(bucket) => {
+                if paused.take().is_some() {
+                    eprintln!("byeol: disk {}: bucket uploads go on", disk.id);
+                }
+                match plain.step(&disk, &bucket, &mut dirty).await {
+                    Ok(None) => {
+                        backoff = MIN_BACKOFF;
+                        continue;
+                    }
+                    Ok(Some(wait)) => {
+                        backoff = MIN_BACKOFF;
+                        wait
+                    }
+                    Err(error) => {
+                        let error = bucket.scrub(format!("{error:#}"));
+                        eprintln!("byeol: disk {}: bucket mirror: {error}", disk.id);
+                        let wait = backoff;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        wait
+                    }
+                }
+            }
+        };
+        first = false;
+        let kicked = tokio::select! {
+            _ = plain.kick.notified() => true,
+            _ = tokio::time::sleep(wait) => false,
+        };
+        if kicked && !plain.hurry.load(Ordering::SeqCst) {
+            tokio::time::sleep(SETTLE).await;
+        }
+    }
+}
+
+/// What a listing changed, compared with what the table knows. Small objects that are new or
+/// changed are fetched to see whether they are symlinks, and empty ones probed to tell a file
+/// from a `dir/` object, which object_store lists under the same name.
+async fn arrivals(
+    bucket: &Bucket,
+    table: &Table,
+    listed: Vec<ObjectMeta>,
+    markers: bool,
+) -> anyhow::Result<Vec<Arrival>> {
+    let names: BTreeSet<String> = listed
+        .iter()
+        .map(|meta| meta.location.as_ref().to_string())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut arrived = Vec::new();
+    let mut probes = Vec::new();
+    for meta in listed {
+        let key = meta.location.as_ref().to_string();
+        let marker = format!("{key}/");
+        let below = names
+            .range(marker.clone()..)
+            .next()
+            .is_some_and(|next| next.starts_with(&marker));
+        let repeated = seen.contains(&key);
+        let known_marker = table.objects.contains_key(&marker) && !table.objects.contains_key(&key);
+        if markers && meta.size == 0 && (repeated || below || known_marker) {
+            if seen.insert(marker.clone()) && !table.objects.contains_key(&marker) {
+                arrived.push(Arrival::Arrived(marker, Found::Marker));
+            }
+            continue;
+        }
+        seen.insert(key.clone());
+        let known = table.objects.get(&key);
+        if known.is_some_and(|known| known.etag == meta.e_tag) {
+            continue;
+        }
+        let small = meta.size > 0 && meta.size <= table::MAX_TARGET_BYTES as u64;
+        if markers && (meta.size == 0 || small) {
+            probes.push(meta);
+            continue;
+        }
+        arrived.push(Arrival::Arrived(key, found_file(&meta)));
+    }
+    let probed: Vec<Option<(String, Found)>> = futures_util::stream::iter(probes)
+        .map(|meta| probe(bucket, meta))
+        .buffer_unordered(PROBES_AT_ONCE)
+        .try_collect()
+        .await?;
+    for (key, found) in probed.into_iter().flatten() {
+        if matches!(found, Found::Marker) && table.objects.contains_key(&key) {
+            seen.insert(key);
+            continue;
+        }
+        seen.insert(key.clone());
+        arrived.push(Arrival::Arrived(key, found));
+    }
+    arrived.sort_by(|a, b| arrival_key(a).cmp(arrival_key(b)));
+    let gone = table
+        .objects
+        .keys()
+        .filter(|key| !seen.contains(*key))
+        .map(|key| Arrival::Gone(key.clone()));
+
+    Ok(arrived.into_iter().chain(gone).collect())
+}
+
+fn arrival_key(arrival: &Arrival) -> &str {
+    match arrival {
+        Arrival::Arrived(key, _) | Arrival::Gone(key) => key,
+    }
+}
+
+/// Adds to `ops` what brings the tree in line with one arrival, applying each op to `table` as
+/// it goes. A conflict with the tree is an error, and the caller drops what was added. At a key
+/// this server was uploading to when it last stopped, an entry changed since that upload wins:
+/// the object is recorded as that upload, which the next round replaces or deletes, and files
+/// that read the object it replaced read the same bytes from it.
+fn arrival_ops(
+    table: &mut Table,
+    arrival: &Arrival,
+    now: i64,
+    ops: &mut Vec<LogOp>,
+) -> Result<(), Refusal> {
+    let (key, found) = match arrival {
+        Arrival::Gone(key) => return gone_ops(table, key, ops),
+        Arrival::Arrived(key, found) => (key, found),
+    };
+    let names = key_names(key.trim_end_matches('/'))?;
+    if let Some(ours) = upload_outrun(table, key, &names, found) {
+        return ours.into_iter().try_for_each(|op| emit(table, ops, op));
+    }
+    let (name, parents) = names
+        .split_last()
+        .ok_or_else(|| Refusal::new(libc::EINVAL, "the key names the prefix itself"))?;
+    let parent = make_dirs(table, parents, now, ops)?;
+    let local = table.dir(parent)?.get(name).copied();
+    let root = root_owner(table)?;
+    let local_kind = local.and_then(|ino| table.attr(ino)).map(|attr| attr.kind);
+    let (etag, modified_ns, kind, target) = match found {
+        Found::Marker => {
+            match local_kind {
+                None => {
+                    let owner = Owner {
+                        mode: 0o777 & root.mode,
+                        ..root
+                    };
+                    let mkdir =
+                        create_op(parent, name, table.next_ino, Kind::Dir, owner, None, now);
+                    emit(table, ops, mkdir)?;
+                }
+                Some(Kind::Dir) => {}
+                Some(_) => return Err(Refusal::new(libc::EEXIST, "a file has that name")),
+            }
+            let stored = PlainOp::Stored {
+                key: key.clone(),
+                object: Stored {
+                    etag: None,
+                    tag: None,
+                },
+            };
+            return emit(table, ops, LogOp::Plain(stored));
+        }
+        Found::File {
+            etag, modified_ns, ..
+        } => (etag, *modified_ns, Kind::File, None),
+        Found::Symlink {
+            etag,
+            modified_ns,
+            target,
+        } => (etag, *modified_ns, Kind::Symlink, Some(target.clone())),
+    };
+    let stored = Stored {
+        etag: etag.clone(),
+        tag: target.as_deref().map(symlink_tag),
+    };
+    let keep_local = local.is_some_and(|ino| {
+        let changed_ns = table.inodes.get(&ino).map_or(0, |inode| inode.ctime_ns);
+
+        want_of(table, ino).is_some_and(|want| !clean(table, key, &want))
+            && changed_ns > modified_ns
+    });
+    let ino = match (local, local_kind) {
+        (Some(_), Some(Kind::Dir)) => {
+            return Err(Refusal::new(libc::EISDIR, "a directory has that name"));
+        }
+        (Some(_), _) if keep_local => None,
+        (Some(ino), Some(Kind::File)) if kind == Kind::File => {
+            let mtime = Op::SetAttr {
+                ino: ino,
+                mode: None,
+                uid: None,
+                gid: None,
+                size: None,
+                mtime_ns: Some(modified_ns),
+            };
+            emit(table, ops, LogOp::Change(mtime))?;
+            Some(ino)
+        }
+        (local, _) => {
+            if local.is_some() {
+                let unlink = Op::Unlink {
+                    parent: parent,
+                    name: name.clone(),
+                };
+                emit(table, ops, LogOp::Change(unlink))?;
+            }
+            let owner = Owner {
+                mode: match kind {
+                    Kind::Symlink => 0o777,
+                    _ => 0o666 & root.mode,
+                },
+                ..root
+            };
+            let ino = table.next_ino;
+            let made = create_op(parent, name, ino, kind, owner, target, modified_ns);
+            emit(table, ops, made)?;
+            Some(ino)
+        }
+    };
+    if let (Some(ino), Found::File { size, .. }) = (ino, found) {
+        let source = PlainOp::Source {
+            ino: ino,
+            source: Source {
+                key: key.clone(),
+                etag: etag.clone(),
+            },
+            size: *size,
+            tag: None,
+        };
+        emit(table, ops, LogOp::Plain(source))?;
+    }
+    let stored = PlainOp::Stored {
+        key: key.clone(),
+        object: stored,
+    };
+
+    emit(table, ops, LogOp::Plain(stored))
+}
+
+/// Bytes of the files in `wants` that the bucket does not hold as the tree has them.
+fn behind_bytes(table: &Table, wants: &BTreeMap<String, Want>) -> u64 {
+    let behind = wants.iter().filter(|(key, want)| !clean(table, key, want));
+    let sizes = behind.filter_map(|(_, want)| match (want, table.inodes.get(&want.ino())) {
+        (Want::File { .. }, Some(inode)) => match &inode.body {
+            Body::File { size, .. } => Some(*size),
+            _ => None,
+        },
+        _ => None,
+    });
+
+    sizes.sum()
+}
+
+/// Commits plain bookkeeping that leaves the tree as it is, so it needs no lease.
+fn bookkeep(disk: &Disk, ops: Vec<LogOp>) -> anyhow::Result<()> {
+    block_in_place(|| disk.commit(false, None, None, |_, _| Ok(Change::Ops(ops, Vec::new()))))
+        .map_err(refused)?;
+
+    Ok(())
+}
+
+/// True when the bucket holds `want` at `key` as the tree has it now. A file is in the bucket
+/// when this server wrote its content there, or when it reads all of its bytes from that very
+/// object.
+fn clean(table: &Table, key: &str, want: &Want) -> bool {
+    let Some(stored) = table.objects.get(key) else {
+        return false;
+    };
+    match (want, table.inodes.get(&want.ino()).map(|inode| &inode.body)) {
+        (
+            Want::File { .. },
+            Some(Body::File {
+                extents,
+                size,
+                source,
+            }),
+        ) => {
+            let tag = table::file_tag(extents, *size, source.as_deref());
+            let reads_it = source
+                .as_deref()
+                .is_some_and(|source| source.key == key && source.etag == stored.etag);
+
+            stored.tag == Some(tag) || (whole_object(extents, *size) && reads_it)
+        }
+        (Want::Symlink { target, .. }, _) => stored.tag == Some(symlink_tag(target)),
+        (Want::Marker { .. }, _) => true,
+        _ => false,
+    }
+}
+
+/// Commits `op` with `data` to file `ino` while it still has ctime `ctime_ns`, checked under the
+/// commit lock. Returns the ctime it has after; None when someone else changed it first.
+async fn commit_unchanged(
+    disk: &Disk,
+    ino: Ino,
+    ctime_ns: i64,
+    op: LogOp,
+    data: &[&[u8]],
+) -> anyhow::Result<Option<i64>> {
+    let changed = AtomicBool::new(false);
+    let committed = disk
+        .commit_shared(None, |table| {
+            if table
+                .inodes
+                .get(&ino)
+                .is_none_or(|inode| inode.ctime_ns != ctime_ns)
+            {
+                changed.store(true, Ordering::SeqCst);
+                return Err(Refusal::new(libc::ESTALE, "the file changed"));
+            }
+            Ok(Change::Ops(vec![op.clone()], data.to_vec()))
+        })
+        .await;
+
+    match committed {
+        Ok(committed) => Ok(Some(committed.time_ns)),
+        Err(_) if changed.load(Ordering::SeqCst) => Ok(None),
+        Err(refusal) => Err(refused(refusal)),
+    }
+}
+
+fn config_path(shared: &Shared, id: &str) -> PathBuf {
+    shared.cache.disk_dir(id).join(CONFIG_FILE)
+}
+
+/// A client for the bucket of `config`. An `s3://` bucket needs credentials, and gets only
+/// those: nothing comes from the server's environment.
+fn connect(config: &Config, credentials: Option<&Credentials>) -> anyhow::Result<Bucket> {
+    let url = url::Url::parse(&config.store).context("the store is not a URL")?;
+    let prefix = url.path().trim_matches('/').to_string();
+    let expires_at = credentials.and_then(|credentials| credentials.expires_at);
+    let secrets = credentials.map_or_else(Vec::new, |credentials| {
+        let token = credentials.session_token.iter().cloned();
+        let keys = [
+            credentials.access_key_id.clone(),
+            credentials.secret_access_key.clone(),
+        ];
+
+        keys.into_iter().chain(token).collect()
+    });
+    match url.scheme() {
+        "file" => {
+            std::fs::create_dir_all(url.path())?;
+            let root = std::fs::canonicalize(url.path())?;
+            let local = LocalFileSystem::new_with_prefix(root)?.with_automatic_cleanup(true);
+
+            Ok(Bucket {
+                store: Arc::new(local),
+                expires_at: expires_at,
+                secrets: Arc::new(Zeroizing::new(secrets)),
+                signer: None,
+            })
+        }
+        "s3" => {
+            let credentials = credentials.context("an s3:// store needs credentials")?;
+            let name = url.host_str().context("the store names no bucket")?;
+            let region = config.region.as_deref().unwrap_or("us-east-1");
+            let plain_http = config
+                .endpoint
+                .as_deref()
+                .is_some_and(|endpoint| endpoint.starts_with("http://"));
+            let mut builder = AmazonS3Builder::new()
+                .with_bucket_name(name)
+                .with_region(region)
+                .with_access_key_id(&credentials.access_key_id)
+                .with_secret_access_key(&credentials.secret_access_key)
+                .with_allow_http(plain_http);
+            if let Some(token) = &credentials.session_token {
+                builder = builder.with_token(token);
+            }
+            if let Some(endpoint) = &config.endpoint {
+                builder = builder.with_endpoint(endpoint);
+            }
+            let s3: Arc<dyn ObjectStore> = Arc::new(builder.build()?);
+            let store: Arc<dyn ObjectStore> = match prefix.is_empty() {
+                true => s3,
+                false => Arc::new(PrefixStore::new(s3, Path::parse(&prefix)?)),
+            };
+            let base = match &config.endpoint {
+                Some(endpoint) => format!("{}/{name}", endpoint.trim_end_matches('/')),
+                None => format!("https://s3.{region}.amazonaws.com/{name}"),
+            };
+            let client = ReqwestConnector::default()
+                .connect(&ClientOptions::new().with_allow_http(plain_http))?;
+            let signer = Signer {
+                client: client,
+                credential: Arc::new(AwsCredential {
+                    key_id: credentials.access_key_id.clone(),
+                    secret_key: credentials.secret_access_key.clone(),
+                    token: credentials.session_token.clone(),
+                }),
+                region: region.to_string(),
+                base: base,
+                prefix: prefix,
+            };
+
+            Ok(Bucket {
+                store: store,
+                expires_at: expires_at,
+                secrets: Arc::new(Zeroizing::new(secrets)),
+                signer: Some(signer),
+            })
+        }
+        other => {
+            bail!("store scheme {other} is not supported for a plain disk: use s3:// or file://")
+        }
+    }
+}
+
+/// Puts `source`'s object at `to` with a copy inside the bucket, after checking it is still the
+/// object the file reads. Returns the new object; None when it is too large for one copy.
+async fn copy(bucket: &Bucket, source: &Source, to: &Path) -> anyhow::Result<Option<ObjectMeta>> {
+    let from = object_path(&source.key)?;
+    let current = bucket.store.head(&from).await?;
+    if current.e_tag != source.etag {
+        bail!("{} changed in the bucket since it was listed", source.key);
+    }
+    if current.size > MAX_COPY_BYTES {
+        return Ok(None);
+    }
+    bucket.store.copy(&from, to).await?;
+
+    Ok(Some(bucket.store.head(to).await?))
+}
+
+/// The op that makes a file, directory or symlink for an object of the bucket.
+fn create_op(
+    parent: Ino,
+    name: &[u8],
+    ino: Ino,
+    kind: Kind,
+    owner: Owner,
+    target: Option<Vec<u8>>,
+    mtime_ns: i64,
+) -> LogOp {
+    LogOp::Change(Op::Create {
+        parent: parent,
+        name: name.to_vec(),
+        ino: ino,
+        kind: kind,
+        mode: owner.mode,
+        uid: owner.uid,
+        gid: owner.gid,
+        target: target,
+        mtime_ns: mtime_ns,
+    })
+}
+
+/// Deletes `key` from the bucket and forgets it.
+async fn delete(disk: &Disk, bucket: &Bucket, key: &str) -> anyhow::Result<()> {
+    match (key.ends_with('/'), &bucket.signer) {
+        (true, Some(signer)) => signer.send(Method::DELETE, key).await?,
+        (true, None) => bail!("this bucket cannot hold directory objects"),
+        (false, _) => match bucket.store.delete(&object_path(key)?).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        },
+    }
+
+    bookkeep(
+        disk,
+        vec![LogOp::Plain(PlainOp::Forgot {
+            key: key.to_string(),
+        })],
+    )
+}
+
+/// What the bucket should hold for `table`, by key. Names that cannot be object keys are left
+/// out and returned with the reason, for the log.
+fn desired(
+    table: &Table,
+    markers: bool,
+    prefixes: &Prefixes,
+) -> (BTreeMap<String, Want>, Vec<(String, String)>) {
+    let mut wants = BTreeMap::new();
+    let mut skipped = Vec::new();
+    let mut primaries = HashSet::new();
+    let mut stack = vec![(ROOT_INO, String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(entries) = table.dir(dir) else {
+            continue;
+        };
+        if markers && dir != ROOT_INO && entries.is_empty() {
+            wants.insert(format!("{prefix}/"), Want::Marker { ino: dir });
+        }
+        for (name, ino) in entries {
+            let shown = String::from_utf8_lossy(name);
+            let key = match prefix.is_empty() {
+                true => shown.to_string(),
+                false => format!("{prefix}/{shown}"),
+            };
+            let invalid = std::str::from_utf8(name).is_err()
+                || name.iter().any(u8::is_ascii_control)
+                || key.len() > MAX_KEY_BYTES;
+            if invalid {
+                skipped.push((key, "the name cannot be an object key".to_string()));
+                continue;
+            }
+            if prefixes.hides(&key) {
+                continue;
+            }
+            match table.inodes.get(ino).map(|inode| &inode.body) {
+                Some(Body::Dir { .. }) => stack.push((*ino, key)),
+                Some(Body::File { .. }) => {
+                    let primary = primaries.insert(*ino);
+                    wants.insert(
+                        key,
+                        Want::File {
+                            ino: *ino,
+                            primary: primary,
+                        },
+                    );
+                }
+                Some(Body::Symlink { target }) => {
+                    let link = Want::Symlink {
+                        ino: *ino,
+                        target: target.clone(),
+                    };
+                    wants.insert(key, link);
+                }
+                None => {}
+            }
+        }
+    }
+
+    (wants, skipped)
+}
+
+/// Applies `op` to `table` and adds it to `ops`.
+fn emit(table: &mut Table, ops: &mut Vec<LogOp>, op: LogOp) -> Result<(), Refusal> {
+    let place = Place {
+        time_ns: now_ns(),
+        obj: 0,
+        data_base: 0,
+    };
+    table.apply(&op, &place)?;
+    ops.push(op);
+
+    Ok(())
+}
+
+/// Percent-encodes a key for a request URL the way S3 signs it: all but `A-Z a-z 0-9 - . _ ~ /`.
+fn encode_key(key: &str) -> String {
+    key.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+fn found_file(meta: &ObjectMeta) -> Found {
+    Found::File {
+        etag: meta.e_tag.clone(),
+        modified_ns: meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
+        size: meta.size,
+    }
+}
+
+/// Adds to `ops` what follows from `key` leaving the bucket: the entry goes when the tree has
+/// it as the bucket had it, and so do the directories above it that it leaves empty and that
+/// have no `dir/` object. An entry with changes the bucket has not seen stays and goes up again.
+fn gone_ops(table: &mut Table, key: &str, ops: &mut Vec<LogOp>) -> Result<(), Refusal> {
+    let mut names = key_names(key.trim_end_matches('/')).unwrap_or_default();
+    let found = table.resolve(&names).ok();
+    let in_line = found.is_some_and(|ino| match (key.ends_with('/'), want_of(table, ino)) {
+        (true, Some(Want::Marker { .. })) => true,
+        (false, Some(want @ (Want::File { .. } | Want::Symlink { .. }))) => {
+            clean(table, key, &want)
+        }
+        _ => false,
+    });
+    let forgot = PlainOp::Forgot {
+        key: key.to_string(),
+    };
+    emit(table, ops, LogOp::Plain(forgot))?;
+    if !in_line {
+        return Ok(());
+    }
+    let mut entry = true;
+    while let Some(name) = names.pop() {
+        let parent = table.resolve(&names)?;
+        if !entry {
+            let ino = table.resolve(&[names.as_slice(), &[name.clone()]].concat())?;
+            let empty = table.dir(ino).is_ok_and(|entries| entries.is_empty());
+            if !empty
+                || table
+                    .objects
+                    .contains_key(&format!("{}/", join(&names, &name)))
+            {
+                break;
+            }
+        }
+        let unlink = Op::Unlink {
+            parent: parent,
+            name: name,
+        };
+        emit(table, ops, LogOp::Change(unlink))?;
+        entry = false;
+    }
+
+    Ok(())
+}
+
+/// The ops that bring the tree in line with `arrivals`, built against `table`, and the keys
+/// that conflict with the tree and are left out. Each arrival is all or nothing.
+fn import_ops(
+    table: &Table,
+    arrivals: &[Arrival],
+    now: i64,
+) -> (Vec<LogOp>, Vec<(String, String)>) {
+    let mut current = table.clone();
+    let mut ops = Vec::new();
+    let mut skipped = Vec::new();
+    for arrival in arrivals {
+        let mut trial = current.clone();
+        let mut added = Vec::new();
+        match arrival_ops(&mut trial, arrival, now, &mut added) {
+            Ok(()) => {
+                current = trial;
+                ops.extend(added);
+            }
+            Err(refusal) => skipped.push((arrival_key(arrival).to_string(), refusal.message)),
+        }
+    }
+
+    (ops, skipped)
+}
+
+fn join(names: &[Vec<u8>], last: &[u8]) -> String {
+    let mut all: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+    all.push(last);
+
+    all.iter()
+        .map(|name| String::from_utf8_lossy(name))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Copies the object that removed file `ino` still reads into an unlinked file of the data dir
+/// and has the file read from that copy, so a write may replace the object.
+async fn keep(disk: &Disk, bucket: &Bucket, ino: Ino, source: &Source) -> anyhow::Result<()> {
+    let options = GetOptions {
+        if_match: source.etag.clone(),
+        ..GetOptions::default()
+    };
+    let got = match bucket
+        .store
+        .get_opts(&object_path(&source.key)?, options)
+        .await
+    {
+        Ok(got) => got,
+        Err(object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. }) => {
+            disk.keep_orphan(ino, source, None);
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let file = block_in_place(|| disk.scratch_file())?;
+    let mut chunks = got.into_stream();
+    let mut at = 0;
+    while let Some(chunk) = chunks.try_next().await? {
+        block_in_place(|| file.write_all_at(&chunk, at))?;
+        at += chunk.len() as u64;
+    }
+    disk.keep_orphan(ino, source, Some(Arc::new(file)));
+
+    Ok(())
+}
+
+/// Splits a key into names, refusing keys that are no path: empty parts, `.`, `..`.
+fn key_names(key: &str) -> Result<Vec<Vec<u8>>, Refusal> {
+    key.split('/')
+        .map(|part| table::check_name(part.as_bytes()).map(|()| part.as_bytes().to_vec()))
+        .collect()
+}
+
+/// Replaces bucket extents with local data: reads the file and commits its bytes. Breaks a
+/// cycle of files renamed into each other's places, where each object to overwrite is still
+/// read by another file of the cycle. Each commit needs the file as the previous one left it;
+/// when someone else changed it meanwhile, this stops and the next round plans again.
+async fn localize(disk: &Disk, ino: Ino) -> anyhow::Result<()> {
+    let (table, _) = disk.head();
+    let view = FileView::of(&table, ino).map_err(refused)?;
+    let Some(inode) = table.inodes.get(&ino) else {
+        return Ok(());
+    };
+    let (mtime_ns, mut ctime_ns) = (inode.mtime_ns, inode.ctime_ns);
+    let mut at = 0;
+    while at < view.size {
+        let len = (view.size - at).min(PART_BYTES as u64);
+        let data = read(disk, &view, at, len).await?;
+        if super::fault("pause-localize") {
+            tokio::time::sleep(FAULT_PAUSE).await;
+        }
+        let write = LogOp::Write {
+            ino: ino,
+            offset: at,
+            data_offset: 0,
+            len: len,
+        };
+        let Some(after) = commit_unchanged(disk, ino, ctime_ns, write, &[&data]).await? else {
+            return Ok(());
+        };
+        ctime_ns = after;
+        at += len;
+    }
+    let keep_mtime = LogOp::Change(Op::SetAttr {
+        ino: ino,
+        mode: None,
+        uid: None,
+        gid: None,
+        size: None,
+        mtime_ns: Some(mtime_ns),
+    });
+    commit_unchanged(disk, ino, ctime_ns, keep_mtime, &[]).await?;
+
+    Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Makes every directory of `names` that is missing and returns the last one.
+fn make_dirs(
+    table: &mut Table,
+    names: &[Vec<u8>],
+    now: i64,
+    ops: &mut Vec<LogOp>,
+) -> Result<Ino, Refusal> {
+    let root = root_owner(table)?;
+    let owner = Owner {
+        mode: 0o777 & root.mode,
+        ..root
+    };
+    let mut dir = ROOT_INO;
+    for name in names {
+        dir = match table.dir(dir)?.get(name).copied() {
+            Some(ino) => ino,
+            None => {
+                let ino = table.next_ino;
+                emit(
+                    table,
+                    ops,
+                    create_op(dir, name, ino, Kind::Dir, owner, None, now),
+                )?;
+                ino
+            }
+        };
+    }
+
+    Ok(dir)
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as i64)
+}
+
+/// The object_store path of a key, without the escaping `Path::from` would add, so the object
+/// is at exactly `prefix/key`.
+fn object_path(key: &str) -> anyhow::Result<Path> {
+    Ok(Path::parse(key)?)
+}
+
+/// Decides what a round does: deletes the objects the tree no longer has and nothing reads,
+/// and writes what is behind and due. A write is due when its inode has been quiet for
+/// `quiet`, or `MAX_DIRTY` after it first fell behind, or at once with `hurry`. `held` are the
+/// removed files that still read a bucket object: such an object is not deleted, and is copied
+/// to the data dir before a write replaces it.
+fn plan(
+    table: &Table,
+    wants: &BTreeMap<String, Want>,
+    held: &[(Ino, Source)],
+    dirty: &mut HashMap<String, i64>,
+    quiet: Duration,
+    hurry: bool,
+    now: i64,
+) -> Plan {
+    let read_from = sources(table);
+    let mut held_at: HashMap<&str, Vec<(Ino, Source)>> = HashMap::new();
+    for (ino, source) in held {
+        let holders = held_at.entry(source.key.as_str()).or_default();
+        holders.push((*ino, source.clone()));
+    }
+    dirty.retain(|key, _| wants.contains_key(key));
+    let deletes = table
+        .objects
+        .keys()
+        .filter(|key| !wants.contains_key(*key) && !read_from.contains_key(*key))
+        .filter(|key| !held_at.contains_key(key.as_str()))
+        .cloned()
+        .collect();
+    let mut plan = Plan {
+        deletes: deletes,
+        writes: Vec::new(),
+        blocked: Vec::new(),
+        keep: Vec::new(),
+        next_due: None,
+    };
+    for (key, want) in wants {
+        if clean(table, key, want) {
+            dirty.remove(key);
+            continue;
+        }
+        let first = *dirty.entry(key.clone()).or_insert(now);
+        let changed = table
+            .inodes
+            .get(&want.ino())
+            .map_or(now, |inode| inode.ctime_ns);
+        let due = (changed + quiet.as_nanos() as i64).min(first + MAX_DIRTY.as_nanos() as i64);
+        if !hurry && due > now {
+            plan.next_due = Some(plan.next_due.map_or(due, |next: i64| next.min(due)));
+            continue;
+        }
+        let blockers: Vec<(Ino, Ino)> = read_from
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter(|ino| **ino != want.ino())
+            .map(|ino| (want.ino(), *ino))
+            .collect();
+        match (blockers.is_empty(), held_at.get(key.as_str())) {
+            (false, _) => plan.blocked.extend(blockers),
+            (true, Some(holders)) => plan.keep.extend(holders.iter().cloned()),
+            (true, None) => plan.writes.push((key.clone(), want.clone())),
+        }
+    }
+
+    plan
+}
+
+/// Finds out what a small or empty object is: a symlink, a file, or a `dir/` object. None when
+/// it went away meanwhile.
+async fn probe(bucket: &Bucket, meta: ObjectMeta) -> anyhow::Result<Option<(String, Found)>> {
+    let key = meta.location.as_ref().to_string();
+    if meta.size == 0 {
+        return match bucket.store.head(&meta.location).await {
+            Ok(_) => Ok(Some((key, found_file(&meta)))),
+            Err(object_store::Error::NotFound { .. }) => {
+                Ok(Some((format!("{key}/"), Found::Marker)))
+            }
+            Err(error) => Err(error.into()),
+        };
+    }
+    let got = match bucket.store.get(&meta.location).await {
+        Ok(got) => got,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let symlink = got
+        .attributes
+        .get(&Attribute::Metadata(SYMLINK_METADATA.into()))
+        .is_some_and(|value| value.as_ref() == "1");
+    let etag = got.meta.e_tag.clone();
+    let modified_ns = got.meta.last_modified.timestamp_nanos_opt().unwrap_or(0);
+    let bytes = got.bytes().await?;
+    let found = match symlink && !bytes.is_empty() {
+        true => Found::Symlink {
+            etag: etag,
+            modified_ns: modified_ns,
+            target: bytes.to_vec(),
+        },
+        false => Found::File {
+            etag: etag,
+            modified_ns: modified_ns,
+            size: bytes.len() as u64,
+        },
+    };
+
+    Ok(Some((key, found)))
+}
+
+async fn read(disk: &Disk, view: &FileView, at: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+    disk.read_view(view, at, len).await.map_err(refused)
+}
+
+fn refused(refusal: Refusal) -> anyhow::Error {
+    anyhow::anyhow!(refusal.message)
+}
+
+/// Mode and owner of the disk root, which what a listing brings in takes after.
+fn root_owner(table: &Table) -> Result<Owner, Refusal> {
+    let root = table
+        .inodes
+        .get(&ROOT_INO)
+        .ok_or_else(|| Refusal::new(libc::ENOENT, "the disk has no root"))?;
+
+    Ok(Owner {
+        mode: root.mode,
+        uid: root.uid,
+        gid: root.gid,
+    })
+}
+
+/// The files that read bucket bytes, by the key of the object they read them from.
+fn sources(table: &Table) -> HashMap<String, Vec<Ino>> {
+    let mut found: HashMap<String, Vec<Ino>> = HashMap::new();
+    for (ino, inode) in &table.inodes {
+        if let Body::File {
+            extents,
+            source: Some(source),
+            ..
+        } = &inode.body
+            && extents.extents().any(|extent| extent.disk == BUCKET)
+        {
+            found.entry(source.key.clone()).or_default().push(*ino);
+        }
+    }
+
+    found
+}
+
+/// The tag a symlink object of this server carries in the table, from its target.
+fn symlink_tag(target: &[u8]) -> u64 {
+    let digest = Sha256::new()
+        .chain_update(b"symlink\0")
+        .chain_update(target)
+        .finalize();
+
+    u64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
+}
+
+/// Puts the whole content of a file, as `view` has it, at `path`. Large files go up in parts.
+/// Returns the new object's etag.
+async fn upload(
+    disk: &Disk,
+    bucket: &Bucket,
+    path: &Path,
+    view: &FileView,
+) -> anyhow::Result<Option<String>> {
+    if view.size <= SINGLE_PUT_BYTES {
+        let data = read(disk, view, 0, view.size).await?;
+        return Ok(bucket
+            .store
+            .put(path, Bytes::from(data).into())
+            .await?
+            .e_tag);
+    }
+    let parts = bucket.store.put_multipart(path).await?;
+    let mut writer = WriteMultipart::new_with_chunk_size(parts, PART_BYTES);
+    let mut at = 0;
+    while at < view.size {
+        let len = (view.size - at).min(PART_BYTES as u64);
+        let data = match read(disk, view, at, len).await {
+            Ok(data) => data,
+            Err(error) => {
+                let _ = writer.abort().await;
+                return Err(error);
+            }
+        };
+        writer.wait_for_capacity(4).await?;
+        writer.put(Bytes::from(data));
+        at += len;
+    }
+
+    Ok(writer.finish().await?.e_tag)
+}
+
+/// At a key this server was uploading to when it last stopped, the ops for `found` when the
+/// entry at `names` changed since: the change wins over the upload. They record `found` as that
+/// upload, and move the files that read their bucket bytes from the object it replaced onto
+/// `found`, which holds those bytes at the same offsets: the upload read them from there. None
+/// when nothing changed since the upload.
+fn upload_outrun(table: &Table, key: &str, names: &[Vec<u8>], found: &Found) -> Option<Vec<LogOp>> {
+    let tag = *table.uploads.get(key)?;
+    let etag = match found {
+        Found::File { etag, .. } | Found::Symlink { etag, .. } => etag.clone(),
+        Found::Marker => return None,
+    };
+    let now = table
+        .resolve(names)
+        .ok()
+        .and_then(|ino| want_of(table, ino))
+        .and_then(|want| want_tag(table, &want));
+    if now == Some(tag) {
+        return None;
+    }
+    let replaced = table.objects.get(key).map(|stored| &stored.etag);
+    let readers = table
+        .inodes
+        .iter()
+        .filter_map(|(ino, inode)| match &inode.body {
+            Body::File {
+                size,
+                source: Some(source),
+                ..
+            } if source.key == key && Some(&source.etag) == replaced && source.etag != etag => {
+                Some((*ino, *size))
+            }
+            _ => None,
+        });
+    let moved = readers.map(|(ino, size)| {
+        LogOp::Plain(PlainOp::Source {
+            ino: ino,
+            source: Source {
+                key: key.to_string(),
+                etag: etag.clone(),
+            },
+            size: size,
+            tag: Some(tag),
+        })
+    });
+    let ours = PlainOp::Stored {
+        key: key.to_string(),
+        object: Stored {
+            etag: etag.clone(),
+            tag: Some(tag),
+        },
+    };
+
+    Some(moved.chain([LogOp::Plain(ours)]).collect())
+}
+
+/// The op that records an upload to `key` of content with `tag`, or with None that it is settled.
+fn uploading(key: &str, tag: Option<u64>) -> LogOp {
+    LogOp::Plain(PlainOp::Uploading {
+        key: key.to_string(),
+        tag: tag,
+    })
+}
+
+/// What the bucket should hold for inode `ino` when it sits at a key. None for a directory
+/// that is not empty.
+fn want_of(table: &Table, ino: Ino) -> Option<Want> {
+    match &table.inodes.get(&ino)?.body {
+        Body::File { .. } => Some(Want::File {
+            ino: ino,
+            primary: true,
+        }),
+        Body::Symlink { target } => Some(Want::Symlink {
+            ino: ino,
+            target: target.clone(),
+        }),
+        Body::Dir { entries, .. } if entries.is_empty() => Some(Want::Marker { ino: ino }),
+        Body::Dir { .. } => None,
+    }
+}
+
+/// The content tag of what a write of `want` puts in the bucket. None for a `dir/` object.
+fn want_tag(table: &Table, want: &Want) -> Option<u64> {
+    match (want, table.inodes.get(&want.ino()).map(|inode| &inode.body)) {
+        (
+            Want::File { .. },
+            Some(Body::File {
+                extents,
+                size,
+                source,
+            }),
+        ) => Some(table::file_tag(extents, *size, source.as_deref())),
+        (Want::Symlink { target, .. }, _) => Some(symlink_tag(target)),
+        _ => None,
+    }
+}
+
+/// True when all of a file's bytes come from one bucket object, as they do after an import or
+/// an upload.
+fn whole_object(extents: &ExtentMap, size: u64) -> bool {
+    let mut all = extents.extents();
+    match (all.next(), all.next()) {
+        (None, _) => size == 0,
+        (Some(extent), None) => extent.disk == BUCKET && extent.off == 0 && extent.len == size,
+        _ => false,
+    }
+}
+
+/// Puts what the bucket should hold at `key` and records it. A file whose bytes all sit in
+/// another object of the bucket, as after a rename, is copied there inside the bucket.
+async fn write(
+    disk: &Disk,
+    bucket: &Bucket,
+    table: &Table,
+    key: &str,
+    want: &Want,
+) -> anyhow::Result<()> {
+    let path = object_path(key)?;
+    let crash = super::fault("crash-in-upload");
+    if crash || super::fault("pause-upload") {
+        tokio::time::sleep(FAULT_PAUSE).await;
+    }
+    let ops = match want {
+        Want::File { ino, primary } => {
+            let Some(Body::File {
+                extents,
+                size,
+                source,
+            }) = table.inodes.get(ino).map(|inode| &inode.body)
+            else {
+                return Ok(());
+            };
+            let tag = table::file_tag(extents, *size, source.as_deref());
+            let moved = source
+                .as_deref()
+                .filter(|source| whole_object(extents, *size) && source.key != key);
+            let copied = match moved {
+                Some(source) => copy(bucket, source, &path).await?,
+                None => None,
+            };
+            let etag = match copied {
+                Some(meta) => meta.e_tag,
+                None => {
+                    upload(
+                        disk,
+                        bucket,
+                        &path,
+                        &FileView::of(table, *ino).map_err(refused)?,
+                    )
+                    .await?
+                }
+            };
+            let mut ops = vec![
+                LogOp::Plain(PlainOp::Stored {
+                    key: key.to_string(),
+                    object: Stored {
+                        etag: etag.clone(),
+                        tag: Some(tag),
+                    },
+                }),
+                uploading(key, None),
+            ];
+            if *primary {
+                ops.push(LogOp::Plain(PlainOp::Source {
+                    ino: *ino,
+                    source: Source {
+                        key: key.to_string(),
+                        etag: etag,
+                    },
+                    size: *size,
+                    tag: Some(tag),
+                }));
+            }
+            ops
+        }
+        Want::Symlink { target, .. } => {
+            let mut attributes = Attributes::new();
+            if bucket.signer.is_some() {
+                attributes.insert(Attribute::Metadata(SYMLINK_METADATA.into()), "1".into());
+            }
+            let options = PutOptions {
+                attributes: attributes,
+                ..PutOptions::default()
+            };
+            let body = Bytes::from(target.clone());
+            let put = bucket.store.put_opts(&path, body.into(), options).await?;
+            vec![
+                LogOp::Plain(PlainOp::Stored {
+                    key: key.to_string(),
+                    object: Stored {
+                        etag: put.e_tag,
+                        tag: Some(symlink_tag(target)),
+                    },
+                }),
+                uploading(key, None),
+            ]
+        }
+        Want::Marker { .. } => {
+            let signer = bucket
+                .signer
+                .as_ref()
+                .context("this bucket cannot hold directory objects")?;
+            signer.send(Method::PUT, key).await?;
+            vec![LogOp::Plain(PlainOp::Stored {
+                key: key.to_string(),
+                object: Stored {
+                    etag: None,
+                    tag: None,
+                },
+            })]
+        }
+    };
+    if crash {
+        std::process::abort();
+    }
+
+    bookkeep(disk, ops)
+}
+
+/// Writes a plain config so that it survives a crash: the file, then its directory.
+fn write_config(path: &std::path::Path, config: &Config) -> anyhow::Result<()> {
+    let dir = path.parent().context("disk directory has no parent")?;
+    std::fs::create_dir_all(dir)?;
+    let partial = path.with_extension("part");
+    let mut file = File::create(&partial)?;
+    file.write_all(&serde_json::to_vec(config)?)?;
+    file.sync_all()?;
+    std::fs::rename(&partial, path)?;
+    File::open(dir)?.sync_all()?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(etag: &str) -> Found {
+        Found::File {
+            etag: Some(etag.to_string()),
+            modified_ns: i64::MAX,
+            size: 5,
+        }
+    }
+
+    /// A table with file `a/b.txt` (inode 3) that an upload of its content was started for.
+    fn uploading_table() -> Table {
+        let root = Owner {
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+        };
+        let mut table = Table::fresh("d", root, 0);
+        let mut ops = Vec::new();
+        let dir = create_op(ROOT_INO, b"a", 2, Kind::Dir, root, None, 0);
+        let file = create_op(2, b"b.txt", 3, Kind::File, root, None, 0);
+        emit(&mut table, &mut ops, dir).unwrap();
+        emit(&mut table, &mut ops, file).unwrap();
+        let want = want_of(&table, 3).unwrap();
+        let tag = want_tag(&table, &want);
+        emit(&mut table, &mut ops, uploading("a/b.txt", tag)).unwrap();
+
+        table
+    }
+
+    #[test]
+    fn a_change_after_an_unsettled_upload_wins_over_its_object() {
+        let mut table = uploading_table();
+        let tag = table.uploads.get("a/b.txt").copied();
+        let mut ops = Vec::new();
+        let unlink = |parent: Ino, name: &[u8]| {
+            LogOp::Change(Op::Unlink {
+                parent: parent,
+                name: name.to_vec(),
+            })
+        };
+        emit(&mut table, &mut ops, unlink(2, b"b.txt")).unwrap();
+        emit(&mut table, &mut ops, unlink(ROOT_INO, b"a")).unwrap();
+        let arrival = Arrival::Arrived("a/b.txt".to_string(), found("e1"));
+        let (ops, skipped) = import_ops(&table, &[arrival], 0);
+        let ours = LogOp::Plain(PlainOp::Stored {
+            key: "a/b.txt".to_string(),
+            object: Stored {
+                etag: Some("e1".to_string()),
+                tag: tag,
+            },
+        });
+        assert_eq!((ops, skipped), (vec![ours], Vec::new()));
+
+        let unchanged = uploading_table();
+        let arrival = Arrival::Arrived("a/b.txt".to_string(), found("e1"));
+        let (ops, _) = import_ops(&unchanged, &[arrival], 0);
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, LogOp::Plain(PlainOp::Source { ino: 3, .. }))),
+            "an unchanged file takes the object in: {ops:?}"
+        );
+    }
+}

@@ -1,0 +1,32 @@
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    no_core_dumps();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("serve") => byeol::server::main(&args[1..]),
+        Some("mount") => byeol::client::main(&args[1..]),
+        Some("token") => byeol::proto::token_main(&args[1..]),
+        _ => Err(anyhow::anyhow!("usage: byeol serve|mount|token [options]")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("byeol: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Keeps secrets out of core dumps and other processes of this user: the process makes none,
+/// and is not dumpable, so its memory cannot be attached to or read through /proc.
+fn no_core_dumps() {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
