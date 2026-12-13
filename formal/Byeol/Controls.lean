@@ -6,6 +6,7 @@ import Byeol.Snapshot
 import Byeol.Orphans
 import Byeol.Plain
 import Byeol.Stale
+import Byeol.Security
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -287,6 +288,30 @@ theorem K9_overwrite_changes_a_snapshot :
     let d1 := (Snap.step restDisk (.commit [.create 1 (nm "n") 2 .file 420 none])).1
     ((snapshotOverwrite d1 (nm "s")).snaps (nm "s")).map (fun t => (t.get 2).isSome) = some true ∧
       (((Snap.step d1 (.snapshot (nm "s"))).1.snaps (nm "s")).map (fun t => (t.get 2).isSome)) = some false := by
+  decide
+
+/-! ### Security: a revoke that forgets earlier sessions, a delete that cuts at `now`, a quota
+check that is one byte late -/
+
+def revokeForgets (r : Security.Revocation) (s : String) : Security.Revocation :=
+  { before := r.before, subs := [s] }
+
+theorem K_revoke_forgets_breaks_monotone :
+    Security.refuses ⟨0, ["a"]⟩ 5 (some "a") = true ∧
+      Security.refuses (revokeForgets ⟨0, ["a"]⟩ "b") 5 (some "a") = false := by
+  decide
+
+theorem K_delete_at_now_admits_its_second :
+    Security.refuses (Security.revoke ⟨0, []⟩ (some 10) none) 10 none = false ∧
+      Security.refuses (Security.delete ⟨0, []⟩ 10) 10 none = true := by
+  decide
+
+def usageLate (max usage : Nat) : List Nat → Nat
+  | [] => usage
+  | next :: rest => usageLate max (if decide (next > max + 1) && decide (next > usage) then usage else next) rest
+
+theorem K_quota_one_late_breaks_the_limit :
+    usageLate 10 0 [11] > 10 ∧ Security.usageAfter (some 10) 0 [11] ≤ 10 := by
   decide
 
 end Byeol.Controls

@@ -1,4 +1,4 @@
-AUDIT PASSED: 2016 declarations, 849 theorems, standard axioms only
+AUDIT PASSED: 2087 declarations, 882 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -146,6 +146,17 @@ Option.map (fun t => (t.get 2).isSome)
 Byeol.Controls.K_bucket_clock_ahead_loses_local_write
   Byeol.Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true
 
+Byeol.Controls.K_delete_at_now_admits_its_second
+  Byeol.Security.refuses (Byeol.Security.revoke { before := 0, subs := [] } (some 10) none) 10 none = false ∧
+  Byeol.Security.refuses (Byeol.Security.delete { before := 0, subs := [] } 10) 10 none = true
+
+Byeol.Controls.K_quota_one_late_breaks_the_limit
+  Byeol.Controls.usageLate 10 0 [11] > 10 ∧ Byeol.Security.usageAfter (some 10) 0 [11] ≤ 10
+
+Byeol.Controls.K_revoke_forgets_breaks_monotone
+  Byeol.Security.refuses { before := 0, subs := ["a"] } 5 (some "a") = true ∧
+  Byeol.Security.refuses (Byeol.Controls.revokeForgets { before := 0, subs := ["a"] } "b") 5 (some "a") = false
+
 Byeol.Controls.N2_was_live_holder_keeps_lease
   have s :=
   have __src := Byeol.Lease.empty;
@@ -227,6 +238,10 @@ Byeol.Theorems.delegation_blocks_foreign_commits
 Byeol.Theorems.delegations_disjoint
   ∀ (tree : List (Nat × Nat)) (inputs : List Byeol.Lease.TInput),
   Byeol.Lease.Disjoint (Byeol.Lease.parentIn tree) (List.foldl (Byeol.Lease.tstep tree) Byeol.Lease.empty inputs)
+
+Byeol.Theorems.delete_cuts_every_issued_token
+  ∀ (r : Byeol.Security.Revocation) (now iat : Nat) (sub : Option String),
+  iat ≤ now → Byeol.Security.refuses (Byeol.Security.delete r now) iat sub = true
 
 Byeol.Theorems.exclude_change_members
   ∀ {cur add remove : List Byeol.Plain.Key} {k : Byeol.Plain.Key},
@@ -311,6 +326,13 @@ Byeol.Theorems.plain_never_touches_excluded
 Byeol.Theorems.plain_own_upload_never_wins
   ∀ (s : Byeol.Plain.Seen) (t : Nat), s.intent = some t → s.localTag ≠ t → Byeol.Plain.takesBucket s = false
 
+Byeol.Theorems.plaintext_needs_loopback_or_insecure
+  ∀ (tls loopback insecure : Bool),
+  Byeol.Security.refusesBind tls loopback insecure = false → tls = true ∨ loopback = true ∨ insecure = true
+
+Byeol.Theorems.quota_never_exceeded
+  ∀ (max usage : Nat) (changes : List Nat), usage ≤ max → Byeol.Security.usageAfter (some max) usage changes ≤ max
+
 Byeol.Theorems.recalled_holder_bounded
   ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h r d now : Nat},
   (Byeol.Lease.run parent inputs).whole = some h →
@@ -357,12 +379,22 @@ Byeol.Theorems.restore_yields_checkpoint
       Option.map Byeol.Snap.erase ((Byeol.Snap.step d (Byeol.Snap.Input.restore n none false)).fst.head.table.get j) =
         Option.map Byeol.Snap.erase (snap.get j)
 
+Byeol.Theorems.revocation_only_grows
+  ∀ (r : Byeol.Security.Revocation) (b : Option Nat) (s : Option String) (iat : Nat) (sub : Option String),
+  Byeol.Security.refuses r iat sub = true → Byeol.Security.refuses (Byeol.Security.revoke r b s) iat sub = true
+
 Byeol.Theorems.same_ctime_means_unchanged
   ∀ {a b : Byeol.Head},
   Byeol.Reach a b →
     a.table.CtimeLe a.seq →
       ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
         a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n' = n
+
+Byeol.Theorems.session_revocation_kept_apart
+  ∀ (r : Byeol.Security.Revocation) (s : String) (iat : Nat) (sub : Option String),
+  sub ≠ some s →
+    Byeol.Security.refuses (Byeol.Security.revoke r none (some s)) iat sub = true →
+      Byeol.Security.refuses r iat sub = true
 
 Byeol.Theorems.snapshot_waits_for_writers
   ∀ {s : Byeol.Lease.Leases} {f now : Nat},
@@ -380,6 +412,10 @@ Byeol.Theorems.token_admission_complete
 Byeol.Theorems.token_admission_sound
   ∀ {sigOk : Bool} {c : Byeol.Token.Claims} {now before : Nat},
   Byeol.Token.admit sigOk c now before = 0 → sigOk = true ∧ c.aud = Byeol.Token.Aud.mount ∧ now ≤ c.exp ∧ before ≤ c.iat
+
+Byeol.Theorems.token_kid_names_a_held_secret
+  ∀ (current : Nat) (previous : Option Nat) (kid k : Nat),
+  Byeol.Security.secretFor (current :: previous.toList) kid = some k → k = kid ∧ (kid = current ∨ previous = some kid)
 
 Byeol.Theorems.whole_lease_single_writer
   ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h c conn : Nat},

@@ -262,4 +262,44 @@ theorem exclude_changes_commute {cur a1 r1 a2 r2 : List Plain.Key} (d1 : ∀ k �
       k ∈ Plain.changeExclude (Plain.changeExclude cur a2 r2) a1 r1 :=
   Plain.changes_commute d1 d2 k
 
+/-! ## Security (`Security.lean`) -/
+
+/-- A token a revocation refuses stays refused after any later revocation: the cut only moves
+forward and a revoked session stays revoked. `Controls.K_revoke_forgets_*` breaks it. -/
+theorem revocation_only_grows (r : Security.Revocation) (b : Option Nat) (s : Option String)
+    (iat : Nat) (sub : Option String) (h : Security.refuses r iat sub = true) :
+    Security.refuses (Security.revoke r b s) iat sub = true :=
+  Security.revoke_monotone r b s iat sub h
+
+/-- Revoking session `s` refuses no token of another session, or of none, that was let in. -/
+theorem session_revocation_kept_apart (r : Security.Revocation) (s : String) (iat : Nat)
+    (sub : Option String) (other : sub ≠ some s)
+    (h : Security.refuses (Security.revoke r none (some s)) iat sub = true) :
+    Security.refuses r iat sub = true :=
+  Security.revoke_session_apart r s iat sub other h
+
+/-- A delete at second `now` refuses every token issued up to `now`, of any session, also after
+an undelete. `Controls.K_delete_at_now_*` shows a cut at `now` would let one in. -/
+theorem delete_cuts_every_issued_token (r : Security.Revocation) (now iat : Nat)
+    (sub : Option String) (issued : iat ≤ now) :
+    Security.refuses (Security.delete r now) iat sub = true :=
+  Security.delete_refuses_issued r now iat sub issued
+
+/-- A disk within its limit stays within it over any run of changes. `Controls.K_quota_*`. -/
+theorem quota_never_exceeded (max usage : Nat) (changes : List Nat) (h : usage ≤ max) :
+    Security.usageAfter (some max) usage changes ≤ max :=
+  Security.quota_holds max usage changes h
+
+/-- A token is checked only against the secret its kid names, the current or the previous. -/
+theorem token_kid_names_a_held_secret (current : Nat) (previous : Option Nat) (kid k : Nat)
+    (h : Security.secretFor (current :: previous.toList) kid = some k) :
+    k = kid ∧ (kid = current ∨ previous = some kid) :=
+  Security.accepted_kid_is_held current previous kid k h
+
+/-- A listener serves plaintext only on loopback or with `--insecure`. -/
+theorem plaintext_needs_loopback_or_insecure (tls loopback insecure : Bool)
+    (h : Security.refusesBind tls loopback insecure = false) :
+    tls = true ∨ loopback = true ∨ insecure = true :=
+  Security.plaintext_only_on_loopback tls loopback insecure h
+
 end Byeol.Theorems
