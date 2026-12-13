@@ -241,7 +241,7 @@ impl From<Refusal> for ApiError {
     fn from(refusal: Refusal) -> Self {
         let status = match refusal.code {
             libc::ENOENT => StatusCode::NOT_FOUND,
-            libc::EACCES => StatusCode::FORBIDDEN,
+            libc::EACCES | libc::EROFS => StatusCode::FORBIDDEN,
             libc::EBUSY | libc::EEXIST | libc::ENOTEMPTY => StatusCode::CONFLICT,
             libc::E2BIG => StatusCode::PAYLOAD_TOO_LARGE,
             libc::EAGAIN | libc::ESTALE => StatusCode::SERVICE_UNAVAILABLE,
@@ -900,6 +900,21 @@ async fn read_file(
     Ok(response)
 }
 
+/// Lists a plain disk's bucket now and brings what changed there in, as the next listing would,
+/// and answers the disk's status. 409 for a disk that is not plain.
+async fn relist(State(server): App, Path(id): Path<String>) -> Api<Json<disk::Status>> {
+    let disk = existing(&server, &id).await?;
+    let plain = disk.plain.as_ref().ok_or_else(|| {
+        refuse(
+            StatusCode::CONFLICT,
+            "the disk is not in a bucket of its own",
+        )
+    })?;
+    plain.list(&disk).await.map_err(bad_bucket)?;
+
+    Ok(Json(disk.status()))
+}
+
 /// Moves a file or a directory in one commit, the way a mount's rename does: the entry keeps
 /// its inode, and a file or an empty directory at `to` is replaced. Missing directories above
 /// `to` are created, as an upload creates them. `if_version` is checked against `from`.
@@ -1030,6 +1045,7 @@ fn router(server: Arc<Server>) -> Router {
         .route("/v1/disks/{id}/files", get(list_files))
         .route("/v1/disks/{id}/grep", post(grep_disk))
         .route("/v1/disks/{id}/prefetch", post(prefetch))
+        .route("/v1/disks/{id}/relist", post(relist))
         .route("/v1/disks/{id}/rename", post(rename_file))
         .route("/v1/disks/{id}/revoke", post(revoke_tokens))
         .route("/v1/disks/{id}/s3-keys", post(super::s3::create_key))

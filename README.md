@@ -56,6 +56,19 @@ The server acknowledges a commit once it is durable in its data dir, and uploads
 - `s3://` or `gs://` for the store. `file://` is for tests and single-machine setups.
 - A plain disk's bucket must be on a public endpoint: loopback, private and link-local addresses are refused at every connect unless the server runs with `--allow-private-endpoints`. A `file://` bucket needs `--allow-file-plain`.
 
+### Plain disks
+
+A plain disk keeps each file as an ordinary object at its path in a bucket of its own: `PUT /v1/disks/{id}` with `{"plain": {"store": ..., "credentials": {...}}}`.
+
+- `s3://bucket/prefix` with `access_key_id`, `secret_access_key` and an optional `session_token`: AWS, or any S3-compatible store with `endpoint` (R2, MinIO, Wasabi, Backblaze B2, DigitalOcean Spaces, Tigris), path-style. GCS by HMAC keys is `s3://` with `endpoint` `https://storage.googleapis.com`. Without `region` the server asks the bucket for its region at create (`x-amz-bucket-region`) and keeps it as `bucket_region`; a store that names none is signed for `us-east-1`.
+- `gs://bucket/prefix` with `service_account_key` (the JSON key), on GCS's own API.
+- `az://account/container/prefix` with `account_key`, or `tenant_id`, `client_id` and `client_secret`. `endpoint` replaces `https://<account>.blob.core.windows.net`.
+- `"anonymous": true` and no credentials reads a public bucket. The disk is read-only: every change answers EROFS (403 on the admin API), and the server only lists the bucket.
+- Only `s3://` keeps empty directories, as `dir/` objects. A zero-byte `dir/` placeholder that `gs://` or `az://` lists above other keys is skipped. Symlinks are objects with the metadata `byeol-symlink: 1` on every scheme but `file://`.
+- Files over 64 MiB go up in parts of 16 MiB, larger for files over 156 GiB so 10,000 parts reach S3's 5 TiB, with at most 64 MiB of parts (or one part) in memory per upload. The object appears only when the last part is in; a failed upload is aborted. A crash mid-upload leaves the parts in the bucket: add a lifecycle rule that aborts incomplete multipart uploads after a day. Reads of bucket bytes are ranged, 1 MiB blocks.
+- A name that cannot be an object key (not UTF-8, a control character, a key over 1,024 bytes) stays on the disk and out of the bucket; a bucket key the tree cannot take (below a key that is a file, an empty or `.` segment) stays in the bucket and out of the disk. The disk status lists both under `plain.not_mirrored` and `plain.not_imported` (`key`, `reason`, at most 1,000 each, with `not_mirrored_count` and `not_imported_count`).
+- `POST /v1/disks/{id}/relist` lists the bucket now, brings what changed there in, and answers the disk status (409 for a disk that is not plain).
+
 At startup `byeol serve` prints a warning when the store is `file://` and when the data dir is on tmpfs or ramfs.
 
 ### Encryption at rest

@@ -1,7 +1,8 @@
 //! Plain disks: files kept as ordinary objects in a bucket of the disk's own. The fast tests use
 //! a `file://` bucket. `real_bucket_round_trip` and the tests that use `Bucket::from_env` run
 //! against S3 or R2 when `BYEOL_PLAIN_TEST_STORE` names a prefix there; credentials come from
-//! `AWS_*`.
+//! `AWS_*`. The tests named `..._on_minio`, `..._on_azurite` and `..._on_fake_gcs` run emulators
+//! in containers pinned by digest, and skip when docker cannot start them.
 
 mod common;
 mod support;
@@ -20,6 +21,25 @@ use support::Mount;
 
 const FAST: [&str; 4] = ["--plain-quiet-secs", "1", "--plain-relist-secs", "2"];
 const SLOW_QUIET: [&str; 4] = ["--plain-quiet-secs", "600", "--plain-relist-secs", "600"];
+/// FAST for a bucket on this host: an emulator in a container.
+const LOCAL_FAST: [&str; 5] = [
+    "--allow-private-endpoints",
+    "--plain-quiet-secs",
+    "1",
+    "--plain-relist-secs",
+    "2",
+];
+const AZURITE: &str = "mcr.microsoft.com/azure-storage/azurite@sha256:0a47e12e3693483cef5c71f35468b91d751611f172d2f97414e9c69113b106d9";
+/// Azurite's well-known development account and key.
+const AZURITE_ACCOUNT: &str = "devstoreaccount1";
+const AZURITE_KEY: &str =
+    "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+const FAKE_GCS: &str = "tustvold/fake-gcs-server@sha256:dcd3aeacc07c731f1336e90c2889be2af8626ae993ee1fe2c0ba042ebbeb5a04";
+const MINIO: &str =
+    "chainguard/minio@sha256:8f5871e8b468f4495c6c25abd7823e8b41dd8e74eb3c6befc0447a22bcb24ad5";
+const MINIO_KEYS: (&str, &str) = ("byeol-test", "byeol-test-secret");
+/// MinIO runs in this region, so a request signed for another one is refused.
+const MINIO_REGION: &str = "eu-central-1";
 
 /// A `file://` bucket in a temporary directory, with the prefix `plain-test`. From
 /// `Bucket::from_env` it is instead a prefix of its own below `BYEOL_PLAIN_TEST_STORE`.
@@ -28,11 +48,12 @@ struct Bucket {
     s3: Option<S3>,
 }
 
-/// A prefix in a real bucket, emptied when the test ends. Keys come from `AWS_*`.
+/// A prefix in a real bucket, emptied when the test ends. Keys are `keys`, else from `AWS_*`.
 struct S3 {
     store: String,
     region: String,
     endpoint: Option<String>,
+    keys: Option<(&'static str, &'static str)>,
 }
 
 impl Bucket {
@@ -61,7 +82,24 @@ impl Bucket {
             store: format!("{}/{unique}", base.trim_end_matches('/')),
             region: std::env::var("BYEOL_PLAIN_TEST_REGION").unwrap(),
             endpoint: std::env::var("BYEOL_PLAIN_TEST_ENDPOINT").ok(),
+            keys: None,
         });
+
+        bucket
+    }
+
+    /// A prefix of its own in the bucket `byeol` of a MinIO container, made here.
+    fn minio(minio: &Container) -> Bucket {
+        let mut bucket = Bucket::new();
+        let mut s3 = S3 {
+            store: "s3://byeol".to_string(),
+            region: MINIO_REGION.to_string(),
+            endpoint: Some(minio.url()),
+            keys: Some(MINIO_KEYS),
+        };
+        s3.aws(&["s3api", "create-bucket", "--bucket", "byeol"], b"");
+        s3.store = "s3://byeol/own".to_string();
+        bucket.s3 = Some(s3);
 
         bucket
     }
@@ -79,7 +117,10 @@ impl Bucket {
 
     /// The keys a real bucket needs.
     fn credentials(&self) -> Option<serde_json::Value> {
-        self.s3.as_ref()?;
+        let s3 = self.s3.as_ref()?;
+        if let Some((id, secret)) = s3.keys {
+            return Some(json!({ "access_key_id": id, "secret_access_key": secret }));
+        }
 
         Some(json!({
             "access_key_id": std::env::var("AWS_ACCESS_KEY_ID").unwrap(),
@@ -151,6 +192,13 @@ impl S3 {
         if let Some(endpoint) = &self.endpoint {
             command.args(["--endpoint-url", endpoint]);
         }
+        if let Some((id, secret)) = self.keys {
+            command
+                .env("AWS_ACCESS_KEY_ID", id)
+                .env("AWS_SECRET_ACCESS_KEY", secret)
+                .env_remove("AWS_SESSION_TOKEN")
+                .env_remove("AWS_PROFILE");
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -171,6 +219,145 @@ impl Drop for S3 {
     }
 }
 
+/// A store emulator in a container, on a free port of this host, removed when dropped.
+struct Container {
+    id: String,
+    port: u16,
+}
+
+impl Container {
+    /// Runs `image` with its `port` on `host_port` of this host, and waits until `ready` answers
+    /// true. None, with the reason printed, when docker cannot run it.
+    fn start(
+        image: &str,
+        (port, host_port): (u16, u16),
+        env: &[(&str, &str)],
+        args: &[&str],
+        ready: impl Fn(&Container) -> bool,
+    ) -> Option<Container> {
+        let mut command = Command::new("docker");
+        command.args(["run", "-d", "--rm", "-p"]);
+        command.arg(format!("127.0.0.1:{host_port}:{port}"));
+        for (name, value) in env {
+            command.args(["-e", &format!("{name}={value}")]);
+        }
+        let output = match command.arg(image).args(args).output() {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                let why = String::from_utf8_lossy(&output.stderr);
+                eprintln!("skipped: docker cannot run {image}: {why}");
+                return None;
+            }
+            Err(error) => {
+                eprintln!("skipped: no docker: {error}");
+                return None;
+            }
+        };
+        let container = Container {
+            id: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            port: host_port,
+        };
+        eventually("the emulator up", Duration::from_secs(60), || {
+            ready(&container)
+        });
+
+        Some(container)
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Signs a Blob service request with Azurite's account key (Shared Key) and sends it. `path`
+/// starts with the container.
+fn azure(azurite: &Container, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    use base64::Engine;
+    use hmac::{Hmac, Mac};
+    let engine = base64::engine::general_purpose::STANDARD;
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let date = chrono::Utc::now()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    let mut headers = vec![("x-ms-date", date.as_str()), ("x-ms-version", "2021-08-06")];
+    if method == "PUT" && query.is_empty() {
+        headers.push(("x-ms-blob-type", "BlockBlob"));
+    }
+    headers.sort();
+    let length = match body.len() {
+        0 => String::new(),
+        len => len.to_string(),
+    };
+    let canonical_headers: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}:{value}\n"))
+        .collect();
+    let mut resource = format!("/{AZURITE_ACCOUNT}/{AZURITE_ACCOUNT}/{path}");
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap();
+        resource.push_str(&format!("\n{name}:{value}"));
+    }
+    let to_sign = format!("{method}\n\n\n{length}\n\n\n\n\n\n\n\n\n{canonical_headers}{resource}");
+    let mut mac =
+        Hmac::<sha2::Sha256>::new_from_slice(&engine.decode(AZURITE_KEY).unwrap()).unwrap();
+    mac.update(to_sign.as_bytes());
+    let signature = engine.encode(mac.finalize().into_bytes());
+    let url = format!("{}/{AZURITE_ACCOUNT}/{path}", azurite.url());
+    let url = match query.is_empty() {
+        true => url,
+        false => format!("{url}?{query}"),
+    };
+    let mut request = ureq::request(method, &url).set(
+        "Authorization",
+        &format!("SharedKey {AZURITE_ACCOUNT}:{signature}"),
+    );
+    for (name, value) in &headers {
+        request = request.set(name, value);
+    }
+    let answer = match request.send_bytes(body) {
+        Ok(answer) | Err(ureq::Error::Status(_, answer)) => answer,
+        Err(error) => panic!("{method} {path}: {error}"),
+    };
+    let status = answer.status();
+    let mut read = Vec::new();
+    std::io::Read::read_to_end(&mut answer.into_reader(), &mut read).unwrap();
+
+    (status, read)
+}
+
+/// Azurite's Blob service with the container `byeol`.
+fn azurite() -> Option<Container> {
+    let azurite = Container::start(
+        AZURITE,
+        (10000, free_port()),
+        &[],
+        &[
+            "azurite-blob",
+            "--blobHost",
+            "0.0.0.0",
+            "--skipApiVersionCheck",
+        ],
+        |azurite| {
+            let probe = ureq::get(&azurite.url()).call();
+            matches!(probe, Ok(_) | Err(ureq::Error::Status(..)))
+        },
+    )?;
+    let (status, body) = azure(&azurite, "PUT", "byeol?restype=container", b"");
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+
+    Some(azurite)
+}
+
 fn create_plain(server: &Harness, disk: &str, plain: serde_json::Value) -> serde_json::Value {
     let (status, body) = server.json(
         "PUT",
@@ -182,6 +369,38 @@ fn create_plain(server: &Harness, disk: &str, plain: serde_json::Value) -> serde
     body
 }
 
+/// fake-gcs-server with the bucket `byeol`.
+fn fake_gcs() -> Option<Container> {
+    let port = free_port();
+    let external = format!("http://127.0.0.1:{port}");
+    let gcs = Container::start(
+        FAKE_GCS,
+        (port, port),
+        &[],
+        &[
+            "-scheme",
+            "http",
+            "-port",
+            &port.to_string(),
+            "-external-url",
+            &external,
+            "-public-host",
+            &format!("127.0.0.1:{port}"),
+        ],
+        |gcs| {
+            ureq::get(&format!("{}/storage/v1/b", gcs.url()))
+                .call()
+                .is_ok()
+        },
+    )?;
+    let made = ureq::post(&format!("{}/storage/v1/b", gcs.url()))
+        .set("Content-Type", "application/json")
+        .send_string(&json!({"name": "byeol"}).to_string());
+    assert!(made.is_ok(), "{made:?}");
+
+    Some(gcs)
+}
+
 fn eventually(what: &str, limit: Duration, mut check: impl FnMut() -> bool) -> Duration {
     let started = Instant::now();
     while !check() {
@@ -190,6 +409,25 @@ fn eventually(what: &str, limit: Duration, mut check: impl FnMut() -> bool) -> D
     }
 
     started.elapsed()
+}
+
+/// A port of this host that nothing listens on now.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+
+    listener.local_addr().unwrap().port()
+}
+
+/// Reads `key` of the bucket `byeol` from fake-gcs-server. None when it has none.
+fn gcs_object(gcs: &Container, key: &str) -> Option<Vec<u8>> {
+    let name: String =
+        percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let url = format!("{}/storage/v1/b/byeol/o/{name}?alt=media", gcs.url());
+    let answer = ureq::get(&url).call().ok()?;
+    let mut read = Vec::new();
+    std::io::Read::read_to_end(&mut answer.into_reader(), &mut read).unwrap();
+
+    Some(read)
 }
 
 fn head_seq(server: &Harness, disk: &str) -> u64 {
@@ -208,6 +446,25 @@ fn ino_of(tree: &[Node], name: &str) -> u64 {
         .find(|(entry, _)| entry == name.as_bytes())
         .unwrap()
         .1
+}
+
+/// MinIO with `MINIO_KEYS` as its root user, in `MINIO_REGION`.
+fn minio() -> Option<Container> {
+    Container::start(
+        MINIO,
+        (9000, free_port()),
+        &[
+            ("MINIO_ROOT_USER", MINIO_KEYS.0),
+            ("MINIO_ROOT_PASSWORD", MINIO_KEYS.1),
+            ("MINIO_SITE_REGION", MINIO_REGION),
+        ],
+        &["server", "/tmp/data"],
+        |minio| {
+            ureq::get(&format!("{}/minio/health/ready", minio.url()))
+                .call()
+                .is_ok()
+        },
+    )
 }
 
 fn pending(server: &Harness, disk: &str) -> u64 {
@@ -1321,4 +1578,475 @@ fn prefetch_warms_bucket_bytes() {
         warmed,
         "reads after the prefetch went to the bucket"
     );
+}
+
+/// A file of `len` bytes that no other offset repeats within 251 bytes.
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|at| ((at % 251) as u8).wrapping_add(seed))
+        .collect()
+}
+
+/// Writes `body` through the file API in commits of at most 48 MiB.
+fn put_large(server: &Harness, disk: &str, path: &str, body: &[u8]) {
+    let mut chunks = body.chunks(48 << 20);
+    put_file(server, disk, path, chunks.next().unwrap_or_default());
+    for chunk in chunks {
+        let append = format!("/v1/disks/{disk}/file?path={path}&append=1");
+        assert_eq!(server.http("POST", &append, Some(chunk), &[]).0, 200);
+    }
+}
+
+/// Names the bucket cannot hold stay on the disk and show in the status, each with its reason:
+/// a key over 1,024 bytes, a control character and, through a mount, a name that is not UTF-8.
+/// A key the tree cannot take, below a key that is a file, stays in the bucket and shows too.
+#[test]
+fn unmirrorable_names_are_listed_in_status() {
+    let bucket = Bucket::new();
+    let server = Harness::start(&LOCAL_FAST);
+    let s3 = FakeS3::start();
+    for (key, body) in [("clash", "a file"), ("clash/inner", "below a file")] {
+        let url = format!("http://{}/bucket/own/{key}", s3.address);
+        assert!(ureq::put(&url).send_bytes(body.as_bytes()).is_ok());
+    }
+    let plain = json!({
+        "store": "s3://bucket/own",
+        "region": "us-east-1",
+        "endpoint": format!("http://{}", s3.address),
+        "credentials": {"access_key_id": "test", "secret_access_key": "test"},
+    });
+    let clashing = create_plain(&server, "clash", plain);
+    assert_eq!(clashing["plain"]["not_imported_count"], 1, "{clashing}");
+    assert_eq!(clashing["plain"]["not_imported"][0]["key"], "clash/inner");
+    assert_eq!(read_file(&server, "clash", "/clash").1, b"a file");
+
+    create_plain(&server, "own", json!({ "store": bucket.url() }));
+    put_file(&server, "own", "/ok.txt", b"fine");
+    let deep_dir = [&"d".repeat(250)[..]; 5].join("/");
+    let deep = format!("/{deep_dir}/long.txt");
+    put_file(&server, "own", &deep, b"too deep for a key");
+    put_file(&server, "own", "/bell%07.txt", b"a control character");
+    let mount = Mount::start(&server.mounts_address(), &server.token("own", true), &[]);
+    if let Some(mount) = &mount {
+        use std::os::unix::ffi::OsStrExt;
+        let latin = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        fs::write(mount.path().join(latin), b"latin-1").unwrap();
+    }
+    let expected = match &mount {
+        Some(_) => 3,
+        None => 2,
+    };
+    eventually("every name on the disk", Duration::from_secs(15), || {
+        let status = server.json("GET", "/v1/disks/own", None).1;
+        bucket.object("ok.txt").as_deref() == Some(&b"fine"[..])
+            && pending(&server, "own") == 0
+            && status["plain"]["not_mirrored_count"] == expected
+    });
+    let status = server.json("GET", "/v1/disks/own", None).1;
+    let listed = status["plain"]["not_mirrored"].as_array().unwrap().clone();
+    let reason = |key: &str| {
+        listed
+            .iter()
+            .find(|entry| entry["key"] == key)
+            .map(|entry| entry["reason"].as_str().unwrap().to_string())
+    };
+    assert_eq!(
+        reason(&deep_dir).as_deref(),
+        Some("the key is longer than 1,024 bytes"),
+        "the first directory whose key is too long, with all below it"
+    );
+    assert_eq!(
+        reason("bell\u{7}.txt").as_deref(),
+        Some("the name holds a control character")
+    );
+    if mount.is_some() {
+        assert_eq!(
+            reason("caf\u{fffd}.txt").as_deref(),
+            Some("the name is not UTF-8")
+        );
+    }
+    assert_eq!(status["plain"]["not_imported_count"], 0);
+    assert_eq!(bucket.objects(), vec!["ok.txt=fine".to_string()]);
+    assert_eq!(read_file(&server, "own", &deep).1, b"too deep for a key");
+}
+
+/// `POST /v1/disks/{id}/relist` brings an object another tool put in the bucket in at once,
+/// with the next listing ten minutes away. A disk that is not plain answers 409.
+#[test]
+fn relist_now_brings_a_bucket_object_in() {
+    let bucket = Bucket::new();
+    let server = Harness::start(&SLOW_QUIET);
+    create_plain(&server, "own", json!({ "store": bucket.url() }));
+    bucket.write("outside/new.txt", b"put by another tool");
+    assert_eq!(read_file(&server, "own", "/outside/new.txt").0, 404);
+
+    let (status, answer) = server.json("POST", "/v1/disks/own/relist", None);
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["plain"]["pending"], 0);
+    assert_eq!(
+        read_file(&server, "own", "/outside/new.txt"),
+        (200, b"put by another tool".to_vec())
+    );
+
+    assert_eq!(server.json("PUT", "/v1/disks/managed", None).0, 201);
+    assert_eq!(server.json("POST", "/v1/disks/managed/relist", None).0, 409);
+}
+
+/// A crash after the first part of a multipart upload leaves the object the bucket had: the
+/// parts never show as the object. After the restart the whole file goes up. The
+/// `crash-mid-multipart` hook aborts the server once one part is in. Runs against a real bucket
+/// too, see `Bucket::from_env`.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn crash_mid_multipart_upload_keeps_the_previous_object() {
+    let bucket = Bucket::from_env();
+    let flags = ["--plain-quiet-secs", "3", "--plain-relist-secs", "600"];
+    let mut server = Harness::start_with_env(&flags, &[("BYEOL_FAULT", "crash-mid-multipart")]);
+    create_plain(&server, "own", bucket.plain());
+    put_file(&server, "own", "/data.bin", b"the previous object");
+    eventually(
+        "the first version in the bucket",
+        Duration::from_secs(30),
+        || bucket.object("data.bin").as_deref() == Some(&b"the previous object"[..]),
+    );
+    let big = pattern(80 << 20, 3);
+    put_large(&server, "own", "/data.bin", &big);
+    eventually(
+        "the server stopped by the fault",
+        Duration::from_secs(60),
+        || server.exited(),
+    );
+    assert_eq!(
+        bucket.object("data.bin").as_deref(),
+        Some(&b"the previous object"[..]),
+        "a partial upload became the object"
+    );
+
+    server.restart_with(&flags);
+    if let Some(credentials) = bucket.credentials_update() {
+        let (status, _) = server.json("PUT", "/v1/disks/own/credentials", Some(credentials));
+        assert_eq!(status, 204);
+    }
+    eventually(
+        "the whole file in the bucket",
+        Duration::from_secs(120),
+        || pending(&server, "own") == 0,
+    );
+    assert!(bucket.object("data.bin") == Some(big));
+    assert_eq!(server.json("POST", "/v1/disks/own/relist", None).0, 200);
+    let listing = server.json("GET", "/v1/disks/own/files?path=/", None).1;
+    let names: Vec<&str> = listing["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["data.bin"],
+        "the parts of the crashed upload were imported"
+    );
+}
+
+/// An S3-compatible store with static keys: imports, ranged reads of an imported object, a
+/// multipart upload, and the region the bucket names found when none is given.
+#[test]
+fn plain_disk_round_trip_on_minio() {
+    let Some(minio) = minio() else {
+        return;
+    };
+    let bucket = Bucket::minio(&minio);
+    let imported = pattern(20 << 20, 1);
+    bucket.write("seed/imported.bin", &imported);
+    let server = Harness::start(&LOCAL_FAST);
+    let mut plain = bucket.plain();
+    plain.as_object_mut().unwrap().remove("region");
+    let created = create_plain(&server, "own", plain);
+    assert_eq!(created["plain"]["bucket_region"], MINIO_REGION, "{created}");
+
+    let range = [("Range", "bytes=12345678-12399999")];
+    let (status, body) = server.http(
+        "GET",
+        "/v1/disks/own/file?path=/seed/imported.bin",
+        None,
+        &range,
+    );
+    assert_eq!(status, 206);
+    assert!(body == imported[12345678..12400000]);
+
+    let big = pattern(96 << 20, 2);
+    put_large(&server, "own", "/out/big.bin", &big);
+    put_file(&server, "own", "/out/small.txt", b"small");
+    eventually(
+        "the uploads in the bucket",
+        Duration::from_secs(120),
+        || pending(&server, "own") == 0,
+    );
+    assert!(bucket.object("out/big.bin") == Some(big));
+    assert_eq!(
+        bucket.object("out/small.txt").as_deref(),
+        Some(&b"small"[..])
+    );
+    let s3 = bucket.s3.as_ref().unwrap();
+    let head = s3
+        .aws(
+            &[
+                "s3api",
+                "head-object",
+                "--bucket",
+                "byeol",
+                "--key",
+                "own/out/big.bin",
+            ],
+            b"",
+        )
+        .unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&head).unwrap();
+    assert!(
+        head["ETag"].as_str().unwrap().ends_with("-6\""),
+        "not six parts of 16 MiB: {head}"
+    );
+}
+
+/// A bucket that names its region gets requests signed for it when the create leaves the region
+/// out: MinIO refuses any other. Against a real bucket too when `BYEOL_PLAIN_TEST_STORE` is set.
+#[test]
+fn plain_disk_detects_bucket_region() {
+    if let Some(minio) = minio() {
+        let bucket = Bucket::minio(&minio);
+        let server = Harness::start(&LOCAL_FAST);
+        let mut plain = bucket.plain();
+        plain.as_object_mut().unwrap().remove("region");
+        let created = create_plain(&server, "own", plain);
+        assert_eq!(created["plain"]["bucket_region"], MINIO_REGION);
+        assert_eq!(created["plain"]["region"], serde_json::Value::Null);
+        put_file(
+            &server,
+            "own",
+            "/signed.txt",
+            b"signed for the right region",
+        );
+        eventually("the file in the bucket", Duration::from_secs(15), || {
+            bucket.object("signed.txt").as_deref() == Some(&b"signed for the right region"[..])
+        });
+    }
+    let bucket = Bucket::from_env();
+    let Some(s3) = &bucket.s3 else {
+        eprintln!("skipped the real bucket: BYEOL_PLAIN_TEST_STORE is not set");
+        return;
+    };
+    let server = Harness::start(&FAST);
+    let mut plain = bucket.plain();
+    plain.as_object_mut().unwrap().remove("region");
+    let created = create_plain(&server, "real", plain);
+    assert_eq!(created["plain"]["bucket_region"], s3.region.as_str());
+    put_file(&server, "real", "/signed.txt", b"found the region");
+    eventually("the file in the bucket", Duration::from_secs(30), || {
+        bucket.object("signed.txt").as_deref() == Some(&b"found the region"[..])
+    });
+}
+
+/// A public bucket read with no credentials: it imports and reads, refuses every change with
+/// 403 (EROFS), takes no credentials, and brings outside changes in.
+#[test]
+fn anonymous_bucket_is_read_only_on_minio() {
+    let Some(minio) = minio() else {
+        return;
+    };
+    let bucket = Bucket::minio(&minio);
+    let s3 = bucket.s3.as_ref().unwrap();
+    let policy = json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"AWS": ["*"]},
+            "Action": ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+            "Resource": ["arn:aws:s3:::byeol", "arn:aws:s3:::byeol/*"],
+        }],
+    });
+    let policy = policy.to_string();
+    let set = s3.aws(
+        &[
+            "s3api",
+            "put-bucket-policy",
+            "--bucket",
+            "byeol",
+            "--policy",
+            &policy,
+        ],
+        b"",
+    );
+    assert!(set.is_some(), "the public read policy was refused");
+    bucket.write("public/readme.txt", b"anyone may read this");
+    let server = Harness::start(&LOCAL_FAST);
+    let plain = json!({
+        "store": "s3://byeol/own",
+        "region": MINIO_REGION,
+        "endpoint": minio.url(),
+        "anonymous": true,
+    });
+    let mut keyed = plain.clone();
+    keyed["credentials"] = bucket.credentials().unwrap();
+    let (status, answer) = server.json("PUT", "/v1/disks/keyed", Some(json!({ "plain": keyed })));
+    assert_eq!(status, 502, "{answer}");
+    assert!(!answer.to_string().contains(MINIO_KEYS.1));
+
+    let created = create_plain(&server, "pub", plain);
+    assert_eq!(created["plain"]["anonymous"], true);
+    assert_eq!(created["plain"]["credentials"], "valid");
+    assert_eq!(
+        read_file(&server, "pub", "/public/readme.txt"),
+        (200, b"anyone may read this".to_vec())
+    );
+    let (status, _) = server.http(
+        "PUT",
+        "/v1/disks/pub/file?path=/public/new.txt",
+        Some(b"refused"),
+        &[],
+    );
+    assert_eq!(status, 403);
+    let (status, _) = server.http(
+        "DELETE",
+        "/v1/disks/pub/file?path=/public/readme.txt",
+        None,
+        &[],
+    );
+    assert_eq!(status, 403);
+    bucket.write("public/later.txt", b"came later");
+    assert_eq!(server.json("POST", "/v1/disks/pub/relist", None).0, 200);
+    assert_eq!(
+        read_file(&server, "pub", "/public/later.txt"),
+        (200, b"came later".to_vec())
+    );
+    assert_eq!(pending(&server, "pub"), 0);
+}
+
+/// Azure Blob with an account key: imports, uploads, renames, a wrong key refused without
+/// showing it.
+#[test]
+fn plain_disk_round_trips_on_azurite() {
+    let Some(azurite) = azurite() else {
+        return;
+    };
+    let (status, _) = azure(&azurite, "PUT", "byeol/own/seed/hello.txt", b"from azure");
+    assert_eq!(status, 201);
+    let server = Harness::start(&LOCAL_FAST);
+    let plain = |key: &str| {
+        json!({
+            "store": format!("az://{AZURITE_ACCOUNT}/byeol/own"),
+            "endpoint": format!("{}/{AZURITE_ACCOUNT}", azurite.url()),
+            "credentials": {"account_key": key},
+        })
+    };
+    let wrong = "d3JvbmcgYnV0IHdlbGwgZm9ybWVkIGtleSBmb3IgdGhlIHRlc3Q=";
+    let (status, answer) = server.json(
+        "PUT",
+        "/v1/disks/wrong",
+        Some(json!({ "plain": plain(wrong) })),
+    );
+    assert_eq!(status, 502, "{answer}");
+    assert!(!answer.to_string().contains(wrong), "{answer}");
+
+    create_plain(&server, "own", plain(AZURITE_KEY));
+    assert_eq!(
+        read_file(&server, "own", "/seed/hello.txt"),
+        (200, b"from azure".to_vec())
+    );
+    put_file(&server, "own", "/notes/a.txt", b"written to azure");
+    let big = pattern(70 << 20, 4);
+    put_large(&server, "own", "/big.bin", &big);
+    eventually(
+        "the files in the container",
+        Duration::from_secs(60),
+        || pending(&server, "own") == 0,
+    );
+    assert_eq!(
+        azure(&azurite, "GET", "byeol/own/notes/a.txt", b""),
+        (200, b"written to azure".to_vec())
+    );
+    assert!(azure(&azurite, "GET", "byeol/own/big.bin", b"").1 == big);
+    let rename = json!({ "from": "/notes/a.txt", "to": "/notes/b.txt" });
+    assert_eq!(
+        server.json("POST", "/v1/disks/own/rename", Some(rename)).0,
+        200
+    );
+    eventually(
+        "the rename in the container",
+        Duration::from_secs(30),
+        || {
+            azure(&azurite, "GET", "byeol/own/notes/a.txt", b"").0 == 404
+                && azure(&azurite, "GET", "byeol/own/notes/b.txt", b"").1 == b"written to azure"
+        },
+    );
+}
+
+/// GCS on its own API with a service account key: imports, uploads, deletes. The image is the
+/// fake-gcs-server fork object_store tests with: upstream 1.52.2 answers an XML API path-style
+/// PUT with 400. Neither takes XML multipart uploads, so large files are not tested here.
+#[test]
+fn plain_disk_round_trips_on_fake_gcs() {
+    let Some(gcs) = fake_gcs() else {
+        return;
+    };
+    let upload = format!(
+        "{}/upload/storage/v1/b/byeol/o?uploadType=media&name=own/seed/hello.txt",
+        gcs.url()
+    );
+    assert!(ureq::post(&upload).send_bytes(b"from gcs").is_ok());
+    let server = Harness::start(&LOCAL_FAST);
+    let key =
+        json!({"disable_oauth": true, "client_email": "", "private_key": "", "private_key_id": ""});
+    let plain = json!({
+        "store": "gs://byeol/own",
+        "endpoint": gcs.url(),
+        "credentials": {"service_account_key": key.to_string()},
+    });
+    create_plain(&server, "own", plain);
+    assert_eq!(
+        read_file(&server, "own", "/seed/hello.txt"),
+        (200, b"from gcs".to_vec())
+    );
+    put_file(&server, "own", "/notes/a.txt", b"written to gcs");
+    eventually("the file in the bucket", Duration::from_secs(30), || {
+        pending(&server, "own") == 0
+    });
+    assert_eq!(
+        gcs_object(&gcs, "own/notes/a.txt").as_deref(),
+        Some(&b"written to gcs"[..])
+    );
+    let (status, _) = server.http(
+        "DELETE",
+        "/v1/disks/own/file?path=/seed/hello.txt",
+        None,
+        &[],
+    );
+    assert_eq!(status, 200);
+    eventually("the delete in the bucket", Duration::from_secs(30), || {
+        gcs_object(&gcs, "own/seed/hello.txt").is_none()
+    });
+}
+
+/// Without `--allow-private-endpoints` no scheme reaches a bucket on a private address.
+#[test]
+fn private_endpoints_are_refused_for_every_scheme() {
+    let server = Harness::start(&FAST);
+    let keys = json!({
+        "access_key_id": "id",
+        "secret_access_key": "secret",
+        "service_account_key": json!({"disable_oauth": true, "client_email": "", "private_key": "", "private_key_id": ""}).to_string(),
+        "account_key": AZURITE_KEY,
+    });
+    for store in ["s3://b/p", "gs://b/p", "az://account/container/p"] {
+        for endpoint in [
+            "http://127.0.0.1:9",
+            "http://169.254.169.254",
+            "http://[::1]:9",
+        ] {
+            let plain = json!({ "store": store, "endpoint": endpoint, "credentials": keys });
+            let (status, answer) =
+                server.json("PUT", "/v1/disks/near", Some(json!({ "plain": plain })));
+            assert_eq!(status, 502, "{store} at {endpoint}: {answer}");
+            assert!(!answer.to_string().contains(AZURITE_KEY), "{answer}");
+        }
+    }
 }

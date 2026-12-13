@@ -1965,8 +1965,9 @@ impl Disk {
             Change::Ops(_, data) => data.iter().map(|part| part.len() as u64).sum(),
             _ => 0,
         };
-        if let Some(plain) = self.plain.as_ref().filter(|_| quota) {
-            plain.admit(data_bytes)?;
+        if let (Some(plain), Change::Ops(ops, _)) = (self.plain.as_ref().filter(|_| quota), &change)
+        {
+            plain.admit(ops, data_bytes)?;
         }
         let (created, inos) = self.append(state, change, origin, quota)?;
         if let Some(plain) = &self.plain {
