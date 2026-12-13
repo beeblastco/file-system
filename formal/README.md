@@ -38,6 +38,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `Security`                          | `disk.rs`, `admin.rs`, `proto.rs`, `mod.rs` | Session revocation (`sub`), a token revoking its own session only, and pruning sessions revoked longer ago than the longest token life, delete into the trash (revokes every token issued so far), the quota check, key ids for secret rotation, the plaintext bind check. |
 | `Lazy`                              | `client/shared.rs`, `client/table.rs` | A mount's lazily loaded table: fetches taken only when not older than the table, pulls that update only what it holds and drop a directory sent without its entries, the pages of one listing. |
 | `Append`                            | `conn.rs`, `client/` | Appends across mounts: the server puts each commit's appends at the end of the file as it is then, so commits land whole in the order it takes them. |
+| `S3`                                | `s3.rs`                  | S3 access keys: the kid lookup, then `admits` (own disk, not expired, not revoked by session or issue time, writes only with a read-write key); a client signs only with keys it holds. |
 
 ## What is proved
 
@@ -58,8 +59,9 @@ The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` ha
 - A mount that loads its table lazily never misses a change: every key it holds is the server's at a seq between its table's seq and the newest answer it took, and after a pull computed once the answers before it were, it holds exactly what the eager table holds at that seq. A key a pull named without its value is dropped, not kept stale. A fetch never changes what the table holds. Pages of one listing that carry the same directory version are the directory at one seq.
 - Appends from any number of mounts never overwrite each other: each commit's appended bytes sit whole after everything the server took before it, and nothing is lost.
 - A token that revokes its own session changes what is refused for no other session.
-- A revoked session dropped once `--max-token-life` and the grace have passed never lets in a token issued before its revocation.
+- A revoked session dropped once `--max-token-life` and the grace have passed never lets in a token issued before its revocation. A revoked S3 key session is never dropped: a key may outlive any token.
 - A revocation only grows; revoking one session refuses no other session's token; a delete refuses every token issued up to it, also after an undelete; a disk within its quota stays within it; a token is checked only against the current or previous secret its kid names; plaintext is served only on loopback or with `--insecure`.
+- An S3 key whose session or issue time is revoked never reads or writes, and a disk delete ends every key made up to it; a client holding keys of other disks never reaches this one; a client holding only read-only keys never writes, whatever key id it claims; an expired key is refused; revoking one key keeps the others; every held, live, unrevoked key gets in on its own disk in its mode.
 
 Each main theorem has a control in `Controls.lean` that breaks it. The `F*_was` controls are the code before each fix.
 
@@ -93,4 +95,5 @@ Seven scenarios: file API, `if_version` across inodes, snapshots and restore, to
 - The log model is per record: sealing, file rolls, upload order and a second server taking a disk over are abstracted.
 - The table model leaves out uid, gid, mtimes, extents and plain bookkeeping; file bytes are a list.
 - The exclude check in the code follows each op incrementally through the trie and compares a prefix's place with its place before that op; the model compares with the place at the start of the commit. They differ only for a commit that moves a prefix directory away and back.
+- The S3 key rules are proved but not replayed against the binary; `tests/s3.rs` checks the binary's answers to the same cases (wrong disk, read-only, revoked, expired, trashed).
 - Trace hooks inside `src/` (phase 2) are not done.

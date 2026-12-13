@@ -524,7 +524,7 @@ pub fn write(ino: Ino, offset: u64, data: &[u8]) -> Op {
     }
 }
 
-fn free_address() -> String {
+pub fn free_address() -> String {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

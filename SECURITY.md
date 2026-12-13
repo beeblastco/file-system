@@ -17,11 +17,13 @@ Only the latest release gets security fixes.
 - Deleting a disk moves it to the trash and revokes every token issued so far; an undelete keeps them revoked. The trash is purged after `--trash-days` (default 7).
 - A token can be read-only: the server refuses every write from that mount.
 - The admin API needs a bearer secret (`BYEOL_ADMIN_SECRET`) and belongs on a private port.
+- S3 access keys (`--s3-listen`) are made per disk through the admin API. A key reaches only its disk, a read-only key only reads, and a key can expire. Its secret is the HMAC of the key id under the token secret: answered once, never stored or logged. Revoking a key revokes its session on the disk; deleting a disk ends its keys.
 - Every secret is at least 32 bytes.
-- A bind to a non-loopback address needs TLS (`--tls-cert` and `--tls-key`) unless `--insecure` is passed.
+- A bind to a non-loopback address, the S3 port included, needs TLS (`--tls-cert` and `--tls-key`) unless `--insecure` is passed.
 - A plain disk only reaches public endpoints, checked at every connect, unless `--allow-private-endpoints` is passed. A `file://` bucket needs `--allow-file-plain`.
 - `/metrics` sits on the admin port behind the admin secret, and its only label is the disk id.
 - Test fault hooks (`BYEOL_FAULT`) exist only in builds with the `faults` cargo feature; release builds have none.
 - Quotas and connection limits bound what one client can use.
 - A mount takes commands (`byeol status`, `update-token`, ...) only on a Unix socket in a directory private to its user, mode 0700, socket 0600. `update-token` reads the token from stdin, never from the command line.
 - Data at rest is encrypted by the store and the volumes that hold it, not by Byeol. `--sse-kms-key` asks S3 for SSE-KMS with a given key on every put. See "Encryption at rest" in the README.
+- The Kubernetes CSI node plugin runs privileged and holds the token secret: it mints each pod a token of its own (`sub` is the pod uid, 24 h, renewed after 12 h) and keeps it in memory-backed storage. A node that runs it can mount any disk. When a pod's volume is unpublished, the node plugin revokes that pod's session on the disk with a `RevokeSelf` frame signed for that session, so it needs no admin secret; only the controller holds it.

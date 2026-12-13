@@ -305,6 +305,14 @@ theorem pruned_revocation_admits_no_older_token (life grace now now' iat exp t :
     Security.admitTimed life (Security.prune (life + grace) now r) iat exp now' (some s) = false :=
   Security.pruned_session_admits_no_older_token life grace now now' iat exp t r s mem older later
 
+/-- A revoked S3 key session never drops out of the list: a key has no `--max-token-life`, so
+pruning it would let the key back in. `Controls.K_prune_forgets_a_revoked_key` is the prune
+without the exception. -/
+theorem pruned_revocation_keeps_key_sessions (keep now iat t : Nat) (r : Security.Timed)
+    (s : String) (mem : (s, t) ∈ r.subs) (key : Security.keySession s = true) :
+    Security.refusesTimed (Security.prune keep now r) iat (some s) = true :=
+  Security.pruned_keeps_key_sessions keep now iat t r s mem key
+
 /-! ## Appends across mounts (`Append.lean`) -/
 
 /-- Appends from any number of mounts never overwrite each other: whatever order the server
@@ -381,5 +389,50 @@ theorem plaintext_needs_loopback_or_insecure (tls loopback insecure : Bool)
     (h : Security.refusesBind tls loopback insecure = false) :
     tls = true ∨ loopback = true ∨ insecure = true :=
   Security.plaintext_only_on_loopback tls loopback insecure h
+
+/-! ## S3 keys (`S3.lean`) -/
+
+/-- A key whose session or issue time the disk's revocation refuses never reads or writes;
+deleting a key (`DELETE /v1/disks/{id}/s3-keys/{key}`) is such a revocation. `Controls.K_S3_unrevoked_*`. -/
+theorem s3_revoked_key_never_admitted (kids : List Nat) (r : Security.Revocation) (now : Nat)
+    (k : S3.Key) (q : S3.Request) : S3.admits kids (Security.revoke r none (some k.session)) now k q = false :=
+  S3.revoke_ends_key kids r now k q
+
+/-- Deleting a disk ends every key made for it up to then, also after an undelete. -/
+theorem s3_delete_ends_keys (kids : List Nat) (r : Security.Revocation) (now t : Nat) (k : S3.Key)
+    (q : S3.Request) (issued : k.iat ≤ now) : S3.admits kids (Security.delete r now) t k q = false :=
+  S3.delete_ends_keys kids r now t k q issued
+
+/-- A key never reads or writes a disk other than its own: a client holding keys of other disks
+only gets nowhere on this one. `Controls.K_S3_any_disk_*`. -/
+theorem s3_wrong_disk_never_admitted (held : List S3.Key) (kids : List Nat) (r : Security.Revocation)
+    (now : Nat) (k : S3.Key) (b : String) (q : S3.Request) (named : q.bucket = some b)
+    (others : ∀ x ∈ held, b ≠ x.disk) : S3.signedAdmits held kids r now k q = false :=
+  S3.held_other_disks_never_reach held kids r now k b q named others
+
+/-- A client holding only read-only keys never writes, whatever key it claims. `Controls.K_S3_any_mode_*`. -/
+theorem s3_read_only_never_writes (held : List S3.Key) (kids : List Nat) (r : Security.Revocation)
+    (now : Nat) (k : S3.Key) (q : S3.Request) (ro : ∀ x ∈ held, x.write = false)
+    (w : q.write = true) : S3.signedAdmits held kids r now k q = false :=
+  S3.held_read_only_never_writes held kids r now k q ro w
+
+/-- An expired key is refused. `Controls.K_S3_unexpiring_*`. -/
+theorem s3_expired_key_refused (kids : List Nat) (r : Security.Revocation) (now e : Nat) (k : S3.Key)
+    (q : S3.Request) (h : k.exp = some e) (late : e < now) : S3.admits kids r now k q = false :=
+  S3.expired_refused kids r now e k q h late
+
+/-- Revoking one key keeps every other key of the disk working. -/
+theorem s3_revoke_keeps_other_keys (kids : List Nat) (r : Security.Revocation) (now : Nat)
+    (k : S3.Key) (s : String) (q : S3.Request) (other : k.session ≠ s)
+    (h : S3.admits kids r now k q = true) : S3.admits kids (Security.revoke r none (some s)) now k q = true :=
+  S3.revoke_keeps_other_keys kids r now k s q other h
+
+/-- And every key that is held, live, unrevoked, on its own disk and in its mode gets in. -/
+theorem s3_valid_key_admitted (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S3.Key)
+    (q : S3.Request) (held : (Security.secretFor kids k.kid).isSome = true)
+    (disk : ∀ b, q.bucket = some b → b = k.disk) (live : ∀ e, k.exp = some e → now ≤ e)
+    (kept : Security.refuses r k.iat (some k.session) = false)
+    (mode : q.write = true → k.write = true) : S3.admits kids r now k q = true :=
+  S3.admits_complete kids r now k q held disk live kept mode
 
 end Byeol.Theorems

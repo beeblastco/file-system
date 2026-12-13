@@ -545,7 +545,8 @@ fn sessions_are_revoked_and_kept_apart() {
 
 /// A token that lives longer than `--max-token-life` is refused; the disk status shows what it
 /// revokes; a session revoked longer ago than the longest token life and the grace drops out
-/// of the list, while one revoked since stays.
+/// of the list, while one revoked since stays, and so does a revoked S3 key's, which may live
+/// longer than any token.
 #[test]
 fn token_life_is_capped_and_old_revocations_are_dropped() {
     let life = |seconds: u64| {
@@ -579,13 +580,14 @@ fn token_life_is_capped_and_old_revocations_are_dropped() {
             .collect::<Vec<_>>()
     };
     revoke("sbx-old");
-    assert_eq!(subs(), ["sbx-old"]);
+    revoke("s3-key");
+    assert_eq!(subs(), ["s3-key", "sbx-old"]);
     assert_eq!(server.connect(&old, "again").err(), Some(libc::EACCES));
     std::thread::sleep(Duration::from_secs(8));
     revoke("sbx-new");
     assert_eq!(
         subs(),
-        ["sbx-new"],
+        ["s3-key", "sbx-new"],
         "2 s of token life and 5 s of grace are over"
     );
     assert!(

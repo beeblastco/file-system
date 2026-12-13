@@ -60,6 +60,8 @@ const FORMAT: u32 = 7;
 const INO_POOL: u64 = 1 << 16;
 /// Where local copies of bucket objects that removed files still read are made.
 const KEPT_DIR: &str = "kept";
+/// The start of every S3 access key's session; revoked ones are never pruned.
+pub const KEY_SESSION_PREFIX: &str = "s3-";
 /// How long a new writer waits for the holder of the whole lease to share it.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -468,9 +470,10 @@ impl Revocation {
         iat < self.before || sub.is_some_and(|sub| self.subs.contains(sub))
     }
 
-    /// Forgets the sessions revoked more than `keep` seconds before `now`. With `keep` the
+    /// Forgets the mount sessions revoked more than `keep` seconds before `now`. With `keep` the
     /// longest a token may live plus the grace of a live connection, every token of such a
-    /// session issued before its revocation has expired, so admission refuses it anyway.
+    /// session issued before its revocation has expired, so admission refuses it anyway. S3 key
+    /// sessions stay: a key may live longer than any mount token.
     pub fn pruned(&self, now: u64, keep: u64) -> Revocation {
         let mut kept = Revocation {
             before: self.before,
@@ -479,7 +482,7 @@ impl Revocation {
         };
         for sub in &self.subs {
             let at = self.revoked_at.get(sub).copied().unwrap_or(now);
-            if at.saturating_add(keep) >= now {
+            if sub.starts_with(KEY_SESSION_PREFIX) || at.saturating_add(keep) >= now {
                 kept.subs.insert(sub.clone());
                 kept.revoked_at.insert(sub.clone(), at);
             }

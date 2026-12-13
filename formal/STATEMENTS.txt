@@ -1,4 +1,4 @@
-AUDIT PASSED: 2273 declarations, 976 theorems, standard axioms only
+AUDIT PASSED: 2379 declarations, 1029 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -143,6 +143,36 @@ Option.map (fun t => (t.get 2).isSome)
       ((Byeol.Snap.step d1 (Byeol.Snap.Input.snapshot (Byeol.Controls.nm "s"))).fst.snaps (Byeol.Controls.nm "s")) =
     some false
 
+Byeol.Controls.K_S3_any_disk_lets_a_key_reach_another_disk
+  Byeol.Controls.admitsAnyDisk [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key true)
+      { bucket := some "d2", write := false } =
+    true ∧
+  Byeol.S3.admits [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key true)
+      { bucket := some "d2", write := false } =
+    false
+
+Byeol.Controls.K_S3_any_mode_lets_a_read_only_key_write
+  Byeol.Controls.admitsAnyMode [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key false)
+      { bucket := some "d1", write := true } =
+    true ∧
+  Byeol.S3.admits [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key false)
+      { bucket := some "d1", write := true } =
+    false
+
+Byeol.Controls.K_S3_unexpiring_lets_an_expired_key_in
+  Byeol.Controls.admitsUnexpiring [7] { before := 0, subs := [] } 101 (Byeol.Controls.s3Key true)
+      { bucket := some "d1", write := false } =
+    true ∧
+  Byeol.S3.admits [7] { before := 0, subs := [] } 101 (Byeol.Controls.s3Key true)
+      { bucket := some "d1", write := false } =
+    false
+
+Byeol.Controls.K_S3_unrevoked_lets_a_revoked_key_in
+  Byeol.Controls.admitsUnrevoked [7] 50 (Byeol.Controls.s3Key true) { bucket := some "d1", write := false } = true ∧
+  Byeol.S3.admits [7] (Byeol.Security.revoke { before := 0, subs := [] } none (some "s3-a")) 50
+      (Byeol.Controls.s3Key true) { bucket := some "d1", write := false } =
+    false
+
 Byeol.Controls.K_append_at_the_end_a_mount_saw_overwrites
   Byeol.Append.serveAt [] [(0, [1]), (1, [2])] 0 = [2] ∧ Byeol.Append.serve [] [(0, [1]), (1, [2])] = [1, 2]
 
@@ -184,6 +214,11 @@ Byeol.Controls.K_listing_without_version_check
   have pages := [(0, fun n => n == 0), (1, fun n => n == 1)];
 Byeol.Lazy.Stamped Byeol.Controls.renamedDir id ∧
   id 0 ≠ id 1 ∧ ∀ (s : Nat), ∃ n, Byeol.Lazy.assemble Byeol.Controls.renamedDir pages n ≠ Byeol.Controls.renamedDir s n
+
+Byeol.Controls.K_prune_forgets_a_revoked_key
+  have r := { before := 0, subs := [("s3-k", 10)] };
+Byeol.Security.refusesTimed (Byeol.Controls.pruneEverySession 1 20 r) 5 (some "s3-k") = false ∧
+  Byeol.Security.refusesTimed (Byeol.Security.prune 1 20 r) 5 (some "s3-k") = true
 
 Byeol.Controls.K_prune_without_life_cap_admits_a_revoked_token
   have r := { before := 0, subs := [("s", 10)] };
@@ -418,6 +453,12 @@ Byeol.Theorems.pruned_revocation_admits_no_older_token
       now ≤ now' →
         Byeol.Security.admitTimed life (Byeol.Security.prune (life + grace) now r) iat exp now' (some s) = false
 
+Byeol.Theorems.pruned_revocation_keeps_key_sessions
+  ∀ (keep now iat t : Nat) (r : Byeol.Security.Timed) (s : String),
+  (s, t) ∈ r.subs →
+    Byeol.Security.keySession s = true →
+      Byeol.Security.refusesTimed (Byeol.Security.prune keep now r) iat (some s) = true
+
 Byeol.Theorems.quota_never_exceeded
   ∀ (max usage : Nat) (changes : List Nat), usage ≤ max → Byeol.Security.usageAfter (some max) usage changes ≤ max
 
@@ -470,6 +511,42 @@ Byeol.Theorems.restore_yields_checkpoint
 Byeol.Theorems.revocation_only_grows
   ∀ (r : Byeol.Security.Revocation) (b : Option Nat) (s : Option String) (iat : Nat) (sub : Option String),
   Byeol.Security.refuses r iat sub = true → Byeol.Security.refuses (Byeol.Security.revoke r b s) iat sub = true
+
+Byeol.Theorems.s3_delete_ends_keys
+  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now t : Nat) (k : Byeol.S3.Key) (q : Byeol.S3.Request),
+  k.iat ≤ now → Byeol.S3.admits kids (Byeol.Security.delete r now) t k q = false
+
+Byeol.Theorems.s3_expired_key_refused
+  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now e : Nat) (k : Byeol.S3.Key) (q : Byeol.S3.Request),
+  k.exp = some e → e < now → Byeol.S3.admits kids r now k q = false
+
+Byeol.Theorems.s3_read_only_never_writes
+  ∀ (held : List Byeol.S3.Key) (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key)
+  (q : Byeol.S3.Request),
+  (∀ (x : Byeol.S3.Key), x ∈ held → x.write = false) →
+    q.write = true → Byeol.S3.signedAdmits held kids r now k q = false
+
+Byeol.Theorems.s3_revoke_keeps_other_keys
+  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key) (s : String) (q : Byeol.S3.Request),
+  k.session ≠ s →
+    Byeol.S3.admits kids r now k q = true → Byeol.S3.admits kids (Byeol.Security.revoke r none (some s)) now k q = true
+
+Byeol.Theorems.s3_revoked_key_never_admitted
+  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key) (q : Byeol.S3.Request),
+  Byeol.S3.admits kids (Byeol.Security.revoke r none (some k.session)) now k q = false
+
+Byeol.Theorems.s3_valid_key_admitted
+  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key) (q : Byeol.S3.Request),
+  (Byeol.Security.secretFor kids k.kid).isSome = true →
+    (∀ (b : String), q.bucket = some b → b = k.disk) →
+      (∀ (e : Nat), k.exp = some e → now ≤ e) →
+        Byeol.Security.refuses r k.iat (some k.session) = false →
+          (q.write = true → k.write = true) → Byeol.S3.admits kids r now k q = true
+
+Byeol.Theorems.s3_wrong_disk_never_admitted
+  ∀ (held : List Byeol.S3.Key) (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key)
+  (b : String) (q : Byeol.S3.Request),
+  q.bucket = some b → (∀ (x : Byeol.S3.Key), x ∈ held → b ≠ x.disk) → Byeol.S3.signedAdmits held kids r now k q = false
 
 Byeol.Theorems.same_ctime_means_unchanged
   ∀ {a b : Byeol.Head},

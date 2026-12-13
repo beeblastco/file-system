@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   clippy:
     runs-on: ubuntu-latest
@@ -54,11 +54,38 @@ jobs:
       - run: tests/posix/apps.sh
       - run: sudo env "PATH=$PATH" tests/posix/run.sh
         if: success() || failure()
+      # The AWS CLI against the S3 endpoint, next to a FUSE mount of the same disk.
+      - run: tests/s3/aws-cli.sh
+        if: success() || failure()
       - uses: actions/upload-artifact@v4
         if: success() || failure()
         with:
           name: posix-results
-          path: posix-results.tsv
+          path: |
+            posix-results.tsv
+            s3-results.tsv
+
+  # The CSI driver and the Helm chart: unit tests, lint, then the chart on a kind cluster.
+  csi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p byeol-csi --all-targets -- -A clippy::redundant_field_names
+      - run: cargo test -p byeol-csi
+      - name: Install helm and kind
+        run: |
+          curl -fsSLO https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm-v4.3.3-linux-amd64.tar.gz" | sha256sum -c
+          tar xzf helm-v4.3.3-linux-amd64.tar.gz --strip-components=1 linux-amd64/helm
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c
+          sudo install helm kind /usr/local/bin/
+      - run: helm lint --strict deploy/helm/byeol --set server.store=s3://bucket/prefix --set server.tls.secretName=byeol-tls
+      - run: deploy/helm/test-kind.sh
 
   formal:
     runs-on: ubuntu-latest

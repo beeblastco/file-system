@@ -17,13 +17,14 @@ free_address() {
 }
 
 # Starts the server in $WORK, creates disk `bench` with an open root, and mounts it at $MNT.
+# The array SERVE_ARGS holds more `byeol serve` flags.
 byeol_up() {
 	mkdir -p "$WORK/mnt"
 	MNT=$WORK/mnt
 	LISTEN=$(free_address)
 	ADMIN=$(free_address)
 	"$BYEOL" serve --listen "$LISTEN" --admin "$ADMIN" --data-dir "$WORK/data" \
-		--store "file://$WORK/store" >"$WORK/serve.log" 2>&1 &
+		--store "file://$WORK/store" ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"} >"$WORK/serve.log" 2>&1 &
 	SERVE_PID=$!
 	for _ in $(seq 200); do
 		curl -sf "http://$ADMIN/healthz" >/dev/null && break

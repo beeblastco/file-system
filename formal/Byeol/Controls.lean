@@ -9,6 +9,7 @@ import Byeol.Stale
 import Byeol.Security
 import Byeol.Lazy
 import Byeol.Append
+import Byeol.S3
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -434,6 +435,19 @@ theorem K_prune_without_life_cap_admits_a_revoked_token :
       Security.admitTimed 1 pruned 5 100 20 (some "s") = false := by
   decide
 
+/-- The prune before S3 keys: every session is dropped once `keep` has passed. -/
+def pruneEverySession (keep now : Nat) (r : Security.Timed) : Security.Timed :=
+  { r with subs := r.subs.filter (fun p => decide (now ≤ p.2 + keep)) }
+
+/-- K: pruning S3 key sessions like mount sessions. Key session `s3-k` was revoked at 10; at
+20 with a one-second keep the plain prune forgets it and the key, which has no expiry, is no
+longer refused. The prune in the code keeps it. -/
+theorem K_prune_forgets_a_revoked_key :
+    let r : Security.Timed := { before := 0, subs := [("s3-k", 10)] }
+    Security.refusesTimed (pruneEverySession 1 20 r) 5 (some "s3-k") = false ∧
+      Security.refusesTimed (Security.prune 1 20 r) 5 (some "s3-k") = true := by
+  decide
+
 /-! ### Appends across mounts -/
 
 /-- K: appends as positional writes at the end each mount last saw. Two mounts both saw an
@@ -442,6 +456,47 @@ empty file and append `[1]` and `[2]`: the second write lands on the first, and 
 theorem K_append_at_the_end_a_mount_saw_overwrites :
     Append.serveAt ([] : List Nat) [(0, [1]), (1, [2])] 0 = [2] ∧
       Append.serve ([] : List Nat) [(0, [1]), (1, [2])] = [1, 2] := by
+  decide
+
+/-! ### S3 keys: a check that forgets the key's mode, its disk, its session or its expiry -/
+
+def s3Key (write : Bool) : S3.Key :=
+  { disk := "d1", kid := 7, iat := 5, exp := some 100, write := write, session := "s3-a" }
+
+def admitsAnyMode (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S3.Key)
+    (q : S3.Request) : Bool :=
+  S3.admits kids r now { k with write := true } q
+
+def admitsAnyDisk (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S3.Key)
+    (q : S3.Request) : Bool :=
+  S3.admits kids r now k { q with bucket := none }
+
+def admitsUnrevoked (kids : List Nat) (now : Nat) (k : S3.Key) (q : S3.Request) : Bool :=
+  S3.admits kids ⟨0, []⟩ now k q
+
+def admitsUnexpiring (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S3.Key)
+    (q : S3.Request) : Bool :=
+  S3.admits kids r now { k with exp := none } q
+
+theorem K_S3_any_mode_lets_a_read_only_key_write :
+    admitsAnyMode [7] ⟨0, []⟩ 50 (s3Key false) ⟨some "d1", true⟩ = true ∧
+      S3.admits [7] ⟨0, []⟩ 50 (s3Key false) ⟨some "d1", true⟩ = false := by
+  decide
+
+theorem K_S3_any_disk_lets_a_key_reach_another_disk :
+    admitsAnyDisk [7] ⟨0, []⟩ 50 (s3Key true) ⟨some "d2", false⟩ = true ∧
+      S3.admits [7] ⟨0, []⟩ 50 (s3Key true) ⟨some "d2", false⟩ = false := by
+  decide
+
+theorem K_S3_unrevoked_lets_a_revoked_key_in :
+    admitsUnrevoked [7] 50 (s3Key true) ⟨some "d1", false⟩ = true ∧
+      S3.admits [7] (Security.revoke ⟨0, []⟩ none (some "s3-a")) 50 (s3Key true)
+        ⟨some "d1", false⟩ = false := by
+  decide
+
+theorem K_S3_unexpiring_lets_an_expired_key_in :
+    admitsUnexpiring [7] ⟨0, []⟩ 101 (s3Key true) ⟨some "d1", false⟩ = true ∧
+      S3.admits [7] ⟨0, []⟩ 101 (s3Key true) ⟨some "d1", false⟩ = false := by
   decide
 
 end Byeol.Controls

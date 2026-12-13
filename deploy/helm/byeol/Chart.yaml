@@ -1,0 +1,8 @@
+apiVersion: v2
+name: byeol
+description: Byeol file server and its Kubernetes CSI driver
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.26.0-0"
+home: https://github.com/beeblastco/byeol

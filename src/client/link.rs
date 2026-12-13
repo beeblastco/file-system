@@ -453,13 +453,16 @@ impl TokenSource {
 }
 
 /// Revokes the session of the token `target` holds, and only that one, for `byeol
-/// revoke-self`. Returns the session.
-pub fn revoke_self(target: &Target) -> anyhow::Result<String> {
+/// revoke-self`. Returns the session, or None when the server has no such disk any more.
+pub fn revoke_self(target: &Target) -> anyhow::Result<Option<String>> {
     let token = target.read_token()?;
     let mut stream = open(target)?;
     let request = Request::RevokeSelf { token: token };
     match exchange(&mut stream, &[request])?.pop() {
-        Some(Response::Revoked { sub }) => Ok(sub),
+        Some(Response::Revoked { sub }) => Ok(Some(sub)),
+        Some(Response::Error {
+            code: libc::ENOENT, ..
+        }) => Ok(None),
         Some(Response::Error { code, message }) => bail!("refused: {message} (errno {code})"),
         _ => bail!("the server answered RevokeSelf with something else"),
     }

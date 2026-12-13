@@ -139,16 +139,16 @@ struct FileInfo {
 /// Mode and owner for what a request creates. A missing owner comes from the parent directory.
 /// `mode` is for the disk root or the file: a new directory takes its parent's mode.
 #[derive(Default, Deserialize)]
-struct OwnerQuery {
-    mode: Option<u32>,
-    uid: Option<u32>,
-    gid: Option<u32>,
+pub(super) struct OwnerQuery {
+    pub(super) mode: Option<u32>,
+    pub(super) uid: Option<u32>,
+    pub(super) gid: Option<u32>,
 }
 
 /// The directory a request puts an entry in, after the creates for its missing ancestors.
-struct Parent {
-    ino: Ino,
-    owner: Owner,
+pub(super) struct Parent {
+    pub(super) ino: Ino,
+    pub(super) owner: Owner,
     is_new: bool,
     next_ino: Ino,
 }
@@ -1031,6 +1031,11 @@ fn router(server: Arc<Server>) -> Router {
         .route("/v1/disks/{id}/prefetch", post(prefetch))
         .route("/v1/disks/{id}/rename", post(rename_file))
         .route("/v1/disks/{id}/revoke", post(revoke_tokens))
+        .route("/v1/disks/{id}/s3-keys", post(super::s3::create_key))
+        .route(
+            "/v1/disks/{id}/s3-keys/{key}",
+            axum::routing::delete(super::s3::delete_key),
+        )
         .route("/v1/disks/{id}/undelete", post(undelete_disk))
         .route("/metrics", get(metrics))
         .route(
@@ -1237,7 +1242,7 @@ fn components(path: &str) -> Result<Vec<Vec<u8>>, Refusal> {
 }
 
 /// The open disk for a request, or the 404 that says it does not exist or is in the trash.
-async fn existing(server: &Server, id: &str) -> Api<Arc<Disk>> {
+pub(super) async fn existing(server: &Server, id: &str) -> Api<Arc<Disk>> {
     check_disk_id(id)?;
 
     server
@@ -1312,7 +1317,7 @@ fn is_snapshot_name(name: &str) -> bool {
         && name != "head"
 }
 
-fn now_ns() -> i64 {
+pub(super) fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as i64)
@@ -1321,7 +1326,7 @@ fn now_ns() -> i64 {
 /// Walks `names` down from the root and returns a create for each directory that is missing,
 /// with the last directory. A new directory takes its parent's mode, and its parent's owner
 /// unless `owner` names one. `Parent::owner` is what an entry made in that directory takes.
-fn parent_ops(
+pub(super) fn parent_ops(
     table: &Table,
     names: &[Vec<u8>],
     owner: &OwnerQuery,
@@ -1441,7 +1446,7 @@ fn tls_listener(listener: TcpListener, acceptor: TlsAcceptor) -> io::Result<TlsL
 /// The ops that write a whole file of `len` bytes at `names`: missing parent directories, then
 /// the file, then its bytes. An existing file is emptied first and keeps its inode, which is
 /// returned with the ops.
-fn upload_ops(
+pub(super) fn upload_ops(
     table: &Table,
     names: &[Vec<u8>],
     owner: &OwnerQuery,
@@ -1480,6 +1485,6 @@ fn version(table: &Table, names: &[Vec<u8>]) -> Option<String> {
 }
 
 /// A version as callers see it.
-fn version_of(ino: Ino, ctime_ns: i64) -> String {
+pub(super) fn version_of(ino: Ino, ctime_ns: i64) -> String {
     format!("{ino}-{ctime_ns}")
 }

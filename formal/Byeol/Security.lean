@@ -161,9 +161,22 @@ longer than `life` (`--max-token-life`), and not revoked. -/
 def admitTimed (life : Nat) (r : Timed) (iat exp now : Nat) (sub : Option String) : Bool :=
   decide (now ≤ exp) && decide (exp ≤ iat + life) && !refusesTimed r iat sub
 
-/-- `Revocation::pruned` at `now`: a session revoked at `t` stays while `now ≤ t + keep`. -/
+/-- A session of an S3 access key (`KEY_SESSION_PREFIX`), whose key may outlive any token. -/
+def keySession (s : String) : Bool := "s3-".toList.isPrefixOf s.toList
+
+/-- `Revocation::pruned` at `now`: a session revoked at `t` stays while `now ≤ t + keep`, and a
+key session stays for good. -/
 def prune (keep now : Nat) (r : Timed) : Timed :=
-  { r with subs := r.subs.filter (fun p => decide (now ≤ p.2 + keep)) }
+  { r with subs := r.subs.filter (fun p => keySession p.1 || decide (now ≤ p.2 + keep)) }
+
+/-- A revoked S3 key session is never pruned: every key of it stays refused, however long it
+lives. -/
+theorem pruned_keeps_key_sessions (keep now iat t : Nat) (r : Timed) (s : String)
+    (mem : (s, t) ∈ r.subs) (key : keySession s = true) :
+    refusesTimed (prune keep now r) iat (some s) = true := by
+  unfold refusesTimed prune
+  simp only [Bool.or_eq_true, decide_eq_true_eq, List.any_eq_true, List.mem_filter, beq_iff_eq]
+  exact Or.inr ⟨(s, t), ⟨mem, Or.inl key⟩, rfl⟩
 
 /-- A session pruned from the list never lets in a token issued before its revocation: at any
 time from the prune on, such a token is still listed as revoked or has expired. -/

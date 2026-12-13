@@ -1,0 +1,96 @@
+{{- if .Values.csi.enabled }}
+{{- $fullname := include "byeol.fullname" . }}
+{{- $kubelet := .Values.csi.kubeletDir }}
+{{- $socketDir := printf "%s/plugins/%s" $kubelet (include "byeol.driverName" .) }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $fullname }}-csi-node
+  labels:
+    {{- include "byeol.labels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: {{ .Values.csi.node.updateStrategy }}
+  selector:
+    matchLabels:
+      {{- include "byeol.selector" . | nindent 6 }}
+      app.kubernetes.io/component: csi-node
+  template:
+    metadata:
+      labels:
+        {{- include "byeol.selector" . | nindent 8 }}
+        app.kubernetes.io/component: csi-node
+    spec:
+      automountServiceAccountToken: false
+      priorityClassName: system-node-critical
+      containers:
+        - name: registrar
+          image: {{ .Values.csi.sidecars.registrar.image }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path={{ $socketDir }}/csi.sock
+          volumeMounts:
+            - { name: socket, mountPath: /csi }
+            - { name: registration, mountPath: /registration }
+        - name: node
+          image: "{{ .Values.csi.image.repository }}:{{ .Values.csi.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.csi.image.pullPolicy }}
+          command: [/usr/local/bin/byeol-csi]
+          args: [node, --endpoint, unix:///csi/csi.sock, --node-id, $(NODE_ID)]
+          env:
+            - name: NODE_ID
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+            - name: BYEOL_SERVER
+              value: {{ include "byeol.mountAddress" . | quote }}
+            - name: BYEOL_TLS
+              value: {{ include "byeol.csiTls" . | quote }}
+            - name: BYEOL_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ include "byeol.secretName" . }}, key: token-secret }
+            {{- if include "byeol.caSecretName" . }}
+            - name: BYEOL_CA
+              value: /ca/ca.crt
+            {{- end }}
+          # Mounting FUSE into the kubelet's pod directories needs a privileged container.
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - { name: socket, mountPath: /csi }
+            - { name: pods, mountPath: {{ $kubelet }}/pods, mountPropagation: Bidirectional }
+            - { name: tokens, mountPath: /run/byeol-csi }
+            - { name: cache, mountPath: /var/cache/byeol-csi }
+            {{- if include "byeol.caSecretName" . }}
+            - { name: ca, mountPath: /ca, readOnly: true }
+            {{- end }}
+          {{- with .Values.csi.node.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: socket
+          hostPath: { path: {{ $socketDir }}, type: DirectoryOrCreate }
+        - name: registration
+          hostPath: { path: {{ $kubelet }}/plugins_registry, type: Directory }
+        - name: pods
+          hostPath: { path: {{ $kubelet }}/pods, type: DirectoryOrCreate }
+        # Tokens stay in memory, never on the node's disk.
+        - name: tokens
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        - name: cache
+          emptyDir: {}
+        {{- if include "byeol.caSecretName" . }}
+        - name: ca
+          secret:
+            secretName: {{ include "byeol.caSecretName" . }}
+            items: [{ key: ca.crt, path: ca.crt }]
+        {{- end }}
+      {{- with .Values.csi.node.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.csi.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

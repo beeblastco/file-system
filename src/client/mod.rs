@@ -47,7 +47,8 @@ use crate::proto::{Lease, ROOT_INO};
 use anyhow::{Context, bail};
 use fs::{Banner, ByeolFs, OpStats};
 use fuser::{MountOption, Notifier, Session};
-use link::{Link, Stats, Target, TokenSource};
+pub use link::TokenSource;
+use link::{Link, Stats, Target};
 use shared::Shared;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -349,18 +350,29 @@ pub fn revoke_self_main(args: &[String]) -> anyhow::Result<()> {
         (None, Some(path)) => TokenSource::File(path),
         _ => bail!("set BYEOL_TOKEN or --token-file, one of them\n{USAGE}"),
     };
-    let target = Target {
-        ca: ca,
-        client_id: "revoke-self".to_string(),
-        server: server.context(USAGE)?,
-        tls: tls,
-        token: token,
-        given: Arc::default(),
-    };
-    let sub = link::revoke_self(&target)?;
+    let server = server.context(USAGE)?;
+    let sub = revoke_self(&server, tls, ca, token)?.context("the server has no such disk")?;
     println!("{}", serde_json::json!({ "revoked": sub }));
 
     Ok(())
+}
+
+/// Ends the session of the mount token `token` names on `server`, with no admin secret. The CSI
+/// node plugin calls it when a pod's volume goes. None when the server has no such disk.
+pub fn revoke_self(
+    server: &str,
+    tls: bool,
+    ca: Option<PathBuf>,
+    token: TokenSource,
+) -> anyhow::Result<Option<String>> {
+    link::revoke_self(&Target {
+        ca: ca,
+        client_id: "revoke-self".to_string(),
+        server: server.to_string(),
+        tls: tls,
+        token: token,
+        given: Arc::default(),
+    })
 }
 
 /// Without `--max-cache-bytes` the cache keeps at most half the free space of `cache_dir`'s
