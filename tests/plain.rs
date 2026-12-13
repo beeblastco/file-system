@@ -7,6 +7,7 @@ mod common;
 mod support;
 
 use byeol::proto::{Kind, Lease, Node, ROOT_INO, Request, Response, unix_now};
+use common::s3::FakeS3;
 use common::{Harness, create};
 use serde_json::json;
 use std::fs;
@@ -1256,4 +1257,69 @@ fn listed_ino(server: &Harness, disk: &str, dir: &str, name: &str) -> u64 {
     let entry = files.iter().find(|file| file["name"] == name).unwrap();
 
     entry["ino"].as_u64().unwrap()
+}
+
+/// `POST /v1/disks/{id}/prefetch` on a plain disk keeps the bucket bytes on the server: reading
+/// them after it, and prefetching them again, asks the bucket for nothing.
+#[test]
+fn prefetch_warms_bucket_bytes() {
+    let s3 = FakeS3::start();
+    let body: Vec<u8> = (0..2_500_000u32).map(|at| (at % 241) as u8).collect();
+    let put = ureq::put(&format!("http://{}/bucket/own/data.bin", s3.address)).send_bytes(&body);
+    assert!(put.is_ok());
+    let server = Harness::start(&[
+        "--allow-private-endpoints",
+        "--plain-quiet-secs",
+        "1",
+        "--plain-relist-secs",
+        "600",
+    ]);
+    let plain = json!({
+        "store": "s3://bucket/own",
+        "region": "us-east-1",
+        "endpoint": format!("http://{}", s3.address),
+        "credentials": {"access_key_id": "test", "secret_access_key": "test", "expires_at": unix_now() + 3600},
+    });
+    create_plain(&server, "own", plain);
+    let gets = || {
+        let requests = s3.requests().into_iter();
+        requests
+            .filter(|request| request.method == "GET" && request.key == "own/data.bin")
+            .count()
+    };
+    assert_eq!(gets(), 0);
+
+    let ranges = json!({"ranges": [{"path": "/data.bin"}]});
+    let (status, answer) = server.json("POST", "/v1/disks/own/prefetch", Some(ranges.clone()));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["ranges"][0]["bytes_warmed"], 2_500_000, "{answer}");
+    let warmed = gets();
+    assert_eq!(warmed, 3, "one GET per block of 1 MiB");
+    let mut reader = server
+        .connect(&server.token("own", false), "reader")
+        .unwrap();
+    let root = reader.request(&Request::List {
+        dir: ROOT_INO,
+        after: None,
+    });
+    let Response::Listed { entries, .. } = root else {
+        panic!("listing refused: {root:?}");
+    };
+    let ino = entries[0].1.attr.ino;
+    let mut read = Vec::new();
+    while read.len() < body.len() {
+        read.extend(reader.read(ino, read.len() as u64, 700_000));
+    }
+    assert!(read == body);
+    assert_eq!(
+        server
+            .json("POST", "/v1/disks/own/prefetch", Some(ranges))
+            .0,
+        200
+    );
+    assert_eq!(
+        gets(),
+        warmed,
+        "reads after the prefetch went to the bucket"
+    );
 }

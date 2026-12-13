@@ -2803,3 +2803,85 @@ fn store_puts_carry_sse_kms() {
         "{printed}"
     );
 }
+
+/// `POST /v1/disks/{id}/prefetch` on a server that lost its data dir brings a file's segments
+/// back from the store without a mount: reads after it ask the store for nothing.
+#[test]
+fn prefetch_warms_segments_without_a_mount() {
+    let s3 = FakeS3::start();
+    let env = s3.env();
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let mut server = Harness::start_at("s3://bucket/prefix", &["--checkpoint-secs", "1"], &env);
+    assert_eq!(server.json("PUT", "/v1/disks/warm", None).0, 201);
+    let mut client = server
+        .connect(&server.token("warm", true), "writer")
+        .unwrap();
+    let body: Vec<u8> = (0..3_000_001u32).map(|at| (at % 253) as u8).collect();
+    let made = vec![
+        create(ROOT_INO, "file", 2, Kind::File),
+        write(2, 0, &body),
+        create(ROOT_INO, "tick", 3, Kind::File),
+    ];
+    client.commit(made, true);
+    server.wait_uploaded("warm");
+    let horizon = || server.json("GET", "/v1/disks/warm", None).1["gc_horizon"].as_u64();
+    while horizon() < Some(1) {
+        client.commit(vec![write(3, 0, b"tick")], true);
+        server.wait_uploaded("warm");
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    client.bye();
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    assert_eq!(server.json("GET", "/v1/disks/warm", None).0, 200);
+    let segment_gets = || {
+        let gets = s3.requests().into_iter();
+        gets.filter(|request| request.method == "GET" && request.key.contains("/seg/"))
+            .count()
+    };
+
+    let before = segment_gets();
+    let ranges = json!({"ranges": [{"path": "/file"}, {"path": "/file", "offset": 2_999_000, "length": 10_000}, {"path": "/missing"}]});
+    let (status, answer) = server.json("POST", "/v1/disks/warm/prefetch", Some(ranges));
+    assert_eq!(status, 200, "{answer}");
+    let range = |index: usize| {
+        let range = &answer["ranges"][index];
+        (
+            range["found"].as_bool(),
+            range["bytes_requested"].as_u64(),
+            range["bytes_warmed"].as_u64(),
+        )
+    };
+    assert_eq!(range(0), (Some(true), Some(3_000_001), Some(3_000_001)));
+    assert_eq!(range(1), (Some(true), Some(1_001), Some(1_001)));
+    assert_eq!(range(2), (Some(false), Some(0), Some(0)));
+    let warmed = segment_gets();
+    assert!(warmed > before, "the prefetch asked the store for nothing");
+
+    let mut reader = server
+        .connect(&server.token("warm", false), "reader")
+        .unwrap();
+    let mut read = Vec::new();
+    while read.len() < body.len() {
+        read.extend(reader.read(2, read.len() as u64, 1 << 20));
+    }
+    assert!(read == body);
+    assert_eq!(
+        segment_gets(),
+        warmed,
+        "a read after the prefetch went to the store"
+    );
+    let too_many: Vec<_> = (0..1001).map(|_| json!({"path": "/file"})).collect();
+    let status = server
+        .json(
+            "POST",
+            "/v1/disks/warm/prefetch",
+            Some(json!({"ranges": too_many})),
+        )
+        .0;
+    assert_eq!(status, 413);
+}

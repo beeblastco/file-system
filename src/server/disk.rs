@@ -28,6 +28,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use imbl::Vector;
 use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::fs::File;
@@ -1290,11 +1291,13 @@ impl Disk {
                 })
                 .collect()
         });
+        let bucket_end = view.bucket_end();
         let mut fetches = futures_util::stream::iter(missing)
             .map(|piece| async move {
                 let fetched = match (piece.extent.disk, &self.plain, &view.source) {
                     (BUCKET, Some(plain), Some(source)) => {
-                        plain.read(&self.id, source, &piece.extent).await
+                        self.read_bucket(plain, source, &piece.extent, bucket_end)
+                            .await
                     }
                     (BUCKET, _, _) => Err(storage(format!(
                         "disk {}: a file points into a bucket it does not have",
@@ -1310,6 +1313,59 @@ impl Disk {
         }
 
         Ok(data)
+    }
+
+    /// Brings bytes `offset..offset + len` of file `ino` (to its end without `len`) next to
+    /// the server, into its read cache, so they read without the store. Returns how many bytes
+    /// that asked for within the file, and how many of them now read locally.
+    pub async fn prefetch(
+        &self,
+        ino: Ino,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<(u64, u64), Refusal> {
+        let view = FileView::of(&self.lock().head.table, ino)?;
+        let len = len
+            .unwrap_or(u64::MAX)
+            .min(view.size.saturating_sub(offset));
+        let pieces = view.extents.resolve(offset, len);
+        let pieces: Vec<Piece> = pieces.into_iter().flat_map(split_bucket_piece).collect();
+        let mut segments: BTreeMap<(u32, u64), u64> = BTreeMap::new();
+        let mut blocks = Vec::new();
+        for piece in pieces {
+            match piece.extent.disk {
+                BUCKET => blocks.push(piece.extent),
+                disk => *segments.entry((disk, piece.extent.obj)).or_default() += piece.extent.len,
+            }
+        }
+        let view = &view;
+        let cold_blocks = futures_util::stream::iter(blocks)
+            .map(|extent| async move {
+                let warmed = match (&self.plain, &view.source) {
+                    (Some(plain), Some(source)) => self
+                        .read_bucket(plain, source, &extent, view.bucket_end())
+                        .await
+                        .is_ok(),
+                    _ => false,
+                };
+                if warmed { 0 } else { extent.len }
+            })
+            .buffer_unordered(FETCHES_AT_ONCE)
+            .fold(0, |sum, cold| async move { sum + cold });
+        let cold_segments = futures_util::stream::iter(segments)
+            .map(|((disk, obj), bytes)| async move {
+                let name = &view.disks[disk as usize];
+                if self.warm_segment(name, obj).await {
+                    0
+                } else {
+                    bytes
+                }
+            })
+            .buffer_unordered(FETCHES_AT_ONCE)
+            .fold(0, |sum, cold| async move { sum + cold });
+        let (cold_blocks, cold_segments) = tokio::join!(cold_blocks, cold_segments);
+
+        Ok((len, len - cold_blocks - cold_segments))
     }
 
     /// Replaces the live tree with a snapshot's, as one new commit, while mounts stay. Like an
@@ -2159,6 +2215,59 @@ impl Disk {
     /// Reads one extent from a local file into `out`: the log of the disk that owns the
     /// segment, which a branch may read before its parent has uploaded, or the read cache.
     /// False when no local file has it.
+    /// Bytes of a plain file's bucket object, through the server's read cache: the aligned
+    /// block of `BUCKET_RANGE_BYTES` that holds them, cut at `end`, is kept under the data dir
+    /// by object, etag and place. Without an etag the object may change under its key, so the
+    /// bytes come from the bucket every time.
+    async fn read_bucket(
+        &self,
+        plain: &Plain,
+        source: &Source,
+        extent: &Extent,
+        end: u64,
+    ) -> Result<Vec<u8>, Refusal> {
+        let Some(etag) = &source.etag else {
+            return plain.read(&self.id, source, extent).await;
+        };
+        let start = extent.off / BUCKET_RANGE_BYTES * BUCKET_RANGE_BYTES;
+        let block = Extent {
+            off: start,
+            len: (start + BUCKET_RANGE_BYTES).min(end.max(extent.off + extent.len)) - start,
+            ..*extent
+        };
+        let named = (&source.key, etag, block.off, block.len);
+        let digest = Sha256::digest(bincode::serialize(&named).map_err(storage)?);
+        let id = u64::from_le_bytes(digest[..8].try_into().unwrap_or_default());
+        let cache = &self.shared.cache;
+        let path = cache.block_path(&self.id, id);
+        let at = extent.off - start;
+        let mut out = vec![0u8; extent.len as usize];
+        let read = |file: File| file.read_exact_at(&mut out, at).is_ok();
+        if block_in_place(|| File::open(&path).is_ok_and(read)) {
+            cache.touch_block(&self.id, id);
+            return Ok(out);
+        }
+        let bytes = plain.read(&self.id, source, &block).await?;
+        let kept = block_in_place(|| {
+            let partial = path.with_extension("part");
+            std::fs::create_dir_all(path.parent().context("block path has no parent")?)?;
+            std::fs::write(&partial, &bytes)?;
+            std::fs::rename(&partial, &path)?;
+
+            anyhow::Ok(())
+        });
+        match kept {
+            Ok(()) => cache.insert_block(&self.id, id, bytes.len() as u64),
+            Err(error) => eprintln!(
+                "byeol: disk {}: caching bucket bytes failed: {error:#}",
+                self.id
+            ),
+        }
+        out.copy_from_slice(&bytes[at as usize..][..extent.len as usize]);
+
+        Ok(out)
+    }
+
     fn read_local(&self, disk: &str, extent: &Extent, out: &mut [u8]) -> bool {
         let cache = &self.shared.cache;
         if File::open(cache.wal_path(disk, extent.obj))
@@ -2173,6 +2282,23 @@ impl Disk {
         }
 
         cached
+    }
+
+    /// Makes segment `obj` of disk `disk` local: downloads it into the read cache unless the
+    /// log or the cache holds it, and waits for that. True once it is local.
+    async fn warm_segment(&self, disk: &str, obj: u64) -> bool {
+        let cache = &self.shared.cache;
+        let local = || cache.wal_path(disk, obj).exists() || cache.seg_path(disk, obj).exists();
+        if block_in_place(local) {
+            cache.touch(disk, obj);
+            return true;
+        }
+        fill_cache(&self.shared, &self.store, disk, obj);
+        if let Some(mut progress) = cache.fill(disk, obj) {
+            let _ = progress.wait_for(|fill| fill.ended).await;
+        }
+
+        block_in_place(local)
     }
 
     /// Brings the store up to date, round after round, until the disk closes: publishes a new
@@ -2691,6 +2817,19 @@ impl FileView {
             Some(table::Body::Symlink { .. }) => Err(Refusal::new(libc::EINVAL, "is a symlink")),
             None => Err(Refusal::new(libc::ENOENT, "no such inode")),
         }
+    }
+
+    /// Where the bytes this content reads from its bucket object end.
+    pub fn bucket_end(&self) -> u64 {
+        let bucket = self
+            .extents
+            .extents()
+            .filter(|extent| extent.disk == BUCKET);
+
+        bucket
+            .map(|extent| extent.off + extent.len)
+            .max()
+            .unwrap_or(0)
     }
 
     /// The segment objects of disk `disk` that this content points into.
@@ -3305,24 +3444,30 @@ fn set_seed_aside(shared: &Shared, id: &str) -> std::io::Result<()> {
     )
 }
 
-/// Cuts a piece in a plain disk's bucket into ranges that can be fetched side by side. Other
+/// Cuts a piece in a plain disk's bucket at every `BUCKET_RANGE_BYTES` of the file, so each
+/// part lies in one block of the read cache and the parts can be fetched side by side. Other
 /// pieces stay whole.
 fn split_bucket_piece(piece: Piece) -> Vec<Piece> {
     if piece.extent.disk != BUCKET {
         return vec![piece];
     }
-    let starts = (0..piece.extent.len).step_by(BUCKET_RANGE_BYTES as usize);
-
-    starts
-        .map(|skip| Piece {
-            at: piece.at + skip,
+    let mut pieces = Vec::new();
+    let end = piece.extent.off + piece.extent.len;
+    let mut off = piece.extent.off;
+    while off < end {
+        let stop = end.min((off / BUCKET_RANGE_BYTES + 1) * BUCKET_RANGE_BYTES);
+        pieces.push(Piece {
+            at: piece.at + (off - piece.extent.off),
             extent: Extent {
-                off: piece.extent.off + skip,
-                len: (piece.extent.len - skip).min(BUCKET_RANGE_BYTES),
+                off: off,
+                len: stop - off,
                 ..piece.extent
             },
-        })
-        .collect()
+        });
+        off = stop;
+    }
+
+    pieces
 }
 
 /// Why a disk another server took over refuses commits.

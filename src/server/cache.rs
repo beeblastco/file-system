@@ -1,6 +1,7 @@
 //! Local files under `--data-dir`. Per disk, `wal/<first seq>` holds segments that are not in
-//! the store yet and is never evicted; `seg/<first seq>` holds copies of stored segments and is
-//! a read cache with a size cap.
+//! the store yet and is never evicted; `seg/<first seq>` holds copies of stored segments and
+//! `bucket/<block>` blocks of a plain disk's bucket objects. Those two share one read cache
+//! with a size cap.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -8,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
-type Key = (String, u64);
+/// A disk, the number of a segment or bucket block, and true for a bucket block.
+type Key = (String, u64, bool);
 
 /// How far the download of a segment has got. `ended` is set when it stops, complete or not.
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,7 +45,7 @@ impl SegCache {
     /// on. None when a download is already running.
     pub fn begin_fill(&self, disk: &str, obj: u64) -> Option<watch::Sender<Fill>> {
         let mut inner = self.lock();
-        let key = (disk.to_string(), obj);
+        let key = (disk.to_string(), obj, false);
         if inner.filling.contains_key(&key) {
             return None;
         }
@@ -79,18 +81,96 @@ impl SegCache {
     }
 
     pub fn end_fill(&self, disk: &str, obj: u64) {
-        self.lock().filling.remove(&(disk.to_string(), obj));
+        self.lock().filling.remove(&(disk.to_string(), obj, false));
     }
 
     /// The progress of a running download of a segment, if there is one.
     pub fn fill(&self, disk: &str, obj: u64) -> Option<watch::Receiver<Fill>> {
-        self.lock().filling.get(&(disk.to_string(), obj)).cloned()
+        self.lock()
+            .filling
+            .get(&(disk.to_string(), obj, false))
+            .cloned()
     }
 
-    /// Registers a file that now sits at `seg_path`, then evicts old files over the cap.
+    /// Where a block of a bucket object is kept. `block` names the object, its version and
+    /// which bytes of it.
+    pub fn block_path(&self, disk: &str, block: u64) -> PathBuf {
+        self.disk_dir(disk)
+            .join("bucket")
+            .join(format!("{block:016x}"))
+    }
+
+    /// Registers a segment file that now sits at `seg_path`, then evicts old files over the cap.
     pub fn insert(&self, disk: &str, obj: u64, size: u64) {
+        self.add((disk.to_string(), obj, false), size);
+    }
+
+    /// Registers a bucket block that now sits at `block_path`, then evicts old files over the cap.
+    pub fn insert_block(&self, disk: &str, block: u64, size: u64) {
+        self.add((disk.to_string(), block, true), size);
+    }
+
+    /// Scans `root` for segment files cached by an earlier run.
+    pub fn open(root: &Path, cap: u64) -> io::Result<SegCache> {
+        let cache = SegCache {
+            root: root.to_path_buf(),
+            cap: cap,
+            inner: Mutex::new(Inner::default()),
+        };
+        std::fs::create_dir_all(root.join("disks"))?;
+        for disk in std::fs::read_dir(root.join("disks"))? {
+            let disk = disk?.file_name().to_string_lossy().into_owned();
+            for (folder, block, radix) in [("seg", false, 10), ("bucket", true, 16)] {
+                let Ok(files) = std::fs::read_dir(cache.disk_dir(&disk).join(folder)) else {
+                    continue;
+                };
+                for file in files {
+                    let file = file?;
+                    let name = file.file_name().to_string_lossy().into_owned();
+                    match u64::from_str_radix(&name, radix) {
+                        Ok(number) => {
+                            cache.add((disk.clone(), number, block), file.metadata()?.len())
+                        }
+                        Err(_) => std::fs::remove_file(file.path())?,
+                    }
+                }
+            }
+        }
+
+        Ok(cache)
+    }
+
+    /// Where a segment is written while it downloads.
+    pub fn part_path(&self, disk: &str, obj: u64) -> PathBuf {
+        self.seg_path(disk, obj).with_extension("part")
+    }
+
+    /// Drops one cached segment and its file.
+    pub fn remove(&self, disk: &str, obj: u64) {
+        self.lock().forget(&(disk.to_string(), obj, false));
+        let _ = std::fs::remove_file(self.seg_path(disk, obj));
+    }
+
+    pub fn seg_path(&self, disk: &str, obj: u64) -> PathBuf {
+        self.disk_dir(disk).join("seg").join(format!("{obj:020}"))
+    }
+
+    /// Marks a cached segment as just used.
+    pub fn touch(&self, disk: &str, obj: u64) {
+        self.touch_key((disk.to_string(), obj, false));
+    }
+
+    /// Marks a cached bucket block as just used.
+    pub fn touch_block(&self, disk: &str, block: u64) {
+        self.touch_key((disk.to_string(), block, true));
+    }
+
+    pub fn wal_path(&self, disk: &str, obj: u64) -> PathBuf {
+        self.disk_dir(disk).join("wal").join(format!("{obj:020}"))
+    }
+
+    fn add(&self, key: Key, size: u64) {
         let mut inner = self.lock();
-        let key = (disk.to_string(), obj);
         inner.forget(&key);
         inner.tick += 1;
         let tick = inner.tick;
@@ -110,56 +190,14 @@ impl SegCache {
             if let Some(entry) = inner.entries.remove(&oldest) {
                 inner.total -= entry.size;
             }
-            let _ = std::fs::remove_file(self.seg_path(&oldest.0, oldest.1));
+            let _ = std::fs::remove_file(self.path(&oldest));
         }
     }
 
-    /// Scans `root` for segment files cached by an earlier run.
-    pub fn open(root: &Path, cap: u64) -> io::Result<SegCache> {
-        let cache = SegCache {
-            root: root.to_path_buf(),
-            cap: cap,
-            inner: Mutex::new(Inner::default()),
-        };
-        std::fs::create_dir_all(root.join("disks"))?;
-        for disk in std::fs::read_dir(root.join("disks"))? {
-            let disk = disk?.file_name().to_string_lossy().into_owned();
-            let Ok(files) = std::fs::read_dir(cache.disk_dir(&disk).join("seg")) else {
-                continue;
-            };
-            for file in files {
-                let file = file?;
-                match file.file_name().to_string_lossy().parse::<u64>() {
-                    Ok(obj) => cache.insert(&disk, obj, file.metadata()?.len()),
-                    Err(_) => std::fs::remove_file(file.path())?,
-                }
-            }
-        }
-
-        Ok(cache)
-    }
-
-    /// Where a segment is written while it downloads.
-    pub fn part_path(&self, disk: &str, obj: u64) -> PathBuf {
-        self.seg_path(disk, obj).with_extension("part")
-    }
-
-    /// Drops one cached segment and its file.
-    pub fn remove(&self, disk: &str, obj: u64) {
-        self.lock().forget(&(disk.to_string(), obj));
-        let _ = std::fs::remove_file(self.seg_path(disk, obj));
-    }
-
-    pub fn seg_path(&self, disk: &str, obj: u64) -> PathBuf {
-        self.disk_dir(disk).join("seg").join(format!("{obj:020}"))
-    }
-
-    /// Marks a cached segment as just used.
-    pub fn touch(&self, disk: &str, obj: u64) {
+    fn touch_key(&self, key: Key) {
         let mut inner = self.lock();
         inner.tick += 1;
         let tick = inner.tick;
-        let key = (disk.to_string(), obj);
         let Some(entry) = inner.entries.get_mut(&key) else {
             return;
         };
@@ -168,8 +206,11 @@ impl SegCache {
         inner.order.insert(tick, key);
     }
 
-    pub fn wal_path(&self, disk: &str, obj: u64) -> PathBuf {
-        self.disk_dir(disk).join("wal").join(format!("{obj:020}"))
+    fn path(&self, key: &Key) -> PathBuf {
+        match key.2 {
+            true => self.block_path(&key.0, key.1),
+            false => self.seg_path(&key.0, key.1),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {

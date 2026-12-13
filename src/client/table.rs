@@ -2163,7 +2163,7 @@ mod tests {
         );
         table.fill(7, 0, 4 << 20, &[]).unwrap();
         let ahead = table.fetch_plan(7, 4 << 20, 4096).unwrap();
-        assert_eq!(ahead.len(), READ_AHEAD_CHUNKS);
+        assert_eq!(ahead.len() as u64, DEFAULT_READ_AHEAD / FETCH_BYTES);
         assert_eq!(ahead[0], (7, 4 << 20, 4 << 20));
         assert_eq!(ahead[3], (7, 16 << 20, 4 << 20));
         std::fs::remove_dir_all(&table.cache_dir).unwrap();

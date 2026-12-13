@@ -201,6 +201,19 @@ fn answer(
             state.objects.insert(key.to_string(), body);
             ("200 OK", vec![("etag".into(), tag)], Vec::new())
         }
+        "POST" if query.contains_key("delete") => {
+            let body = String::from_utf8_lossy(&body);
+            let mut deleted = String::new();
+            for part in body.split("<Key>").skip(1) {
+                let key = part.split("</Key>").next().unwrap_or_default();
+                state.objects.remove(key);
+                deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+            }
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>{deleted}</DeleteResult>"
+            );
+            ("200 OK", Vec::new(), xml.into_bytes())
+        }
         "DELETE" => {
             state.objects.remove(key);
             ("204 No Content", Vec::new(), Vec::new())

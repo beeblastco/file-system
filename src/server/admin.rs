@@ -17,6 +17,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -40,6 +41,9 @@ const FAULT_PAUSE: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LABEL_BYTES: usize = 255;
 const MAX_MODE: u32 = 0o7777;
+const MAX_PREFETCH_RANGES: usize = 1000;
+/// How many ranges of one prefetch are worked on at once.
+const PREFETCH_RANGES_AT_ONCE: usize = 4;
 const MAX_SNAPSHOT_NAME_BYTES: usize = 64;
 const STREAM_CHUNK: u64 = 4 << 20;
 /// The header a file read answers with: the file's version, `<inode>-<ctime>`, which changes with
@@ -160,6 +164,34 @@ struct PlainRequest {
     #[serde(flatten)]
     config: plain::Config,
     credentials: Option<Credentials>,
+}
+
+/// Up to `MAX_PREFETCH_RANGES` file ranges to bring into the server's read cache.
+#[derive(Deserialize)]
+struct PrefetchRequest {
+    ranges: Vec<PrefetchRange>,
+}
+
+/// Bytes `offset..offset + length` of the file at `path`, to its end without `length`.
+#[derive(Deserialize)]
+struct PrefetchRange {
+    path: String,
+    #[serde(default)]
+    offset: u64,
+    length: Option<u64>,
+}
+
+/// What a prefetch did for one range. `error` is `retry` when some bytes could not be read
+/// from the store, `failed` when the path is not a file.
+#[derive(Serialize)]
+struct Prefetched {
+    path: String,
+    offset: u64,
+    found: bool,
+    bytes_requested: u64,
+    bytes_warmed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -724,6 +756,50 @@ async fn grep_disk(
     Ok(Json(grep::run(&disk, &table, dir, request).await?))
 }
 
+/// Brings file ranges into the server's read cache without a mount, each answered on its own.
+async fn prefetch(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(request): Json<PrefetchRequest>,
+) -> Api<Json<serde_json::Value>> {
+    if request.ranges.len() > MAX_PREFETCH_RANGES {
+        return Err(Refusal::new(libc::E2BIG, "at most 1000 ranges").into());
+    }
+    let disk = existing(&server, &id).await?;
+    let (table, _) = disk.head();
+    let warm = |range: PrefetchRange| {
+        let (disk, table) = (&disk, &table);
+        async move {
+            let mut done = Prefetched {
+                path: range.path.clone(),
+                offset: range.offset,
+                found: false,
+                bytes_requested: 0,
+                bytes_warmed: 0,
+                error: None,
+            };
+            let Ok(ino) = components(&range.path).and_then(|names| table.resolve(&names)) else {
+                return done;
+            };
+            done.found = true;
+            match disk.prefetch(ino, range.offset, range.length).await {
+                Ok((requested, warmed)) => {
+                    done.bytes_requested = requested;
+                    done.bytes_warmed = warmed;
+                    done.error = (warmed < requested).then_some("retry");
+                }
+                Err(_) => done.error = Some("failed"),
+            }
+
+            done
+        }
+    };
+    let ranges = futures_util::stream::iter(request.ranges.into_iter().map(warm));
+    let ranges: Vec<Prefetched> = ranges.buffered(PREFETCH_RANGES_AT_ONCE).collect().await;
+
+    Ok(Json(json!({ "ranges": ranges })))
+}
+
 async fn list_clients(State(server): App, Path(id): Path<String>) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
 
@@ -952,6 +1028,7 @@ fn router(server: Arc<Server>) -> Router {
         )
         .route("/v1/disks/{id}/files", get(list_files))
         .route("/v1/disks/{id}/grep", post(grep_disk))
+        .route("/v1/disks/{id}/prefetch", post(prefetch))
         .route("/v1/disks/{id}/rename", post(rename_file))
         .route("/v1/disks/{id}/revoke", post(revoke_tokens))
         .route("/v1/disks/{id}/undelete", post(undelete_disk))
