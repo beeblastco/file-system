@@ -282,6 +282,18 @@ theorem listing_pages_are_one_seq (D : Nat → Nat → Option Nat) (ver : Nat �
     ∀ n, Lazy.assemble D pages n = D t0 n :=
   Lazy.listing_one_seq D ver hs t0 pages agree covered
 
+/-! ## Pruning revoked sessions (`Security.lean`) -/
+
+/-- Dropping a revoked session once `--max-token-life` and the grace have passed since its
+revocation never lets in a token issued before it: admission caps a token's life, so any such
+token has expired by then. `Controls.K_prune_without_life_cap_admits_a_revoked_token` shows the
+cap is what makes it safe. -/
+theorem pruned_revocation_admits_no_older_token (life grace now now' iat exp t : Nat)
+    (r : Security.Timed) (s : String) (mem : (s, t) ∈ r.subs) (older : iat < t)
+    (later : now ≤ now') :
+    Security.admitTimed life (Security.prune (life + grace) now r) iat exp now' (some s) = false :=
+  Security.pruned_session_admits_no_older_token life grace now now' iat exp t r s mem older later
+
 /-! ## Appends across mounts (`Append.lean`) -/
 
 /-- Appends from any number of mounts never overwrite each other: whatever order the server

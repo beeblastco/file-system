@@ -543,6 +543,57 @@ fn sessions_are_revoked_and_kept_apart() {
     assert!(server.connect(&two, "after").is_ok());
 }
 
+/// A token that lives longer than `--max-token-life` is refused; the disk status shows what it
+/// revokes; a session revoked longer ago than the longest token life and the grace drops out
+/// of the list, while one revoked since stays.
+#[test]
+fn token_life_is_capped_and_old_revocations_are_dropped() {
+    let life = |seconds: u64| {
+        let now = byeol::proto::unix_now();
+        let claims = byeol::proto::Claims {
+            aud: byeol::proto::Audience::Mount,
+            disk: "life".to_string(),
+            exp: now + seconds,
+            iat: now,
+            write: false,
+            sub: Some("sbx-old".to_string()),
+        };
+        byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
+    };
+    let server = common::Harness::start(&["--max-token-life", "2"]);
+    assert_eq!(server.json("PUT", "/v1/disks/life", None).0, 201);
+    assert_eq!(server.connect(&life(3), "long").err(), Some(libc::EACCES));
+    let old = life(2);
+    assert!(server.connect(&old, "short").is_ok());
+
+    let revoke = |sub: &str| {
+        let body = Some(serde_json::json!({ "sub": sub }));
+        assert_eq!(server.json("POST", "/v1/disks/life/revoke", body).0, 200);
+    };
+    let subs = || {
+        let status = server.json("GET", "/v1/disks/life", None).1;
+        assert_eq!(status["revoked"]["before"], 0, "{status}");
+        let listed = status["revoked"]["subs"].as_array().unwrap().iter();
+        listed
+            .map(|sub| sub.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    revoke("sbx-old");
+    assert_eq!(subs(), ["sbx-old"]);
+    assert_eq!(server.connect(&old, "again").err(), Some(libc::EACCES));
+    std::thread::sleep(Duration::from_secs(8));
+    revoke("sbx-new");
+    assert_eq!(
+        subs(),
+        ["sbx-new"],
+        "2 s of token life and 5 s of grace are over"
+    );
+    assert!(
+        server.connect(&old, "late").is_err(),
+        "the token issued before it expired"
+    );
+}
+
 /// 7: once a checkpoint holds a client's last commit and the client has been gone for
 /// `--evict-after-secs`, its commit ids are forgotten; a client still connected is kept.
 #[test]

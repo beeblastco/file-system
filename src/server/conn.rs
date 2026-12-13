@@ -49,7 +49,7 @@ const RESERVE_STEP: usize = 64 << 10;
 /// holder of the whole lease counts as shipping. Pulls and reads are far smaller.
 const SHIPPING_FRAME_BYTES: usize = 64 << 10;
 /// How long after its token expires or is revoked a connection may still send requests.
-const TOKEN_GRACE: Duration = Duration::from_secs(5);
+pub const TOKEN_GRACE: Duration = Duration::from_secs(5);
 /// How long a frame the client did not ask for may take to send: a `Notify`, or the last frame
 /// to a client whose token expired. A client that stops reading cannot keep the connection.
 const UNASKED_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -291,7 +291,8 @@ impl Drop for Admission {
 }
 
 /// Checks the token and client id of a new connection and finds the disk it names. Only a
-/// mount token issued after the disk's latest revocation gets in.
+/// mount token issued after the disk's latest revocation, and that lives no longer than
+/// `--max-token-life`, gets in.
 async fn admit(
     server: &Server,
     token: &str,
@@ -306,6 +307,12 @@ async fn admit(
         .ok()
         .filter(|claims| claims.aud == Audience::Mount)
         .ok_or_else(|| Refusal::new(libc::EACCES, "mount token was refused"))?;
+    if claims.exp.saturating_sub(claims.iat) > server.shared.max_token_life {
+        return Err(Refusal::new(
+            libc::EACCES,
+            "mount token lives longer than this server allows (--max-token-life)",
+        ));
+    }
     let bad_sub = claims.sub.as_deref().is_some_and(|sub| !is_sub(sub));
     if !is_disk_id(&claims.disk)
         || client_id.is_empty()

@@ -1,4 +1,4 @@
-AUDIT PASSED: 2240 declarations, 963 theorems, standard axioms only
+AUDIT PASSED: 2269 declarations, 973 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -184,6 +184,12 @@ Byeol.Controls.K_listing_without_version_check
   have pages := [(0, fun n => n == 0), (1, fun n => n == 1)];
 Byeol.Lazy.Stamped Byeol.Controls.renamedDir id ∧
   id 0 ≠ id 1 ∧ ∀ (s : Nat), ∃ n, Byeol.Lazy.assemble Byeol.Controls.renamedDir pages n ≠ Byeol.Controls.renamedDir s n
+
+Byeol.Controls.K_prune_without_life_cap_admits_a_revoked_token
+  have r := { before := 0, subs := [("s", 10)] };
+have pruned := Byeol.Security.prune 1 20 r;
+(decide (20 ≤ 100) && !Byeol.Security.refusesTimed pruned 5 (some "s")) = true ∧
+  Byeol.Security.admitTimed 1 pruned 5 100 20 (some "s") = false
 
 Byeol.Controls.K_quota_one_late_breaks_the_limit
   Byeol.Controls.usageLate 10 0 [11] > 10 ∧ Byeol.Security.usageAfter (some 10) 0 [11] ≤ 10
@@ -399,6 +405,13 @@ Byeol.Theorems.plain_own_upload_never_wins
 Byeol.Theorems.plaintext_needs_loopback_or_insecure
   ∀ (tls loopback insecure : Bool),
   Byeol.Security.refusesBind tls loopback insecure = false → tls = true ∨ loopback = true ∨ insecure = true
+
+Byeol.Theorems.pruned_revocation_admits_no_older_token
+  ∀ (life grace now now' iat exp t : Nat) (r : Byeol.Security.Timed) (s : String),
+  (s, t) ∈ r.subs →
+    iat < t →
+      now ≤ now' →
+        Byeol.Security.admitTimed life (Byeol.Security.prune (life + grace) now r) iat exp now' (some s) = false
 
 Byeol.Theorems.quota_never_exceeded
   ∀ (max usage : Nat) (changes : List Nat), usage ≤ max → Byeol.Security.usageAfter (some max) usage changes ≤ max

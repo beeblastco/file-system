@@ -22,7 +22,9 @@ use super::plain::{self, Plain};
 use super::segment::{self, Body, Header, Writer};
 use super::store;
 use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table};
-use crate::proto::{Changed, Ino, Lease, MAX_COMMIT_BYTES, Op, ROOT_INO, Response, Restored};
+use crate::proto::{
+    Changed, Ino, Lease, MAX_COMMIT_BYTES, Op, ROOT_INO, Response, Restored, unix_now,
+};
 use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt};
 use imbl::Vector;
@@ -272,6 +274,8 @@ pub struct Shared {
     pub evict_after: Duration,
     pub store: Arc<dyn ObjectStore>,
     pub upload_delay: Duration,
+    /// The longest a mount token may live, `exp - iat` in seconds: a longer one is refused.
+    pub max_token_life: u64,
     /// Where disks keep their logs, and the free space below which no commit is taken.
     pub data_dir: PathBuf,
     pub min_free: u64,
@@ -280,6 +284,13 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// How long after its revocation a session stays listed: until every token issued for it
+    /// before then has expired and the grace of its last connection has run out.
+    pub fn revocation_kept(&self) -> u64 {
+        self.max_token_life
+            .saturating_add(super::conn::TOKEN_GRACE.as_secs())
+    }
+
     /// True while the data dir has `min_free` bytes free, read at most once a second.
     pub fn has_room(&self) -> bool {
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
@@ -339,6 +350,8 @@ pub struct Status {
     pub limits: Option<DiskLimits>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plain: Option<plain::Status>,
+    /// Which tokens the disk refuses, for anyone that checks tokens of this disk itself.
+    pub revoked: Revocation,
 }
 
 /// What a disk remembers about the clients that wrote it: per client the id and seq of its
@@ -438,18 +451,41 @@ struct LabelRecord {
 }
 
 /// The revocation of a disk as the store keeps it: tokens issued before `before`, and every
-/// token of the sessions in `subs`.
+/// token of the sessions in `subs`. `revoked_at` says when each session was revoked, in Unix
+/// seconds; a record from before it had them counts its sessions as revoked when it was read.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Revocation {
     pub before: u64,
     #[serde(default)]
     pub subs: BTreeSet<String>,
+    #[serde(default)]
+    pub revoked_at: BTreeMap<String, u64>,
 }
 
 impl Revocation {
     /// True when a token issued at `iat` for session `sub` is refused.
     pub fn refuses(&self, iat: u64, sub: Option<&str>) -> bool {
         iat < self.before || sub.is_some_and(|sub| self.subs.contains(sub))
+    }
+
+    /// Forgets the sessions revoked more than `keep` seconds before `now`. With `keep` the
+    /// longest a token may live plus the grace of a live connection, every token of such a
+    /// session issued before its revocation has expired, so admission refuses it anyway.
+    pub fn pruned(&self, now: u64, keep: u64) -> Revocation {
+        let mut kept = Revocation {
+            before: self.before,
+            subs: BTreeSet::new(),
+            revoked_at: BTreeMap::new(),
+        };
+        for sub in &self.subs {
+            let at = self.revoked_at.get(sub).copied().unwrap_or(now);
+            if at.saturating_add(keep) >= now {
+                kept.subs.insert(sub.clone());
+                kept.revoked_at.insert(sub.clone(), at);
+            }
+        }
+
+        kept
     }
 }
 
@@ -1112,7 +1148,9 @@ impl Disk {
             local_store: local_store,
             maintenance: tokio::sync::Mutex::new(Maintenance::default()),
             owner: owner,
-            revoked: watch::Sender::new(Arc::new(revoked)),
+            revoked: watch::Sender::new(Arc::new(
+                revoked.pruned(unix_now(), shared.revocation_kept()),
+            )),
             revoking: tokio::sync::Mutex::new(()),
             shared: shared.clone(),
             sync: Mutex::new(SyncState {
@@ -1409,10 +1447,12 @@ impl Disk {
             return Err(refusal.clone());
         }
         let current = self.revoked.borrow().clone();
-        let mut next = (*current).clone();
+        let now = unix_now();
+        let mut next = current.pruned(now, self.shared.revocation_kept());
         next.before = next.before.max(before.unwrap_or(0));
-        if let Some(sub) = sub {
+        if let Some(sub) = sub.filter(|sub| !next.subs.contains(*sub)) {
             next.subs.insert(sub.to_string());
+            next.revoked_at.insert(sub.to_string(), now);
         }
         if next == *current {
             return Ok(next);
@@ -1677,6 +1717,7 @@ impl Disk {
                 label: self.label(),
                 limits: Some(self.limits()).filter(|limits| *limits != DiskLimits::default()),
                 plain: None,
+                revoked: (**self.revoked.borrow()).clone(),
             };
 
             (status, state.head.table.clone())

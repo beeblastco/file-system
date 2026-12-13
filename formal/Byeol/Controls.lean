@@ -411,6 +411,18 @@ theorem K_listing_without_version_check :
   · exact ⟨1, by subst hs; decide⟩
   · exact ⟨0, by simp [Lazy.assemble, renamedDir, hs]⟩
 
+/-! ### Pruning revoked sessions -/
+
+/-- K: pruning without capping token life at admission. Session `s` was revoked at 10 and
+pruned at 20 with a one-second life; a token for it issued at 5 that runs to 100 gets in at 20.
+With `--max-token-life` it is refused: it lives 95 seconds. -/
+theorem K_prune_without_life_cap_admits_a_revoked_token :
+    let r : Security.Timed := { before := 0, subs := [("s", 10)] }
+    let pruned := Security.prune 1 20 r
+    (decide (20 ≤ 100) && !Security.refusesTimed pruned 5 (some "s")) = true ∧
+      Security.admitTimed 1 pruned 5 100 20 (some "s") = false := by
+  decide
+
 /-! ### Appends across mounts -/
 
 /-- K: appends as positional writes at the end each mount last saw. Two mounts both saw an

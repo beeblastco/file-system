@@ -126,4 +126,45 @@ theorem plaintext_only_on_loopback (tls loopback insecure : Bool)
     (h : refusesBind tls loopback insecure = false) : tls = true ∨ loopback = true ∨ insecure = true := by
   cases tls <;> cases loopback <;> cases insecure <;> simp_all [refusesBind]
 
+/-! ### Pruning revoked sessions (`Revocation::pruned`, `admit` in `src/server/conn.rs`) -/
+
+/-- A revocation that keeps, for each revoked session, when it was revoked. -/
+structure Timed where
+  before : Nat
+  subs : List (String × Nat)
+  deriving Repr
+
+def refusesTimed (r : Timed) (iat : Nat) (sub : Option String) : Bool :=
+  decide (iat < r.before) || (match sub with
+    | some s => r.subs.any (fun p => p.1 == s)
+    | none => false)
+
+/-- `admit` at Unix second `now`: unexpired (`verify_token` refuses `exp < now`), living no
+longer than `life` (`--max-token-life`), and not revoked. -/
+def admitTimed (life : Nat) (r : Timed) (iat exp now : Nat) (sub : Option String) : Bool :=
+  decide (now ≤ exp) && decide (exp ≤ iat + life) && !refusesTimed r iat sub
+
+/-- `Revocation::pruned` at `now`: a session revoked at `t` stays while `now ≤ t + keep`. -/
+def prune (keep now : Nat) (r : Timed) : Timed :=
+  { r with subs := r.subs.filter (fun p => decide (now ≤ p.2 + keep)) }
+
+/-- A session pruned from the list never lets in a token issued before its revocation: at any
+time from the prune on, such a token is still listed as revoked or has expired. -/
+theorem pruned_session_admits_no_older_token (life grace now now' iat exp t : Nat)
+    (r : Timed) (s : String) (mem : (s, t) ∈ r.subs) (older : iat < t) (later : now ≤ now') :
+    admitTimed life (prune (life + grace) now r) iat exp now' (some s) = false := by
+  unfold admitTimed
+  by_cases kept : now ≤ t + (life + grace)
+  · have listed : refusesTimed (prune (life + grace) now r) iat (some s) = true := by
+      unfold refusesTimed prune
+      simp only [Bool.or_eq_true, decide_eq_true_eq, List.any_eq_true, List.mem_filter,
+        beq_iff_eq]
+      exact Or.inr ⟨(s, t), ⟨mem, by simp [kept]⟩, rfl⟩
+    simp [listed]
+  · by_cases alive : now' ≤ exp
+    · by_cases short : exp ≤ iat + life
+      · omega
+      · simp [short]
+    · simp [alive]
+
 end Byeol.Security

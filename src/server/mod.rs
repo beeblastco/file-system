@@ -61,7 +61,10 @@ const SPARE_FILES: u64 = 1024;
 const DEFAULT_MAX_HANDSHAKES: &str = "256";
 const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
 const DEFAULT_TRASH_DAYS: &str = "7";
-const FLAGS: [&str; 23] = [
+/// 24 hours, the life of a mount token Broods mints.
+const DEFAULT_MAX_TOKEN_LIFE: &str = "86400";
+const FLAGS: [&str; 24] = [
+    "max-token-life",
     "sse-kms-key",
     "trash-days",
     "evict-after-secs",
@@ -98,7 +101,7 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
 [--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--max-connections <n>] [--max-disk-connections <n>] \
-[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--sse-kms-key <kms key id or arn>] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
+[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--sse-kms-key <kms key id or arn>] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
 secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
 
 /// Everything one server process holds: its secrets and the disks it has opened. `known` is
@@ -146,6 +149,7 @@ struct Config {
     plain_backlog: u64,
     evict_after: u64,
     trash_days: u64,
+    max_token_life: u64,
     allow_file_plain: bool,
     allow_private_endpoints: bool,
     insecure: bool,
@@ -551,6 +555,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
         plain_backlog: number("plain-backlog-bytes", DEFAULT_PLAIN_BACKLOG_BYTES)?,
         evict_after: number("evict-after-secs", DEFAULT_EVICT_AFTER_SECS)?,
         trash_days: number("trash-days", DEFAULT_TRASH_DAYS)?,
+        max_token_life: number("max-token-life", DEFAULT_MAX_TOKEN_LIFE)?,
         allow_file_plain: switches.contains("allow-file-plain"),
         allow_private_endpoints: switches.contains("allow-private-endpoints"),
         insecure: switches.contains("insecure"),
@@ -624,6 +629,7 @@ async fn run(
             private: config.allow_private_endpoints,
         },
         evict_after: Duration::from_secs(config.evict_after),
+        max_token_life: config.max_token_life,
         store: store,
         upload_delay: Duration::from_millis(config.upload_delay_ms),
         data_dir: config.data_dir.clone(),
