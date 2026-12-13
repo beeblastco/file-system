@@ -24,7 +24,7 @@ use super::orphans::Orphans;
 use super::plain::{self, Plain};
 use super::segment::{self, Body, Header, Writer};
 use super::store;
-use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table};
+use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table, Usage};
 use crate::proto::{
     Changed, Ino, Lease, MAX_COMMIT_BYTES, Op, ROOT_INO, Response, Restored, WriteMode, unix_now,
 };
@@ -355,7 +355,12 @@ pub struct Status {
     pub in_store: bool,
     pub gc_horizon: u64,
     pub inodes: usize,
+    /// The sum of the file sizes.
     pub bytes: u64,
+    /// File data in this disk's own segments or bucket: what it adds to the store.
+    pub owned_bytes: u64,
+    /// File data a branch still reads from the segments of the disk it branched from.
+    pub shared_bytes: u64,
     pub next_ino: Ino,
     /// The client that holds the whole lease. None while the disk is shared or not mounted.
     pub lease_holder: Option<String>,
@@ -598,8 +603,8 @@ struct State {
     lifecycle: VecDeque<Lifecycle>,
     orphans: Orphans,
     locks: Locks,
-    /// The sum of all file sizes in the head's tree, kept up to date by each record.
-    usage_bytes: u64,
+    /// What the files of the head's tree hold, kept up to date by each record.
+    usage: Usage,
     /// Per client: its live connections, and when the last one ended.
     connected: HashMap<String, (usize, Instant)>,
     /// Per client that loads its table lazily: the directories it asked for the entries of. A
@@ -1289,7 +1294,7 @@ impl Disk {
         }
 
         File::open(dir.join("wal"))?.sync_all()?;
-        let usage_bytes = block_in_place(|| recovered.head.table.bytes());
+        let usage = block_in_place(|| recovered.head.table.usage());
         let clock_ns = block_in_place(|| recovered.head.table.latest_ctime())
             .max(recovered.head.writers.latest_ns);
         let mut leases = LeaseTable::default();
@@ -1341,7 +1346,7 @@ impl Disk {
                 lifecycle: recovered.lifecycle,
                 orphans: Orphans::default(),
                 locks: Locks::default(),
-                usage_bytes: usage_bytes,
+                usage: usage,
                 connected: HashMap::new(),
                 listed: HashMap::new(),
                 placed: None,
@@ -1956,7 +1961,7 @@ impl Disk {
     pub fn usage(&self) -> (u64, u64) {
         let state = self.lock();
 
-        (state.usage_bytes, state.head.table.inodes.len() as u64)
+        (state.usage.bytes, state.head.table.inodes.len() as u64)
     }
 
     /// Notes that `client_id` loads its table lazily and asked for the entries of `dirs`.
@@ -1993,7 +1998,9 @@ impl Disk {
                     && uploaded_seq == state.head.seq,
                 gc_horizon: state.gc_horizon,
                 inodes: state.head.table.inodes.len(),
-                bytes: state.usage_bytes,
+                bytes: state.usage.bytes,
+                owned_bytes: state.usage.owned,
+                shared_bytes: state.usage.shared,
                 next_ino: state.head.table.next_ino,
                 lease_holder: state.leases.whole().map(str::to_string),
                 writers: state.leases.writers(),
@@ -2100,15 +2107,10 @@ impl Disk {
             restored,
             Some(&mut entry),
         )?;
-        let usage_bytes = match &header.body {
-            Body::Ops(_) => usage_after(
-                state.usage_bytes,
-                &state.head.table,
-                &table,
-                entry.touched(),
-            ),
-            Body::Restore | Body::RestoreAs { .. } => block_in_place(|| table.bytes()),
-            Body::Snapshot { .. } | Body::DropSnapshot { .. } => state.usage_bytes,
+        let usage = match &header.body {
+            Body::Ops(_) => usage_after(state.usage, &state.head.table, &table, entry.touched()),
+            Body::Restore | Body::RestoreAs { .. } => block_in_place(|| table.usage()),
+            Body::Snapshot { .. } | Body::DropSnapshot { .. } => state.usage,
         };
         if quota {
             let limits = self.limits();
@@ -2119,7 +2121,7 @@ impl Disk {
                 state.head.table.inodes.len() as u64,
                 table.inodes.len() as u64,
             );
-            if grows_over(limits.bytes, state.usage_bytes, usage_bytes)
+            if grows_over(limits.bytes, state.usage.bytes, usage.bytes)
                 || grows_over(limits.inodes, inodes_before, inodes_after)
             {
                 return Err(Refusal::new(libc::EDQUOT, "the disk is over its limit"));
@@ -2151,7 +2153,7 @@ impl Disk {
             zeroed: zeroed,
         });
         state.clock_ns = time_ns;
-        state.usage_bytes = usage_bytes;
+        state.usage = usage;
         for ino in entry.touched() {
             if !table.inodes.contains_key(ino)
                 && let Ok(view) = FileView::of(&state.head.table, *ino)
@@ -3531,20 +3533,20 @@ fn note_lifecycle(
     });
 }
 
-/// The sum of all file sizes after a record that changed the inodes in `touched`.
-fn usage_after(before: u64, old: &Table, new: &Table, touched: &[Ino]) -> u64 {
-    let size = |table: &Table, ino: &Ino| match table.inodes.get(ino).map(|inode| &inode.body) {
-        Some(table::Body::File { size, .. }) => *size,
-        _ => 0,
-    };
+/// What the files hold after a record that changed the inodes in `touched`.
+fn usage_after(before: Usage, old: &Table, new: &Table, touched: &[Ino]) -> Usage {
     let unique: HashSet<&Ino> = touched.iter().collect();
-    let (removed, added) = unique
-        .into_iter()
-        .fold((0u64, 0u64), |(removed, added), ino| {
-            (removed + size(old, ino), added + size(new, ino))
-        });
+    let (removed, added) = unique.into_iter().fold(
+        (Usage::default(), Usage::default()),
+        |(removed, added), ino| {
+            (
+                removed.plus(old.usage_of(*ino)),
+                added.plus(new.usage_of(*ino)),
+            )
+        },
+    );
 
-    (before + added).saturating_sub(removed)
+    before.plus(added).minus(removed)
 }
 
 /// Refuses inode numbers a mount picked that are not its to pick: one kept for a removed file,

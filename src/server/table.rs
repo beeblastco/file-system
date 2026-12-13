@@ -19,6 +19,34 @@ pub const MAX_XATTR_BYTES: usize = 64 << 10;
 const XATTR_CREATE: u32 = 1;
 const XATTR_REPLACE: u32 = 2;
 
+/// What files hold: `bytes` their sizes; `owned` the bytes in the disk's own segments or
+/// bucket; `shared` the bytes still in segments of the disks it branched from, which those
+/// disks own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub bytes: u64,
+    pub owned: u64,
+    pub shared: u64,
+}
+
+impl Usage {
+    pub fn plus(self, other: Usage) -> Usage {
+        Usage {
+            bytes: self.bytes + other.bytes,
+            owned: self.owned + other.owned,
+            shared: self.shared + other.shared,
+        }
+    }
+
+    pub fn minus(self, other: Usage) -> Usage {
+        Usage {
+            bytes: self.bytes.saturating_sub(other.bytes),
+            owned: self.owned.saturating_sub(other.owned),
+            shared: self.shared.saturating_sub(other.shared),
+        }
+    }
+}
+
 /// An inode's extended attributes by name.
 pub type Xattrs = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -388,18 +416,34 @@ impl Table {
         table
     }
 
-    /// Sum of all file sizes.
-    pub fn bytes(&self) -> u64 {
+    /// What every file holds, summed.
+    pub fn usage(&self) -> Usage {
         self.inodes
-            .values()
-            .map(|inode| {
-                if let Body::File { size, .. } = &inode.body {
-                    *size
-                } else {
-                    0
+            .keys()
+            .map(|ino| self.usage_of(*ino))
+            .fold(Usage::default(), Usage::plus)
+    }
+
+    /// What file `ino` holds; nothing for any other inode.
+    pub fn usage_of(&self, ino: Ino) -> Usage {
+        let Some(Body::File { extents, size, .. }) = self.inodes.get(&ino).map(|inode| &inode.body)
+        else {
+            return Usage::default();
+        };
+        let own = self.disks.len().saturating_sub(1) as u32;
+        let (owned, shared) =
+            extents.extents().fold((0, 0), |(owned, shared), extent| {
+                match extent.disk == own || extent.disk == BUCKET {
+                    true => (owned + extent.len, shared),
+                    false => (owned, shared + extent.len),
                 }
-            })
-            .sum()
+            });
+
+        Usage {
+            bytes: *size,
+            owned: owned,
+            shared: shared,
+        }
     }
 
     /// Entries of a directory.

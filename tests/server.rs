@@ -4007,3 +4007,53 @@ fn iam_hello_matches_principal() {
         400
     );
 }
+
+/// A branch of a 1 GiB disk owns only what it writes: after a 1 MiB overwrite it owns 1 MiB and
+/// shares the rest with its parent, which owns all of its own. The numbers hold after a restart
+/// rebuilds them, and a removed file owns and shares nothing.
+#[test]
+fn branch_owned_bytes_counts_only_new_writes() {
+    const MIB: u64 = 1 << 20;
+    let mut server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let mut client = server
+        .connect(&server.token("main", true), "writer")
+        .unwrap();
+    client.commit(vec![create(ROOT_INO, "big.bin", 2, Kind::File)], false);
+    let chunk = vec![7u8; 32 * MIB as usize];
+    for index in 0..32u64 {
+        client.commit(vec![write(2, index * 32 * MIB, &chunk)], index == 31);
+    }
+    client.bye();
+    let usage = |server: &Harness, disk: &str| {
+        let (_, status) = server.json("GET", &format!("/v1/disks/{disk}"), None);
+        (
+            status["bytes"].as_u64().unwrap(),
+            status["owned_bytes"].as_u64().unwrap(),
+            status["shared_bytes"].as_u64().unwrap(),
+        )
+    };
+    assert_eq!(usage(&server, "main"), (1024 * MIB, 1024 * MIB, 0));
+    let branch = json!({ "new_disk": "fork" });
+    assert_eq!(
+        server
+            .json("POST", "/v1/disks/main/branches", Some(branch))
+            .0,
+        201
+    );
+    assert_eq!(usage(&server, "fork"), (1024 * MIB, 0, 1024 * MIB));
+    let mut fork = server
+        .connect(&server.token("fork", true), "forker")
+        .unwrap();
+    fork.commit(vec![write(2, 0, &chunk[..MIB as usize])], true);
+    fork.bye();
+    let expected = (1024 * MIB, MIB, 1023 * MIB);
+    assert_eq!(usage(&server, "fork"), expected);
+    assert_eq!(usage(&server, "main"), (1024 * MIB, 1024 * MIB, 0));
+    server.kill();
+    server.restart();
+    assert_eq!(usage(&server, "fork"), expected);
+    let removed = server.http("DELETE", "/v1/disks/fork/file?path=/big.bin", None, &[]);
+    assert_eq!(removed.0, 200);
+    assert_eq!(usage(&server, "fork"), (0, 0, 0));
+}
