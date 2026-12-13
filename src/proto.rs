@@ -27,6 +27,8 @@ pub enum Kind {
     Fifo,
     /// A Unix socket's name: what binds to it lives on one host only.
     Socket,
+    /// An overlayfs whiteout: a character device 0/0 that hides a name of a lower layer.
+    Whiteout,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -146,6 +148,17 @@ pub enum Op {
         new_parent: Ino,
         new_name: Vec<u8>,
     },
+    /// Sets an extended attribute. `flags` are setxattr's: `XATTR_CREATE` refuses one that
+    /// exists, `XATTR_REPLACE` one that does not.
+    SetXattr {
+        ino: Ino,
+        name: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        value: Vec<u8>,
+        flags: u32,
+    },
+    /// Removes an extended attribute; ENODATA when there is none of that name.
+    RemoveXattr { ino: Ino, name: Vec<u8> },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -227,6 +240,10 @@ pub enum Request {
     Reader {
         token: String,
         client_id: String,
+    },
+    /// The extended attributes of an inode, answered with `Xattrs`.
+    Xattrs {
+        ino: Ino,
     },
 }
 
@@ -310,6 +327,10 @@ pub enum Response {
     /// The session a `RevokeSelf` revoked.
     Revoked {
         sub: String,
+    },
+    /// Every extended attribute of an inode, by name.
+    Xattrs {
+        xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     },
 }
 

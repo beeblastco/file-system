@@ -43,6 +43,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `Append`                            | `conn.rs`, `client/` | Appends across mounts: the server puts each commit's appends at the end of the file as it is then, so commits land whole in the order it takes them. |
 | `Access`                            | `disk.rs`, `conn.rs`     | One-use tokens (`Disk::consume`: the first mount takes the session, kept in the store before it gets in, read back after a restart) and the address allowlist (`Access::admits`, and `shut_out` ending a live connection a new list leaves out). |
 | `S3`                                | `s3.rs`                  | S3 access keys: the kid lookup, then `admits` (own disk, not expired, not revoked by session or issue time, writes only with a read-write key); a client signs only with keys it holds. |
+| `Xattr`                             | `table.rs`, `conn.rs`    | Extended attributes on the commit path: setxattr's create and replace flags, commits all or nothing, the log of applied commits and its replay. |
 
 ## What is proved
 
@@ -70,6 +71,7 @@ The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` ha
 - A revoked session dropped once `--max-token-life` and the grace have passed never lets in a token issued before its revocation. A revoked S3 key session is never dropped: a key may outlive any token.
 - A revocation only grows; revoking one session refuses no other session's token; a delete refuses every token issued up to it, also after an undelete; a disk within its quota stays within it; a token is checked only against the current or previous secret its kid names; plaintext is served only on loopback or with `--insecure`.
 - A one-use token lets in one mount: any two hellos of its session that got in, whatever inputs and restarts come between, came from the same mount. An empty allowlist lets any address in; a non-empty one refuses an address outside its networks unless the token says `anywhere`; a live connection a new list leaves out answers nothing more from then on.
+- Extended attributes replayed from the log are exactly what the server answered with; a crash leaves the attributes of some prefix of the commits taken; a refused commit changes none; of two mounts that create one name with `XATTR_CREATE`, the commit taken first wins.
 - An S3 key whose session or issue time is revoked never reads or writes, and a disk delete ends every key made up to it; a client holding keys of other disks never reaches this one; a client holding only read-only keys never writes, whatever key id it claims; an expired key is refused; revoking one key keeps the others; every held, live, unrevoked key gets in on its own disk in its mode.
 
 Each main theorem has a control in `Controls.lean` that breaks it. The `F*_was` controls are the code before each fix.

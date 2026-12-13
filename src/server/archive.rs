@@ -61,8 +61,8 @@ pub fn header(entry: &Entry) -> Vec<u8> {
         Kind::Dir => b'5',
         Kind::File => b'0',
         Kind::Symlink => b'2',
-        // tar has no socket type: the export leaves sockets out before this.
-        Kind::Fifo | Kind::Socket => b'6',
+        // tar has no socket type: the export leaves sockets and whiteouts out before this.
+        Kind::Fifo | Kind::Socket | Kind::Whiteout => b'6',
     };
     out.extend_from_slice(&ustar(entry, flag));
 

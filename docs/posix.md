@@ -15,6 +15,7 @@ Last run: 2026-12-13, Linux 7.0, pjdfstest commit `85a8aea`. The applications ra
 cargo build --release
 tests/posix/apps.sh                       # as yourself
 sudo env "PATH=$PATH" tests/posix/run.sh  # pjdfstest needs root
+sudo tests/posix/overlay.sh               # overlayfs upper dir on a --xattrs mount, root
 ```
 
 `BYEOL` picks the binary (default `target/release/byeol`), `RESULTS` the result file (default `posix-results.tsv`, appended to), `PJDFSTEST_DIR` a built pjdfstest checkout. Each script starts its own server on a `file://` store in a temporary directory and mounts one disk.

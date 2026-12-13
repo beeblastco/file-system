@@ -38,6 +38,8 @@ const SLAB_LIMIT_BYTES: u64 = 4 << 30;
 /// A new file written in one piece up to this size goes into the slab.
 const SLAB_MAX_BYTES: usize = 128 << 10;
 const MAX_OPEN_CACHE_FILES: usize = 512;
+const XATTR_CREATE: u32 = 1;
+const XATTR_REPLACE: u32 = 2;
 
 /// A Linux errno.
 pub type Errno = i32;
@@ -236,7 +238,12 @@ struct Inode {
     /// the file as it was, so its requests fail with ESTALE until a lookup hands out the new
     /// generation, which makes the kernel drop the old inode.
     stale: bool,
+    /// Extended attributes by name, None until they were fetched.
+    xattrs: Option<Xattrs>,
 }
+
+/// An inode's extended attributes by name.
+pub type Xattrs = BTreeMap<Vec<u8>, Vec<u8>>;
 
 impl Table {
     /// Builds the table from nodes the server sent, at least the root: a directory sent with
@@ -386,7 +393,7 @@ impl Table {
                 ..FileState::default()
             }),
             Kind::Symlink => Body::Symlink(new.target.unwrap_or_default().to_vec()),
-            Kind::Fifo | Kind::Socket => Body::Special,
+            Kind::Fifo | Kind::Socket | Kind::Whiteout => Body::Special,
         };
         let mut created_at = None;
         if ahead {
@@ -413,6 +420,7 @@ impl Table {
                 generation: 0,
                 lookups: 1,
                 stale: false,
+                xattrs: Some(Xattrs::new()),
             },
         );
         self.dir_mut(parent)?.insert(name.to_vec(), ino);
@@ -498,6 +506,10 @@ impl Table {
             ),
             Item::Meta(Op::Write { ino, .. } | Op::Append { ino, .. }) => {
                 format!("data of {}", self.path(*ino))
+            }
+            Item::Meta(Op::SetXattr { ino, name, .. } | Op::RemoveXattr { ino, name }) => {
+                let name = String::from_utf8_lossy(name);
+                format!("extended attribute {name} of {}", self.path(*ino))
             }
         }
     }
@@ -743,6 +755,66 @@ impl Table {
         self.lost
             .get_mut(&ino)
             .is_some_and(|threads| threads.insert(thread))
+    }
+
+    /// Keeps the extended attributes the server sent for an inode.
+    pub fn load_xattrs(&mut self, ino: Ino, xattrs: Xattrs) {
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.xattrs = Some(xattrs);
+        }
+    }
+
+    /// Sets the extended attribute `name` of an inode to `value`, or removes it with None.
+    /// `flags` are setxattr's. With `ahead` the change is kept back; otherwise the server has
+    /// it already, and attributes not fetched yet stay so.
+    pub fn set_xattr(
+        &mut self,
+        ino: Ino,
+        name: &[u8],
+        value: Option<&[u8]>,
+        flags: u32,
+        ahead: bool,
+    ) -> Result<(), Errno> {
+        let inode = self.inodes.get_mut(&ino).ok_or(libc::ENOENT)?;
+        let Some(xattrs) = &mut inode.xattrs else {
+            return match ahead {
+                true => Err(libc::EIO),
+                false => Ok(()),
+            };
+        };
+        let exists = xattrs.contains_key(name);
+        match (exists, value) {
+            (true, Some(_)) if flags & XATTR_CREATE != 0 => return Err(libc::EEXIST),
+            (false, Some(_)) if flags & XATTR_REPLACE != 0 => return Err(libc::ENODATA),
+            (false, None) => return Err(libc::ENODATA),
+            _ => {}
+        }
+        match value {
+            Some(value) => xattrs.insert(name.to_vec(), value.to_vec()),
+            None => xattrs.remove(name),
+        };
+        inode.attr.ctime_ns = now_ns();
+        if ahead {
+            self.pending.push(Some(match value {
+                Some(value) => Op::SetXattr {
+                    ino: ino,
+                    name: name.to_vec(),
+                    value: value.to_vec(),
+                    flags: flags,
+                },
+                None => Op::RemoveXattr {
+                    ino: ino,
+                    name: name.to_vec(),
+                },
+            }));
+        }
+
+        Ok(())
+    }
+
+    /// The extended attributes of an inode, None when they were not fetched yet.
+    pub fn xattrs(&self, ino: Ino) -> Result<Option<&Xattrs>, Errno> {
+        Ok(self.live(ino)?.xattrs.as_ref())
     }
 
     pub fn inode_count(&self) -> u64 {
@@ -1559,6 +1631,7 @@ impl Table {
         let Some(inode) = self.inodes.get_mut(&ino) else {
             return;
         };
+        inode.xattrs = None;
         let mut attr = node.attr;
         match (&mut inode.body, node.entries) {
             (Body::Dir { .. }, _) if owned => {
@@ -2044,7 +2117,7 @@ fn build_inodes(nodes: Vec<Node>) -> HashMap<Ino, Inode> {
             }
             Kind::File => Body::File(FileState::default()),
             Kind::Symlink => Body::Symlink(node.target.unwrap_or_default()),
-            Kind::Fifo | Kind::Socket => Body::Special,
+            Kind::Fifo | Kind::Socket | Kind::Whiteout => Body::Special,
         };
         inodes.insert(
             ino,
@@ -2055,6 +2128,7 @@ fn build_inodes(nodes: Vec<Node>) -> HashMap<Ino, Inode> {
                 generation: 0,
                 lookups: 0,
                 stale: false,
+                xattrs: None,
             },
         );
     }

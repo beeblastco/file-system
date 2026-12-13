@@ -12,6 +12,7 @@ import Byeol.Stale
 import Byeol.Security
 import Byeol.Lazy
 import Byeol.Append
+import Byeol.Xattr
 import Byeol.S3
 import Byeol.Access
 
@@ -676,6 +677,33 @@ holds the listed content again, verify passes and the delete goes with a copy th
 theorem IM_copy_without_etag_passes_verify :
     let fs := [Import.run { copyAny := true } (Import.init [1]) [.put [9], .copy, .put [1]]]
     (Import.deleteSource {} false fs).isSome = true ∧ fs.map (·.copy) = [some [9]] := by
+  decide
+
+/-! ### Extended attributes -/
+
+/-- A commit that keeps the ops before the one refused: what the server answers then differs
+from a log replay that skips the refused commit. -/
+def partialCommit (a : Xattr.Attrs) : List Xattr.Op → Xattr.Attrs
+  | [] => a
+  | op :: ops =>
+    match Xattr.step a op with
+    | some b => partialCommit b ops
+    | none => a
+
+theorem X_partial_commit_keeps_half_a_refused_commit :
+    let c := [Xattr.Op.set 1 5 false false, Xattr.Op.set 1 6 true false]
+    partialCommit [] c = [(1, 5)] ∧ Xattr.serve [] [c] = [] := by
+  decide
+
+/-- setxattr without the `XATTR_CREATE` check: the second creator overwrites the first. -/
+def stepNoCreate (a : Xattr.Attrs) : Xattr.Op → Option Xattr.Attrs
+  | .set n v _ replace => Xattr.step a (.set n v false replace)
+  | op => Xattr.step a op
+
+theorem X_create_without_the_check_lets_the_second_win :
+    let both := [[Xattr.Op.set 1 5 true false], [Xattr.Op.set 1 6 true false]]
+    both.foldl (fun a c => (c.foldlM stepNoCreate a).getD a) [] = [(1, 6)] ∧
+      Xattr.get (Xattr.serve [] both) 1 = some 5 := by
   decide
 
 end Byeol.Controls

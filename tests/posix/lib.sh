@@ -35,12 +35,13 @@ byeol_up() {
 	byeol_mount
 }
 
-# Mounts disk `bench` at $MNT with a cache of its own, so the mount starts cold.
+# Mounts disk `bench` at $MNT with a cache of its own, so the mount starts cold. The array
+# MOUNT_ARGS holds more `byeol mount` flags.
 byeol_mount() {
 	local cache
 	cache=$(mktemp -d "$WORK/cache.XXXX")
 	BYEOL_TOKEN=$("$BYEOL" token bench 86400) "$BYEOL" mount --server "$LISTEN" \
-		--cache-dir "$cache" "$MNT" 2>>"$WORK/mount.log" &
+		--cache-dir "$cache" ${MOUNT_ARGS[@]+"${MOUNT_ARGS[@]}"} "$MNT" 2>>"$WORK/mount.log" &
 	MOUNT_PID=$!
 	for _ in $(seq 400); do
 		mountpoint -q "$MNT" && return

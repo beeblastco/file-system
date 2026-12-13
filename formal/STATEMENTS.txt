@@ -1,4 +1,4 @@
-AUDIT PASSED: 3043 declarations, 1343 theorems, standard axioms only
+AUDIT PASSED: 3141 declarations, 1388 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -334,6 +334,15 @@ Byeol.Controls.N2_was_live_holder_keeps_lease
     delegs := __src.delegs, recalled := true, guarded := __src.guarded, flushes := __src.flushes,
     otherAt := __src.otherAt, recallDeadline := some (0, Byeol.Lease.GRACE) };
 (Byeol.Controls.expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false
+
+Byeol.Controls.X_create_without_the_check_lets_the_second_win
+  have both := [[Byeol.Xattr.Op.set 1 5 true false], [Byeol.Xattr.Op.set 1 6 true false]];
+List.foldl (fun a c => (List.foldlM Byeol.Controls.stepNoCreate a c).getD a) [] both = [(1, 6)] ∧
+  Byeol.Xattr.get (Byeol.Xattr.serve [] both) 1 = some 5
+
+Byeol.Controls.X_partial_commit_keeps_half_a_refused_commit
+  have c := [Byeol.Xattr.Op.set 1 5 false false, Byeol.Xattr.Op.set 1 6 true false];
+Byeol.Controls.partialCommit [] c = [(1, 5)] ∧ Byeol.Xattr.serve [] [c] = []
 
 Byeol.Controls.aba_ok1
   Byeol.Controls.abaT0.applyOps Byeol.Controls.abaOps 1 = Except.ok Byeol.Controls.abaT1
@@ -752,6 +761,17 @@ Byeol.Theorems.token_never_revokes_another_session
 Byeol.Theorems.whole_lease_single_writer
   ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h c conn : Nat},
   (Byeol.Lease.run parent inputs).whole = some h → (Byeol.Lease.run parent inputs).writes c conn = true → c = h
+
+Byeol.Theorems.xattr_create_once
+  ∀ (a : Byeol.Xattr.Attrs) (n v w : Nat),
+  Byeol.Xattr.get a n = none →
+    Byeol.Xattr.get (Byeol.Xattr.serve a [[Byeol.Xattr.Op.set n v true false], [Byeol.Xattr.Op.set n w true false]]) n =
+      some v
+
+Byeol.Theorems.xattrs_replay_in_commit_order
+  ∀ (a : Byeol.Xattr.Attrs) (cs : List (List Byeol.Xattr.Op)) (k : Nat),
+  Byeol.Xattr.replay a (Byeol.Xattr.logged a cs) = Byeol.Xattr.serve a cs ∧
+    ∃ j, Byeol.Xattr.replay a (List.take k (Byeol.Xattr.logged a cs)) = Byeol.Xattr.serve a (List.take j cs)
 
 Byeol.Theorems.zeroed_log_recovers_a_prefix
   ∀ (written : List Nat) (zeros s : Nat) (after : List Byeol.Prealloc.Cell),

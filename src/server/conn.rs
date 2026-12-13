@@ -108,6 +108,9 @@ enum Incoming<'a> {
         token: String,
         client_id: String,
     },
+    Xattrs {
+        ino: Ino,
+    },
 }
 
 /// `proto::Op` as it is read off the wire, in the same order, with borrowed write data.
@@ -168,6 +171,17 @@ enum IncomingOp<'a> {
         name: Vec<u8>,
         new_parent: Ino,
         new_name: Vec<u8>,
+    },
+    SetXattr {
+        ino: Ino,
+        name: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        value: &'a [u8],
+        flags: u32,
+    },
+    RemoveXattr {
+        ino: Ino,
+        name: Vec<u8>,
     },
 }
 
@@ -637,6 +651,17 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 next: page.next,
             })
         }
+        Incoming::Xattrs { ino } => {
+            let ino = session.inbound(ino);
+            let (table, ..) = session.disk.tree();
+            let xattrs = match session.reaches(&table, ino) {
+                true => table.xattrs(ino),
+                false => None,
+            };
+            let xattrs = xattrs.ok_or_else(|| Refusal::new(libc::ENOENT, "no such inode"))?;
+
+            Ok(Response::Xattrs { xattrs: xattrs })
+        }
         Incoming::Usage => {
             let (bytes, inodes) = session.disk.usage();
             let limits = session.disk.limits();
@@ -837,7 +862,9 @@ fn confine(root: Ino, table: &Table, ops: &mut [IncomingOp<'_>]) -> Result<(), R
             IncomingOp::SetAttr { ino, .. }
             | IncomingOp::Accessed { ino, .. }
             | IncomingOp::Write { ino, .. }
-            | IncomingOp::Append { ino, .. } => vec![ino],
+            | IncomingOp::Append { ino, .. }
+            | IncomingOp::SetXattr { ino, .. }
+            | IncomingOp::RemoveXattr { ino, .. } => vec![ino],
         };
         for ino in named {
             *ino = inbound(Some(root), *ino);
@@ -991,6 +1018,21 @@ fn log_ops<'a>(
                 name: name,
                 new_parent: new_parent,
                 new_name: new_name,
+            }),
+            IncomingOp::SetXattr {
+                ino,
+                name,
+                value,
+                flags,
+            } => LogOp::Change(Op::SetXattr {
+                ino: ino,
+                name: name,
+                value: value.to_vec(),
+                flags: flags,
+            }),
+            IncomingOp::RemoveXattr { ino, name } => LogOp::Change(Op::RemoveXattr {
+                ino: ino,
+                name: name,
             }),
             IncomingOp::SetAttr {
                 ino,
@@ -1470,6 +1512,16 @@ mod tests {
                 new_parent: 2,
                 new_name: b"y".to_vec(),
             },
+            Op::SetXattr {
+                ino: 9,
+                name: b"user.k".to_vec(),
+                value: b"v".to_vec(),
+                flags: 1,
+            },
+            Op::RemoveXattr {
+                ino: 9,
+                name: b"user.k".to_vec(),
+            },
         ];
         for op in &ops {
             match op {
@@ -1481,7 +1533,9 @@ mod tests {
                 | Op::Unlink { .. }
                 | Op::Write { .. }
                 | Op::Append { .. }
-                | Op::Exchange { .. } => {}
+                | Op::Exchange { .. }
+                | Op::SetXattr { .. }
+                | Op::RemoveXattr { .. } => {}
             }
         }
 
@@ -1650,6 +1704,11 @@ mod tests {
             decode(&reader).unwrap(),
             Incoming::Reader { token, client_id } if token == "t" && client_id == "c"
         ));
+        let xattrs = bincode::serialize(&Request::Xattrs { ino: 7 }).unwrap();
+        assert!(matches!(
+            decode(&xattrs).unwrap(),
+            Incoming::Xattrs { ino: 7 }
+        ));
         for request in [
             Request::Hello {
                 token: String::new(),
@@ -1672,7 +1731,8 @@ mod tests {
                 | Request::List { .. }
                 | Request::Usage
                 | Request::RevokeSelf { .. }
-                | Request::Reader { .. } => {}
+                | Request::Reader { .. }
+                | Request::Xattrs { .. } => {}
             }
         }
     }

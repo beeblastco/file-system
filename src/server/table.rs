@@ -5,15 +5,27 @@
 use super::extent::{BUCKET, Extent, ExtentMap};
 use crate::proto::{Attr, Ino, Kind, Node, Op, ROOT_INO};
 use imbl::{OrdMap, Vector};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 
 pub const MAX_DIFF_ENTRIES: usize = 100_000;
 pub const MAX_NAME_BYTES: usize = 255;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_TARGET_BYTES: usize = 4095;
+/// The most an inode's extended attributes, names and values, may hold together.
+pub const MAX_XATTR_BYTES: usize = 64 << 10;
+const XATTR_CREATE: u32 = 1;
+const XATTR_REPLACE: u32 = 2;
+
+/// Leads every encoding of a table, outside checkpoints, written since inodes have extended
+/// attributes. One from before starts with a length, which is never this.
+const MARK: u64 = u64::MAX - 1;
+
+/// An inode's extended attributes by name.
+pub type Xattrs = BTreeMap<Vec<u8>, Vec<u8>>;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Body {
@@ -34,9 +46,10 @@ pub enum Body {
     Symlink {
         target: Vec<u8>,
     },
-    /// A FIFO or a Unix socket: a name and an owner, no bytes.
+    /// A FIFO, a Unix socket or an overlayfs whiteout: a name and an owner, no bytes.
     Fifo,
     Socket,
+    Whiteout,
 }
 
 /// One path that differs between two tables. `from` is where a renamed entry was; `old` and
@@ -92,6 +105,7 @@ pub struct Inode {
     /// The directories that name a file or symlink, one per link. Empty for a directory, whose
     /// parent is in its body.
     pub links: Vec<Ino>,
+    pub xattrs: Option<Box<Xattrs>>,
 }
 
 /// An `Op` as it is stored in a segment: a write names its bytes by position instead of
@@ -207,6 +221,77 @@ struct TableFields {
     uploads: OrdMap<String, u64>,
 }
 
+/// A table as format 9 checkpoints hold it, before extended attributes.
+#[derive(Deserialize)]
+pub struct TableV9 {
+    disks: Vector<String>,
+    inodes: OrdMap<Ino, InodeV9>,
+    next_ino: Ino,
+    objects: OrdMap<String, Stored>,
+    uploads: OrdMap<String, u64>,
+}
+
+#[derive(Clone, Deserialize)]
+struct InodeV9 {
+    body: Body,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    atime_ns: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    links: Vec<Ino>,
+}
+
+/// Writes `value`, which holds a table, after `MARK`.
+pub fn encode_marked<T: Serialize>(value: &T, bytes: &mut Vec<u8>) -> bincode::Result<()> {
+    bincode::serialize_into(&mut *bytes, &MARK)?;
+
+    bincode::serialize_into(bytes, value)
+}
+
+/// Reads what `encode_marked` wrote, or the same value as it was written before as `Old`.
+pub fn decode_marked<T, Old>(bytes: &[u8]) -> bincode::Result<T>
+where
+    T: DeserializeOwned,
+    Old: DeserializeOwned + Into<T>,
+{
+    match bytes.split_first_chunk::<8>() {
+        Some((mark, rest)) if u64::from_le_bytes(*mark) == MARK => bincode::deserialize(rest),
+        _ => Ok(bincode::deserialize::<Old>(bytes)?.into()),
+    }
+}
+
+impl From<TableV9> for Table {
+    fn from(old: TableV9) -> Table {
+        let inodes = old.inodes.iter().map(|(ino, inode)| {
+            let inode = Inode {
+                body: inode.body.clone(),
+                mode: inode.mode,
+                uid: inode.uid,
+                gid: inode.gid,
+                nlink: inode.nlink,
+                atime_ns: inode.atime_ns,
+                mtime_ns: inode.mtime_ns,
+                ctime_ns: inode.ctime_ns,
+                links: inode.links.clone(),
+                xattrs: None,
+            };
+
+            (*ino, inode)
+        });
+
+        Table::from(TableFields {
+            disks: old.disks,
+            inodes: inodes.collect(),
+            next_ino: old.next_ino,
+            objects: old.objects,
+            uploads: old.uploads,
+        })
+    }
+}
+
 impl From<TableFields> for Table {
     fn from(fields: TableFields) -> Table {
         let mut counts: HashMap<Ino, u32> = HashMap::new();
@@ -304,6 +389,15 @@ impl Table {
                 new_parent,
                 new_name,
             }) => self.exchange(*parent, name, *new_parent, new_name, place),
+            LogOp::Change(Op::SetXattr {
+                ino,
+                name,
+                value,
+                flags,
+            }) => self.set_xattr(*ino, name, Some(value), *flags, place),
+            LogOp::Change(Op::RemoveXattr { ino, name }) => {
+                self.set_xattr(*ino, name, None, XATTR_REPLACE, place)
+            }
             LogOp::Change(Op::SetAttr {
                 ino,
                 mode,
@@ -348,6 +442,18 @@ impl Table {
         let inode = self.inodes.get(&ino)?;
 
         Some(attr_of(ino, inode))
+    }
+
+    /// The extended attributes of an inode, by name. None when there is no such inode.
+    pub fn xattrs(&self, ino: Ino) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let inode = self.inodes.get(&ino)?;
+        let xattrs = inode.xattrs.iter().flat_map(|xattrs| xattrs.iter());
+
+        Some(
+            xattrs
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        )
     }
 
     /// The table a new branch starts from: same tree, extents still pointing at this disk.
@@ -413,6 +519,7 @@ impl Table {
             mtime_ns: time_ns,
             ctime_ns: time_ns,
             links: Vec::new(),
+            xattrs: None,
         };
 
         Table {
@@ -472,7 +579,9 @@ impl Table {
                 ),
                 None,
             ),
-            Body::Dir { .. } | Body::File { .. } | Body::Fifo | Body::Socket => (None, None),
+            Body::Dir { .. } | Body::File { .. } | Body::Fifo | Body::Socket | Body::Whiteout => {
+                (None, None)
+            }
             Body::Symlink { target } => (None, Some(target.clone())),
         };
 
@@ -689,6 +798,7 @@ impl Table {
             }
             (Kind::Fifo, None) => Body::Fifo,
             (Kind::Socket, None) => Body::Socket,
+            (Kind::Whiteout, None) => Body::Whiteout,
             _ => {
                 return Err(Refusal::new(
                     libc::EINVAL,
@@ -709,6 +819,7 @@ impl Table {
                 Kind::Dir => Vec::new(),
                 _ => vec![parent],
             },
+            xattrs: None,
         };
         self.inodes.insert(ino, inode);
         self.entries_mut(parent, place)?.insert(name.to_vec(), ino);
@@ -921,6 +1032,62 @@ impl Table {
         }
     }
 
+    /// Sets the extended attribute `name` of an inode to `value`, or removes it with None.
+    fn set_xattr(
+        &mut self,
+        ino: Ino,
+        name: &[u8],
+        value: Option<&Vec<u8>>,
+        flags: u32,
+        place: &Place,
+    ) -> Result<(), Refusal> {
+        if name.is_empty() || name.len() > MAX_NAME_BYTES || name.contains(&0) {
+            return Err(Refusal::new(libc::ERANGE, "bad attribute name"));
+        }
+        let inode = self
+            .inodes
+            .get_mut(&ino)
+            .ok_or_else(|| Refusal::new(libc::ENOENT, "no such inode"))?;
+        let mut xattrs = inode
+            .xattrs
+            .take()
+            .map(|xattrs| *xattrs)
+            .unwrap_or_default();
+        let exists = xattrs.contains_key(name);
+        let refused = match (
+            exists,
+            flags & XATTR_CREATE != 0,
+            flags & XATTR_REPLACE != 0,
+        ) {
+            (true, true, _) => Some(Refusal::new(libc::EEXIST, "the attribute exists")),
+            (false, _, true) => Some(Refusal::new(libc::ENODATA, "no such attribute")),
+            _ => None,
+        };
+        match value {
+            Some(value) => {
+                xattrs.insert(name.to_vec(), value.clone());
+            }
+            None => {
+                xattrs.remove(name);
+            }
+        }
+        let bytes: usize = xattrs
+            .iter()
+            .map(|(name, value)| name.len() + value.len())
+            .sum();
+        let refused = refused.or_else(|| {
+            (bytes > MAX_XATTR_BYTES)
+                .then(|| Refusal::new(libc::ENOSPC, "the inode's attributes are full"))
+        });
+        if let Some(refusal) = refused {
+            return Err(refusal);
+        }
+        inode.xattrs = (!xattrs.is_empty()).then(|| Box::new(xattrs));
+        inode.ctime_ns = place.time_ns;
+
+        Ok(())
+    }
+
     fn set_attr(
         &mut self,
         ino: Ino,
@@ -944,7 +1111,7 @@ impl Table {
                 Body::Dir { .. } => {
                     return Err(Refusal::new(libc::EISDIR, "a directory has no size to set"));
                 }
-                Body::Symlink { .. } | Body::Fifo | Body::Socket => {
+                Body::Symlink { .. } | Body::Fifo | Body::Socket | Body::Whiteout => {
                     return Err(Refusal::new(libc::EINVAL, "only a file has a size to set"));
                 }
             }
@@ -1009,7 +1176,7 @@ impl Table {
             Body::Dir { .. } => {
                 return Err(Refusal::new(libc::EISDIR, "cannot write to a directory"));
             }
-            Body::Symlink { .. } | Body::Fifo | Body::Socket => {
+            Body::Symlink { .. } | Body::Fifo | Body::Socket | Body::Whiteout => {
                 return Err(Refusal::new(libc::EINVAL, "only a file takes bytes"));
             }
         }
@@ -1112,6 +1279,7 @@ pub fn kind_name(kind: Kind) -> &'static str {
         Kind::Symlink => "symlink",
         Kind::Fifo => "fifo",
         Kind::Socket => "socket",
+        Kind::Whiteout => "whiteout",
     }
 }
 
@@ -1120,7 +1288,7 @@ fn attr_of(ino: Ino, inode: &Inode) -> Attr {
         Body::Dir { subdirs, .. } => (0, subdirs.saturating_add(2)),
         Body::File { size, .. } => (*size, inode.nlink),
         Body::Symlink { target } => (target.len() as u64, inode.nlink),
-        Body::Fifo | Body::Socket => (0, inode.nlink),
+        Body::Fifo | Body::Socket | Body::Whiteout => (0, inode.nlink),
     };
 
     Attr {
@@ -1138,7 +1306,8 @@ fn attr_of(ino: Ino, inode: &Inode) -> Attr {
 }
 
 /// What changed of an entry at one path: `data` when its content or kind did, `metadata`
-/// when its mode or owner did, or its mtime alone. Empty for an entry on one side only.
+/// when its mode or owner did, or its mtime alone, `xattrs` when its extended attributes did.
+/// Empty for an entry on one side only.
 fn changed(old: Option<&Inode>, new: Option<&Inode>) -> Vec<&'static str> {
     let (Some(old), Some(new)) = (old, new) else {
         return Vec::new();
@@ -1154,13 +1323,16 @@ fn changed(old: Option<&Inode>, new: Option<&Inode>) -> Vec<&'static str> {
     if owner || touched {
         changed.push("metadata");
     }
+    if old.xattrs != new.xattrs {
+        changed.push("xattrs");
+    }
 
     changed
 }
 
 fn entry_state(inode: &Inode) -> EntryState {
     let (size, target) = match &inode.body {
-        Body::Dir { .. } | Body::Fifo | Body::Socket => (0, None),
+        Body::Dir { .. } | Body::Fifo | Body::Socket | Body::Whiteout => (0, None),
         Body::File { size, .. } => (*size, None),
         Body::Symlink { target } => (
             target.len() as u64,
@@ -1235,13 +1407,17 @@ fn kind_of(inode: &Inode) -> Kind {
         Body::Symlink { .. } => Kind::Symlink,
         Body::Fifo => Kind::Fifo,
         Body::Socket => Kind::Socket,
+        Body::Whiteout => Kind::Whiteout,
     }
 }
 
-/// True when two inodes look the same to a reader. A directory compares by mode and owner only:
-/// its children are compared on their own.
+/// True when two inodes look the same to a reader. A directory compares by mode, owner and
+/// extended attributes only: its children are compared on their own.
 fn same(old: &Inode, new: &Inode) -> bool {
-    let same_meta = old.mode == new.mode && old.uid == new.uid && old.gid == new.gid;
+    let same_meta = old.mode == new.mode
+        && old.uid == new.uid
+        && old.gid == new.gid
+        && old.xattrs == new.xattrs;
     match (&old.body, &new.body) {
         (Body::Dir { .. }, Body::Dir { .. }) => same_meta,
         (old_body, new_body) => same_meta && old_body == new_body && old.mtime_ns == new.mtime_ns,

@@ -3601,3 +3601,119 @@ fn deprecated_client_is_warned() {
     assert_eq!(hello("0.2.0").1, None);
     assert!(server.connect(&server.token("main", true), "old").is_ok());
 }
+
+/// Extended attributes ride commits: `XATTR_CREATE` and `XATTR_REPLACE` are checked, a full
+/// inode is refused, and they come back after a restart, in a diff, and as a checkpoint held
+/// them after a restore.
+#[test]
+fn xattrs_survive_restart_and_restore() {
+    let mut server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let set = |name: &str, value: &[u8], flags: u32| Op::SetXattr {
+        ino: 2,
+        name: name.as_bytes().to_vec(),
+        value: value.to_vec(),
+        flags: flags,
+    };
+    let xattrs = |server: &Harness| {
+        let mut reader = server.connect(&server.token("main", false), "r").unwrap();
+        let answer = reader.request(&Request::Xattrs { ino: 2 });
+        reader.bye();
+        match answer {
+            Response::Xattrs { xattrs } => xattrs
+                .into_iter()
+                .map(|(name, value)| (String::from_utf8(name).unwrap(), value))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let pair = |name: &str, value: &[u8]| (name.to_string(), value.to_vec());
+    let mut writer = server.connect(&server.token("main", true), "w").unwrap();
+    writer.commit(
+        vec![create(ROOT_INO, "f", 2, Kind::File), set("user.a", b"1", 0)],
+        true,
+    );
+    assert_eq!(
+        writer.commit_error(vec![set("user.a", b"2", 1)]),
+        libc::EEXIST
+    );
+    assert_eq!(
+        writer.commit_error(vec![set("user.b", b"2", 2)]),
+        libc::ENODATA
+    );
+    let missing = Op::RemoveXattr {
+        ino: 2,
+        name: b"user.none".to_vec(),
+    };
+    assert_eq!(writer.commit_error(vec![missing]), libc::ENODATA);
+    let big = vec![7u8; 70_000];
+    assert_eq!(
+        writer.commit_error(vec![set("user.big", &big, 0)]),
+        libc::ENOSPC
+    );
+    writer.bye();
+    assert_eq!(xattrs(&server), [pair("user.a", b"1")]);
+    let body = Some(json!({ "name": "s1" }));
+    assert_eq!(server.json("POST", "/v1/disks/main/snapshots", body).0, 201);
+
+    let mut writer = server.connect(&server.token("main", true), "w").unwrap();
+    writer.commit(vec![set("user.a", b"2", 2), set("user.b", b"x", 0)], true);
+    writer.bye();
+    server.restart();
+    assert_eq!(
+        xattrs(&server),
+        [pair("user.a", b"2"), pair("user.b", b"x")]
+    );
+    let (_, diff) = server.json("GET", "/v1/disks/main/diff?from=s1", None);
+    assert_eq!(diff["changes"][0]["path"], "/f");
+    assert_eq!(diff["changes"][0]["changed"], json!(["xattrs"]));
+    let restored = server.json("POST", "/v1/disks/main/snapshots/s1/restore", None);
+    assert_eq!(restored.0, 200);
+    assert_eq!(xattrs(&server), [pair("user.a", b"1")]);
+    server.restart();
+    assert_eq!(xattrs(&server), [pair("user.a", b"1")]);
+}
+
+/// A store written by a server of checkpoint format 9, before inodes had extended attributes:
+/// the disk opens, its files and its snapshot read, and a restore of that snapshot goes through.
+#[test]
+fn format_9_store_still_opens() {
+    let mut server = Harness::start(&[]);
+    let Some(store) = server.store.strip_prefix("file://").map(Path::new) else {
+        return;
+    };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format9/disks/main");
+    let disk = store.join("disks/main");
+    for dir in ["ckpt", "seg", "snap"] {
+        std::fs::create_dir_all(disk.join(dir)).unwrap();
+        for file in std::fs::read_dir(fixture.join(dir)).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), disk.join(dir).join(file.file_name())).unwrap();
+        }
+    }
+    std::fs::copy(fixture.join("owner"), disk.join("owner")).unwrap();
+    let read = |server: &Harness, query: &str| {
+        let (status, body) = server.http("GET", &format!("/v1/disks/main/file?{query}"), None, &[]);
+        (status, String::from_utf8(body).unwrap())
+    };
+    assert_eq!(
+        read(&server, "path=/docs/a.txt"),
+        (200, "format nine".to_string())
+    );
+    assert_eq!(
+        read(&server, "path=/docs/b.txt"),
+        (200, "after".to_string())
+    );
+    assert_eq!(
+        read(&server, "path=/docs/a.txt&at=s1"),
+        (200, "format nine".to_string())
+    );
+    let restored = server.json("POST", "/v1/disks/main/snapshots/s1/restore", None);
+    assert_eq!(restored.0, 200);
+    assert_eq!(read(&server, "path=/docs/b.txt").0, 404);
+    server.restart();
+    assert_eq!(
+        read(&server, "path=/docs/a.txt"),
+        (200, "format nine".to_string())
+    );
+}

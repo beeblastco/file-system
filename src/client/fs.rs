@@ -3,15 +3,20 @@
 //! call in a directory the table has not listed yet, and in shared mode every namespace change
 //! and the close of a file with data not shipped yet.
 
+use crate::client::acl;
 use crate::client::shared::Shared;
-use crate::client::table::{Change, Errno, Found, Located, NOT_LISTED, NewInode, Table, now_ns};
+use crate::client::table::{
+    Change, Errno, Found, Located, NOT_LISTED, NewInode, Table, Xattrs, now_ns,
+};
 use crate::proto::{Attr, Ino, Kind, Usage};
 use fuser::consts::{
-    FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_PARALLEL_DIROPS, FUSE_WRITEBACK_CACHE,
+    FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_PARALLEL_DIROPS, FUSE_POSIX_ACL,
+    FUSE_WRITEBACK_CACHE,
 };
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
+    Request, TimeOrNow,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -26,11 +31,12 @@ const BLOCK_BYTES: u32 = 4096;
 const LEASE_TTL: Duration = Duration::from_secs(24 * 3600);
 const RENAME_EXCHANGE: u32 = 2;
 const RENAME_NOREPLACE: u32 = 1;
+const RENAME_WHITEOUT: u32 = 4;
 /// When other clients may change the disk the kernel is told what changed, and on top of that
 /// it does not trust what it cached for longer than this.
 const SHARED_TTL: Duration = Duration::from_secs(1);
 const STATFS_BLOCKS: u64 = 1 << 32;
-const OP_NAMES: [&str; 24] = [
+const OP_NAMES: [&str; 28] = [
     "create",
     "flush",
     "forget",
@@ -55,6 +61,10 @@ const OP_NAMES: [&str; 24] = [
     "unlink",
     "write",
     "fallocate",
+    "getxattr",
+    "listxattr",
+    "removexattr",
+    "setxattr",
 ];
 /// A cached read of at least this much is copied and answered on a worker, so the kernel's
 /// read-ahead requests run side by side; a smaller one is answered at once.
@@ -90,6 +100,13 @@ struct New {
     target: Option<Vec<u8>>,
 }
 
+/// The mode, group and inherited extended attributes of a new inode.
+struct Born {
+    gid: u32,
+    inherited: Vec<(&'static [u8], Vec<u8>)>,
+    mode: u32,
+}
+
 /// The listing each open directory handle reads from.
 type DirHandles = Arc<Mutex<HashMap<u64, Vec<(Ino, Kind, Vec<u8>)>>>>;
 
@@ -106,6 +123,8 @@ pub struct ByeolFs {
     /// over before it asks the mount about a close, so a close in shared mode can still wait
     /// for the ship.
     writeback: bool,
+    /// Extended attributes and POSIX ACLs are on (`--xattrs`).
+    xattrs: bool,
 }
 
 /// Work that may wait on the server.
@@ -124,8 +143,74 @@ enum Job {
     },
 }
 
+impl Born {
+    /// What a new inode in `parent` starts with, as on Linux: in a setgid directory the
+    /// directory's group, and a directory its setgid bit too. With ACLs on (`xattrs`) the
+    /// directory's default ACL decides the mode in place of the umask, which the kernel then
+    /// leaves to the mount.
+    fn of(
+        shared: &Shared,
+        (parent, xattrs): (Ino, bool),
+        kind: Kind,
+        mode: u32,
+        umask: u32,
+        gid: u32,
+    ) -> Born {
+        let dir = shared.table().attr(parent).ok();
+        let setgid = dir.filter(|dir| dir.mode & libc::S_ISGID != 0);
+        let mode = match (&setgid, kind) {
+            (Some(_), Kind::Dir) => mode | libc::S_ISGID,
+            _ => mode,
+        };
+        let gid = setgid.map_or(gid, |dir| dir.gid);
+        let default = match xattrs && kind != Kind::Symlink {
+            true => shared
+                .xattrs(parent)
+                .ok()
+                .and_then(|xattrs| xattrs.get(acl::DEFAULT).cloned()),
+            false => None,
+        };
+        match default.and_then(|default| acl::inherit(&default, mode, kind == Kind::Dir)) {
+            Some((mode, inherited)) => Born {
+                gid: gid,
+                inherited: inherited,
+                mode: mode,
+            },
+            None => Born {
+                gid: gid,
+                inherited: Vec::new(),
+                mode: mode & !umask,
+            },
+        }
+    }
+
+    /// Gives an inode this mount just made the attributes it inherited, each in a commit of
+    /// its own. One that fails is left out.
+    fn give(&self, shared: &Shared, made: &Result<Found, Errno>) {
+        let Ok(found) = made else {
+            return;
+        };
+        let ino = found.attr.ino;
+        let new = shared
+            .table()
+            .xattrs(ino)
+            .is_ok_and(|xattrs| xattrs.is_some_and(|xattrs| xattrs.is_empty()));
+        for (name, value) in self.inherited.iter().filter(|_| new) {
+            if let Err(code) = shared.set_xattr(ino, name, Some(value), 0) {
+                eprintln!("byeol: inode {ino} did not get its inherited ACL (errno {code})");
+            }
+        }
+    }
+}
+
 impl ByeolFs {
-    pub fn new(shared: Arc<Shared>, banner: Banner, ops: Arc<OpStats>, writeback: bool) -> ByeolFs {
+    pub fn new(
+        shared: Arc<Shared>,
+        banner: Banner,
+        ops: Arc<OpStats>,
+        writeback: bool,
+        xattrs: bool,
+    ) -> ByeolFs {
         let (jobs, queue) = channel();
         let queue = Arc::new(Mutex::new(queue));
         for _ in 0..WORKERS {
@@ -142,6 +227,7 @@ impl ByeolFs {
             ops: ops,
             shared: shared,
             writeback: writeback,
+            xattrs: xattrs,
         }
     }
 
@@ -167,9 +253,51 @@ impl ByeolFs {
         }
     }
 
+    /// Sets or, with None, removes an extended attribute: here under the whole lease, on a
+    /// worker otherwise.
+    fn change_xattr(
+        &self,
+        ino: Ino,
+        name: &OsStr,
+        value: Option<Vec<u8>>,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        if !self.xattrs {
+            reply.error(libc::ENOSYS);
+            return;
+        }
+        let name = name.as_bytes().to_vec();
+        self.change(
+            &[],
+            |_| false,
+            move |shared| {
+                let result = shared.set_xattr(ino, &name, value.as_deref(), flags);
+                reply_empty(result, reply);
+            },
+        );
+    }
+
     /// Runs `run` on a worker thread.
     fn later(&self, run: impl FnOnce(&Shared) + Send + 'static) {
         let _ = self.jobs.send(Job::Run(Box::new(run)));
+    }
+
+    /// Answers with the extended attributes of `ino`: here when the mount has them, on a worker
+    /// that asks the server otherwise.
+    fn with_xattrs(&self, ino: Ino, answer: impl FnOnce(Result<&Xattrs, Errno>) + Send + 'static) {
+        {
+            let table = self.shared.table();
+            match table.xattrs(ino) {
+                Ok(Some(xattrs)) => return answer(Ok(xattrs)),
+                Err(code) => return answer(Err(code)),
+                Ok(None) => {}
+            }
+        }
+        self.later(move |shared| match shared.xattrs(ino) {
+            Ok(xattrs) => answer(Ok(&xattrs)),
+            Err(code) => answer(Err(code)),
+        });
     }
 
     /// Answers a read on a worker that asks the server for what the cache lacks.
@@ -192,21 +320,30 @@ impl ByeolFs {
     }
 
     /// Makes a directory, symlink or file for the requests that answer with an entry.
-    fn make(&self, request: &Request, parent: Ino, name: &OsStr, new: New, reply: ReplyEntry) {
-        let (uid, gid) = (request.uid(), request.gid());
+    fn make(
+        &self,
+        request: &Request,
+        (parent, name): (Ino, &OsStr),
+        new: New,
+        umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let (uid, gid, xattrs) = (request.uid(), request.gid(), self.xattrs);
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
         self.change(&[parent], local, move |shared| {
-            let (mode, gid) = inherit(shared, parent, new.kind, new.mode, gid);
-            let new = NewInode {
-                gid: gid,
+            let born = Born::of(shared, (parent, xattrs), new.kind, new.mode, umask, gid);
+            let made = NewInode {
+                gid: born.gid,
                 kind: new.kind,
-                mode: mode,
+                mode: born.mode,
                 mtime_ns: now_ns(),
                 target: new.target.as_deref(),
                 uid: uid,
             };
-            reply_entry(shared, shared.create(parent, &name, &new, true), reply);
+            let found = shared.create(parent, &name, &made, true);
+            born.give(shared, &found);
+            reply_entry(shared, found, reply);
         });
     }
 
@@ -275,6 +412,9 @@ impl Filesystem for ByeolFs {
         if self.writeback {
             wanted.push((FUSE_WRITEBACK_CACHE, "writeback_cache"));
         }
+        if self.xattrs {
+            wanted.push((FUSE_POSIX_ACL, "posix_acl"));
+        }
         let mut enabled = vec!["big_writes", "async_read"];
         for (capability, name) in wanted {
             if config.add_capabilities(capability).is_ok() {
@@ -301,38 +441,38 @@ impl Filesystem for ByeolFs {
         parent: u64,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         flags: i32,
         reply: ReplyCreate,
     ) {
         let _timed = self.ops.time(0);
-        let (uid, gid) = (request.uid(), request.gid());
+        let (uid, gid, xattrs) = (request.uid(), request.gid(), self.xattrs);
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
         self.change(&[parent], local, move |shared| {
-            let (mode, gid) = inherit(shared, parent, Kind::File, mode, gid);
+            let born = Born::of(shared, (parent, xattrs), Kind::File, mode, umask, gid);
             let new = NewInode {
-                gid: gid,
+                gid: born.gid,
                 kind: Kind::File,
-                mode: mode,
+                mode: born.mode,
                 mtime_ns: now_ns(),
                 target: None,
                 uid: uid,
             };
             let exclusive = flags & libc::O_EXCL != 0;
-            let made = shared
-                .create(parent, &name, &new, exclusive)
-                .and_then(|found| {
-                    let cut = Change {
-                        size: Some(0),
-                        ..Change::default()
-                    };
-                    if flags & libc::O_TRUNC != 0 && found.attr.size > 0 {
-                        shared.set_attr(found.attr.ino, cut)?;
-                    }
+            let made = shared.create(parent, &name, &new, exclusive);
+            born.give(shared, &made);
+            let made = made.and_then(|found| {
+                let cut = Change {
+                    size: Some(0),
+                    ..Change::default()
+                };
+                if flags & libc::O_TRUNC != 0 && found.attr.size > 0 {
+                    shared.set_attr(found.attr.ino, cut)?;
+                }
 
-                    Ok(found)
-                });
+                Ok(found)
+            });
             match made {
                 Ok(found) => {
                     let attr = file_attr(&found.attr);
@@ -459,6 +599,29 @@ impl Filesystem for ByeolFs {
         }
     }
 
+    fn getxattr(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        name: &OsStr,
+        size: u32,
+        reply: ReplyXattr,
+    ) {
+        let _timed = self.ops.time(24);
+        if !self.xattrs {
+            reply.error(libc::ENOSYS);
+            return;
+        }
+        let name = name.as_bytes().to_vec();
+        self.with_xattrs(ino, move |xattrs| {
+            match xattrs.map(|xattrs| xattrs.get(&name)) {
+                Ok(Some(value)) => reply_xattr(value, size, reply),
+                Ok(None) => reply.error(libc::ENODATA),
+                Err(code) => reply.error(code),
+            }
+        });
+    }
+
     fn link(
         &mut self,
         _request: &Request,
@@ -472,6 +635,23 @@ impl Filesystem for ByeolFs {
         let local = |table: &Table| table.owns(new_parent) && table.owns(ino);
         self.change(&[new_parent], local, move |shared| {
             reply_entry(shared, shared.link(ino, new_parent, &new_name), reply);
+        });
+    }
+
+    fn listxattr(&mut self, _request: &Request, ino: u64, size: u32, reply: ReplyXattr) {
+        let _timed = self.ops.time(25);
+        if !self.xattrs {
+            reply.error(libc::ENOSYS);
+            return;
+        }
+        self.with_xattrs(ino, move |xattrs| match xattrs {
+            Ok(xattrs) => {
+                let names = xattrs
+                    .keys()
+                    .flat_map(|name| name.iter().copied().chain([0]));
+                reply_xattr(&names.collect::<Vec<u8>>(), size, reply);
+            }
+            Err(code) => reply.error(code),
         });
     }
 
@@ -498,17 +678,12 @@ impl Filesystem for ByeolFs {
         parent: u64,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         reply: ReplyEntry,
     ) {
         let _timed = self.ops.time(8);
-        self.make(
-            request,
-            parent,
-            name,
-            new_inode(Kind::Dir, mode, None),
-            reply,
-        );
+        let new = new_inode(Kind::Dir, mode, None);
+        self.make(request, (parent, name), new, umask, reply);
     }
 
     fn mknod(
@@ -517,8 +692,8 @@ impl Filesystem for ByeolFs {
         parent: u64,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
-        _device: u32,
+        umask: u32,
+        device: u32,
         reply: ReplyEntry,
     ) {
         let _timed = self.ops.time(9);
@@ -526,12 +701,14 @@ impl Filesystem for ByeolFs {
             libc::S_IFREG => Kind::File,
             libc::S_IFIFO => Kind::Fifo,
             libc::S_IFSOCK => Kind::Socket,
+            libc::S_IFCHR if device == 0 => Kind::Whiteout,
             _ => {
                 reply.error(libc::EPERM);
                 return;
             }
         };
-        self.make(request, parent, name, new_inode(kind, mode, None), reply);
+        let new = new_inode(kind, mode, None);
+        self.make(request, (parent, name), new, umask, reply);
     }
 
     /// ESTALE for a file another mount removed, reached by a name the kernel had cached: it
@@ -674,9 +851,14 @@ impl Filesystem for ByeolFs {
         reply.ok();
     }
 
+    fn removexattr(&mut self, _request: &Request, ino: u64, name: &OsStr, reply: ReplyEmpty) {
+        let _timed = self.ops.time(26);
+        self.change_xattr(ino, name, None, 0, reply);
+    }
+
     fn rename(
         &mut self,
-        _request: &Request,
+        request: &Request,
         parent: u64,
         name: &OsStr,
         new_parent: u64,
@@ -685,21 +867,32 @@ impl Filesystem for ByeolFs {
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(16);
-        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0
-            || flags == RENAME_NOREPLACE | RENAME_EXCHANGE
-        {
+        let exchange = flags & RENAME_EXCHANGE != 0;
+        let known = flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) == 0;
+        if !known || exchange && flags != RENAME_EXCHANGE {
             reply.error(libc::EINVAL);
             return;
         }
+        let (uid, gid) = (request.uid(), request.gid());
         let (name, new_name) = (name.as_bytes().to_vec(), new_name.as_bytes().to_vec());
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
         self.change(&[parent, new_parent], local, move |shared| {
-            let result = match flags {
-                RENAME_EXCHANGE => shared.swap(parent, &name, new_parent, &new_name),
-                _ => {
-                    let no_replace = flags & RENAME_NOREPLACE != 0;
-                    shared.rename(parent, &name, new_parent, &new_name, no_replace)
-                }
+            let whiteout = NewInode {
+                gid: gid,
+                kind: Kind::Whiteout,
+                mode: 0,
+                mtime_ns: now_ns(),
+                target: None,
+                uid: uid,
+            };
+            let result = match exchange {
+                true => shared.swap(parent, &name, new_parent, &new_name),
+                false => shared.rename(
+                    (parent, &name),
+                    (new_parent, &new_name),
+                    flags & RENAME_NOREPLACE != 0,
+                    (flags & RENAME_WHITEOUT != 0).then_some(&whiteout),
+                ),
             };
             reply_empty(result, reply);
         });
@@ -760,6 +953,24 @@ impl Filesystem for ByeolFs {
         }
     }
 
+    fn setxattr(
+        &mut self,
+        request: &Request,
+        ino: u64,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.ops.time(27);
+        if name.as_bytes().starts_with(b"trusted.") && request.uid() != 0 {
+            reply.error(libc::EPERM);
+            return;
+        }
+        self.change_xattr(ino, name, Some(value.to_vec()), flags as u32, reply);
+    }
+
     /// The disk's totals and limits as the server has them. A disk without a limit shows
     /// `STATFS_BLOCKS` blocks and `u32::MAX` inodes free; without an answer, nothing used.
     fn statfs(&mut self, _request: &Request, _ino: u64, reply: ReplyStatfs) {
@@ -803,7 +1014,7 @@ impl Filesystem for ByeolFs {
     ) {
         let _timed = self.ops.time(20);
         let new = new_inode(Kind::Symlink, 0o777, Some(target.as_os_str().as_bytes()));
-        self.make(request, parent, name, new, reply);
+        self.make(request, (parent, name), new, 0, reply);
     }
 
     fn unlink(&mut self, _request: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -876,6 +1087,7 @@ fn file_type(kind: Kind) -> FileType {
         Kind::Symlink => FileType::Symlink,
         Kind::Fifo => FileType::NamedPipe,
         Kind::Socket => FileType::Socket,
+        Kind::Whiteout => FileType::CharDevice,
     }
 }
 
@@ -912,18 +1124,6 @@ fn no_inode() -> Attr {
 }
 
 /// Locks a mutex, also one a panicked thread held.
-/// The mode and group of a new inode: in a setgid directory it takes the directory's group,
-/// and a new directory its setgid bit too, as Linux does.
-fn inherit(shared: &Shared, parent: Ino, kind: Kind, mode: u32, gid: u32) -> (u32, u32) {
-    match shared.table().attr(parent) {
-        Ok(dir) if dir.mode & libc::S_ISGID != 0 => match kind {
-            Kind::Dir => (mode | libc::S_ISGID, dir.gid),
-            _ => (mode, dir.gid),
-        },
-        _ => (mode, gid),
-    }
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -945,6 +1145,16 @@ fn reply_empty(result: Result<(), Errno>, reply: ReplyEmpty) {
 }
 
 /// Answers a lookup. Under the whole lease the kernel may keep a missing name as missing.
+/// Answers an xattr call with `bytes`, or with their size when the caller asked for it (`size`
+/// 0), or ERANGE when they do not fit.
+fn reply_xattr(bytes: &[u8], size: u32, reply: ReplyXattr) {
+    match size {
+        0 => reply.size(bytes.len() as u32),
+        size if bytes.len() > size as usize => reply.error(libc::ERANGE),
+        _ => reply.data(bytes),
+    }
+}
+
 fn reply_lookup(shared: &Shared, result: Result<Found, Errno>, reply: ReplyEntry) {
     match result {
         Err(NOT_LISTED) => reply.error(libc::ENOENT),

@@ -293,6 +293,12 @@ fn ops_json(ops: &[Op]) -> Value {
         } => json!({ "exchange": {
             "parent": parent, "name": String::from_utf8_lossy(name),
             "new_parent": new_parent, "new_name": String::from_utf8_lossy(new_name) } }),
+        Op::SetXattr {
+            ino, name, flags, ..
+        } => json!({ "setxattr": {
+            "ino": ino, "name": String::from_utf8_lossy(name), "flags": flags } }),
+        Op::RemoveXattr { ino, name } => json!({ "removexattr": {
+            "ino": ino, "name": String::from_utf8_lossy(name) } }),
     };
 
     Value::Array(ops.iter().map(one).collect())

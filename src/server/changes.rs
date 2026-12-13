@@ -154,6 +154,9 @@ impl Entry {
                 self.touched.extend(named(parent, name));
                 self.touched.extend(named(new_parent, new_name));
             }
+            LogOp::Change(Op::SetXattr { ino, .. } | Op::RemoveXattr { ino, .. }) => {
+                self.touched.push(*ino);
+            }
             LogOp::Change(Op::SetAttr { ino, size, .. }) => {
                 self.touched.push(*ino);
                 if size.is_some() {

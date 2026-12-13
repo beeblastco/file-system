@@ -10,7 +10,8 @@
 
 use crate::client::link::{Link, Stats};
 use crate::client::table::{
-    Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, cache_path, now_ns, slab_path,
+    Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, Xattrs, cache_path, now_ns,
+    slab_path,
 };
 use crate::proto::{
     Attr, Ino, Kind, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response, Restored,
@@ -236,7 +237,7 @@ impl Shared {
             target: new.target.map(<[u8]>::to_vec),
             mtime_ns: new.mtime_ns,
         };
-        let made = match self.settle(&mut backlog, op) {
+        let made = match self.settle(&mut backlog, vec![op]) {
             Ok(created) => match created.first() {
                 Some(ino) => self.applied(self.table().create(parent, name, new, Some(*ino))),
                 None => {
@@ -327,7 +328,7 @@ impl Shared {
             name: name.to_vec(),
             ino: ino,
         };
-        self.settle(&mut backlog, op)?;
+        self.settle(&mut backlog, vec![op])?;
         let linked = self.applied(self.table().link(ino, parent, name, false));
         self.catch_up(&mut backlog);
 
@@ -493,11 +494,45 @@ impl Shared {
                     files += 1;
                     bytes += offset;
                 }
-                Kind::Symlink | Kind::Fifo | Kind::Socket => {}
+                Kind::Symlink | Kind::Fifo | Kind::Socket | Kind::Whiteout => {}
             }
         }
 
         Ok((files, bytes))
+    }
+
+    /// Sets the extended attribute `name` of an inode, or removes it with None, on the server
+    /// first in shared mode, as `set_attr` does with a mode.
+    pub fn set_xattr(
+        &self,
+        ino: Ino,
+        name: &[u8],
+        value: Option<&[u8]>,
+        flags: u32,
+    ) -> Result<(), Errno> {
+        self.xattrs(ino)?;
+        let ahead = |table: &mut Table| table.set_xattr(ino, name, value, flags, true);
+        let mut backlog = match self.turn(&[], |_| false, ahead) {
+            Ok(backlog) => backlog,
+            Err(done) => return done,
+        };
+        let op = match value {
+            Some(value) => Op::SetXattr {
+                ino: ino,
+                name: name.to_vec(),
+                value: value.to_vec(),
+                flags: flags,
+            },
+            None => Op::RemoveXattr {
+                ino: ino,
+                name: name.to_vec(),
+            },
+        };
+        self.settle(&mut backlog, vec![op])?;
+        let _ = self.applied(self.table().set_xattr(ino, name, value, flags, false));
+        self.catch_up(&mut backlog);
+
+        Ok(())
     }
 
     /// What the disk holds and the most it may hold, for `statfs`. None when the server did
@@ -508,6 +543,23 @@ impl Shared {
             Ok(Response::Usage(usage)) => Some(usage),
             _ => None,
         }
+    }
+
+    /// The extended attributes of an inode, fetched from the server the first time.
+    pub fn xattrs(&self, ino: Ino) -> Result<Xattrs, Errno> {
+        if let Some(xattrs) = self.table().xattrs(ino)? {
+            return Ok(xattrs.clone());
+        }
+        let request = Request::Xattrs { ino: ino };
+        let answer = lock(&self.link).call(&request, Some(Instant::now() + READ_TIMEOUT));
+        let xattrs: Xattrs = match answer {
+            Ok(Response::Xattrs { xattrs }) => xattrs.into_iter().collect(),
+            Ok(Response::Error { code, .. }) => return Err(code),
+            _ => return Err(libc::EIO),
+        };
+        self.table().load_xattrs(ino, xattrs.clone());
+
+        Ok(xattrs)
     }
 
     /// What the mount is doing, for `byeol status`.
@@ -614,26 +666,33 @@ impl Shared {
             new_parent: new_parent,
             new_name: new_name.to_vec(),
         };
-        self.settle(&mut backlog, op)?;
+        self.settle(&mut backlog, vec![op])?;
         let _ = self.applied(self.table().swap(parent, name, new_parent, new_name, false));
         self.catch_up(&mut backlog);
 
         Ok(())
     }
 
-    /// Moves an entry, replacing what is at the destination unless `no_replace` is set. In
-    /// shared mode `no_replace` is checked against what this mount knows, not on the server.
+    /// Moves an entry, replacing what is at the destination unless `no_replace` is set, and
+    /// with `whiteout` leaves that inode at the old name in the same commit (`RENAME_WHITEOUT`).
+    /// In shared mode `no_replace` is checked against what this mount knows, not on the server.
     pub fn rename(
         &self,
-        parent: Ino,
-        name: &[u8],
-        new_parent: Ino,
-        new_name: &[u8],
+        (parent, name): (Ino, &[u8]),
+        (new_parent, new_name): (Ino, &[u8]),
         no_replace: bool,
+        whiteout: Option<&NewInode>,
     ) -> Result<(), Errno> {
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
-        let ahead =
-            |table: &mut Table| table.rename(parent, name, new_parent, new_name, no_replace, true);
+        let ahead = |table: &mut Table| {
+            table.rename(parent, name, new_parent, new_name, no_replace, true)?;
+            if let Some(new) = whiteout {
+                let found = table.create(parent, name, new, None)?;
+                table.forget(found.attr.ino, 1);
+            }
+
+            Ok(())
+        };
         let mut backlog = match self.turn(&[parent, new_parent], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
@@ -641,17 +700,34 @@ impl Shared {
         if no_replace && self.table().names(new_parent, new_name) {
             return Err(libc::EEXIST);
         }
-        let op = Op::Rename {
+        let mut ops = vec![Op::Rename {
             parent: parent,
             name: name.to_vec(),
             new_parent: new_parent,
             new_name: new_name.to_vec(),
-        };
-        self.settle(&mut backlog, op)?;
+        }];
+        ops.extend(whiteout.map(|new| Op::Create {
+            parent: parent,
+            name: name.to_vec(),
+            ino: 0,
+            kind: new.kind,
+            mode: new.mode & 0o7777,
+            uid: new.uid,
+            gid: new.gid,
+            target: None,
+            mtime_ns: new.mtime_ns,
+        }));
+        let created = self.settle(&mut backlog, ops)?;
         let _ = self.applied(
             self.table()
                 .rename(parent, name, new_parent, new_name, false, false),
         );
+        if let (Some(new), Some(ino)) = (whiteout, created.first()) {
+            let mut table = self.table();
+            if table.create(parent, name, new, Some(*ino)).is_ok() {
+                table.forget(*ino, 1);
+            }
+        }
         self.catch_up(&mut backlog);
 
         Ok(())
@@ -721,7 +797,7 @@ impl Shared {
             atime_ns: change.atime_ns,
             mtime_ns: change.mtime_ns,
         };
-        self.settle(&mut backlog, op)?;
+        self.settle(&mut backlog, vec![op])?;
         let attr = self.applied(self.table().set_attr(ino, change, true));
         self.catch_up(&mut backlog);
 
@@ -776,7 +852,7 @@ impl Shared {
             parent: parent,
             name: name.to_vec(),
         };
-        self.settle(&mut backlog, op)?;
+        self.settle(&mut backlog, vec![op])?;
         match self.table().unlink(parent, name, dir, false) {
             Ok(()) | Err(libc::ENOENT) => {}
             Err(_) => self.reload_soon(),
@@ -1292,23 +1368,23 @@ impl Shared {
         self.kick();
     }
 
-    /// Sends one namespace change to the server and waits for its answer: the errno for the
-    /// caller, or the inode numbers the server picked. A change refused because the disk was
+    /// Sends a namespace change, one op or several in one commit, to the server and waits for
+    /// its answer: the errno for the caller, or the inode numbers the server picked. A change refused because the disk was
     /// restored meanwhile is sent once more onto the restored tree, unless it names an inode
     /// the restore replaced. A change that waits for another mount to give up a delegation is
     /// sent again until it goes through; meanwhile this mount pulls, so it gives up what
     /// others wait for and stays alive. A refused change catches up with what others did, as
     /// the caller does after applying one that went through. The caller holds the backlog.
-    fn settle(&self, backlog: &mut Backlog, op: Op) -> Result<Vec<Ino>, Errno> {
+    fn settle(&self, backlog: &mut Backlog, changes: Vec<Op>) -> Result<Vec<Ino>, Errno> {
         let give_up = Instant::now() + RECALL_TIMEOUT;
         let mut nap = RECALL_FIRST_NAP;
         let settled = loop {
-            match self.settle_once(backlog, op.clone()) {
+            match self.settle_once(backlog, &changes) {
                 Err(libc::ESTALE) if self.pull(backlog, false) => {
-                    let named = named_ino(&op).map(|ino| self.table().attr(ino));
-                    match named {
+                    let named = changes.first().and_then(named_ino);
+                    match named.map(|ino| self.table().attr(ino)) {
                         Some(Err(code)) => break Err(code),
-                        _ => break self.settle_once(backlog, op),
+                        _ => break self.settle_once(backlog, &changes),
                     }
                 }
                 Err(libc::EAGAIN) if Instant::now() < give_up => {
@@ -1332,7 +1408,7 @@ impl Shared {
     /// change, so the caller gets the errno of the change. When the connection breaks, the
     /// backlog is sent again under the same commit id without the change, which the server
     /// applies only if it did not have that id yet.
-    fn settle_once(&self, backlog: &mut Backlog, op: Op) -> Result<Vec<Ino>, Errno> {
+    fn settle_once(&self, backlog: &mut Backlog, changes: &[Op]) -> Result<Vec<Ino>, Errno> {
         let (mut ops, mut done, partial) = self.build_commit(backlog);
         let fits = backlog.built.is_none()
             && done == backlog.items.len()
@@ -1345,7 +1421,7 @@ impl Shared {
             (ops, done) = (Vec::new(), 0);
         }
         let id = backlog.next_id;
-        ops.push(op.clone());
+        ops.extend(changes.iter().cloned());
         let request = Request::Commit {
             id: id,
             seen: lock(&self.link).seen(),
@@ -1358,14 +1434,14 @@ impl Shared {
         let Request::Commit { mut ops, .. } = request else {
             return Err(libc::EIO);
         };
-        ops.pop();
+        ops.truncate(ops.len() - changes.len());
         match result {
             Ok(created) => {
                 self.confirm(backlog, done, 0);
                 Ok(created)
             }
             Err(Failed::Refused(..)) if done > 0 => match self.ship_backlog(backlog, false) {
-                Ok(()) => self.settle_once(backlog, op),
+                Ok(()) => self.settle_once(backlog, changes),
                 Err(_) => Err(libc::EIO),
             },
             Err(Failed::Refused(code, _)) => {
@@ -1700,7 +1776,9 @@ fn named_ino(op: &Op) -> Option<Ino> {
         | Op::SetAttr { ino, .. }
         | Op::Accessed { ino, .. }
         | Op::Write { ino, .. }
-        | Op::Append { ino, .. } => Some(*ino),
+        | Op::Append { ino, .. }
+        | Op::SetXattr { ino, .. }
+        | Op::RemoveXattr { ino, .. } => Some(*ino),
         Op::Create { .. } | Op::Rename { .. } | Op::Exchange { .. } | Op::Unlink { .. } => None,
     }
 }

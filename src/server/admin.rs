@@ -370,7 +370,7 @@ impl Walk {
                         .unwrap_or_default();
                 }
                 Kind::Fifo => {}
-                Kind::Socket => continue,
+                Kind::Socket | Kind::Whiteout => continue,
             }
             let name = match attr.kind {
                 Kind::Dir => format!("{path}/"),
@@ -1809,7 +1809,7 @@ async fn patch_side(
     let Some((ino, attr)) = ino.and_then(|ino| Some((ino, table.attr(ino)?))) else {
         return Ok(None);
     };
-    if matches!(attr.kind, Kind::Fifo | Kind::Socket) {
+    if matches!(attr.kind, Kind::Fifo | Kind::Socket | Kind::Whiteout) {
         return Ok(None);
     }
     let symlink = attr.kind == Kind::Symlink;

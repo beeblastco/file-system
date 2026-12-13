@@ -36,6 +36,7 @@
 //! the log and turns read-only. From then on every fsync answers EIO, and so does the close of
 //! a file whose changes it dropped, until the disk is mounted again.
 
+mod acl;
 pub mod control;
 mod fs;
 mod link;
@@ -67,7 +68,7 @@ const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
 const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const MAX_CONNECTIONS: usize = 16;
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
-                     [--read-only] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] <mountpoint>\n\
+                     [--read-only] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] [--xattrs] <mountpoint>\n\
                      or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect";
 
 struct Options {
@@ -85,6 +86,9 @@ struct Options {
     server: String,
     tls: bool,
     token_file: Option<PathBuf>,
+    /// Extended attributes and POSIX ACLs. Off by default: with them the kernel asks the
+    /// mount for `security.capability` on every write.
+    xattrs: bool,
 }
 
 /// Mounts a disk. `args` are the command line arguments after `mount`.
@@ -173,7 +177,13 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     };
     let ops = Arc::new(OpStats::default());
     let writeback = !read_only && lease == Lease::Whole && !options.no_writeback_cache;
-    let filesystem = ByeolFs::new(Arc::clone(&shared), banner, Arc::clone(&ops), writeback);
+    let filesystem = ByeolFs::new(
+        Arc::clone(&shared),
+        banner,
+        Arc::clone(&ops),
+        writeback,
+        options.xattrs,
+    );
     let mut session = match Session::new(filesystem, &options.mountpoint, &mount_options(read_only))
     {
         Ok(session) => session,
@@ -285,6 +295,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut server = None;
     let mut tls = false;
     let mut token_file = None;
+    let mut xattrs = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut value = || {
@@ -308,6 +319,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
             "--server" => server = Some(value()?.clone()),
             "--tls" => tls = true,
             "--token-file" => token_file = Some(PathBuf::from(value()?)),
+            "--xattrs" => xattrs = true,
             flag if flag.starts_with("--") => bail!("unknown option {flag}\n{USAGE}"),
             path if mountpoint.is_none() => mountpoint = Some(PathBuf::from(path)),
             _ => bail!("{USAGE}"),
@@ -342,6 +354,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         server: server.context(USAGE)?,
         tls: tls,
         token_file: token_file,
+        xattrs: xattrs,
     })
 }
 

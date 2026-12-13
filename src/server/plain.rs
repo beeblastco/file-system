@@ -1629,7 +1629,7 @@ fn desired(
                     };
                     wants.insert(key, link);
                 }
-                Some(Body::Fifo | Body::Socket) | None => {}
+                Some(Body::Fifo | Body::Socket | Body::Whiteout) | None => {}
             }
         }
     }
@@ -2300,7 +2300,7 @@ fn want_of(table: &Table, ino: Ino) -> Option<Want> {
             target: target.clone(),
         }),
         Body::Dir { entries, .. } if entries.is_empty() => Some(Want::Marker { ino: ino }),
-        Body::Dir { .. } | Body::Fifo | Body::Socket => None,
+        Body::Dir { .. } | Body::Fifo | Body::Socket | Body::Whiteout => None,
     }
 }
 

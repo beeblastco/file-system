@@ -542,4 +542,21 @@ theorem import_after_delete_reads_everything (fs after : List Import.File) (dele
       (Import.visible g i).isSome = true :=
   Import.after_delete_reads_everything fs after deleting h copied
 
+/-! ## Extended attributes (`Xattr.lean`) -/
+
+/-- Extended attributes ride the commit path: the log replayed over a checkpoint gives exactly
+the attributes the server answered with, and a crash leaves what the server held after some
+prefix of the commits it took. A refused commit changes nothing.
+`Controls.X_partial_commit_keeps_half_a_refused_commit` is a commit that is not all or nothing. -/
+theorem xattrs_replay_in_commit_order (a : Xattr.Attrs) (cs : List (List Xattr.Op)) (k : Nat) :
+    Xattr.replay a (Xattr.logged a cs) = Xattr.serve a cs ∧
+      ∃ j, Xattr.replay a ((Xattr.logged a cs).take k) = Xattr.serve a (cs.take j) :=
+  ⟨Xattr.replay_logged a cs, Xattr.replay_prefix a cs k⟩
+
+/-- Two mounts that create one name with `XATTR_CREATE`: the commit the server takes first
+sets it, the other is refused. `Controls.X_create_without_the_check_lets_the_second_win`. -/
+theorem xattr_create_once (a : Xattr.Attrs) (n v w : Nat) (h : Xattr.get a n = none) :
+    Xattr.get (Xattr.serve a [[.set n v true false], [.set n w true false]]) n = some v :=
+  Xattr.create_once a n v w h
+
 end Byeol.Theorems

@@ -15,6 +15,7 @@ import Byeol.Import
 import Byeol.Stale
 import Byeol.Lazy
 import Byeol.Append
+import Byeol.Xattr
 import Byeol.Security
 import Byeol.S3
 import Byeol.Access

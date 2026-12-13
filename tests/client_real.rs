@@ -1303,3 +1303,152 @@ fn o_direct_read_stops_at_eof() {
     drop(file);
     assert!(mount.stop().0);
 }
+
+/// The value of extended attribute `name` of `path`, None when it has none.
+fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let name = std::ffi::CString::new(name).unwrap();
+    let mut value = vec![0u8; 4096];
+    let size = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    value.truncate(usize::try_from(size).ok()?);
+
+    Some(value)
+}
+
+/// Sets extended attribute `name` of `path`; the errno on failure.
+fn set_xattr(path: &Path, name: &str, value: &[u8], flags: i32) -> Result<(), i32> {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let name = std::ffi::CString::new(name).unwrap();
+    let done = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            flags,
+        )
+    };
+    match done {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+    }
+}
+
+/// With `--xattrs`, user attributes of a file and a directory reach a second mount, survive a
+/// remount, and are listed and removed; `trusted.*` is refused to a non-root user. Without the
+/// flag a mount answers ENOTSUP and costs nothing on writes.
+#[test]
+fn xattrs_survive_remount_and_reach_a_second_mount() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &["--xattrs"]) else {
+        return;
+    };
+    let root = mount.path();
+    fs::write(root.join("f"), "x").unwrap();
+    fs::create_dir(root.join("d")).unwrap();
+    set_xattr(&root.join("f"), "user.kind", b"report", 0).unwrap();
+    set_xattr(&root.join("d"), "user.owner", b"team", 0).unwrap();
+    assert_eq!(
+        set_xattr(&root.join("f"), "user.kind", b"again", libc::XATTR_CREATE),
+        Err(libc::EEXIST)
+    );
+    assert_eq!(
+        set_xattr(&root.join("f"), "user.none", b"v", libc::XATTR_REPLACE),
+        Err(libc::ENODATA)
+    );
+    if unsafe { libc::getuid() } != 0 {
+        assert_eq!(
+            set_xattr(&root.join("f"), "trusted.x", b"v", 0),
+            Err(libc::EPERM)
+        );
+    }
+    let second = Mount::start(&server.mounts, &server.token(), &["--xattrs"]).unwrap();
+    assert_eq!(
+        get_xattr(&second.path().join("f"), "user.kind").as_deref(),
+        Some(&b"report"[..])
+    );
+    assert_eq!(
+        get_xattr(&second.path().join("d"), "user.owner").as_deref(),
+        Some(&b"team"[..])
+    );
+    set_xattr(&second.path().join("f"), "user.kind", b"draft", 0).unwrap();
+    let started = std::time::Instant::now();
+    while get_xattr(&root.join("f"), "user.kind").as_deref() != Some(&b"draft"[..]) {
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "the first mount did not see the change"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let path = std::ffi::CString::new(root.join("d").to_str().unwrap()).unwrap();
+    let name = std::ffi::CString::new("user.owner").unwrap();
+    assert_eq!(
+        unsafe { libc::removexattr(path.as_ptr(), name.as_ptr()) },
+        0
+    );
+    assert!(second.stop().0 && mount.stop().0);
+
+    let again = Mount::start(&server.mounts, &server.token(), &["--xattrs"]).unwrap();
+    assert_eq!(
+        get_xattr(&again.path().join("f"), "user.kind").as_deref(),
+        Some(&b"draft"[..])
+    );
+    assert_eq!(get_xattr(&again.path().join("d"), "user.owner"), None);
+    assert!(again.stop().0);
+    let plain = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    assert_eq!(
+        set_xattr(&plain.path().join("f"), "user.kind", b"v", 0),
+        Err(libc::EOPNOTSUPP)
+    );
+    assert!(plain.stop().0);
+}
+
+/// `setfacl` and `getfacl` round trip on a mount with `--xattrs`: an access ACL that names a
+/// user, and a default ACL a new file and directory inherit.
+#[test]
+fn posix_acls_round_trip_and_inherit() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &["--xattrs"]) else {
+        return;
+    };
+    let root = mount.path();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(root.join("file"), "x").unwrap();
+    let acl = |args: &[&str], path: &Path| {
+        let output = Command::new(args[0])
+            .args(&args[1..])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        String::from_utf8(output.stdout).unwrap()
+    };
+    acl(&["setfacl", "-m", "u:65534:r--"], &root.join("file"));
+    acl(&["setfacl", "-d", "-m", "u:65534:rwx"], &shared);
+    let shown = acl(&["getfacl", "-cn"], &root.join("file"));
+    assert!(shown.contains("user:65534:r--"), "{shown}");
+    fs::write(shared.join("new"), "y").unwrap();
+    fs::create_dir(shared.join("sub")).unwrap();
+    let inherited = acl(&["getfacl", "-cn"], &shared.join("new"));
+    assert!(inherited.contains("user:65534:rwx"), "{inherited}");
+    let below = acl(&["getfacl", "-cn"], &shared.join("sub"));
+    assert!(below.contains("default:user:65534:rwx"), "{below}");
+    assert!(mount.stop().0);
+    let again = Mount::start(&server.mounts, &server.token(), &["--xattrs"]).unwrap();
+    let shown = acl(&["getfacl", "-cn"], &again.path().join("file"));
+    assert!(shown.contains("user:65534:r--"), "{shown}");
+    assert!(again.stop().0);
+}
