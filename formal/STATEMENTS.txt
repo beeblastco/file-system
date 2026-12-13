@@ -1,4 +1,10 @@
-AUDIT PASSED: 3269 declarations, 1442 theorems, standard axioms only
+AUDIT PASSED: 3903 declarations, 1731 theorems, standard axioms only
+Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
+  have inputs :=
+  [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
+(Byeol.Exclusive.run false inputs).exclusive = some 1 ∧
+  (Byeol.Exclusive.run false inputs).writers = [2, 1] ∧ (Byeol.Exclusive.run true inputs).writers = [1]
+
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -94,6 +100,21 @@ first.snd = Byeol.Errno.EIO ∧
           (Byeol.Snap.step now.fst
                 (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) false)).snd =
             0
+
+Byeol.Controls.ID_no_audience_check_lets_another_services_token_in
+  have p := [Byeol.Identity.Principal.oidc 1 2 3 4 true];
+have token := Byeol.Identity.Credential.oidc 1 [9] 3 4 100;
+Byeol.Identity.admit { anyAudience := true } p 7 10 token = some true ∧ Byeol.Identity.admit { } p 7 10 token = none
+
+Byeol.Controls.ID_no_disk_binding_opens_a_disk_not_named
+  have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
+have request := Byeol.Identity.Credential.aws 7 10 (some (Byeol.Identity.Caller.session 1 5));
+Byeol.Identity.admit { anyDisk := true } p 8 10 request = some true ∧ Byeol.Identity.admit { } p 8 10 request = none
+
+Byeol.Controls.ID_role_by_name_lets_another_account_in
+  have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
+have request := Byeol.Identity.Credential.aws 7 10 (some (Byeol.Identity.Caller.session 2 5));
+Byeol.Identity.admit { anyAccount := true } p 7 10 request = some true ∧ Byeol.Identity.admit { } p 7 10 request = none
 
 Byeol.Controls.IM_copy_without_etag_passes_verify
   have fs :=
@@ -354,6 +375,28 @@ Byeol.Controls.N2_was_live_holder_keeps_lease
     otherAt := __src.otherAt, recallDeadline := some (0, Byeol.Lease.GRACE) };
 (Byeol.Controls.expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false
 
+Byeol.Controls.SA_local_ack_loses_with_the_data_dir
+  have inputs := [Byeol.StoreAck.Input.open 0, Byeol.StoreAck.Input.commit 0 7, Byeol.StoreAck.Input.lose 0];
+(Byeol.StoreAck.run { storeAck := false } Byeol.StoreAck.init inputs).acked = [(0, 7)] ∧
+  (Byeol.StoreAck.run { storeAck := false } Byeol.StoreAck.init inputs).log = [] ∧
+    (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs).acked = []
+
+Byeol.Controls.SA_owner_read_first_acks_two_records_at_one_seq
+  have inputs :=
+  [Byeol.StoreAck.Input.open 0, Byeol.StoreAck.Input.commit 0 1, Byeol.StoreAck.Input.check 0,
+    Byeol.StoreAck.Input.open 1, Byeol.StoreAck.Input.commit 1 2, Byeol.StoreAck.Input.check 1,
+    Byeol.StoreAck.Input.put 1, Byeol.StoreAck.Input.checkpoint 1, Byeol.StoreAck.Input.gc, Byeol.StoreAck.Input.put 0];
+(Byeol.StoreAck.run { checkFirst := true } Byeol.StoreAck.init inputs).acked = [(0, 2), (0, 1)] ∧
+  (Byeol.StoreAck.run { checkFirst := true } Byeol.StoreAck.init inputs).log = [2]
+
+Byeol.Controls.SA_unconditional_put_overwrites_an_acked_record
+  have inputs :=
+  [Byeol.StoreAck.Input.open 0, Byeol.StoreAck.Input.open 1, Byeol.StoreAck.Input.commit 1 2,
+    Byeol.StoreAck.Input.put 1, Byeol.StoreAck.Input.check 1, Byeol.StoreAck.Input.commit 0 1,
+    Byeol.StoreAck.Input.put 0];
+(Byeol.StoreAck.run { blind := true } Byeol.StoreAck.init inputs).acked = [(0, 2)] ∧
+  (Byeol.StoreAck.run { blind := true } Byeol.StoreAck.init inputs).log = [1]
+
 Byeol.Controls.X_create_without_the_check_lets_the_second_win
   have both := [[Byeol.Xattr.Op.set 1 5 true false], [Byeol.Xattr.Op.set 1 6 true false]];
 List.foldl (fun a c => (List.foldlM Byeol.Controls.stepNoCreate a c).getD a) [] both = [(1, 6)] ∧
@@ -484,8 +527,43 @@ Byeol.Theorems.exclude_changes_commute
         k ∈ Byeol.Plain.changeExclude (Byeol.Plain.changeExclude cur a1 r1) a2 r2 ↔
           k ∈ Byeol.Plain.changeExclude (Byeol.Plain.changeExclude cur a2 r2) a1 r1
 
+Byeol.Theorems.exclusive_mount_keeps_others_out
+  ∀ (inputs : List Byeol.Exclusive.Input) (h c : Nat),
+  c ≠ h →
+    (Byeol.Exclusive.run true inputs).exclusive = some h →
+      Byeol.Exclusive.api (Byeol.Exclusive.run true inputs) = false ∧
+        (Byeol.Exclusive.join true (Byeol.Exclusive.run true inputs) c Byeol.Exclusive.Mode.auto).fst =
+          Byeol.Exclusive.Answer.readOnly
+
+Byeol.Theorems.exclusive_mount_writes_alone
+  ∀ (inputs : List Byeol.Exclusive.Input) (h : Nat),
+  (Byeol.Exclusive.run true inputs).exclusive = some h →
+    ∀ (w : Nat), w ∈ (Byeol.Exclusive.run true inputs).writers → w = h
+
 Byeol.Theorems.file_locks_exclude
   ∀ (inputs : List Byeol.Locks.Input), Byeol.Locks.Exclusive (Byeol.Locks.run { held := [], left := [] } inputs)
+
+Byeol.Theorems.identity_admits_only_trusted
+  ∀ (principals : List Byeol.Identity.Principal) (disk now : Nat) (cred : Byeol.Identity.Credential) (w : Bool),
+  Byeol.Identity.admit { } principals disk now cred = some w →
+    ∃ p,
+      p ∈ principals ∧
+        Byeol.Identity.trusts { } disk now p cred = true ∧
+          (w = true →
+            ∃ q, q ∈ principals ∧ Byeol.Identity.trusts { } disk now q cred = true ∧ Byeol.Identity.write q = true)
+
+Byeol.Theorems.identity_bound_to_its_disk
+  ∀ (principals : List Byeol.Identity.Principal) (disk named at_ now : Nat) (caller : Option Byeol.Identity.Caller)
+  (cred : Byeol.Identity.Credential),
+  named ≠ disk →
+    Byeol.Identity.admit { } [] disk now cred = none ∧
+      Byeol.Identity.admit { } principals disk now (Byeol.Identity.Credential.aws named at_ caller) = none
+
+Byeol.Theorems.identity_trusted_gets_in
+  ∀ (principals : List Byeol.Identity.Principal) (disk now : Nat) (cred : Byeol.Identity.Credential)
+  (p : Byeol.Identity.Principal),
+  p ∈ principals →
+    Byeol.Identity.trusts { } disk now p cred = true → (Byeol.Identity.admit { } principals disk now cred).isSome = true
 
 Byeol.Theorems.if_version_ctime_only_refuses_change_to_same_inode
   ∀ {a b : Byeol.Head},
@@ -768,6 +846,26 @@ Byeol.Theorems.snapshot_waits_for_writers
 Byeol.Theorems.stale_fixed_matches_doc
   ∀ (h : Byeol.Stale.History),
   Byeol.Stale.Sorted h → ∀ (seq c : Nat), Byeol.Stale.fixed h seq c = Byeol.Stale.spec h seq c
+
+Byeol.Theorems.store_ack_standby_takes_over
+  ∀ (inputs : List Byeol.StoreAck.Input) (j : Nat) (p : Nat × Nat),
+  p ∈ (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs).acked →
+    p.fst <
+        ((Byeol.StoreAck.step Byeol.StoreAck.code (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs)
+                (Byeol.StoreAck.Input.open j)).srv
+            j).base ∧
+      (Byeol.StoreAck.step Byeol.StoreAck.code (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs)
+              (Byeol.StoreAck.Input.open j)).log[p.fst]? =
+        some p.snd
+
+Byeol.Theorems.store_ack_survives_losing_the_data_dir
+  ∀ (inputs : List Byeol.StoreAck.Input),
+  Byeol.StoreAck.AckedInLog (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs)
+
+Byeol.Theorems.store_ack_two_servers_never_both_commit
+  ∀ (inputs : List Byeol.StoreAck.Input) (k a b : Nat),
+  (k, a) ∈ (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs).acked →
+    (k, b) ∈ (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs).acked → a = b
 
 Byeol.Theorems.token_admission_complete
   ∀ {c : Byeol.Token.Claims} {now before : Nat},
