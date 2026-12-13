@@ -386,8 +386,9 @@ impl Harness {
         self.restart();
     }
 
-    /// Starts the server again on the same data dir and store, after `kill`.
+    /// Starts the server again on the same data dir and store, killing it first when it runs.
     pub fn restart(&mut self) {
+        self.kill();
         self.child = spawn(
             &self.mounts,
             &self.admin,
