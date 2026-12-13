@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// How often a server is started on new ports when one it was given was taken meanwhile.
+const PORT_TRIES: usize = 5;
 pub const ADMIN_SECRET: &str = "admin-secret-for-tests-at-least-32-bytes";
 pub const TOKEN_SECRET: &str = "token-secret-for-tests-at-least-32-bytes";
 
@@ -388,16 +390,8 @@ impl Harness {
 
     /// Starts the server again on the same data dir and store, killing it first when it runs.
     pub fn restart(&mut self) {
-        self.kill();
-        self.child = spawn(
-            &self.mounts,
-            &self.admin,
-            &self.data_dir,
-            &self.store,
-            &self.extra,
-            &self.env,
-        );
-        self.wait_ready();
+        self.restart_child();
+        assert!(self.wait_ready(), "server did not come up");
     }
 
     /// Starts a server. The store is `BYEOL_TEST_STORE` plus a random suffix when set, a local
@@ -420,20 +414,32 @@ impl Harness {
             Ok(base) => format!("{}/{unique}", base.trim_end_matches('/')),
             Err(_) => format!("file://{}", scratch.path().join("store").display()),
         };
-        Harness::start_in(scratch, &store, extra, env)
+        Harness::start_in(scratch, &store, extra, env).expect("server did not come up")
+    }
+
+    /// Starts a server with `extra` flags, or None when it ended before it was up, such as when
+    /// a port in `extra` was taken after it was picked.
+    pub fn try_start(extra: &[&str]) -> Option<Harness> {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = format!("file://{}", scratch.path().join("store").display());
+
+        Harness::start_in(scratch, &store, extra, &[])
     }
 
     /// Starts a server on `store` with extra flags and environment variables.
     pub fn start_at(store: &str, extra: &[&str], env: &[(&str, &str)]) -> Harness {
         Harness::start_in(tempfile::tempdir().unwrap(), store, extra, env)
+            .expect("server did not come up")
     }
 
+    /// Starts a server, picking its mount and admin ports again when one was taken in the
+    /// meantime. None when it still ends before it is up.
     fn start_in(
         scratch: tempfile::TempDir,
         store: &str,
         extra: &[&str],
         env: &[(&str, &str)],
-    ) -> Harness {
+    ) -> Option<Harness> {
         let store = store.to_string();
         let (mounts, admin) = (free_address(), free_address());
         let data_dir = scratch.path().join("data");
@@ -443,7 +449,7 @@ impl Harness {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         let child = spawn(&mounts, &admin, &data_dir, &store, &extra, &env);
-        let harness = Harness {
+        let mut harness = Harness {
             data_dir: data_dir,
             store: store,
             admin: admin,
@@ -453,9 +459,27 @@ impl Harness {
             mounts: mounts,
             _scratch: scratch,
         };
-        harness.wait_ready();
+        for _ in 0..PORT_TRIES {
+            if harness.wait_ready() {
+                return Some(harness);
+            }
+            (harness.mounts, harness.admin) = (free_address(), free_address());
+            harness.restart_child();
+        }
 
-        harness
+        None
+    }
+
+    fn restart_child(&mut self) {
+        self.kill();
+        self.child = spawn(
+            &self.mounts,
+            &self.admin,
+            &self.data_dir,
+            &self.store,
+            &self.extra,
+            &self.env,
+        );
     }
 
     pub fn token(&self, disk: &str, write: bool) -> String {
@@ -491,15 +515,21 @@ impl Harness {
         }
     }
 
-    fn wait_ready(&self) {
+    /// True once the server answers; false when it ended first.
+    fn wait_ready(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(20);
         while ureq::get(&format!("http://{}/healthz", self.admin))
             .call()
             .is_err()
         {
+            if self.exited() {
+                return false;
+            }
             assert!(Instant::now() < deadline, "server did not come up");
             std::thread::sleep(Duration::from_millis(20));
         }
+
+        true
     }
 }
 

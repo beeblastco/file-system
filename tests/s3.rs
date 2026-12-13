@@ -46,14 +46,19 @@ impl Answer {
 }
 
 impl S3 {
+    /// A server with an S3 port, picked again when the one picked was taken meanwhile.
     fn start() -> S3 {
-        let address = free_address();
-        let server = Harness::start(&["--s3-listen", &address]);
-
-        S3 {
-            server: server,
-            address: address,
+        for _ in 0..5 {
+            let address = free_address();
+            if let Some(server) = Harness::try_start(&["--s3-listen", &address]) {
+                return S3 {
+                    server: server,
+                    address: address,
+                };
+            }
         }
+
+        panic!("no free port for the S3 endpoint")
     }
 
     fn disk(&self, id: &str) {
