@@ -42,8 +42,9 @@ const MAX_OPEN_CACHE_FILES: usize = 512;
 /// A Linux errno.
 pub type Errno = i32;
 
-/// Not an errno: the call needs the entries of a directory this table has not listed yet,
-/// which `lacking` names. It never reaches the kernel: `Shared` lists it and calls again.
+/// Not an errno: the call needs the entries of a directory this table has not listed yet, or
+/// an inode a listed one names that it has not loaded yet; `lacking` names the directory. It
+/// never reaches the kernel: `Shared` lists or fills it and calls again.
 pub const NOT_LISTED: Errno = -1;
 
 /// One step of a ship, in the order the server must apply it.
@@ -805,7 +806,10 @@ impl Table {
             return Err(libc::ENAMETOOLONG);
         }
         let ino = *self.dir(parent)?.get(name).ok_or(libc::ENOENT)?;
-        let inode = self.inodes.get_mut(&ino).ok_or(libc::ENOENT)?;
+        let Some(inode) = self.inodes.get_mut(&ino) else {
+            self.lacking.set(Some(parent));
+            return Err(NOT_LISTED);
+        };
         inode.lookups += 1;
         inode.stale = false;
 
@@ -2248,6 +2252,11 @@ mod tests {
         assert_eq!(table.attr(8), Err(libc::ENOENT));
         assert_eq!(table.lookup(ROOT_INO, b"g").unwrap().attr.ino, 6);
         assert_eq!(missing, vec![(ROOT_INO, 7)]);
+        assert_eq!(
+            table.lookup(ROOT_INO, b"h"),
+            Err(NOT_LISTED),
+            "a name whose inode is on its way is not missing"
+        );
         table.take_named(vec![(ROOT_INO, node(7, Kind::Dir, Some(Vec::new())))]);
         assert_eq!(table.is_listed(7), Ok(false));
         assert_eq!(table.path(7), "/h");

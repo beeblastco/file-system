@@ -884,6 +884,7 @@ fn reply_empty(result: Result<(), Errno>, reply: ReplyEmpty) {
 /// Answers a lookup. Under the whole lease the kernel may keep a missing name as missing.
 fn reply_lookup(shared: &Shared, result: Result<Found, Errno>, reply: ReplyEntry) {
     match result {
+        Err(NOT_LISTED) => reply.error(libc::ENOENT),
         Err(libc::ENOENT) if shared.works_ahead() => {
             reply.entry(&LEASE_TTL, &file_attr(&no_inode()), 0)
         }

@@ -241,12 +241,12 @@ impl Shared {
                 Some(ino) => self.applied(self.table().create(parent, name, new, Some(*ino))),
                 None => {
                     self.reload(&mut backlog);
-                    self.table().lookup(parent, name)
+                    filled(self.table().lookup(parent, name))
                 }
             },
             Err(libc::EEXIST) if !exclusive => {
                 self.pull(&mut backlog, false);
-                self.table().lookup(parent, name)
+                filled(self.table().lookup(parent, name))
             }
             Err(code) => Err(code),
         };
@@ -334,7 +334,9 @@ impl Shared {
         linked
     }
 
-    /// Lists directory `dir` unless the table has it listed. The pages are taken in while this
+    /// Lists directory `dir` unless the table has it listed; of a listed one it loads the inodes
+    /// it names that the table lacks, which a pull or reload names before it loads them. The
+    /// pages are taken in while this
     /// mount holds the connection, so no pull's answer comes in between, and only when they
     /// all show the directory as it was at one seq not older than the table's: a pull later
     /// than that names every change the table has not taken in (Lean: `Byeol.Lazy`).
@@ -343,6 +345,8 @@ impl Shared {
         loop {
             let mut link = lock(&self.link);
             if self.table().is_listed(dir)? {
+                let missing = self.table().missing_in(&[dir]);
+                self.fill(&mut link, missing);
                 return Ok(());
             }
             match read_listing(&mut link, dir, give_up)? {
@@ -1715,6 +1719,15 @@ pub fn lease_name(lease: Lease) -> &'static str {
 
 fn errno_error(errno: Errno) -> anyhow::Error {
     std::io::Error::from_raw_os_error(errno).into()
+}
+
+/// A lookup after the table was filled: a name whose inode is still not loaded is gone on the
+/// server since, so it answers ENOENT.
+fn filled(found: Result<Found, Errno>) -> Result<Found, Errno> {
+    match found {
+        Err(NOT_LISTED) => Err(libc::ENOENT),
+        found => found,
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
