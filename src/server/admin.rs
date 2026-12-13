@@ -5,6 +5,7 @@ use super::archive;
 use super::disk::{self, Change, Committed, Disk, FileView};
 use super::grep;
 use super::patch;
+use super::import;
 use super::plain::{self, Credentials};
 use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
@@ -114,11 +115,13 @@ struct BranchRequest {
 }
 
 /// The optional body of a disk create. With `plain` the disk keeps its files as plain objects
-/// in that bucket instead of in the server's store. `label` names the disk for people; sent
-/// again it replaces the one there is.
+/// in that bucket instead of in the server's store. With `import` it is a managed disk that
+/// starts with the files of that bucket prefix and copies them in (`import.rs`). `label` names
+/// the disk for people; sent again it replaces the one there is.
 #[derive(Default, Deserialize)]
 struct CreateRequest {
     plain: Option<PlainRequest>,
+    import: Option<PlainRequest>,
     label: Option<String>,
     limits: Option<disk::DiskLimits>,
 }
@@ -283,8 +286,8 @@ impl From<Refusal> for ApiError {
     fn from(refusal: Refusal) -> Self {
         let status = match refusal.code {
             libc::ENOENT => StatusCode::NOT_FOUND,
-            libc::EACCES => StatusCode::FORBIDDEN,
-            libc::EBUSY | libc::EEXIST | libc::ENOTEMPTY | libc::EROFS => StatusCode::CONFLICT,
+            libc::EACCES | libc::EROFS => StatusCode::FORBIDDEN,
+            libc::EBUSY | libc::EEXIST | libc::ENOTEMPTY => StatusCode::CONFLICT,
             libc::E2BIG => StatusCode::PAYLOAD_TOO_LARGE,
             libc::EAGAIN | libc::ESTALE => StatusCode::SERVICE_UNAVAILABLE,
             libc::EIO => StatusCode::INTERNAL_SERVER_ERROR,
@@ -639,6 +642,14 @@ async fn create_disk(
     if let Some(asked) = &request.plain {
         plain::check_exclude(&asked.config.exclude)?;
     }
+    if let Some(asked) = &request.import
+        && (request.plain.is_some() || !asked.config.exclude.is_empty())
+    {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "an import takes no exclude and no plain bucket",
+        ));
+    }
     if let Some(label) = &request.label {
         check_label(label)?;
     }
@@ -651,6 +662,27 @@ async fn create_disk(
     }
     if server.knows(&id) {
         if let Some(disk) = server.disk(&id).await? {
+            if let Some(asked) = &request.import {
+                let Some(import) = disk
+                    .import
+                    .as_ref()
+                    .filter(|import| import.same_source(&asked.config))
+                else {
+                    return Err(refuse(
+                        StatusCode::CONFLICT,
+                        "disk already exists with another store",
+                    ));
+                };
+                if !import.listed() {
+                    return Err(refuse(
+                        StatusCode::CONFLICT,
+                        "the import stopped before it listed the bucket: delete the disk with ?purge=1 and create it again",
+                    ));
+                }
+                if let Some(credentials) = &asked.credentials {
+                    import.set_credentials(credentials).map_err(bad_bucket)?;
+                }
+            }
             match (&disk.plain, &request.plain) {
                 (_, None) => {}
                 (Some(plain), Some(asked)) if same_bucket(&plain.config(), &asked.config) => {
@@ -694,6 +726,16 @@ async fn create_disk(
         uid: owner.uid.unwrap_or(0),
         gid: owner.gid.unwrap_or(0),
     };
+    if let Some(asked) = &request.import {
+        import::prepare(
+            &server.shared,
+            &id,
+            &asked.config,
+            asked.credentials.as_ref(),
+        )
+        .await
+        .map_err(bad_bucket)?;
+    }
     disk::create(&server.shared, &id, root)?;
     server.learn(&id);
     let disk = existing(&server, &id).await?;
@@ -709,6 +751,15 @@ async fn create_disk(
             plain.set_credentials(credentials).map_err(bad_bucket)?;
         }
         plain.list(&disk).await.map_err(bad_bucket)?;
+    }
+    if let (Some(import), Some(asked)) = (&disk.import, &request.import) {
+        if let Some(credentials) = &asked.credentials {
+            import.set_credentials(credentials).map_err(bad_bucket)?;
+        }
+        import
+            .list(&disk, server.shared.store.as_ref())
+            .await
+            .map_err(bad_bucket)?;
     }
 
     Ok((StatusCode::CREATED, Json(disk.status())).into_response())
@@ -804,6 +855,9 @@ pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
         disk.cancel_delete();
         return Err(error);
     }
+    if let Some(import) = &disk.import {
+        import.halt().await;
+    }
     disk.destroy().await?;
     server.forget(id);
 
@@ -836,6 +890,23 @@ async fn delete_snapshot(
     disk.delete_snapshot(&name).await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes the objects a complete, verified import copied from its bucket. 409 with the
+/// verification report when any file does not match.
+async fn delete_import_source(
+    State(server): App,
+    Path(id): Path<String>,
+) -> Api<Json<serde_json::Value>> {
+    let disk = existing(&server, &id).await?;
+    let import = importing(&disk)?;
+    match import.delete_source(&server.shared.store).await? {
+        Ok(deleted) => Ok(Json(json!({ "deleted": deleted }))),
+        Err(report) => Err(ApiError {
+            status: StatusCode::CONFLICT,
+            body: json!({ "error": "the import does not verify", "report": report }),
+        }),
+    }
 }
 
 /// Removes a file, symlink or empty directory. A directory with entries is refused with 409.
@@ -1148,6 +1219,21 @@ async fn read_file(
     Ok(response)
 }
 
+/// Lists a plain disk's bucket now and brings what changed there in, as the next listing would,
+/// and answers the disk's status. 409 for a disk that is not plain.
+async fn relist(State(server): App, Path(id): Path<String>) -> Api<Json<disk::Status>> {
+    let disk = existing(&server, &id).await?;
+    let plain = disk.plain.as_ref().ok_or_else(|| {
+        refuse(
+            StatusCode::CONFLICT,
+            "the disk is not in a bucket of its own",
+        )
+    })?;
+    plain.list(&disk).await.map_err(bad_bucket)?;
+
+    Ok(Json(disk.status()))
+}
+
 /// Moves a file or a directory in one commit, the way a mount's rename does: the entry keeps
 /// its inode, and a file or an empty directory at `to` is replaced. Missing directories above
 /// `to` are created, as an upload creates them. `if_version` is checked against `from`.
@@ -1282,7 +1368,13 @@ fn router(server: Arc<Server>) -> Router {
         .route("/v1/disks/{id}/files", get(list_files))
         .route("/v1/disks/{id}/grep", post(grep_disk))
         .route("/v1/disks/{id}/network", get(get_network).put(set_network))
+        .route(
+            "/v1/disks/{id}/import/delete-source",
+            post(delete_import_source),
+        )
+        .route("/v1/disks/{id}/import/verify", post(verify_import))
         .route("/v1/disks/{id}/prefetch", post(prefetch))
+        .route("/v1/disks/{id}/relist", post(relist))
         .route("/v1/disks/{id}/rename", post(rename_file))
         .route("/v1/disks/{id}/revoke", post(revoke_tokens))
         .route("/v1/disks/{id}/s3-keys", post(super::s3::create_key))
@@ -1325,22 +1417,28 @@ async fn set_credentials(
     Json(request): Json<CredentialsRequest>,
 ) -> Api<StatusCode> {
     let disk = existing(&server, &id).await?;
-    let plain = disk.plain.as_ref().ok_or_else(|| {
-        refuse(
-            StatusCode::CONFLICT,
-            "the disk is not in a bucket of its own",
-        )
-    })?;
-    let config = plain.config();
+    let config = match (&disk.plain, &disk.import) {
+        (Some(plain), _) => plain.config(),
+        (None, Some(import)) => import.source_config(),
+        (None, None) => {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                "the disk is not in a bucket of its own",
+            ));
+        }
+    };
     let same = request.store.as_ref() == Some(&config.store)
         && request.region == config.region
         && request.endpoint == config.endpoint;
     if !same {
         return Err(refuse(StatusCode::CONFLICT, "store mismatch"));
     }
-    plain
-        .set_credentials(&request.credentials)
-        .map_err(bad_bucket)?;
+    match (&disk.plain, &disk.import) {
+        (Some(plain), _) => plain.set_credentials(&request.credentials),
+        (None, Some(import)) => import.set_credentials(&request.credentials),
+        (None, None) => Ok(()),
+    }
+    .map_err(bad_bucket)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1370,6 +1468,14 @@ async fn set_network(
     disk.set_allowed_ips(allowed.clone()).await?;
 
     Ok(Json(json!({ "allowed_ips": allowed })))
+}
+
+/// Checks every file a complete import copied against its checksum and its bucket object.
+async fn verify_import(State(server): App, Path(id): Path<String>) -> Api<Json<import::Report>> {
+    let disk = existing(&server, &id).await?;
+    let report = importing(&disk)?.verify(&server.shared.store).await?;
+
+    Ok(Json(report))
 }
 
 /// Writes a whole file. An existing file keeps its inode, and its mode and owner unless the
@@ -1672,6 +1778,13 @@ fn check_disk_id(id: &str) -> Api<()> {
     }
 
     Ok(())
+}
+
+/// The import of `disk`, or 409 for a disk made without one.
+fn importing(disk: &Disk) -> Api<&Arc<import::Import>> {
+    disk.import
+        .as_ref()
+        .ok_or_else(|| refuse(StatusCode::CONFLICT, "the disk has no import"))
 }
 
 fn refuse(status: StatusCode, message: &str) -> ApiError {

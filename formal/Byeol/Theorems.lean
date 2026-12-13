@@ -269,6 +269,20 @@ theorem plain_own_upload_never_wins (s : Plain.Seen) (t : Nat) (h : s.intent = s
     (changed : s.localTag ≠ t) : Plain.takesBucket s = false :=
   Plain.own_upload_never_wins s t h changed
 
+/-- A large file goes up in parts, and its key never shows a part of it: only what it held
+before, or the whole content of an upload. -/
+theorem plain_multipart_never_shows_a_part (k : Plain.Slot) (idle : k.inflight = none)
+    (inputs : List Plain.UInput) :
+    (Plain.urun {} k inputs).object = k.object ∨
+      ∃ c, Plain.UInput.begin c ∈ inputs ∧ (Plain.urun {} k inputs).object = c :=
+  Plain.upload_shows_only_whole k idle inputs
+
+/-- A crash or a failure in the middle of a multipart upload leaves the object the key had. -/
+theorem plain_crash_mid_upload_keeps_object (k : Plain.Slot) (idle : k.inflight = none)
+    (c parts : List Nat) (stop : Plain.UInput) (hstop : stop = .crash ∨ stop = .fail) :
+    (Plain.urun {} k (.begin c :: parts.map .part ++ [stop])).object = k.object :=
+  Plain.crash_mid_upload_keeps_object k idle c parts stop hstop
+
 /-- `localize` commits each part only while the file keeps the ctime it read: it then writes
 onto the very inode value it copied from, but for its atime. -/
 theorem localize_writes_only_unchanged_file {a b : Head} (r : Reach a b)
@@ -499,5 +513,33 @@ theorem allowlist_change_ends_outside_connection (c : Access.Conn) (allowed : Li
     (events : List Access.Event) (out : Access.admits allowed c.peer c.anywhere = false) :
     (Access.steps (Access.step c (.setAllowed allowed)) events).served = c.served :=
   Access.shut_out_serves_nothing c allowed events out
+
+/-! ## Import of an existing bucket (`Import.lean`) -/
+
+/-- Whatever the bucket and the copier did, every byte a read of an importing disk answers is
+the disk's write at that place or else the listed object's: never a byte of a later version, so
+never a mix. `Controls.IM_read_without_etag_*`, `Controls.IM_copy_without_etag_shows_*`. -/
+theorem import_read_never_mixes (orig : List Nat) (inputs : List Import.Input)
+    (nd : ∀ c, .damage c ∉ inputs) (places : List (Nat × Bool)) (r : List Nat)
+    (h : Import.read {} (Import.run {} (Import.init orig) inputs) places = some r) :
+    r.map some = places.map (fun p => Import.visible (Import.run {} (Import.init orig) inputs) p.1) :=
+  Import.read_is_original_or_written orig inputs nd places r h
+
+/-- The delete of an import's bucket objects goes ahead only when every file's copy is its
+listed object, even after damage to copies. `Controls.IM_verify_without_checksum_*`,
+`Controls.IM_copy_without_etag_passes_verify`. -/
+theorem import_delete_only_when_verified (files : List (List Nat × List Import.Input))
+    (deleting : Bool) (after : List Import.File)
+    (h : Import.deleteSource {} deleting (files.map fun p => Import.run {} (Import.init p.1) p.2) = some after) :
+    ∀ f ∈ files.map (fun p => Import.run {} (Import.init p.1) p.2), f.copy = some f.orig :=
+  Import.delete_only_when_verified files deleting after h
+
+/-- After that delete every byte of every file still reads, from its copy. -/
+theorem import_after_delete_reads_everything (fs after : List Import.File) (deleting : Bool)
+    (h : Import.deleteSource {} deleting fs = some after)
+    (copied : ∀ f ∈ fs, f.copy = some f.orig) :
+    ∀ g ∈ after, ∀ i < g.orig.length, ∀ c, Import.readByte {} g i c = Import.visible g i ∧
+      (Import.visible g i).isSome = true :=
+  Import.after_delete_reads_everything fs after deleting h copied
 
 end Byeol.Theorems

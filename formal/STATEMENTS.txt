@@ -1,4 +1,4 @@
-AUDIT PASSED: 2743 declarations, 1207 theorems, standard axioms only
+AUDIT PASSED: 3043 declarations, 1343 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -94,6 +94,32 @@ first.snd = Byeol.Errno.EIO ∧
           (Byeol.Snap.step now.fst
                 (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) false)).snd =
             0
+
+Byeol.Controls.IM_copy_without_etag_passes_verify
+  have fs :=
+  [Byeol.Import.run { copyAny := true } (Byeol.Import.init [1])
+      [Byeol.Import.Input.put [9], Byeol.Import.Input.copy, Byeol.Import.Input.put [1]]];
+(Byeol.Import.deleteSource { } false fs).isSome = true ∧ List.map (fun x => x.copy) fs = [some [9]]
+
+Byeol.Controls.IM_copy_without_etag_shows_a_later_version
+  have f :=
+  Byeol.Import.run { copyAny := true } (Byeol.Import.init [1, 2])
+    [Byeol.Import.Input.put [9, 9], Byeol.Import.Input.copy];
+Byeol.Import.read { } f [(0, true), (1, true)] = some [9, 9] ∧ Byeol.Import.visible f 0 = some 1
+
+Byeol.Controls.IM_read_without_etag_mixes_two_versions
+  have f := Byeol.Import.run { } (Byeol.Import.init [1, 2]) [Byeol.Import.Input.copy, Byeol.Import.Input.put [9, 9]];
+Byeol.Import.read { readAny := true } f [(0, true), (1, false)] = some [1, 9] ∧
+  Byeol.Import.read { } f [(0, true), (1, false)] = some [1, 2]
+
+Byeol.Controls.IM_verify_without_checksum_deletes_over_a_damaged_copy
+  have fs := [Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.copy, Byeol.Import.Input.damage [5]]];
+(Byeol.Import.deleteSource { verifyNoSum := true } false fs).isSome = true ∧
+  List.map (fun x => x.copy) fs = [some [5]] ∧
+    Byeol.Import.deleteSource { } false fs = none ∧
+      Byeol.Import.deleteSource { } false
+          [Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.copy], Byeol.Import.init [2]] =
+        none
 
 Byeol.Controls.K1_ack_before_sync_loses_commit
   have w := Byeol.Wal.run { syncAtOpen := true, ackEarly := true } Byeol.Wal.empty [Byeol.Wal.Input.commit 7 true];
@@ -290,6 +316,17 @@ Byeol.Prealloc.Survives 1 stale stale ∧
   Byeol.Prealloc.recover stale = [1, 99] ∧
     (¬∃ k, List.take k [1] = [1, 99]) ∧ Byeol.Prealloc.recover (Byeol.Prealloc.file [1] 1) = [1]
 
+Byeol.Controls.MP_complete_early_shows_a_part
+  have k :=
+  Byeol.Plain.urun { early := true } { object := [1], inflight := none }
+    [Byeol.Plain.UInput.begin [2, 3, 4], Byeol.Plain.UInput.part 1, Byeol.Plain.UInput.finish];
+k.object = [2] ∧ k.object ≠ [1] ∧ k.object ≠ [2, 3, 4]
+
+Byeol.Controls.MP_parts_in_place_crash_leaves_a_part
+  (Byeol.Plain.urun { inPlace := true } { object := [1], inflight := none }
+      [Byeol.Plain.UInput.begin [2, 3], Byeol.Plain.UInput.part 1, Byeol.Plain.UInput.crash]).object =
+  [2]
+
 Byeol.Controls.N2_was_live_holder_keeps_lease
   have s :=
   have __src := Byeol.Lease.empty;
@@ -437,6 +474,33 @@ Byeol.Theorems.if_version_refuses_after_change
                 b.table.resolve names = Except.ok x ∧
                   Option.map Byeol.Inode.sansAtime (b.table.get x) = Option.map Byeol.Inode.sansAtime (a.table.get x)
 
+Byeol.Theorems.import_after_delete_reads_everything
+  ∀ (fs after : List Byeol.Import.File) (deleting : Bool),
+  Byeol.Import.deleteSource { } deleting fs = some after →
+    (∀ (f : Byeol.Import.File), f ∈ fs → f.copy = some f.orig) →
+      ∀ (g : Byeol.Import.File),
+        g ∈ after →
+          ∀ (i : Nat),
+            i < g.orig.length →
+              ∀ (c : Bool),
+                Byeol.Import.readByte { } g i c = Byeol.Import.visible g i ∧ (Byeol.Import.visible g i).isSome = true
+
+Byeol.Theorems.import_delete_only_when_verified
+  ∀ (files : List (List Nat × List Byeol.Import.Input)) (deleting : Bool) (after : List Byeol.Import.File),
+  Byeol.Import.deleteSource { } deleting
+        (List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files) =
+      some after →
+    ∀ (f : Byeol.Import.File),
+      f ∈ List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files → f.copy = some f.orig
+
+Byeol.Theorems.import_read_never_mixes
+  ∀ (orig : List Nat) (inputs : List Byeol.Import.Input),
+  (∀ (c : List Nat), ¬Byeol.Import.Input.damage c ∈ inputs) →
+    ∀ (places : List (Nat × Bool)) (r : List Nat),
+      Byeol.Import.read { } (Byeol.Import.run { } (Byeol.Import.init orig) inputs) places = some r →
+        List.map some r =
+          List.map (fun p => Byeol.Import.visible (Byeol.Import.run { } (Byeol.Import.init orig) inputs) p.fst) places
+
 Byeol.Theorems.lazy_equals_eager_after_pull
   ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)) (h : Nat)
   (named sent : K → Bool),
@@ -503,6 +567,15 @@ Byeol.Theorems.orphan_readable_while_held
                 | x, other => True) →
                 (ino, r) ∈ (Byeol.Orphans.step s i).files ∧ m ∈ (Byeol.Orphans.step s i).mounts
 
+Byeol.Theorems.plain_crash_mid_upload_keeps_object
+  ∀ (k : Byeol.Plain.Slot),
+  k.inflight = none →
+    ∀ (c parts : List Nat) (stop : Byeol.Plain.UInput),
+      stop = Byeol.Plain.UInput.crash ∨ stop = Byeol.Plain.UInput.fail →
+        (Byeol.Plain.urun { } k
+              (Byeol.Plain.UInput.begin c :: List.map Byeol.Plain.UInput.part parts ++ [stop])).object =
+          k.object
+
 Byeol.Theorems.plain_exclude_check_sees_every_op
   ∀ {prefixes : List Byeol.Plain.Prefix} {bs : List (Option Byeol.Ino)} {t : Byeol.Table} {ops : List Byeol.Op},
   Byeol.Plain.checkLoop false prefixes bs t ops = Except.ok () →
@@ -513,6 +586,13 @@ Byeol.Theorems.plain_exclude_check_sees_every_op
 
 Byeol.Theorems.plain_import_keeps_newer_local
   ∀ (s : Byeol.Plain.Seen), Byeol.Plain.takesBucket s = true → s.dirty = true → s.ctime ≤ s.modified
+
+Byeol.Theorems.plain_multipart_never_shows_a_part
+  ∀ (k : Byeol.Plain.Slot),
+  k.inflight = none →
+    ∀ (inputs : List Byeol.Plain.UInput),
+      (Byeol.Plain.urun { } k inputs).object = k.object ∨
+        ∃ c, Byeol.Plain.UInput.begin c ∈ inputs ∧ (Byeol.Plain.urun { } k inputs).object = c
 
 Byeol.Theorems.plain_never_touches_excluded
   ∀ (inputs : List Byeol.Plain.MInput) (p : Byeol.Plain.Key × List Byeol.Plain.Key),

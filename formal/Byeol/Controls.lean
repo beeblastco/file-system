@@ -7,6 +7,7 @@ import Byeol.Token
 import Byeol.Snapshot
 import Byeol.Orphans
 import Byeol.Plain
+import Byeol.Import
 import Byeol.Stale
 import Byeol.Security
 import Byeol.Lazy
@@ -129,6 +130,23 @@ def takesBucketNoIntent (s : Plain.Seen) : Bool := !(s.dirty && decide (s.ctime 
 theorem K2_without_intents_own_upload_wins :
     takesBucketNoIntent { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } = true ∧
     Plain.takesBucket { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } = false := by
+  decide
+
+/-! ### Multipart uploads -/
+
+/-- Completing before every part is in shows the first part as the object: neither what the key
+had nor the file. -/
+theorem MP_complete_early_shows_a_part :
+    let k := Plain.urun { early := true } { object := [1], inflight := none }
+      [.begin [2, 3, 4], .part 1, .finish]
+    k.object = [2] ∧ k.object ≠ [1] ∧ k.object ≠ [2, 3, 4] := by
+  decide
+
+/-- Writing each part into the object as it goes, a crash after the first part leaves that part
+as the object. -/
+theorem MP_parts_in_place_crash_leaves_a_part :
+    (Plain.urun { inPlace := true } { object := [1], inflight := none }
+      [.begin [2, 3], .part 1, .crash]).object = [2] := by
   decide
 
 /-! ### K3: revocation with `<=` -/
@@ -624,6 +642,40 @@ def admitsListed (allowed : List Access.Net) (peer : Nat) (anywhere : Bool) : Bo
 
 theorem K_Access_empty_list_refuses_without_the_empty_case :
     admitsListed [] 9 false = false ∧ Access.admits [] 9 false = true := by
+  decide
+
+/-! ### Import of an existing bucket -/
+
+/-- A bucket read without the etag condition, after another tool put new content, answers that
+content next to a byte of the copy: a mix of two versions, where the code answers the listed
+object. -/
+theorem IM_read_without_etag_mixes_two_versions :
+    let f := Import.run {} (Import.init [1, 2]) [.copy, .put [9, 9]]
+    Import.read { readAny := true } f [(0, true), (1, false)] = some [1, 9] ∧
+      Import.read {} f [(0, true), (1, false)] = some [1, 2] := by
+  decide
+
+/-- A copier without the etag condition copies the later version, and a read of the copy then
+answers it. -/
+theorem IM_copy_without_etag_shows_a_later_version :
+    let f := Import.run { copyAny := true } (Import.init [1, 2]) [.put [9, 9], .copy]
+    Import.read {} f [(0, true), (1, true)] = some [9, 9] ∧ Import.visible f 0 = some 1 := by
+  decide
+
+/-- A verify that does not hash the copy lets the delete go with a damaged copy; the code's
+refuses. A file not copied yet refuses the delete too. -/
+theorem IM_verify_without_checksum_deletes_over_a_damaged_copy :
+    let fs := [Import.run {} (Import.init [1]) [.copy, .damage [5]]]
+    (Import.deleteSource { verifyNoSum := true } false fs).isSome = true ∧
+      fs.map (·.copy) = [some [5]] ∧ Import.deleteSource {} false fs = none ∧
+      Import.deleteSource {} false [Import.run {} (Import.init [1]) [.copy], Import.init [2]] = none := by
+  decide
+
+/-- A copier without the etag condition records the checksum of a later version; once the key
+holds the listed content again, verify passes and the delete goes with a copy that is not it. -/
+theorem IM_copy_without_etag_passes_verify :
+    let fs := [Import.run { copyAny := true } (Import.init [1]) [.put [9], .copy, .put [1]]]
+    (Import.deleteSource {} false fs).isSome = true ∧ fs.map (·.copy) = [some [9]] := by
   decide
 
 end Byeol.Controls

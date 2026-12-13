@@ -56,6 +56,31 @@ The server acknowledges a commit once it is durable in its data dir, and uploads
 - `s3://` or `gs://` for the store. `file://` is for tests and single-machine setups.
 - A plain disk's bucket must be on a public endpoint: loopback, private and link-local addresses are refused at every connect unless the server runs with `--allow-private-endpoints`. A `file://` bucket needs `--allow-file-plain`.
 
+### Plain disks
+
+A plain disk keeps each file as an ordinary object at its path in a bucket of its own: `PUT /v1/disks/{id}` with `{"plain": {"store": ..., "credentials": {...}}}`.
+
+- `s3://bucket/prefix` with `access_key_id`, `secret_access_key` and an optional `session_token`: AWS, or any S3-compatible store with `endpoint` (R2, MinIO, Wasabi, Backblaze B2, DigitalOcean Spaces, Tigris), path-style. GCS by HMAC keys is `s3://` with `endpoint` `https://storage.googleapis.com`. Without `region` the server asks the bucket for its region at create (`x-amz-bucket-region`) and keeps it as `bucket_region`; a store that names none is signed for `us-east-1`.
+- `gs://bucket/prefix` with `service_account_key` (the JSON key), on GCS's own API.
+- `az://account/container/prefix` with `account_key`, or `tenant_id`, `client_id` and `client_secret`. `endpoint` replaces `https://<account>.blob.core.windows.net`.
+- `"anonymous": true` and no credentials reads a public bucket. The disk is read-only: every change answers EROFS (403 on the admin API), and the server only lists the bucket.
+- Only `s3://` keeps empty directories, as `dir/` objects. A zero-byte `dir/` placeholder that `gs://` or `az://` lists above other keys is skipped. Symlinks are objects with the metadata `byeol-symlink: 1` on every scheme but `file://`.
+- Files over 64 MiB go up in parts of 16 MiB, larger for files over 156 GiB so 10,000 parts reach S3's 5 TiB, with at most 64 MiB of parts (or one part) in memory per upload. The object appears only when the last part is in; a failed upload is aborted. A crash mid-upload leaves the parts in the bucket: add a lifecycle rule that aborts incomplete multipart uploads after a day. Reads of bucket bytes are ranged, 1 MiB blocks.
+- A name that cannot be an object key (not UTF-8, a control character, a key over 1,024 bytes) stays on the disk and out of the bucket; a bucket key the tree cannot take (below a key that is a file, an empty or `.` segment) stays in the bucket and out of the disk. The disk status lists both under `plain.not_mirrored` and `plain.not_imported` (`key`, `reason`, at most 1,000 each, with `not_mirrored_count` and `not_imported_count`).
+- `POST /v1/disks/{id}/relist` lists the bucket now, brings what changed there in, and answers the disk status (409 for a disk that is not plain).
+
+### Importing an existing bucket
+
+A managed disk can start from what a bucket prefix already holds, the way Archil adds a disk over an existing bucket: `PUT /v1/disks/{id}` with `{"import": {"store": ..., "credentials": {...}}}`, the same fields as `plain` (no `exclude`). The disk keeps its files in Byeol's own format; the bucket is only the source.
+
+- The create lists the prefix and commits every object as a file (names, sizes, mtimes, empty `dir/` objects and symlinks as for a plain disk) before it answers, so the files show at once. A file reads its bytes from its object, by 1 MiB ranges through the read cache, on the condition that the object still has the etag listed. An object listed without an etag is left out, under `import.not_imported`. New writes go to the disk as for any managed disk.
+- A copier then puts each listed object whole into the server's store (`disks/<id>/import/obj/`, multipart above 16 MiB) with the SHA-256 of what it read (`import/sum/`), 8 at a time. A copied file reads from there; once every file is copied the import is `complete` and the disk no longer reads the bucket, nor needs its credentials. The disk stays open while the copy is under way. Credentials live in memory as for a plain disk: after a restart the copy waits until `PUT /v1/disks/{id}/credentials` sends them again.
+- `GET /v1/disks/{id}` shows `import`: `state` (`listing`, `copying`, `complete`), `files` and `bytes` listed, `files_done` and `bytes_done`, `errors` with `error_count`, `not_imported`, `credentials`, and `verified_at` and `source_deleted` once those happened.
+- Changes in the bucket after the listing are ignored: new keys never show, and the disk keeps the files as listed. An object changed or removed before its copy cannot be read any more: its file reads EIO, it is listed in `errors`, and the import does not complete.
+- Snapshots and branches taken during the import read the files they hold through the disk the import belongs to, from the copy once it is made, so they keep reading after the bucket's objects are gone. A branch reads a file not copied yet only while that disk is open with credentials.
+- `POST /v1/disks/{id}/import/verify` (409 until `complete`) checks every listed file: its checksum is recorded for the etag listed, its copy hashes to that checksum, and the bucket still holds the object with that etag and size. It answers `verified`, `matched`, `mismatched` (key and reason, at most 1,000) and `mismatched_count`.
+- `POST /v1/disks/{id}/import/delete-source` deletes the listed objects from the bucket, and nothing else under the prefix (`dir/` objects and symlink objects stay). It runs the verification first and refuses with 409 and the report unless every file matches; Byeol never deletes them otherwise. It answers `deleted`, and may be asked again after a delete that stopped half way. A write to one of those keys between its verification and its delete is lost with it: stop writers to the prefix first.
+
 At startup `byeol serve` prints a warning when the store is `file://` and when the data dir is on tmpfs or ramfs.
 
 ### Checkpoints, diffs and export
@@ -67,7 +92,7 @@ At startup `byeol serve` prints a warning when the store is `file://` and when t
 
 ### Access beyond the token
 
-- `PATCH /v1/disks/{id}` with `{"immutable": true}` makes a disk immutable: every writer ships what it holds first, then loses its lease and joins again read-only, and every change from a mount, the file API (409) or S3 (`AccessDenied`) is refused. Snapshots and reads go on. `{"immutable": false}` lets changes in again for mounts made from then on. The flag is kept in the disk's store and survives restarts; the disk status shows `"immutable": true`.
+- `PATCH /v1/disks/{id}` with `{"immutable": true}` makes a disk immutable: every writer ships what it holds first, then loses its lease and joins again read-only, and every change from a mount, the file API (403) or S3 (`AccessDenied`) is refused. Snapshots and reads go on. `{"immutable": false}` lets changes in again for mounts made from then on. The flag is kept in the disk's store and survives restarts; the disk status shows `"immutable": true`.
 - `PUT /v1/disks/{id}/network` with `{"allowed_ips": ["10.0.0.0/8", "192.168.1.7"]}` (at most 100, empty allows any) lets mounts in only from those networks. A live mount outside a new list ends at once. A token with the claim `anywhere` mounts from any address: Broods mints those for its sandboxes, whose addresses their provider picks. `GET /v1/disks/{id}/network` answers the list.
 - A token with the claim `once` (and a session `sub`) mounts once: the first mount that uses it takes the session, durably in the disk's store before it gets in, and from then on only that mount's connections (reconnects, readers, notifications) get in with it, also after a restart. The server keeps the session id, never the token. The disk status lists `consumed` sessions with their mount and time until their token expires. `byeol token <disk> <ttl> sub=<id> once` mints one; `anywhere` adds that claim.
 - A mount says its version after its `Hello`. `--min-client-version x.y.z` refuses older clients, and clients that do not say a version, with a message to upgrade; `--warn-client-version x.y.z` lets them in and the mount prints a warning that its version is deprecated.

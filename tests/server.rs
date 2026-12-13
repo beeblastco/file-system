@@ -3436,7 +3436,7 @@ fn immutable_disk_mounts_read_only_and_refuses_api_writes() {
             0
         );
         assert_eq!(reader.read(2, 0, 5), b"bytes", "{round}");
-        assert_eq!(put(&server), 409, "{round}");
+        assert_eq!(put(&server), 403, "{round}");
         assert_eq!(
             server.json("GET", "/v1/disks/main", None).1["immutable"],
             true

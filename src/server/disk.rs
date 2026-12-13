@@ -116,6 +116,8 @@ pub struct Collected {
 pub struct Disk {
     pub id: String,
     pub plain: Option<Plain>,
+    /// For a managed disk made over an existing bucket: the import of that bucket.
+    pub import: Option<Arc<super::import::Import>>,
     commit_kick: Notify,
     /// Commits and fsync latencies since the disk opened, for `/metrics`.
     pub counters: super::metrics::DiskCounters,
@@ -292,6 +294,7 @@ pub struct Shared {
     pub min_free: u64,
     /// The free space of `data_dir` and when it was read.
     pub free: Mutex<Option<(Instant, u64)>>,
+    pub imports: super::import::Registry,
 }
 
 impl Shared {
@@ -361,6 +364,8 @@ pub struct Status {
     pub limits: Option<DiskLimits>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plain: Option<plain::Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import: Option<super::import::Status>,
     /// Which tokens the disk refuses, for anyone that checks tokens of this disk itself.
     pub revoked: Revocation,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -852,7 +857,9 @@ impl Disk {
             }
         }
 
-        self.status().in_store && self.plain_pending() == 0
+        let importing = self.import.as_ref().is_some_and(|import| import.busy());
+
+        self.status().in_store && self.plain_pending() == 0 && !importing
     }
 
     /// Stops the disk's tasks and waits for them. Called once it is out of the server's map.
@@ -861,6 +868,9 @@ impl Disk {
         self.flush_kick.notify_one();
         if let Some(plain) = &self.plain {
             plain.changed();
+        }
+        if let Some(import) = &self.import {
+            import.changed();
         }
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
         for task in tasks {
@@ -1105,13 +1115,21 @@ impl Disk {
                 None => recover_from_store(shared, &store, id).await,
             }
         };
-        let (revoked, access, label, limits, from_store) = tokio::try_join!(
+        let import = async {
+            match &plain {
+                Some(_) => Ok(None),
+                None => super::import::load(shared, id).await,
+            }
+        };
+        let (revoked, access, label, limits, from_store, import) = tokio::try_join!(
             read_revoked(store.as_ref(), id),
             read_access(store.as_ref(), id),
             read_label(store.as_ref(), id),
             read_limits(store.as_ref(), id),
-            from_store
+            from_store,
+            import
         )?;
+        let import = import.map(Arc::new);
         let owner = OnceLock::new();
         let mut gc_horizon = 0;
         let mut recovered = match (&seed, from_store) {
@@ -1188,6 +1206,7 @@ impl Disk {
         let disk = Arc::new(Disk {
             id: id.to_string(),
             plain: plain,
+            import: import,
             commit_kick: Notify::new(),
             counters: Default::default(),
             connections: Arc::new(AtomicUsize::new(0)),
@@ -1243,6 +1262,13 @@ impl Disk {
         let mut tasks = vec![tokio::spawn(disk.clone().run_uploader())];
         if disk.plain.is_some() {
             tasks.push(tokio::spawn(plain::run(disk.clone())));
+        }
+        if let Some(import) = &disk.import {
+            let imports = &shared.imports;
+            let mut imports = imports.lock().unwrap_or_else(PoisonError::into_inner);
+            imports.insert(id.to_string(), Arc::downgrade(import));
+            let copier = super::import::run(disk.clone(), shared.store.clone());
+            tasks.push(tokio::spawn(copier));
         }
         *disk.tasks.lock().unwrap_or_else(PoisonError::into_inner) = tasks;
 
@@ -1387,16 +1413,16 @@ impl Disk {
         let bucket_end = view.bucket_end();
         let mut fetches = futures_util::stream::iter(missing)
             .map(|piece| async move {
-                let fetched = match (piece.extent.disk, &self.plain, &view.source) {
-                    (BUCKET, Some(plain), Some(source)) => {
-                        self.read_bucket(plain, source, &piece.extent, bucket_end)
+                let fetched = match (piece.extent.disk, &view.source) {
+                    (BUCKET, Some(source)) => {
+                        self.read_bucket(view, source, &piece.extent, bucket_end)
                             .await
                     }
-                    (BUCKET, _, _) => Err(storage(format!(
+                    (BUCKET, None) => Err(storage(format!(
                         "disk {}: a file points into a bucket it does not have",
                         self.id
                     ))),
-                    (disk, _, _) => self.fetch(&view.disks[disk as usize], &piece.extent).await,
+                    (disk, _) => self.fetch(&view.disks[disk as usize], &piece.extent).await,
                 };
                 (piece, fetched)
             })
@@ -1434,12 +1460,12 @@ impl Disk {
         let view = &view;
         let cold_blocks = futures_util::stream::iter(blocks)
             .map(|extent| async move {
-                let warmed = match (&self.plain, &view.source) {
-                    (Some(plain), Some(source)) => self
-                        .read_bucket(plain, source, &extent, view.bucket_end())
+                let warmed = match &view.source {
+                    Some(source) => self
+                        .read_bucket(view, source, &extent, view.bucket_end())
                         .await
                         .is_ok(),
-                    _ => false,
+                    None => false,
                 };
                 if warmed { 0 } else { extent.len }
             })
@@ -1836,6 +1862,7 @@ impl Disk {
                 label: self.label(),
                 limits: Some(self.limits()).filter(|limits| *limits != DiskLimits::default()),
                 plain: None,
+                import: self.import.as_ref().map(|import| import.status()),
                 revoked: (**self.revoked.borrow()).clone(),
                 immutable: access.immutable,
                 allowed_ips: access.allowed_ips.clone(),
@@ -2079,8 +2106,9 @@ impl Disk {
             Change::Ops(_, data) => data.iter().map(|part| part.len() as u64).sum(),
             _ => 0,
         };
-        if let Some(plain) = self.plain.as_ref().filter(|_| quota) {
-            plain.admit(data_bytes)?;
+        if let (Some(plain), Change::Ops(ops, _)) = (self.plain.as_ref().filter(|_| quota), &change)
+        {
+            plain.admit(ops, data_bytes)?;
         }
         let (created, inos) = self.append(state, change, origin, quota)?;
         if let Some(plain) = &self.plain {
@@ -2417,13 +2445,22 @@ impl Disk {
     /// bytes come from the bucket every time.
     async fn read_bucket(
         &self,
-        plain: &Plain,
+        view: &FileView,
         source: &Source,
         extent: &Extent,
         end: u64,
     ) -> Result<Vec<u8>, Refusal> {
+        let fetch = |block: Extent| async move {
+            match &self.plain {
+                Some(plain) => plain.read(&self.id, source, &block).await,
+                None => {
+                    let origin = view.disks.front();
+                    super::import::read(&self.shared, origin, source, &block).await
+                }
+            }
+        };
         let Some(etag) = &source.etag else {
-            return plain.read(&self.id, source, extent).await;
+            return fetch(*extent).await;
         };
         let start = extent.off / BUCKET_RANGE_BYTES * BUCKET_RANGE_BYTES;
         let block = Extent {
@@ -2443,7 +2480,7 @@ impl Disk {
             cache.touch_block(&self.id, id);
             return Ok(out);
         }
-        let bytes = plain.read(&self.id, source, &block).await?;
+        let bytes = fetch(block).await?;
         let kept = block_in_place(|| {
             let partial = path.with_extension("part");
             std::fs::create_dir_all(path.parent().context("block path has no parent")?)?;

@@ -13,7 +13,7 @@ namespace Byeol.Admin
 /-- `From<Refusal> for ApiError` (admin.rs:173). -/
 def status (errno : Nat) : Nat :=
   if errno = Errno.ENOENT then 404
-  else if errno = Errno.EACCES then 403
+  else if errno = Errno.EACCES ∨ errno = Errno.EROFS then 403
   else if errno = Errno.EBUSY ∨ errno = Errno.EEXIST ∨ errno = Errno.ENOTEMPTY then 409
   else if errno = Errno.E2BIG then 413
   else if errno = Errno.EAGAIN ∨ errno = Errno.ESTALE then 503

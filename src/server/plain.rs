@@ -10,6 +10,11 @@
 //! holding its target with the metadata `byeol-symlink: 1`, hard links are copies, and mode and
 //! owner are not kept.
 //!
+//! The bucket is `s3://` (AWS or any S3-compatible store, GCS by HMAC keys at its S3 endpoint),
+//! `gs://` (GCS with a service account key) or `az://account/container` (Azure Blob). Only `s3://`
+//! keeps empty directories as `dir/` objects. An anonymous bucket is read with no credentials and
+//! never written: every change to its disk is refused with EROFS.
+//!
 //! An object that a removed file still reads, because a mount holds that file, is not deleted
 //! until the mount lets go; before another file overwrites it, its bytes are copied to the data
 //! dir. Each round records durably which keys it is about to upload and the content tag of each,
@@ -27,16 +32,18 @@ use axum::http::{Method, StatusCode};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential};
+use object_store::azure::{AzureCredential, MicrosoftAzureBuilder};
 use object_store::client::{
     ClientOptions, DnsFuture, DnsResolver, HttpClient, HttpConnector, HttpRequestBody,
     ReqwestConnector,
 };
+use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
 use object_store::{
     Attribute, Attributes, GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutOptions, WriteMultipart,
+    PutOptions, StaticCredentialProvider, WriteMultipart,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +63,10 @@ use zeroize::{Zeroize, Zeroizing};
 /// The writer a listing commits as: what it brings in reflects the bucket, so no quota stops it.
 pub const BUCKET_WRITER: &str = "bucket";
 const CONFIG_FILE: &str = "plain.json";
+/// The region an `s3://` bucket is signed for when none is given and it names none itself.
+const DEFAULT_REGION: &str = "us-east-1";
+/// Where a `gs://` bucket is without an endpoint.
+const GCS_BASE_URL: &str = "https://storage.googleapis.com";
 /// How long the `crash-in-upload`, `pause-upload` and `pause-localize` test hooks hold an
 /// upload before its PUT, or a local copy before its first commit, to let a test act.
 const FAULT_PAUSE: Duration = Duration::from_secs(6);
@@ -67,19 +78,29 @@ const MAX_DIRTY: Duration = Duration::from_secs(600);
 /// S3 copies one object in one request up to this size.
 const MAX_COPY_BYTES: u64 = 5 << 30;
 const MAX_KEY_BYTES: usize = 1024;
+/// Entries of each not-mirrored list a status shows; the counts are whole.
+const MAX_LISTED: usize = 1_000;
+/// S3's cap on the parts of one upload, and on a part's size.
+const MAX_PARTS: u64 = 10_000;
+const MAX_PART_BYTES: u64 = 5 << 30;
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MIRRORS_AT_ONCE: usize = 16;
+/// The smallest part of a multipart upload; larger files get larger parts, see `part_bytes`.
 const PART_BYTES: usize = 16 << 20;
 const PROBES_AT_ONCE: usize = 32;
 /// After a change the mirror waits this long, so that a burst of commits makes one round.
 const SETTLE: Duration = Duration::from_secs(1);
 const SINGLE_PUT_BYTES: u64 = 64 << 20;
 const SYMLINK_METADATA: &str = "byeol-symlink";
+/// Bytes of parts one upload holds in memory at most, unless one part is larger.
+const UPLOAD_BUFFER_BYTES: u64 = 64 << 20;
 
-/// Where a plain disk's bucket is: `store` is `s3://bucket/prefix`, or `file:///abs/path` for
-/// tests. Kept in the disk's data dir; credentials never are. `exclude` holds key prefixes
-/// below `store`, each ending in `/`, that belong to someone else: the disk neither sees nor
-/// writes keys there.
+/// Where a plain disk's bucket is: `store` is `s3://bucket/prefix`, `gs://bucket/prefix`,
+/// `az://account/container/prefix`, or `file:///abs/path` for tests. Kept in the disk's data
+/// dir; credentials never are. `exclude` holds key prefixes below `store`, each ending in `/`,
+/// that belong to someone else: the disk neither sees nor writes keys there. `anonymous` reads
+/// a public bucket with no credentials and refuses every change. `bucket_region` is the region
+/// an `s3://` bucket answered at create when `region` was left out.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Config {
     pub store: String,
@@ -87,17 +108,29 @@ pub struct Config {
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anonymous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_region: Option<String>,
 }
 
-/// Keys for a plain disk's bucket as Broods sends them, as a rule short-lived role credentials.
-/// `expires_at` is in Unix seconds. They live in memory only, are never logged, and are wiped
-/// when dropped.
-#[derive(Clone, Deserialize)]
+/// Keys for a plain disk's bucket as Broods sends them. `s3://` takes an access key, as a rule
+/// short-lived role credentials; `gs://` a service account key (JSON); `az://` an account key,
+/// or an app's `tenant_id`, `client_id` and `client_secret`. `expires_at` is in Unix seconds.
+/// They live in memory only, are never logged, and are wiped when dropped.
+#[derive(Clone, Default, Deserialize)]
 pub struct Credentials {
+    #[serde(default)]
     pub access_key_id: String,
+    #[serde(default)]
     pub secret_access_key: String,
     pub session_token: Option<String>,
     pub expires_at: Option<u64>,
+    pub service_account_key: Option<String>,
+    pub account_key: Option<String>,
+    pub tenant_id: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
 }
 
 /// The bucket side of one plain disk. The mirror task in `run` does the bucket work; everyone
@@ -122,7 +155,13 @@ pub struct Plain {
     quiet: Duration,
     relist: AtomicBool,
     relist_every: Duration,
+    /// An anonymous bucket: the mirror only lists, and every change is refused.
+    read_only: bool,
     skipped: Mutex<HashSet<String>>,
+    /// Keys the latest listing found that the tree cannot take, with why.
+    not_imported: Mutex<BTreeMap<String, String>>,
+    /// The source of a managed disk's import (`import.rs`), not a plain disk's own bucket.
+    import: bool,
 }
 
 /// Which buckets this server lets a plain disk use beyond public endpoints: `file` for
@@ -134,15 +173,33 @@ pub struct Reach {
 }
 
 /// What a disk's status says about its bucket. `credentials` is `valid`, `expired` or
-/// `missing`; `pending` counts the objects that are behind the tree.
+/// `missing`; `pending` counts the objects that are behind the tree. `not_mirrored` are names
+/// on the disk that cannot be object keys, which stay on the disk only; `not_imported` are keys
+/// of the bucket the tree cannot take, which stay in the bucket only. Each lists at most
+/// `MAX_LISTED`, its count is whole.
 #[derive(Serialize)]
 pub struct Status {
     pub store: String,
     pub region: Option<String>,
     pub endpoint: Option<String>,
     pub exclude: Vec<String>,
+    pub anonymous: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket_region: Option<String>,
     pub credentials: &'static str,
     pub pending: usize,
+    pub not_mirrored: Vec<Skipped>,
+    pub not_mirrored_count: usize,
+    pub not_imported: Vec<Skipped>,
+    pub not_imported_count: usize,
+}
+
+/// A key that cannot go between the tree and the bucket, and why. A name that is not UTF-8
+/// shows with U+FFFD in its place.
+#[derive(Serialize)]
+pub struct Skipped {
+    pub key: String,
+    pub reason: String,
 }
 
 /// What a listing brought: an object that is new or changed, or a known one that is gone.
@@ -151,15 +208,51 @@ enum Arrival {
     Gone(String),
 }
 
-/// A client for the bucket, built from one set of credentials. `signer` is None for a
-/// `file://` bucket, which cannot hold `dir/` objects or metadata. `secrets` are the
-/// credential values, to cut out of any error text that might echo them.
+/// A client for the bucket, built from one set of credentials. `signer` writes `dir/` objects
+/// and is None but for a keyed `s3://` bucket. `metadata` is false for a `file://` bucket, which
+/// keeps none. `secrets` are the credential values, to cut out of any error text that might
+/// echo them.
 #[derive(Clone)]
-struct Bucket {
-    store: Arc<dyn ObjectStore>,
+pub(super) struct Bucket {
+    pub(super) store: Arc<dyn ObjectStore>,
     expires_at: Option<u64>,
     secrets: Arc<Zeroizing<Vec<String>>>,
     signer: Option<Signer>,
+    metadata: bool,
+}
+
+impl Credentials {
+    /// Every value that must never show in a log line, a service account key's private key
+    /// included.
+    fn secrets(&self) -> Vec<String> {
+        let key_parts = self
+            .service_account_key
+            .as_deref()
+            .and_then(|key| serde_json::from_str::<serde_json::Value>(key).ok())
+            .map(|key| {
+                ["private_key", "private_key_id"]
+                    .iter()
+                    .filter_map(|field| key[*field].as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let values = [
+            Some(&self.access_key_id),
+            Some(&self.secret_access_key),
+            self.session_token.as_ref(),
+            self.service_account_key.as_ref(),
+            self.account_key.as_ref(),
+            self.client_secret.as_ref(),
+        ];
+
+        values
+            .into_iter()
+            .flatten()
+            .cloned()
+            .chain(key_parts)
+            .filter(|value| !value.is_empty())
+            .collect()
+    }
 }
 
 impl Drop for Credentials {
@@ -167,6 +260,9 @@ impl Drop for Credentials {
         self.access_key_id.zeroize();
         self.secret_access_key.zeroize();
         self.session_token.zeroize();
+        self.service_account_key.zeroize();
+        self.account_key.zeroize();
+        self.client_secret.zeroize();
     }
 }
 
@@ -300,30 +396,87 @@ impl Plain {
             Err(error) => return Err(error.into()),
         };
         let config: Config = serde_json::from_slice(&bytes).context("bad plain.json")?;
-        let prefixes = Arc::new(Prefixes::new(&config.exclude));
-        let bucket = match config.store.starts_with("file://") {
-            true => Some(connect(&config, None, shared.plain_reach)?),
-            false => None,
-        };
 
-        Ok(Some(Plain {
-            reach: shared.plain_reach,
-            backlog: AtomicU64::new(0),
-            backlog_cap: shared.plain_backlog_cap,
-            config: Mutex::new(config),
-            prefixes: Mutex::new(prefixes),
-            exclude_lock: tokio::sync::Mutex::new(()),
-            config_path: config_path(shared, id),
-            bucket: Mutex::new(bucket),
-            gate: tokio::sync::Mutex::new(()),
-            hurry: AtomicBool::new(false),
-            kick: Notify::new(),
-            listed_at: Mutex::new(None),
-            quiet: shared.plain_quiet,
-            relist: AtomicBool::new(false),
-            relist_every: shared.plain_relist,
-            skipped: Mutex::new(HashSet::new()),
-        }))
+        Plain::build(shared, config, config_path(shared, id), false).map(Some)
+    }
+
+    /// The bucket an import reads from: it is only listed once and read, never mirrored to.
+    pub fn import_source(shared: &Shared, config: Config) -> anyhow::Result<Plain> {
+        Plain::build(shared, config, PathBuf::new(), true)
+    }
+
+    /// Lists the bucket once and commits what it holds into `disk`, a managed disk, as the
+    /// writer `bucket`: each file reads its bytes from its object, if it still has the etag
+    /// listed. Returns each file taken as `(key, etag, size)`. A file without an etag is not
+    /// taken, so a read can never get bytes of another version.
+    pub async fn import_into(&self, disk: &Disk) -> anyhow::Result<Vec<(String, String, u64)>> {
+        let bucket = self
+            .bucket()
+            .map_err(|why| anyhow::anyhow!("credentials are {why}"))?;
+        let _gate = self.gate.lock().await;
+        let listed = async {
+            let listed: Vec<ObjectMeta> = bucket.store.list(None).try_collect().await?;
+
+            arrivals(&bucket, &disk.head().0, listed, self.markers()).await
+        };
+        let listed = listed
+            .await
+            .map_err(|error| anyhow::anyhow!(bucket.scrub(format!("{error:#}"))))?;
+        let mut not_imported = BTreeMap::new();
+        let mut taken = Vec::new();
+        for arrival in listed {
+            match &arrival {
+                Arrival::Arrived(key, Found::File { etag: None, .. }) => {
+                    not_imported.insert(key.clone(), "the store gave no etag".to_string());
+                }
+                _ => taken.push(arrival),
+            }
+        }
+        let mut files = Vec::new();
+        for batch in taken.chunks(IMPORT_BATCH) {
+            let (_, skipped) = import_ops(&disk.head().0, batch, now_ns());
+            let left_out: HashSet<&String> = skipped.iter().map(|(key, _)| key).collect();
+            for arrival in batch {
+                if let Arrival::Arrived(
+                    key,
+                    Found::File {
+                        etag: Some(etag),
+                        size,
+                        ..
+                    },
+                ) = arrival
+                    && !left_out.contains(key)
+                {
+                    files.push((key.clone(), etag.clone(), *size));
+                }
+            }
+            self.log_skipped(&disk.id, skipped.clone(), "was not imported");
+            not_imported.extend(skipped);
+            let id = disk.last_commit(BUCKET_WRITER) + 1;
+            disk.commit_shared(Some((BUCKET_WRITER, id)), |table| {
+                let (mut ops, _) = import_ops(table, batch, now_ns());
+                ops.retain(|op| !op.is_bookkeeping());
+
+                Ok(Change::Ops(ops, Vec::new()))
+            })
+            .await
+            .map_err(refused)?;
+        }
+        *lock(&self.not_imported) = not_imported;
+
+        Ok(files)
+    }
+
+    /// Keys the latest listing found that the tree cannot take, with why: at most `MAX_LISTED`
+    /// and the whole count.
+    pub fn not_imported(&self) -> (Vec<Skipped>, usize) {
+        let not_imported = lock(&self.not_imported);
+        let listed = not_imported
+            .iter()
+            .take(MAX_LISTED)
+            .map(|(key, why)| skipped_entry((key.clone(), why.clone())));
+
+        (listed.collect(), not_imported.len())
     }
 
     /// Bytes of a bucket extent, from the object `source` names. Refused with EIO when the
@@ -354,7 +507,12 @@ impl Plain {
             Err(
                 object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. },
             ) => {
-                if !self.relist.swap(true, Ordering::SeqCst) {
+                if self.import {
+                    eprintln!(
+                        "byeol: disk {disk}: {} changed in the bucket before it was imported",
+                        source.key
+                    );
+                } else if !self.relist.swap(true, Ordering::SeqCst) {
                     eprintln!(
                         "byeol: disk {disk}: {} changed in the bucket since it was listed, reads of it fail until the listing that follows now",
                         source.key
@@ -401,8 +559,21 @@ impl Plain {
     }
 
     /// Refuses `bytes` more data while the bucket is `backlog_cap` behind, so one disk's
-    /// writers cannot fill the data dir faster than its bucket takes uploads.
-    pub fn admit(&self, bytes: u64) -> Result<(), Refusal> {
+    /// writers cannot fill the data dir faster than its bucket takes uploads. On an anonymous
+    /// bucket refuses every op that changes the tree; a read's atime and bookkeeping pass.
+    pub fn admit(&self, ops: &[LogOp], bytes: u64) -> Result<(), Refusal> {
+        let changes = ops.iter().any(|op| {
+            !matches!(
+                op,
+                LogOp::Plain(_) | LogOp::Change(Op::Accessed { .. }) | LogOp::Reserve { .. }
+            )
+        });
+        if self.read_only && changes {
+            return Err(Refusal::new(
+                libc::EROFS,
+                "the bucket was given without credentials: the disk is read-only",
+            ));
+        }
         if bytes > 0 && self.backlog.load(Ordering::SeqCst).saturating_add(bytes) > self.backlog_cap
         {
             return Err(Refusal::new(
@@ -437,7 +608,7 @@ impl Plain {
     pub fn status(&self, table: &Table) -> Status {
         let config = self.config();
         let prefixes = self.prefixes();
-        let (wants, _) = desired(table, self.markers(), &prefixes);
+        let (wants, skipped) = desired(table, self.markers(), &prefixes);
         let behind = wants
             .iter()
             .filter(|(key, want)| !clean(table, key, want))
@@ -447,19 +618,66 @@ impl Plain {
             .keys()
             .filter(|key| !wants.contains_key(*key) && !prefixes.hides(key))
             .count();
+        let not_mirrored_count = skipped.len();
+        let not_mirrored = skipped.into_iter().take(MAX_LISTED).map(skipped_entry);
+        let (not_imported, not_imported_count) = self.not_imported();
 
         Status {
             store: config.store,
             region: config.region,
             endpoint: config.endpoint,
             exclude: config.exclude,
+            anonymous: config.anonymous,
+            bucket_region: config.bucket_region,
             credentials: self.bucket().err().unwrap_or("valid"),
             pending: behind + extra,
+            not_mirrored: not_mirrored.collect(),
+            not_mirrored_count: not_mirrored_count,
+            not_imported: not_imported,
+            not_imported_count: not_imported_count,
         }
     }
 
+    /// A plain disk's bucket side from its config, or with `import` an import's source. A
+    /// `file://` or anonymous bucket needs no credentials and opens at once.
+    fn build(
+        shared: &Shared,
+        config: Config,
+        config_path: PathBuf,
+        import: bool,
+    ) -> anyhow::Result<Plain> {
+        let prefixes = Arc::new(Prefixes::new(&config.exclude));
+        let bucket = match config.store.starts_with("file://") || config.anonymous {
+            true => Some(connect(&config, None, shared.plain_reach)?),
+            false => None,
+        };
+        let read_only = config.anonymous;
+
+        Ok(Plain {
+            reach: shared.plain_reach,
+            backlog: AtomicU64::new(0),
+            backlog_cap: shared.plain_backlog_cap,
+            config: Mutex::new(config),
+            prefixes: Mutex::new(prefixes),
+            exclude_lock: tokio::sync::Mutex::new(()),
+            config_path: config_path,
+            bucket: Mutex::new(bucket),
+            gate: tokio::sync::Mutex::new(()),
+            hurry: AtomicBool::new(false),
+            kick: Notify::new(),
+            listed_at: Mutex::new(None),
+            quiet: shared.plain_quiet,
+            relist: AtomicBool::new(false),
+            relist_every: shared.plain_relist,
+            read_only: read_only,
+            skipped: Mutex::new(HashSet::new()),
+            not_imported: Mutex::new(BTreeMap::new()),
+            import: import,
+        })
+    }
+
     /// The client for the bucket, or why there is none: credentials `missing` or `expired`.
-    fn bucket(&self) -> Result<Bucket, &'static str> {
+    pub(super) fn bucket(&self) -> Result<Bucket, &'static str> {
         let bucket = lock(&self.bucket).clone().ok_or("missing")?;
         if bucket.expires_at.is_some_and(|at| at <= unix_now()) {
             return Err("expired");
@@ -478,10 +696,9 @@ impl Plain {
         }
     }
 
-    /// True when the bucket keeps empty directories as `dir/` objects: every bucket but a
-    /// `file://` one.
+    /// True when the bucket keeps empty directories as `dir/` objects: an `s3://` one.
     fn markers(&self) -> bool {
-        !lock(&self.config).store.starts_with("file://")
+        lock(&self.config).store.starts_with("s3://")
     }
 
     /// Lists the whole bucket and commits what changed there, as the writer `bucket`. Called
@@ -498,8 +715,10 @@ impl Plain {
         self.relist.store(false, Ordering::SeqCst);
         let (table, _) = disk.head();
         let arrivals = arrivals(bucket, &table, listed, self.markers()).await?;
+        let mut not_imported = BTreeMap::new();
         for batch in arrivals.chunks(IMPORT_BATCH) {
             let (ops, skipped) = import_ops(&disk.head().0, batch, now_ns());
+            not_imported.extend(skipped.iter().cloned());
             self.log_skipped(&disk.id, skipped, "was not imported");
             if ops.is_empty() {
                 continue;
@@ -514,6 +733,7 @@ impl Plain {
             .await
             .map_err(refused)?;
         }
+        *lock(&self.not_imported) = not_imported;
         let settled: Vec<LogOp> = disk
             .head()
             .0
@@ -544,6 +764,14 @@ impl Plain {
             || listed_at.is_none_or(|at| at.elapsed() >= self.relist_every)
         {
             self.relist(disk, bucket).await?;
+        }
+        let listing = |listed_at: Option<Instant>| {
+            listed_at.map_or(Duration::ZERO, |at| {
+                self.relist_every.saturating_sub(at.elapsed())
+            })
+        };
+        if self.read_only {
+            return Ok(Some(listing(*lock(&self.listed_at))));
         }
         let hurry = self.hurry.swap(false, Ordering::SeqCst);
         let (head, _) = disk.head();
@@ -626,9 +854,7 @@ impl Plain {
             localize(disk, *ino).await?;
             return Ok(None);
         }
-        let listing = listed_at.map_or(Duration::ZERO, |at| {
-            self.relist_every.saturating_sub(at.elapsed())
-        });
+        let listing = listing(listed_at);
         let due = plan
             .next_due
             .map(|due| Duration::from_nanos(due.saturating_sub(now).max(0) as u64));
@@ -639,13 +865,8 @@ impl Plain {
 
 impl Bucket {
     /// Error text with every credential value cut out.
-    fn scrub(&self, text: impl std::fmt::Display) -> String {
-        let mut text = text.to_string();
-        for secret in self.secrets.iter().filter(|secret| !secret.is_empty()) {
-            text = text.replace(secret.as_str(), "[redacted]");
-        }
-
-        text
+    pub(super) fn scrub(&self, text: impl std::fmt::Display) -> String {
+        scrub(&self.secrets, text)
     }
 }
 
@@ -682,34 +903,60 @@ impl Want {
 }
 
 /// Checks a plain config and writes it into the data dir of the new disk `id`, durably, before
-/// the disk's seed. With credentials the bucket is listed once first, so a wrong store or wrong
-/// keys are refused before anything is made.
+/// the disk's seed. An `s3://` bucket without a region is asked for its own first. The bucket
+/// is listed once, so a wrong store or wrong keys are refused before anything is made.
 pub async fn create(
     shared: &Shared,
     id: &str,
     config: &Config,
     credentials: Option<&Credentials>,
 ) -> anyhow::Result<()> {
-    let bucket = connect(config, credentials, shared.plain_reach)?;
+    let config = check_bucket(shared, config, credentials).await?;
+
+    block_in_place(|| write_config(&config_path(shared, id), &config))
+}
+
+/// Checks that the bucket of `config` is one this server may reach and can be listed with
+/// `credentials`, and answers the config with the region it found for an `s3://` bucket.
+pub async fn check_bucket(
+    shared: &Shared,
+    config: &Config,
+    credentials: Option<&Credentials>,
+) -> anyhow::Result<Config> {
+    let reach = shared.plain_reach;
+    let bucket = connect(config, credentials, reach)?;
     if let Some(host) = config.endpoint.as_deref().and_then(|endpoint| {
         url::Url::parse(endpoint)
             .ok()?
             .host_str()
             .map(str::to_string)
-    }) && !shared.plain_reach.private
+    }) && !reach.private
     {
         PublicOnly
             .resolve(host.trim_matches(['[', ']']))
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
     }
+    let mut config = config.clone();
+    config.bucket_region = None;
+    let bucket = match config.store.starts_with("s3://") && config.region.is_none() {
+        true => {
+            config.bucket_region = bucket_region(&config, credentials, reach)
+                .await
+                .map_err(|error| anyhow::anyhow!(bucket.scrub(format!("{error:#}"))))?;
+            connect(&config, credentials, reach)?
+        }
+        false => bucket,
+    };
     if let Err(error) = bucket.store.list_with_delimiter(None).await {
-        bail!(
-            "the bucket cannot be listed with these credentials: {}",
-            bucket.scrub(error)
-        );
+        let how = match config.anonymous {
+            true => "without credentials",
+            false => "with these credentials",
+        };
+        bail!("the bucket cannot be listed {how}: {}", bucket.scrub(error));
     }
-    block_in_place(|| write_config(&config_path(shared, id), config))
+
+    Ok(config)
 }
 
 /// Refuses an `exclude` list unless each entry is a key prefix below the store that ends in
@@ -828,6 +1075,9 @@ async fn arrivals(
             .is_some_and(|next| next.starts_with(&marker));
         let repeated = seen.contains(&key);
         let known_marker = table.objects.contains_key(&marker) && !table.objects.contains_key(&key);
+        if !markers && meta.size == 0 && (repeated || below) {
+            continue;
+        }
         if markers && meta.size == 0 && (repeated || below || known_marker) {
             if seen.insert(marker.clone()) && !table.objects.contains_key(&marker) {
                 arrived.push(Arrival::Arrived(marker, Found::Marker));
@@ -836,7 +1086,7 @@ async fn arrivals(
         }
         seen.insert(key.clone());
         let known = table.objects.get(&key);
-        if known.is_some_and(|known| known.etag == meta.e_tag) {
+        if known.is_some_and(|known| same_etag(&known.etag, &meta.e_tag)) {
             continue;
         }
         let small = meta.size > 0 && meta.size <= table::MAX_TARGET_BYTES as u64;
@@ -1003,6 +1253,67 @@ fn arrival_ops(
     emit(table, ops, LogOp::Plain(stored))
 }
 
+/// The signing key of `keys`, for object_store and for the requests it cannot make.
+fn aws_credential(keys: &Credentials) -> AwsCredential {
+    AwsCredential {
+        key_id: keys.access_key_id.clone(),
+        secret_key: keys.secret_access_key.clone(),
+        token: keys.session_token.clone(),
+    }
+}
+
+/// An `az://account/container/prefix` store, with the account key or an app's client secret,
+/// or anonymous with neither. `endpoint` replaces `https://<account>.blob.core.windows.net`.
+fn azure_store(
+    config: &Config,
+    url: &url::Url,
+    keys: Option<&Credentials>,
+    reach: Reach,
+) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    let account = url
+        .host_str()
+        .context("the store names no storage account")?;
+    let path = url.path().trim_matches('/');
+    let (container, prefix) = path.split_once('/').unwrap_or((path, ""));
+    if container.is_empty() {
+        bail!("the store names no container: use az://account/container/prefix");
+    }
+    let mut builder = MicrosoftAzureBuilder::new()
+        .with_client_options(client_options(config, reach)?)
+        .with_account(account)
+        .with_container_name(container);
+    if let Some(endpoint) = &config.endpoint {
+        builder = builder.with_endpoint(endpoint.clone());
+    }
+    builder = match keys {
+        None => {
+            let nobody = AzureCredential::BearerToken(String::new());
+            builder
+                .with_skip_signature(true)
+                .with_credentials(Arc::new(StaticCredentialProvider::new(nobody)))
+        }
+        Some(Credentials {
+            account_key: Some(key),
+            ..
+        }) => builder
+            .with_access_key(key)
+            .with_credential_type("access_key"),
+        Some(Credentials {
+            tenant_id: Some(tenant),
+            client_id: Some(client),
+            client_secret: Some(secret),
+            ..
+        }) => builder
+            .with_client_secret_authorization(client, secret, tenant)
+            .with_credential_type("client_secret"),
+        Some(_) => bail!(
+            "an az:// store needs an account_key, or a tenant_id, client_id and client_secret"
+        ),
+    };
+
+    prefixed(Arc::new(builder.build()?), prefix)
+}
+
 /// Bytes of the files in `wants` that the bucket does not hold as the tree has them.
 fn behind_bytes(table: &Table, wants: &BTreeMap<String, Want>) -> u64 {
     let behind = wants.iter().filter(|(key, want)| !clean(table, key, want));
@@ -1023,6 +1334,45 @@ fn bookkeep(disk: &Disk, ops: Vec<LogOp>) -> anyhow::Result<()> {
         .map_err(refused)?;
 
     Ok(())
+}
+
+/// The region an `s3://` bucket names in `x-amz-bucket-region` when asked with a HEAD, signed
+/// for the default region when there are keys. None when it names none, as some S3-compatible
+/// stores do.
+async fn bucket_region(
+    config: &Config,
+    credentials: Option<&Credentials>,
+    reach: Reach,
+) -> anyhow::Result<Option<String>> {
+    let url = url::Url::parse(&config.store).context("the store is not a URL")?;
+    let name = url.host_str().context("the store names no bucket")?;
+    let base = match &config.endpoint {
+        Some(endpoint) => format!("{}/{name}", endpoint.trim_end_matches('/')),
+        None => format!("https://s3.amazonaws.com/{name}"),
+    };
+    let mut request = axum::http::Request::builder()
+        .method(Method::HEAD)
+        .uri(base)
+        .header(axum::http::header::CONTENT_LENGTH, 0)
+        .body(HttpRequestBody::from(Vec::new()))?;
+    if let Some(keys) = credentials.filter(|_| !config.anonymous) {
+        AwsAuthorizer::new(&aws_credential(keys), "s3", DEFAULT_REGION)
+            .try_authorize(&mut request, None)?;
+    }
+    let client = ReqwestConnector::default().connect(&client_options(config, reach)?)?;
+    let response = client.execute(request).await?;
+    let region = response
+        .headers()
+        .get("x-amz-bucket-region")
+        .and_then(|value| value.to_str().ok())
+        .filter(|region| {
+            (1..=32).contains(&region.len())
+                && region
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        });
+
+    Ok(region.map(str::to_string))
 }
 
 /// True when the bucket holds `want` at `key` as the tree has it now. A file is in the bucket
@@ -1052,6 +1402,24 @@ fn clean(table: &Table, key: &str, want: &Want) -> bool {
         (Want::Marker { .. }, _) => true,
         _ => false,
     }
+}
+
+/// HTTP options for a bucket client: plain HTTP only to an `http://` endpoint and, unless
+/// `reach.private`, public addresses only.
+fn client_options(config: &Config, reach: Reach) -> anyhow::Result<ClientOptions> {
+    let plain_http = config
+        .endpoint
+        .as_deref()
+        .is_some_and(|endpoint| endpoint.starts_with("http://"));
+    let mut options = ClientOptions::new().with_allow_http(plain_http);
+    if !reach.private {
+        if let Some(endpoint) = &config.endpoint {
+            refuse_private_literal(endpoint)?;
+        }
+        options = options.with_dns_resolver(Arc::new(PublicOnly));
+    }
+
+    Ok(options)
 }
 
 /// Commits `op` with `data` to file `ino` while it still has ctime `ctime_ns`, checked under the
@@ -1089,26 +1457,26 @@ fn config_path(shared: &Shared, id: &str) -> PathBuf {
     shared.cache.disk_dir(id).join(CONFIG_FILE)
 }
 
-/// A client for the bucket of `config`. An `s3://` bucket needs credentials, and gets only
-/// those: nothing comes from the server's environment. `reach` says which buckets are allowed.
+/// A client for the bucket of `config`. A bucket needs credentials unless it is anonymous or
+/// `file://`, and gets only those: nothing comes from the server's environment. `reach` says
+/// which buckets are allowed.
 fn connect(
     config: &Config,
     credentials: Option<&Credentials>,
     reach: Reach,
 ) -> anyhow::Result<Bucket> {
     let url = url::Url::parse(&config.store).context("the store is not a URL")?;
-    let prefix = url.path().trim_matches('/').to_string();
     let expires_at = credentials.and_then(|credentials| credentials.expires_at);
-    let secrets = credentials.map_or_else(Vec::new, |credentials| {
-        let token = credentials.session_token.iter().cloned();
-        let keys = [
-            credentials.access_key_id.clone(),
-            credentials.secret_access_key.clone(),
-        ];
-
-        keys.into_iter().chain(token).collect()
-    });
-    match url.scheme() {
+    let secrets = credentials.map_or_else(Vec::new, Credentials::secrets);
+    if config.anonymous && credentials.is_some() {
+        bail!("an anonymous bucket takes no credentials");
+    }
+    let keys = match (url.scheme(), credentials, config.anonymous) {
+        ("file", ..) | (_, _, true) => None,
+        (scheme, None, false) => bail!("a {scheme}:// store needs credentials"),
+        (_, Some(keys), false) => Some(keys),
+    };
+    let built: anyhow::Result<(Arc<dyn ObjectStore>, Option<Signer>)> = match url.scheme() {
         "file" if !reach.file => {
             bail!(
                 "this server takes no file:// bucket for a plain disk: start it with --allow-file-plain"
@@ -1118,75 +1486,27 @@ fn connect(
             std::fs::create_dir_all(url.path())?;
             let root = std::fs::canonicalize(url.path())?;
             let local = LocalFileSystem::new_with_prefix(root)?.with_automatic_cleanup(true);
-
-            Ok(Bucket {
-                store: Arc::new(local),
-                expires_at: expires_at,
-                secrets: Arc::new(Zeroizing::new(secrets)),
-                signer: None,
-            })
+            Ok((Arc::new(local), None))
         }
-        "s3" => {
-            let credentials = credentials.context("an s3:// store needs credentials")?;
-            let name = url.host_str().context("the store names no bucket")?;
-            let region = config.region.as_deref().unwrap_or("us-east-1");
-            let plain_http = config
-                .endpoint
-                .as_deref()
-                .is_some_and(|endpoint| endpoint.starts_with("http://"));
-            let mut options = ClientOptions::new().with_allow_http(plain_http);
-            if !reach.private {
-                if let Some(endpoint) = &config.endpoint {
-                    refuse_private_literal(endpoint)?;
-                }
-                options = options.with_dns_resolver(Arc::new(PublicOnly));
-            }
-            let mut builder = AmazonS3Builder::new()
-                .with_client_options(options.clone())
-                .with_bucket_name(name)
-                .with_region(region)
-                .with_access_key_id(&credentials.access_key_id)
-                .with_secret_access_key(&credentials.secret_access_key)
-                .with_allow_http(plain_http);
-            if let Some(token) = &credentials.session_token {
-                builder = builder.with_token(token);
-            }
-            if let Some(endpoint) = &config.endpoint {
-                builder = builder.with_endpoint(endpoint);
-            }
-            let s3: Arc<dyn ObjectStore> = Arc::new(builder.build()?);
-            let store: Arc<dyn ObjectStore> = match prefix.is_empty() {
-                true => s3,
-                false => Arc::new(PrefixStore::new(s3, Path::parse(&prefix)?)),
-            };
-            let base = match &config.endpoint {
-                Some(endpoint) => format!("{}/{name}", endpoint.trim_end_matches('/')),
-                None => format!("https://s3.{region}.amazonaws.com/{name}"),
-            };
-            let client = ReqwestConnector::default().connect(&options)?;
-            let signer = Signer {
-                client: client,
-                credential: Arc::new(AwsCredential {
-                    key_id: credentials.access_key_id.clone(),
-                    secret_key: credentials.secret_access_key.clone(),
-                    token: credentials.session_token.clone(),
-                }),
-                region: region.to_string(),
-                base: base,
-                prefix: prefix,
-            };
-
-            Ok(Bucket {
-                store: store,
-                expires_at: expires_at,
-                secrets: Arc::new(Zeroizing::new(secrets)),
-                signer: Some(signer),
-            })
-        }
+        "s3" => s3_store(config, &url, keys, reach),
+        "gs" => gcs_store(config, &url, keys, reach).map(|store| (store, None)),
+        "az" => azure_store(config, &url, keys, reach).map(|store| (store, None)),
         other => {
-            bail!("store scheme {other} is not supported for a plain disk: use s3:// or file://")
+            bail!(
+                "store scheme {other} is not supported for a plain disk: use s3://, gs://, az:// or file://"
+            )
         }
-    }
+    };
+    let (store, signer) =
+        built.map_err(|error| anyhow::anyhow!(scrub(&secrets, format!("{error:#}"))))?;
+
+    Ok(Bucket {
+        store: store,
+        expires_at: expires_at,
+        secrets: Arc::new(Zeroizing::new(secrets)),
+        signer: signer,
+        metadata: url.scheme() != "file",
+    })
 }
 
 /// Puts `source`'s object at `to` with a copy inside the bucket, after checking it is still the
@@ -1194,7 +1514,7 @@ fn connect(
 async fn copy(bucket: &Bucket, source: &Source, to: &Path) -> anyhow::Result<Option<ObjectMeta>> {
     let from = object_path(&source.key)?;
     let current = bucket.store.head(&from).await?;
-    if current.e_tag != source.etag {
+    if !same_etag(&current.e_tag, &source.etag) {
         bail!("{} changed in the bucket since it was listed", source.key);
     }
     if current.size > MAX_COPY_BYTES {
@@ -1271,11 +1591,16 @@ fn desired(
                 true => shown.to_string(),
                 false => format!("{prefix}/{shown}"),
             };
-            let invalid = std::str::from_utf8(name).is_err()
-                || name.iter().any(u8::is_ascii_control)
-                || key.len() > MAX_KEY_BYTES;
-            if invalid {
-                skipped.push((key, "the name cannot be an object key".to_string()));
+            let invalid = match () {
+                _ if std::str::from_utf8(name).is_err() => Some("the name is not UTF-8"),
+                _ if name.iter().any(u8::is_ascii_control) => {
+                    Some("the name holds a control character")
+                }
+                _ if key.len() > MAX_KEY_BYTES => Some("the key is longer than 1,024 bytes"),
+                _ => None,
+            };
+            if let Some(why) = invalid {
+                skipped.push((key, why.to_string()));
                 continue;
             }
             if prefixes.hides(&key) {
@@ -1339,6 +1664,38 @@ fn found_file(meta: &ObjectMeta) -> Found {
         modified_ns: meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
         size: meta.size,
     }
+}
+
+/// A `gs://bucket/prefix` store on GCS's own API, with a service account key, or anonymous
+/// with none. `endpoint`, or else GCS itself, replaces any base URL the key names.
+fn gcs_store(
+    config: &Config,
+    url: &url::Url,
+    keys: Option<&Credentials>,
+    reach: Reach,
+) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    let name = url.host_str().context("the store names no bucket")?;
+    let builder = GoogleCloudStorageBuilder::new()
+        .with_client_options(client_options(config, reach)?)
+        .with_bucket_name(name)
+        .with_base_url(config.endpoint.as_deref().unwrap_or(GCS_BASE_URL));
+    let builder = match keys {
+        None => {
+            let nobody = GcpCredential {
+                bearer: String::new(),
+            };
+            builder
+                .with_skip_signature(true)
+                .with_credentials(Arc::new(StaticCredentialProvider::new(nobody)))
+        }
+        Some(keys) => builder.with_service_account_key(
+            keys.service_account_key
+                .as_deref()
+                .context("a gs:// store needs a service_account_key")?,
+        ),
+    };
+
+    prefixed(Arc::new(builder.build()?), url.path().trim_matches('/'))
 }
 
 /// Adds to `ops` what follows from `key` leaving the bucket: the entry goes when the tree has
@@ -1546,8 +1903,16 @@ fn now_ns() -> i64 {
 
 /// The object_store path of a key, without the escaping `Path::from` would add, so the object
 /// is at exactly `prefix/key`.
-fn object_path(key: &str) -> anyhow::Result<Path> {
+pub(super) fn object_path(key: &str) -> anyhow::Result<Path> {
     Ok(Path::parse(key)?)
+}
+
+/// The part size for an upload of `size` bytes: `PART_BYTES`, or more in whole MiB so the
+/// upload fits in S3's 10,000 parts, up to S3's largest part.
+pub(super) fn part_bytes(size: u64) -> u64 {
+    let needed = size.div_ceil(MAX_PARTS).next_multiple_of(1 << 20);
+
+    needed.clamp(PART_BYTES as u64, MAX_PART_BYTES)
 }
 
 /// Decides what a round does: deletes the objects the tree no longer has and nothing reads,
@@ -1617,6 +1982,14 @@ fn plan(
     plan
 }
 
+/// `store` below `prefix`, or `store` itself for an empty prefix.
+fn prefixed(store: Arc<dyn ObjectStore>, prefix: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    Ok(match prefix.is_empty() {
+        true => store,
+        false => Arc::new(PrefixStore::new(store, Path::parse(prefix)?)),
+    })
+}
+
 /// Finds out what a small or empty object is: a symlink, a file, or a `dir/` object. None when
 /// it went away meanwhile.
 async fn probe(bucket: &Bucket, meta: ObjectMeta) -> anyhow::Result<Option<(String, Found)>> {
@@ -1680,6 +2053,94 @@ fn root_owner(table: &Table) -> Result<Owner, Refusal> {
     })
 }
 
+/// An `s3://bucket/prefix` store and the signer for its `dir/` objects; with no keys an
+/// anonymous one, which signs nothing and has no signer. The region is the one given, else the
+/// one the bucket named at create, else `DEFAULT_REGION`.
+fn s3_store(
+    config: &Config,
+    url: &url::Url,
+    keys: Option<&Credentials>,
+    reach: Reach,
+) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<Signer>)> {
+    let name = url.host_str().context("the store names no bucket")?;
+    let prefix = url.path().trim_matches('/').to_string();
+    let region = config
+        .region
+        .as_deref()
+        .or(config.bucket_region.as_deref())
+        .unwrap_or(DEFAULT_REGION);
+    let options = client_options(config, reach)?;
+    let mut builder = AmazonS3Builder::new()
+        .with_client_options(options.clone())
+        .with_bucket_name(name)
+        .with_region(region);
+    if let Some(endpoint) = &config.endpoint {
+        builder = builder.with_endpoint(endpoint);
+    }
+    let Some(keys) = keys else {
+        let nobody = AwsCredential {
+            key_id: String::new(),
+            secret_key: String::new(),
+            token: None,
+        };
+        let builder = builder
+            .with_skip_signature(true)
+            .with_credentials(Arc::new(StaticCredentialProvider::new(nobody)));
+        return Ok((prefixed(Arc::new(builder.build()?), &prefix)?, None));
+    };
+    if keys.access_key_id.is_empty() || keys.secret_access_key.is_empty() {
+        bail!("an s3:// store needs an access_key_id and a secret_access_key");
+    }
+    builder = builder
+        .with_access_key_id(&keys.access_key_id)
+        .with_secret_access_key(&keys.secret_access_key);
+    if let Some(token) = &keys.session_token {
+        builder = builder.with_token(token);
+    }
+    let store = prefixed(Arc::new(builder.build()?), &prefix)?;
+    let base = match &config.endpoint {
+        Some(endpoint) => format!("{}/{name}", endpoint.trim_end_matches('/')),
+        None => format!("https://s3.{region}.amazonaws.com/{name}"),
+    };
+    let signer = Signer {
+        client: ReqwestConnector::default().connect(&options)?,
+        credential: Arc::new(aws_credential(keys)),
+        region: region.to_string(),
+        base: base,
+        prefix: prefix,
+    };
+
+    Ok((store, Some(signer)))
+}
+
+/// True when two etags name the same object version. Azure quotes an etag in some answers
+/// and not in others.
+fn same_etag(a: &Option<String>, b: &Option<String>) -> bool {
+    let bare = |etag: &Option<String>| {
+        etag.as_deref()
+            .map(|etag| etag.trim_matches('"').to_string())
+    };
+
+    bare(a) == bare(b)
+}
+
+/// `text` with every value of `secrets` cut out.
+fn scrub(secrets: &[String], text: impl std::fmt::Display) -> String {
+    let mut text = text.to_string();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        text = text.replace(secret.as_str(), "[redacted]");
+    }
+
+    text
+}
+
+fn skipped_entry((key, reason): (String, String)) -> Skipped {
+    Skipped {
+        key: key,
+        reason: reason,
+    }
+}
+
 /// The files that read bucket bytes, by the key of the object they read them from.
 fn sources(table: &Table) -> HashMap<String, Vec<Ino>> {
     let mut found: HashMap<String, Vec<Ino>> = HashMap::new();
@@ -1708,8 +2169,10 @@ fn symlink_tag(target: &[u8]) -> u64 {
     u64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
 }
 
-/// Puts the whole content of a file, as `view` has it, at `path`. Large files go up in parts.
-/// Returns the new object's etag.
+/// Puts the whole content of a file, as `view` has it, at `path`. Large files go up in parts of
+/// `part_bytes`, read `PART_BYTES` at a time, with at most `UPLOAD_BUFFER_BYTES` of parts in
+/// flight; the object appears only when the last part is in. A failed upload is aborted, so
+/// its parts do not linger. Returns the new object's etag.
 async fn upload(
     disk: &Disk,
     bucket: &Bucket,
@@ -1724,21 +2187,34 @@ async fn upload(
             .await?
             .e_tag);
     }
+    let part = part_bytes(view.size);
+    let in_flight = (UPLOAD_BUFFER_BYTES / part).max(1) as usize;
     let parts = bucket.store.put_multipart(path).await?;
-    let mut writer = WriteMultipart::new_with_chunk_size(parts, PART_BYTES);
+    let mut writer = WriteMultipart::new_with_chunk_size(parts, part as usize);
     let mut at = 0;
     while at < view.size {
         let len = (view.size - at).min(PART_BYTES as u64);
         let data = match read(disk, view, at, len).await {
+            Ok(data) => writer
+                .wait_for_capacity(in_flight)
+                .await
+                .map(|()| data)
+                .map_err(anyhow::Error::from),
+            Err(error) => Err(error),
+        };
+        let data = match data {
             Ok(data) => data,
             Err(error) => {
                 let _ = writer.abort().await;
                 return Err(error);
             }
         };
-        writer.wait_for_capacity(4).await?;
         writer.put(Bytes::from(data));
         at += len;
+        if at >= part && super::fault("crash-mid-multipart") {
+            writer.wait_for_capacity(0).await?;
+            std::process::abort();
+        }
     }
 
     Ok(writer.finish().await?.e_tag)
@@ -1920,7 +2396,7 @@ async fn write(
         }
         Want::Symlink { target, .. } => {
             let mut attributes = Attributes::new();
-            if bucket.signer.is_some() {
+            if bucket.metadata {
                 attributes.insert(Attribute::Metadata(SYMLINK_METADATA.into()), "1".into());
             }
             let options = PutOptions {
@@ -2046,6 +2522,22 @@ fn refuse_private_literal(endpoint: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parts stay 16 MiB up to 156 GiB, then grow so S3's 10,000 parts reach its 5 TiB object.
+    #[test]
+    fn large_file_uses_bigger_parts() {
+        let mib = 1u64 << 20;
+        assert_eq!(part_bytes(100 * mib), 16 * mib);
+        assert_eq!(part_bytes(MAX_PARTS * 16 * mib), 16 * mib);
+        assert_eq!(part_bytes(MAX_PARTS * 16 * mib + 1), 17 * mib);
+        let five_tib = 5u64 << 40;
+        let part = part_bytes(five_tib);
+        assert_eq!(part % mib, 0);
+        assert!(five_tib.div_ceil(part) <= MAX_PARTS, "{part}");
+        assert!(part <= MAX_PART_BYTES);
+        assert_eq!(part_bytes(u64::MAX / 2), MAX_PART_BYTES);
+        assert_eq!((UPLOAD_BUFFER_BYTES / part).max(1), 1);
+    }
 
     #[test]
     fn only_public_addresses_pass() {

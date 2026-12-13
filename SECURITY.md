@@ -25,7 +25,8 @@ Only the latest release gets security fixes.
 - S3 access keys (`--s3-listen`) are made per disk through the admin API. A key reaches only its disk, a read-only key only reads, and a key can expire. Its secret is the HMAC of the key id under the token secret: answered once, never stored or logged. Revoking a key revokes its session on the disk; deleting a disk ends its keys.
 - Every secret is at least 32 bytes.
 - A bind to a non-loopback address, the S3 port included, needs TLS (`--tls-cert` and `--tls-key`) unless `--insecure` is passed.
-- A plain disk only reaches public endpoints, checked at every connect, unless `--allow-private-endpoints` is passed. A `file://` bucket needs `--allow-file-plain`.
+- A plain disk only reaches public endpoints, checked at every connect for `s3://`, `gs://` and `az://` (token endpoints included), unless `--allow-private-endpoints` is passed. A `file://` bucket needs `--allow-file-plain`. Bucket credentials never reach the server's environment, are never logged, and are cut out of every error text; a `gs://` key's base URL is replaced by the configured endpoint. An anonymous bucket gets no credentials and its disk refuses every change.
+- An import's source bucket gets the same checks and handling of credentials as a plain disk's bucket. Byeol only reads it, but for `POST /v1/disks/{id}/import/delete-source`, which deletes only the keys it imported and refuses until every copy matches the checksum of its object and the object is unchanged. The rule is modelled in `formal/Byeol/Import.lean`.
 - `/metrics` sits on the admin port behind the admin secret, and its only label is the disk id.
 - Test fault hooks (`BYEOL_FAULT`) exist only in builds with the `faults` cargo feature; release builds have none.
 - Quotas and connection limits bound what one client can use.
