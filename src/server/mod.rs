@@ -9,6 +9,7 @@ mod conn;
 mod disk;
 mod exclude;
 mod extent;
+mod grep;
 mod lease;
 mod metrics;
 mod orphans;

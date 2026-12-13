@@ -2,6 +2,7 @@
 //! `BYEOL_ADMIN_SECRET` bearer. Paths are resolved through the inode table only.
 
 use super::disk::{self, Change, Committed, Disk, FileView};
+use super::grep;
 use super::plain::{self, Credentials};
 use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
@@ -710,6 +711,19 @@ async fn change_exclude(
 
 /// The mounts connected to a disk now: session, address, when they connected, the lease they
 /// work under and what they moved.
+/// Searches the files under a directory of the disk, the way `grep::GrepRequest` asks.
+async fn grep_disk(
+    State(server): App,
+    Path(id): Path<String>,
+    Json(request): Json<grep::GrepRequest>,
+) -> Api<Json<grep::GrepAnswer>> {
+    let disk = existing(&server, &id).await?;
+    let (table, _) = disk.head();
+    let dir = table.resolve(&components(&request.directory)?)?;
+
+    Ok(Json(grep::run(&disk, &table, dir, request).await?))
+}
+
 async fn list_clients(State(server): App, Path(id): Path<String>) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
 
@@ -937,6 +951,7 @@ fn router(server: Arc<Server>) -> Router {
                 .delete(delete_file),
         )
         .route("/v1/disks/{id}/files", get(list_files))
+        .route("/v1/disks/{id}/grep", post(grep_disk))
         .route("/v1/disks/{id}/rename", post(rename_file))
         .route("/v1/disks/{id}/revoke", post(revoke_tokens))
         .route("/v1/disks/{id}/undelete", post(undelete_disk))
