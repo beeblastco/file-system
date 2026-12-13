@@ -1,17 +1,28 @@
 import Byeol.Table
 
 /-!
-Lemmas about the inode table: every change a record makes leaves an inode as it was, removes it,
-or stamps it with the record's time. Everything the file API's `if_version` and the commit clock
-rely on follows from that.
+Lemmas about the inode table: every change a record makes leaves an inode as it was but for its
+atime, removes it, or stamps it with the record's time. Everything the file API's `if_version`
+and the commit clock rely on follows from that.
 -/
 
 namespace Byeol
 namespace Table
 
-/-- `t'` differs from `t` only in inodes that are gone or carry `time` as their ctime. -/
+/-- `t'` differs from `t` only in atimes and in inodes that are gone or carry `time` as their
+ctime. -/
 def Stamped (t t' : Table) (time : Nat) : Prop :=
-  ∀ j, t'.get j = t.get j ∨ ∀ m, t'.get j = some m → m.ctime = time
+  ∀ j, (t'.get j).map Inode.sansAtime = (t.get j).map Inode.sansAtime ∨
+    ∀ m, t'.get j = some m → m.ctime = time
+
+/-- An inode whose content (`sansAtime`) another option holds is there, with the same ctime. -/
+theorem sansAtime_some {o : Option Inode} {m : Inode}
+    (h : some m.sansAtime = o.map Inode.sansAtime) : ∃ m1, o = some m1 ∧ m1.ctime = m.ctime := by
+  cases o with
+  | none => cases h
+  | some m1 =>
+    simp only [Option.map_some, Option.some.injEq] at h
+    exact ⟨m1, rfl, by have := congrArg Inode.ctime h; simpa [Inode.sansAtime] using this.symm⟩
 
 theorem stamped_refl (t : Table) (time : Nat) : Stamped t t time :=
   fun _ => Or.inl rfl
@@ -22,7 +33,10 @@ theorem stamped_trans {t t1 t2 : Table} {time : Nat} (h1 : Stamped t t1 time)
   rcases h2 j with e2 | s2
   · rcases h1 j with e1 | s1
     · exact Or.inl (e2.trans e1)
-    · exact Or.inr (fun m hm => s1 m (e2 ▸ hm))
+    · refine Or.inr (fun m hm => ?_)
+      rw [hm] at e2
+      obtain ⟨m1, h1, c1⟩ := sansAtime_some e2
+      rw [← c1]; exact s1 m1 h1
   · exact Or.inr s2
 
 theorem stamped_put (t : Table) (i : Ino) (n : Inode) (time : Nat) :
@@ -35,6 +49,21 @@ theorem stamped_put (t : Table) (i : Ino) (n : Inode) (time : Nat) :
     rw [← hm]
   · left
     simp [put, h]
+
+/-- A read's atime move changes no inode's content: `if_version` and the clock never see it. -/
+theorem accessed_sansAtime (t : Table) (i : Ino) (a j : Nat) :
+    ((t.accessed i a).get j).map Inode.sansAtime = (t.get j).map Inode.sansAtime := by
+  unfold accessed
+  split
+  · rfl
+  · rename_i n hn
+    by_cases h : j = i
+    · subst h; simp [hn, Inode.sansAtime]
+    · simp [h]
+
+theorem stamped_accessed (t : Table) (i : Ino) (a time : Nat) :
+    Stamped t (t.accessed i a) time :=
+  fun j => Or.inl (accessed_sansAtime t i a j)
 
 theorem stamped_erase (t : Table) (i : Ino) (time : Nat) : Stamped t (t.erase i) time := by
   intro j
@@ -153,8 +182,8 @@ theorem stamped_rename {t t' : Table} {p : Ino} {n : Name} {np : Ino} {nn : Name
                       (stamped_trans (stamped_entriesMut h2)
                         (stamped_trans (stamped_entriesMut h3) (stamped_renameFinish _ _ _ _)))
 
-theorem stamped_setattr {t t' : Table} {i : Ino} {m s : Option Nat} {time : Nat}
-    (h : t.setattr i m s time = .ok t') : Stamped t t' time := by
+theorem stamped_setattr {t t' : Table} {i : Ino} {m s a : Option Nat} {time : Nat}
+    (h : t.setattr i m s a time = .ok t') : Stamped t t' time := by
   unfold setattr at h
   split at h
   · cases h
@@ -202,6 +231,9 @@ theorem stamped_applyOp {t t' : Table} {op : Op} {time : Nat}
   | link => exact stamped_link h
   | rename => exact stamped_rename h
   | setattr => exact stamped_setattr h
+  | accessed =>
+    cases h
+    exact stamped_accessed _ _ _ _
   | unlink => exact stamped_unlink h
   | write => exact stamped_write h
   | reserve =>
@@ -228,7 +260,7 @@ theorem stamped_restore (cur snap : Table) (time : Nat) :
   · rename_i n hn
     split
     · rename_i heq
-      exact Or.inl heq.symm
+      exact Or.inl (by simp only [heq])
     · right
       intro m hm
       cases hm
@@ -245,8 +277,10 @@ theorem ctimeLe_step {t t' : Table} {seq : Nat} (inv : CtimeLe t seq)
     (h : Stamped t t' (seq + 1)) : CtimeLe t' (seq + 1) := by
   intro j m hm
   rcases h j with e | s
-  · rw [e] at hm
-    exact Nat.le_succ_of_le (inv j m hm)
+  · rw [hm] at e
+    obtain ⟨m1, h1, c1⟩ := sansAtime_some e
+    rw [← c1]
+    exact Nat.le_succ_of_le (inv j m1 h1)
   · exact Nat.le_of_eq (s m hm)
 
 theorem ctimeLe_mono {t : Table} {a b : Nat} (inv : CtimeLe t a) (h : a ≤ b) : CtimeLe t b :=
@@ -288,14 +322,16 @@ theorem reach_ctimeLe {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.table 
     obtain ⟨i2, l2⟩ := ih (hseq ▸ inv')
     exact ⟨i2, by omega⟩
 
-/-- The heart of `if_version`: an inode that has the same ctime later is the very same inode
-value, so nothing changed it in between. -/
+/-- The heart of `if_version`: an inode that has the same ctime later is the same inode value
+but for its atime, so nothing but reads touched it in between. -/
 theorem same_ctime_same_inode {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.table a.seq)
     {x : Ino} {n n' : Inode} (hn : a.table.get x = some n) (hn' : b.table.get x = some n')
-    (hc : n'.ctime = n.ctime) : n' = n := by
+    (hc : n'.ctime = n.ctime) : n'.sansAtime = n.sansAtime := by
   have key : ∀ {c d : Head}, Reach c d → Table.CtimeLe c.table c.seq → a.seq ≤ c.seq →
-      (c.table.get x = some n ∨ ∀ m, c.table.get x = some m → a.seq < m.ctime) →
-      (d.table.get x = some n ∨ ∀ m, d.table.get x = some m → a.seq < m.ctime) := by
+      ((c.table.get x).map Inode.sansAtime = some n.sansAtime ∨
+        ∀ m, c.table.get x = some m → a.seq < m.ctime) →
+      ((d.table.get x).map Inode.sansAtime = some n.sansAtime ∨
+        ∀ m, d.table.get x = some m → a.seq < m.ctime) := by
     intro c d rc
     induction rc with
     | refl => intro _ _ q; exact q
@@ -305,13 +341,19 @@ theorem same_ctime_same_inode {a b : Head} (r : Reach a b) (inv : Table.CtimeLe 
       apply ih (hseq ▸ Table.ctimeLe_step ic (hseq ▸ hst)) (by omega)
       rename_i c' e _ _
       rcases hst x with same | stamped
-      · rw [same]; exact q
+      · rcases q with q | q
+        · exact Or.inl (same.trans q)
+        · right
+          intro m hm
+          rw [hm] at same
+          obtain ⟨m1, h1, c1⟩ := Table.sansAtime_some same
+          rw [← c1]; exact q m1 h1
       · right
         intro m hm
         have := stamped m hm
         omega
   have hle := inv x n hn
-  rcases key r inv (Nat.le_refl _) (Or.inl hn) with e | big
+  rcases key r inv (Nat.le_refl _) (Or.inl (by rw [hn]; rfl)) with e | big
   · rw [hn'] at e; exact Option.some.inj e
   · have := big n' hn'
     omega

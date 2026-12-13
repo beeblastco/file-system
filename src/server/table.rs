@@ -59,6 +59,7 @@ pub struct Inode {
     pub uid: u32,
     pub gid: u32,
     pub nlink: u32,
+    pub atime_ns: i64,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
 }
@@ -273,8 +274,18 @@ impl Table {
                 uid,
                 gid,
                 size,
+                atime_ns,
                 mtime_ns,
-            }) => self.set_attr(*ino, *mode, *uid, *gid, *size, *mtime_ns, place),
+            }) => {
+                let times = (*atime_ns, *mtime_ns);
+                self.set_attr(*ino, *mode, *uid, *gid, *size, times, place)
+            }
+            LogOp::Change(Op::Accessed { ino, atime_ns }) => {
+                if let Some(inode) = self.inodes.get_mut(ino) {
+                    inode.atime_ns = inode.atime_ns.max(*atime_ns);
+                }
+                Ok(())
+            }
             LogOp::Change(Op::Unlink { parent, name }) => self.unlink(*parent, name, place),
             LogOp::Change(Op::Write { .. } | Op::Append { .. }) => {
                 Err(Refusal::new(libc::EINVAL, "write without a data reference"))
@@ -362,6 +373,7 @@ impl Table {
             uid: root.uid,
             gid: root.gid,
             nlink: 1,
+            atime_ns: time_ns,
             mtime_ns: time_ns,
             ctime_ns: time_ns,
         };
@@ -638,6 +650,7 @@ impl Table {
             uid: owner.uid,
             gid: owner.gid,
             nlink: 1,
+            atime_ns: mtime_ns,
             mtime_ns: mtime_ns,
             ctime_ns: place.time_ns,
         };
@@ -798,7 +811,7 @@ impl Table {
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
-        mtime_ns: Option<i64>,
+        (atime_ns, mtime_ns): (Option<i64>, Option<i64>),
         place: &Place,
     ) -> Result<(), Refusal> {
         let inode = self
@@ -823,6 +836,7 @@ impl Table {
         inode.mode = mode.map_or(inode.mode, |mode| mode & 0o7777);
         inode.uid = uid.unwrap_or(inode.uid);
         inode.gid = gid.unwrap_or(inode.gid);
+        inode.atime_ns = atime_ns.unwrap_or(inode.atime_ns);
         inode.mtime_ns = mtime_ns.unwrap_or(inode.mtime_ns);
         inode.ctime_ns = place.time_ns;
 
@@ -988,6 +1002,7 @@ fn attr_of(ino: Ino, inode: &Inode) -> Attr {
         gid: inode.gid,
         size: size,
         nlink: nlink,
+        atime_ns: inode.atime_ns,
         mtime_ns: inode.mtime_ns,
         ctime_ns: inode.ctime_ns,
     }
@@ -1347,6 +1362,41 @@ mod tests {
         );
     }
 
+    /// A read's atime moves forward only, leaves the ctime, and skips a gone inode; utimensat
+    /// sets it as given and stamps the ctime.
+    #[test]
+    fn accessed_moves_atime_without_ctime() {
+        let mut table = table();
+        table
+            .apply(&create(ROOT_INO, "f", 2, Kind::File), &PLACE)
+            .unwrap();
+        let later = Place {
+            time_ns: 50,
+            ..PLACE
+        };
+        let read = |atime_ns| LogOp::Change(Op::Accessed { ino: 2, atime_ns });
+        table.apply(&read(40), &later).unwrap();
+        table.apply(&read(30), &later).unwrap();
+        let times = |table: &Table| {
+            let attr = table.attr(2).unwrap();
+            (attr.atime_ns, attr.mtime_ns, attr.ctime_ns)
+        };
+        assert_eq!(times(&table), (40, 5, 7));
+        let utimens = LogOp::Change(Op::SetAttr {
+            ino: 2,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: Some(1),
+            mtime_ns: None,
+        });
+        table.apply(&utimens, &later).unwrap();
+        assert_eq!(times(&table), (1, 5, 50));
+        table.apply(&unlink(ROOT_INO, "f"), &later).unwrap();
+        table.apply(&read(60), &later).unwrap();
+    }
+
     #[test]
     fn stamp_changed_marks_only_what_a_restore_changes() {
         let mut checkpoint = table();
@@ -1434,6 +1484,7 @@ mod tests {
             uid: None,
             gid: None,
             size: Some(12),
+            atime_ns: None,
             mtime_ns: None,
         });
         table.apply(&shrink, &PLACE).unwrap();
@@ -1457,6 +1508,7 @@ mod tests {
             uid: None,
             gid: None,
             size: Some(1),
+            atime_ns: None,
             mtime_ns: None,
         });
         assert_eq!(code(table.apply(&grow_dir, &PLACE)), libc::EISDIR);

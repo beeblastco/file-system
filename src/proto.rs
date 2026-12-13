@@ -46,6 +46,7 @@ pub struct Attr {
     pub gid: u32,
     pub size: u64,
     pub nlink: u32,
+    pub atime_ns: i64,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
 }
@@ -112,8 +113,12 @@ pub enum Op {
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
+        atime_ns: Option<i64>,
         mtime_ns: Option<i64>,
     },
+    /// A mount read the inode at `atime_ns` (relatime): moves its atime forward and leaves its
+    /// ctime alone. A gone inode is skipped.
+    Accessed { ino: Ino, atime_ns: i64 },
     /// Removes an entry. The inode goes away when its last link does.
     Unlink { parent: Ino, name: Vec<u8> },
     Write {

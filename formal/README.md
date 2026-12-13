@@ -26,7 +26,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 
 | Module                              | Code                     | What                                                                                                                                                                                |
 | ----------------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Table`, `TableProofs`              | `table.rs`               | The inode table and every op: create, link, rename, setattr, unlink, write, reserve; resolve; restore's ctime stamping. Logical time: a ctime is the seq of the record that set it. |
+| `Table`, `TableProofs`              | `table.rs`               | The inode table and every op: create, link, rename, setattr, accessed (a read's atime), unlink, write, reserve; resolve; restore's ctime stamping. Logical time: a ctime is the seq of the record that set it. |
 | `Api`, `Admin`                      | `admin.rs`               | Path checks (`components`), versions (`<ino>-<ctime>`), `if_version`, the ops each file call commits, HTTP status per errno.                                                        |
 | `Wal`                               | `disk.rs`                | The log, its synced prefix, the store's prefix, acknowledged durable commits; process crash and power loss as inputs; recovery. The commit clock across restarts.                   |
 | `Lease`, `LeaseProofs`, `LeaseTree` | `lease.rs`, `disk.rs`    | Whole lease, shared writers, delegations, recall with a deadline, shipping extension, the nest check on resume, flushes for snapshots. An operator's eviction (`evict`).                                              |
@@ -46,7 +46,7 @@ The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` ha
 
 - An fsync the server acknowledged survives any crash, and recovery yields a state reachable without the crash.
 - The commit clock: a new record is later than every ctime across restarts, and every record is later than all before it.
-- A file whose version (`<ino>-<ctime>`) is unchanged is the very inode that was read, unchanged since: `if_version` refuses a write after any change, and after the path came to name another file.
+- A file whose version (`<ino>-<ctime>`) is unchanged is the very inode that was read, unchanged since but for its atime: `if_version` refuses a write after any change, and after the path came to name another file. A read moves only the atime and keeps every version.
 - No path the API accepts escapes the disk: no empty, `.`, `..`, `/` or NUL name, at most 255 bytes, and a plain disk's key splits back into the same names.
 - While a client holds the whole lease only its connections commit. A commit gets past `conflicts` only with no other writer's delegation in the way. Delegations never overlap between writers, resumes included.
 - A recalled holder past its deadline commits nothing; over any run a holder recalled at `r` commits nothing from `r + 40 s` on, however much it ships.
@@ -67,7 +67,7 @@ Each main theorem has a control in `Controls.lean` that breaks it. The `F*_was` 
 
 ## Replay
 
-Seven scenarios: file API, `if_version` across inodes, snapshots and restore, tokens, crash and restart, plain exclude, labels and exclude changes. Times are bound rather than predicted: the first answer that shows a seq's time binds it, later answers must agree, and times must rise with seq on each disk, which checks the commit clock on the binary. Injected faults: `revocation-le`, `no-exclude-check`, `no-restore-stamp`, `no-if-version`, `store-only-recovery`, and the code before four fixes: `old-exclude-check` (F3), `ctime-only-version` (F2), `two-record-restore` (F7), `labels-ignored`.
+Seven scenarios: file API, `if_version` across inodes, snapshots and restore, tokens, crash and restart, plain exclude, labels and exclude changes. Times are bound rather than predicted: the first answer that shows a seq's time binds it, later answers must agree, and times must rise with seq on each disk, which checks the commit clock on the binary. Injected faults: `revocation-le`, `no-exclude-check`, `no-restore-stamp`, `no-if-version`, `store-only-recovery`, and the code before four fixes: `old-exclude-check` (F3), `ctime-only-version` (F2), `two-record-restore` (F7), `labels-ignored`, and `accessed-stamps` (a read's atime recorded as a utimensat, which stamps the ctime).
 
 ## Admin API additions
 
@@ -93,7 +93,7 @@ Seven scenarios: file API, `if_version` across inodes, snapshots and restore, to
 - The FUSE client (`src/client/`) is not modelled beyond the seq rule of its lazy table (`Lazy`); the replay speaks the wire protocol, no mount. `Lazy` treats keys as independent and leaves out the whole lease and delegations, where the table is ahead of the server: there a fetch only fills directories the table never listed, which it cannot have changed. The client's handling of a lease taken at the recall deadline is the existing lost-lease path (drop, log, EIO on fsync): a holder that ships within the deadline keeps the lease, and each commit it ships buys 5 s more, up to 40 s.
 - Garbage collection of shared segments (children markers, pending pins, condemned rounds, checkpoint horizon) is not modelled; branch isolation is proved at the table level.
 - The log model is per record: sealing, file rolls, upload order and a second server taking a disk over are abstracted.
-- The table model leaves out uid, gid, mtimes, extents and plain bookkeeping; file bytes are a list.
+- The table model leaves out uid, gid, mtimes, extents and plain bookkeeping; file bytes are a list. It keeps atime. When a mount ships a read's atime (relatime, batched) is the client's and not modelled. `Lazy` leaves atime out: the server does not send a read's atime to other mounts, which see it with the next change to the inode.
 - The exclude check in the code follows each op incrementally through the trie and compares a prefix's place with its place before that op; the model compares with the place at the start of the commit. They differ only for a commit that moves a prefix directory away and back.
 - The S3 key rules are proved but not replayed against the binary; `tests/s3.rs` checks the binary's answers to the same cases (wrong disk, read-only, revoked, expired, trashed).
 - Trace hooks inside `src/` (phase 2) are not done.

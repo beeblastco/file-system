@@ -1592,6 +1592,7 @@ async fn place_staged(
                 uid: Some(kept.map_or(parent.owner.uid, |attr| attr.uid)),
                 gid: Some(kept.map_or(parent.owner.gid, |attr| attr.gid)),
                 size: None,
+                atime_ns: None,
                 mtime_ns: None,
             }));
             ops.push(LogOp::Change(Op::Rename {

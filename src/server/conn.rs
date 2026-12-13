@@ -136,7 +136,12 @@ enum IncomingOp<'a> {
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
+        atime_ns: Option<i64>,
         mtime_ns: Option<i64>,
+    },
+    Accessed {
+        ino: Ino,
+        atime_ns: i64,
     },
     Unlink {
         parent: Ino,
@@ -598,7 +603,9 @@ fn log_ops<'a>(
     let ops = ops
         .into_iter()
         .filter(|op| match op {
-            IncomingOp::Write { ino, .. } | IncomingOp::Append { ino, .. } => !gone(ino),
+            IncomingOp::Write { ino, .. }
+            | IncomingOp::Append { ino, .. }
+            | IncomingOp::Accessed { ino, .. } => !gone(ino),
             IncomingOp::SetAttr {
                 ino,
                 mode: None,
@@ -653,6 +660,7 @@ fn log_ops<'a>(
                 uid,
                 gid,
                 size,
+                atime_ns,
                 mtime_ns,
             } => {
                 if let Some(size) = size {
@@ -664,9 +672,14 @@ fn log_ops<'a>(
                     uid: uid,
                     gid: gid,
                     size: size,
+                    atime_ns: atime_ns,
                     mtime_ns: mtime_ns,
                 })
             }
+            IncomingOp::Accessed { ino, atime_ns } => LogOp::Change(Op::Accessed {
+                ino: ino,
+                atime_ns: atime_ns,
+            }),
             IncomingOp::Unlink { parent, name } => LogOp::Change(Op::Unlink {
                 parent: parent,
                 name: name,
@@ -1064,7 +1077,12 @@ mod tests {
                 uid: None,
                 gid: Some(2),
                 size: Some(3),
+                atime_ns: Some(6),
                 mtime_ns: Some(4),
+            },
+            Op::Accessed {
+                ino: 9,
+                atime_ns: 8,
             },
             Op::Unlink {
                 parent: 1,
@@ -1091,6 +1109,7 @@ mod tests {
                 | Op::Link { .. }
                 | Op::Rename { .. }
                 | Op::SetAttr { .. }
+                | Op::Accessed { .. }
                 | Op::Unlink { .. }
                 | Op::Write { .. }
                 | Op::Append { .. } => {}
@@ -1127,15 +1146,15 @@ mod tests {
         let (log, data) = log_ops(decoded, &Table::fresh("d", owner, 0), false);
         assert_eq!(data, vec![&b"first"[..], b"second!", b"tail"]);
         assert_eq!(
-            log[..5],
-            ops[..5]
+            log[..6],
+            ops[..6]
                 .iter()
                 .cloned()
                 .map(LogOp::Change)
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            log[5],
+            log[6],
             LogOp::Write {
                 ino: 9,
                 offset: 7,
@@ -1144,7 +1163,7 @@ mod tests {
             }
         );
         assert_eq!(
-            log[6],
+            log[7],
             LogOp::Write {
                 ino: 9,
                 offset: 70,
@@ -1153,7 +1172,7 @@ mod tests {
             }
         );
         assert_eq!(
-            log[7],
+            log[8],
             LogOp::Write {
                 ino: 9,
                 offset: 77,

@@ -953,3 +953,64 @@ fn names_over_255_bytes_are_too_long() {
     assert_eq!(code(fs::rename(&longest, &over)), Some(libc::ENAMETOOLONG));
     mount.stop();
 }
+
+/// atime follows relatime: the first read after a change moves it, without a new ctime, and
+/// 200 reads ship in a commit or two, never one per read. utimensat sets it, and a new mount
+/// sees what was shipped.
+#[test]
+fn reads_move_atime_as_relatime_in_a_batch() {
+    use std::fs::FileTimes;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::UNIX_EPOCH;
+    let server = Server::start(false);
+    for index in 0..50 {
+        assert!(server.put(&format!("/r/{index}"), b"read me"));
+    }
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let root = mount.path().join("r");
+    let stat = |root: &Path, index: usize| fs::metadata(root.join(index.to_string())).unwrap();
+    let before = stat(&root, 1);
+    assert!(before.accessed().unwrap() <= before.modified().unwrap());
+    let head = || server.status()["head_seq"].as_u64().unwrap();
+    let start = head();
+    for _ in 0..4 {
+        for index in 0..50 {
+            fs::read(root.join(index.to_string())).unwrap();
+        }
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    let commits = head() - start;
+    assert!(
+        (1..=2).contains(&commits),
+        "{commits} commits for 200 reads"
+    );
+    let read = stat(&root, 1);
+    assert!(read.accessed().unwrap() > before.accessed().unwrap());
+    assert_eq!(
+        (read.ctime(), read.ctime_nsec()),
+        (before.ctime(), before.ctime_nsec())
+    );
+
+    let past = UNIX_EPOCH + Duration::from_secs(981_173_106);
+    let file = File::create(mount.path().join("mine")).unwrap();
+    file.set_times(FileTimes::new().set_accessed(past)).unwrap();
+    drop(file);
+    assert_eq!(
+        fs::metadata(mount.path().join("mine"))
+            .unwrap()
+            .accessed()
+            .unwrap(),
+        past
+    );
+    assert!(mount.stop().0);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let mine = fs::metadata(mount.path().join("mine")).unwrap();
+    assert_eq!(mine.accessed().unwrap(), past);
+    let root = mount.path().join("r");
+    assert_eq!(stat(&root, 1).accessed().unwrap(), read.accessed().unwrap());
+    mount.stop();
+}

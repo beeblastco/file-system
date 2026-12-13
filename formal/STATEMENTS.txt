@@ -1,4 +1,4 @@
-AUDIT PASSED: 2379 declarations, 1029 theorems, standard axioms only
+AUDIT PASSED: 2398 declarations, 1041 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -172,6 +172,13 @@ Byeol.Controls.K_S3_unrevoked_lets_a_revoked_key_in
   Byeol.S3.admits [7] (Byeol.Security.revoke { before := 0, subs := [] } none (some "s3-a")) 50
       (Byeol.Controls.s3Key true) { bucket := some "d1", write := false } =
     false
+
+Byeol.Controls.K_accessed_stamping_breaks_if_version
+  (match Byeol.Controls.atimeDisk.setattr 2 none none (some 9) 2 with
+    | Except.ok t => Byeol.version t [['f']]
+    | Except.error a => none) ≠
+    Byeol.version Byeol.Controls.atimeDisk [['f']] ∧
+  Byeol.version (Byeol.Controls.atimeDisk.accessed 2 9) [['f']] = Byeol.version Byeol.Controls.atimeDisk [['f']]
 
 Byeol.Controls.K_append_at_the_end_a_mount_saw_overwrites
   Byeol.Append.serveAt [] [(0, [1]), (1, [2])] 0 = [2] ∧ Byeol.Append.serve [] [(0, [1]), (1, [2])] = [1, 2]
@@ -350,7 +357,8 @@ Byeol.Theorems.if_version_ctime_only_refuses_change_to_same_inode
         a.table.resolve names = Except.ok x →
           b.table.resolve names = Except.ok x →
             Byeol.versionCtimeOnly a.table names = some v →
-              Byeol.versionCtimeOnly b.table names = some v → b.table.get x = a.table.get x
+              Byeol.versionCtimeOnly b.table names = some v →
+                Option.map Byeol.Inode.sansAtime (b.table.get x) = Option.map Byeol.Inode.sansAtime (a.table.get x)
 
 Byeol.Theorems.if_version_refuses_after_change
   ∀ {a b : Byeol.Head},
@@ -360,7 +368,9 @@ Byeol.Theorems.if_version_refuses_after_change
         Byeol.version a.table names = some v →
           Byeol.version b.table names = some v →
             ∃ x,
-              a.table.resolve names = Except.ok x ∧ b.table.resolve names = Except.ok x ∧ b.table.get x = a.table.get x
+              a.table.resolve names = Except.ok x ∧
+                b.table.resolve names = Except.ok x ∧
+                  Option.map Byeol.Inode.sansAtime (b.table.get x) = Option.map Byeol.Inode.sansAtime (a.table.get x)
 
 Byeol.Theorems.lazy_equals_eager_after_pull
   ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)) (h : Nat)
@@ -404,7 +414,7 @@ Byeol.Theorems.localize_writes_only_unchanged_file
   Byeol.Reach a b →
     a.table.CtimeLe a.seq →
       ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
-        a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n' = n
+        a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n'.sansAtime = n.sansAtime
 
 Byeol.Theorems.orphan_freed_when_released
   ∀ (s : Byeol.Orphans.State) (now ino r : Nat),
@@ -461,6 +471,10 @@ Byeol.Theorems.pruned_revocation_keeps_key_sessions
 
 Byeol.Theorems.quota_never_exceeded
   ∀ (max usage : Nat) (changes : List Nat), usage ≤ max → Byeol.Security.usageAfter (some max) usage changes ≤ max
+
+Byeol.Theorems.read_keeps_version
+  ∀ (t : Byeol.Table) (i : Byeol.Ino) (atime : Nat) (names : List Byeol.Name),
+  Byeol.version (t.accessed i atime) names = Byeol.version t names
 
 Byeol.Theorems.recalled_holder_bounded
   ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h r d now : Nat},
@@ -553,7 +567,7 @@ Byeol.Theorems.same_ctime_means_unchanged
   Byeol.Reach a b →
     a.table.CtimeLe a.seq →
       ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
-        a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n' = n
+        a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n'.sansAtime = n.sansAtime
 
 Byeol.Theorems.session_revocation_kept_apart
   ∀ (r : Byeol.Security.Revocation) (s : String) (iat : Nat) (sub : Option String),

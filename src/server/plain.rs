@@ -956,6 +956,7 @@ fn arrival_ops(
                 uid: None,
                 gid: None,
                 size: None,
+                atime_ns: None,
                 mtime_ns: Some(modified_ns),
             };
             emit(table, ops, LogOp::Change(mtime))?;
@@ -1494,6 +1495,7 @@ async fn localize(disk: &Disk, ino: Ino) -> anyhow::Result<()> {
         uid: None,
         gid: None,
         size: None,
+        atime_ns: None,
         mtime_ns: Some(mtime_ns),
     });
     commit_unchanged(disk, ino, ctime_ns, keep_mtime, &[]).await?;

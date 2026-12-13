@@ -28,6 +28,7 @@ structure Faults where
   storeOnlyRecovery : Bool := false
   twoRecordRestore : Bool := false
   labelsIgnored : Bool := false
+  accessedStamps : Bool := false
 
 structure DiskM where
   table : Table
@@ -123,6 +124,9 @@ def commitOps (id : String) (raw : List Op) (fromMount : Bool := false) :
   if fromMount then
     if let .error e := checkInos d.table raw then return .error e
   let (numbered, created) := numberCreates raw d.table.nextIno
+  let numbered := if !st.faults.accessedStamps then numbered else numbered.map fun
+    | .accessed i a => .setattr i none none (some a)
+    | op => op
   let checked : Except Nat Unit := match d.exclude with
     | none => .ok ()
     | some pre =>
@@ -153,6 +157,9 @@ def parseOp (j : Json) : Option Op := do
     return .link (nat c "parent") (names (str c "name")) (nat c "ino")
   if let .ok c := j.getObjVal? "setattr" then
     return .setattr (nat c "ino") (c.getObjValAs? Nat "mode").toOption (c.getObjValAs? Nat "size").toOption
+      (c.getObjValAs? Nat "atime").toOption
+  if let .ok c := j.getObjVal? "accessed" then
+    return .accessed (nat c "ino") (nat c "atime")
   none
 
 /-- An API write through `commit_if`: the `if_version` check, then the ops, then the answer. -/
@@ -470,6 +477,7 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "ctime-only-version" => some { f with ctimeOnlyVersion := true }
       | "two-record-restore" => some { f with twoRecordRestore := true }
       | "labels-ignored" => some { f with labelsIgnored := true }
+      | "accessed-stamps" => some { f with accessedStamps := true }
       | "no-restore-stamp" => some { f with noRestoreStamp := true }
       | "no-if-version" => some { f with noIfVersion := true }
       | "store-only-recovery" => some { f with storeOnlyRecovery := true }

@@ -661,6 +661,7 @@ impl Shared {
             uid: change.uid,
             gid: change.gid,
             size: change.size,
+            atime_ns: change.atime_ns,
             mtime_ns: change.mtime_ns,
         };
         self.settle(&mut backlog, op)?;
@@ -1008,6 +1009,9 @@ impl Shared {
             let mut table = self.table();
             let (items, _) = table.take();
             backlog.items.extend(items);
+            backlog
+                .items
+                .retain(|item| !matches!(item, Item::Meta(Op::Accessed { .. })));
             table.set_shared(true);
             table.forget_delegations();
             self.works_ahead.store(false, Ordering::Relaxed);
@@ -1603,6 +1607,7 @@ fn named_ino(op: &Op) -> Option<Ino> {
     match op {
         Op::Link { ino, .. }
         | Op::SetAttr { ino, .. }
+        | Op::Accessed { ino, .. }
         | Op::Write { ino, .. }
         | Op::Append { ino, .. } => Some(*ino),
         Op::Create { .. } | Op::Rename { .. } | Op::Unlink { .. } => None,
@@ -1778,6 +1783,7 @@ mod tests {
                 gid: 0,
                 size: 0,
                 nlink: 2,
+                atime_ns: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
             },

@@ -62,7 +62,7 @@ def fileOps (t : Table) (names : List Name) (mode : Option Nat) :
 def uploadOps (t : Table) (names : List Name) (mode : Option Nat) (data : List Nat) :
     Except Nat (List Op) := do
   let (ops, ino, existing) ← fileOps t names mode
-  let ops := if existing.isSome then ops ++ [.setattr ino mode (some 0)] else ops
+  let ops := if existing.isSome then ops ++ [.setattr ino mode (some 0) none] else ops
   pure (ops ++ [.write ino 0 data])
 
 def appendOps (t : Table) (names : List Name) (create : Bool) (data : List Nat) :
@@ -75,7 +75,7 @@ def appendOps (t : Table) (names : List Name) (create : Bool) (data : List Nat) 
 
 def chmodOps (t : Table) (names : List Name) (mode : Nat) : Except Nat (List Op) := do
   let ino ← t.resolve names
-  pure [.setattr ino (some mode) none]
+  pure [.setattr ino (some mode) none none]
 
 def deleteOps (t : Table) (names : List Name) : Except Nat (List Op) := do
   let some name := names.getLast? | throw Errno.EINVAL

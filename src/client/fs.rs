@@ -518,8 +518,12 @@ impl Filesystem for ByeolFs {
         reply: ReplyData,
     ) {
         let _timed = self.ops.time(12);
+        let writable = !self.shared.read_only();
         let (local, ahead) = {
             let mut table = self.shared.table();
+            if writable {
+                table.note_read(ino);
+            }
             let local = table.read_local(ino, offset as u64, size);
             let ahead = match local {
                 Ok(Some(_)) => table.ahead(ino, offset as u64, size),
@@ -560,12 +564,15 @@ impl Filesystem for ByeolFs {
     fn readdir(
         &mut self,
         _request: &Request,
-        _ino: u64,
+        ino: u64,
         handle: u64,
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
         let _timed = self.ops.time(13);
+        if offset == 0 && !self.shared.read_only() {
+            self.shared.table().note_read(ino);
+        }
         let handles = lock(&self.dir_handles);
         let Some(entries) = handles.get(&handle) else {
             reply.error(libc::EBADF);
@@ -646,7 +653,7 @@ impl Filesystem for ByeolFs {
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
-        _atime: Option<TimeOrNow>,
+        atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
         ctime: Option<SystemTime>,
         _handle: Option<u64>,
@@ -657,19 +664,21 @@ impl Filesystem for ByeolFs {
         reply: ReplyAttr,
     ) {
         let _timed = self.ops.time(18);
+        let time_ns = |time: TimeOrNow| match time {
+            TimeOrNow::Now => now_ns(),
+            TimeOrNow::SpecificTime(time) => to_ns(time),
+        };
         let change = Change {
+            atime_ns: atime.map(time_ns),
             ctime_ns: ctime.map(to_ns),
             gid: gid,
             mode: mode,
-            mtime_ns: mtime.map(|time| match time {
-                TimeOrNow::Now => now_ns(),
-                TimeOrNow::SpecificTime(time) => to_ns(time),
-            }),
+            mtime_ns: mtime.map(time_ns),
             size: size,
             uid: uid,
         };
         let times_only = mode.is_none() && uid.is_none() && gid.is_none() && size.is_none();
-        if times_only && mtime.is_none() {
+        if times_only && mtime.is_none() && atime.is_none() {
             let attr = self.shared.table().attr(ino);
             reply_attr(&self.shared, attr, reply);
         } else if times_only {
@@ -776,7 +785,7 @@ fn file_attr(attr: &Attr) -> FileAttr {
         ino: attr.ino,
         size: attr.size,
         blocks: attr.size.div_ceil(512),
-        atime: mtime,
+        atime: from_ns(attr.atime_ns),
         mtime: mtime,
         ctime: ctime,
         crtime: ctime,
@@ -825,6 +834,7 @@ fn no_inode() -> Attr {
         gid: 0,
         size: 0,
         nlink: 0,
+        atime_ns: 0,
         mtime_ns: 0,
         ctime_ns: 0,
     }

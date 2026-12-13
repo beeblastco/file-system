@@ -24,6 +24,8 @@ const FETCH_BYTES: u64 = 4 << 20;
 const MAX_NAME_BYTES: usize = 255;
 const MAX_PATH_DEPTH: usize = 1024;
 const NEIGHBOUR_BYTES: u64 = 4 << 20;
+/// Relatime: an atime older than this moves on the next read even when nothing changed since.
+const RELATIME_NS: i64 = 24 * 3600 * 1_000_000_000;
 const NEIGHBOUR_FILES: usize = 64;
 const NEIGHBOUR_MAX_BYTES: u64 = 256 << 10;
 /// How many tree entries one read plan may look at.
@@ -77,6 +79,7 @@ pub enum Stale {
 /// Attribute changes of one `setattr` call. `None` leaves a field alone.
 #[derive(Default)]
 pub struct Change {
+    pub atime_ns: Option<i64>,
     pub ctime_ns: Option<i64>,
     pub gid: Option<u32>,
     pub mode: Option<u32>,
@@ -97,6 +100,8 @@ pub struct NewInode<'a> {
 }
 
 pub struct Table {
+    /// Inodes read since the last `take` whose atime moved (relatime), shipped with it.
+    accessed: BTreeSet<Ino>,
     cache_dir: PathBuf,
     /// The most bytes of shipped file data the cache keeps; the least recently used go first.
     cache_limit: u64,
@@ -206,6 +211,7 @@ impl Table {
         shared: bool,
     ) -> anyhow::Result<Table> {
         let mut table = Table {
+            accessed: BTreeSet::new(),
             cache_dir: cache_dir,
             cache_limit: u64::MAX,
             cached: 0,
@@ -326,6 +332,7 @@ impl Table {
             gid: new.gid,
             size: new.target.map_or(0, |target| target.len() as u64),
             nlink: if new.kind == Kind::Dir { 2 } else { 1 },
+            atime_ns: now,
             mtime_ns: now,
             ctime_ns: now,
         };
@@ -437,6 +444,7 @@ impl Table {
                 Some(size) => format!("size {size} and attributes of {}", self.path(*ino)),
                 None => format!("attributes of {}", self.path(*ino)),
             },
+            Item::Meta(Op::Accessed { ino, .. }) => format!("atime of {}", self.path(*ino)),
             Item::Meta(Op::Unlink { parent, name }) => format!("remove {}", under(parent, name)),
             Item::Meta(Op::Write { ino, .. } | Op::Append { ino, .. }) => {
                 format!("data of {}", self.path(*ino))
@@ -847,6 +855,24 @@ impl Table {
 
     /// The path of an inode as this mount knows it, for messages. A part it cannot name is
     /// shown as `<inode N>`.
+    /// Moves the atime of `ino` to now after a read, as relatime does: when it is not after the
+    /// mtime or ctime, or older than a day. The next `take` ships it, so reads never commit.
+    pub fn note_read(&mut self, ino: Ino) {
+        let Some(inode) = self.inodes.get_mut(&ino) else {
+            return;
+        };
+        let attr = &mut inode.attr;
+        let now = now_ns();
+        if attr.atime_ns > attr.mtime_ns
+            && attr.atime_ns > attr.ctime_ns
+            && now - attr.atime_ns < RELATIME_NS
+        {
+            return;
+        }
+        attr.atime_ns = now;
+        self.accessed.insert(ino);
+    }
+
     pub fn path(&self, ino: Ino) -> String {
         let mut parts = Vec::new();
         let mut at = ino;
@@ -1087,6 +1113,7 @@ impl Table {
         if change.size.is_some() {
             inode.attr.mtime_ns = now;
         }
+        inode.attr.atime_ns = change.atime_ns.unwrap_or(inode.attr.atime_ns);
         inode.attr.mtime_ns = change.mtime_ns.unwrap_or(inode.attr.mtime_ns);
         inode.attr.ctime_ns = change.ctime_ns.unwrap_or(now);
         if !settled {
@@ -1117,6 +1144,15 @@ impl Table {
         for ino in self.fresh.drain(..) {
             if let Some(inode) = self.inodes.get_mut(&ino) {
                 inode.created_at = None;
+            }
+        }
+        for ino in std::mem::take(&mut self.accessed) {
+            let read = self.inodes.get(&ino).filter(|inode| inode.attr.nlink > 0);
+            if let Some(inode) = read.filter(|_| !self.dirty.contains(&ino)) {
+                items.push(Item::Meta(Op::Accessed {
+                    ino: ino,
+                    atime_ns: inode.attr.atime_ns,
+                }));
             }
         }
         for ino in std::mem::take(&mut self.dirty) {
@@ -1158,6 +1194,7 @@ impl Table {
                 uid: whole.then_some(inode.attr.uid),
                 gid: whole.then_some(inode.attr.gid),
                 size: size.filter(|_| whole),
+                atime_ns: Some(inode.attr.atime_ns),
                 mtime_ns: Some(inode.attr.mtime_ns),
             }));
         }
@@ -1931,6 +1968,7 @@ fn set_size(ino: Ino, size: u64) -> Op {
         uid: None,
         gid: None,
         size: Some(size),
+        atime_ns: None,
         mtime_ns: None,
     }
 }
@@ -1960,6 +1998,7 @@ mod tests {
                 gid: 0,
                 size: 0,
                 nlink: 2,
+                atime_ns: 0,
                 mtime_ns: 0,
                 ctime_ns: 0,
             },
@@ -2001,6 +2040,7 @@ mod tests {
                 gid: 0,
                 size: size,
                 nlink: 1,
+                atime_ns: 9,
                 mtime_ns: 9,
                 ctime_ns: 9,
             },
@@ -2058,6 +2098,7 @@ mod tests {
             uid: None,
             gid: None,
             size: None,
+            atime_ns: Some(9),
             mtime_ns: Some(9),
         })));
 
@@ -2107,6 +2148,7 @@ mod tests {
                 gid: 0,
                 size: 0,
                 nlink: if kind == Kind::Dir { 2 } else { 1 },
+                atime_ns: 3,
                 mtime_ns: 3,
                 ctime_ns: 3,
             },
@@ -2252,6 +2294,7 @@ mod tests {
             gid: 0,
             size: size,
             nlink: 1,
+            atime_ns: 0,
             mtime_ns: 0,
             ctime_ns: 0,
         };
@@ -2385,6 +2428,7 @@ mod tests {
                 gid: 0,
                 size: 0,
                 nlink: 1,
+                atime_ns: 0,
                 mtime_ns: 0,
                 ctime_ns: ctime_ns,
             },

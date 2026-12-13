@@ -133,6 +133,7 @@ fn core_path() {
                 uid: None,
                 gid: None,
                 size: Some(20),
+                atime_ns: None,
                 mtime_ns: Some(77),
             },
             write(3, 30, b"tail"),

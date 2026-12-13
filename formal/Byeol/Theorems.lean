@@ -45,10 +45,11 @@ theorem commit_clock_strictly_monotonic (inputs : List Clock.Input) (now : Nat) 
     ∀ r ∈ (Clock.run true inputs).recs, r.time < (Clock.step true (Clock.run true inputs) (.record now stamps)).clock :=
   Clock.fixed_clock_strictly_monotonic inputs now stamps
 
-/-- An inode that has the same ctime later is the same inode value: nothing changed it. -/
+/-- An inode that has the same ctime later is the same inode value but for its atime: nothing
+but reads touched it. -/
 theorem same_ctime_means_unchanged {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.table a.seq)
     {x : Ino} {n n' : Inode} (hn : a.table.get x = some n) (hn' : b.table.get x = some n')
-    (hc : n'.ctime = n.ctime) : n' = n :=
+    (hc : n'.ctime = n.ctime) : n'.sansAtime = n.sansAtime :=
   same_ctime_same_inode r inv hn hn' hc
 
 /-! ## File API (`Api.lean`) -/
@@ -63,12 +64,20 @@ theorem api_paths_stay_inside {path : List Char} {names : List Name} (h : compon
   ⟨(api_path_stays_inside h hne).1, components_safe h⟩
 
 /-- `if_version` (the version names the inode, the F2 fix) refuses a write after any change to
-the file read, and after the path came to name another file. -/
+the file read, and after the path came to name another file. A read, which moves only the atime,
+keeps the version (`Controls.K_accessed_stamping_breaks_if_version`). -/
 theorem if_version_refuses_after_change {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.table a.seq)
     {names : List Name} {v : Ino × Nat} (read : version a.table names = some v)
     (now : version b.table names = some v) :
-    ∃ x, a.table.resolve names = .ok x ∧ b.table.resolve names = .ok x ∧ b.table.get x = a.table.get x :=
+    ∃ x, a.table.resolve names = .ok x ∧ b.table.resolve names = .ok x ∧
+      (b.table.get x).map Inode.sansAtime = (a.table.get x).map Inode.sansAtime :=
   if_version_sound r inv read now
+
+/-- A read moves only the atime (relatime, `Op::Accessed`): every path keeps its version, so
+`if_version` never refuses a write because someone read the file. -/
+theorem read_keeps_version (t : Table) (i : Ino) (atime : Nat) (names : List Name) :
+    version (t.accessed i atime) names = version t names :=
+  accessed_keeps_version t i atime names
 
 /-- The ctime-only `if_version` of before F2 was right while the path named the inode that was
 read; it was not when the path came to name another inode (`Controls.F2_was_*`). -/
@@ -76,7 +85,7 @@ theorem if_version_ctime_only_refuses_change_to_same_inode {a b : Head} (r : Rea
     (inv : Table.CtimeLe a.table a.seq) {names : List Name} {x : Ino} {v : Nat}
     (ra : a.table.resolve names = .ok x) (rb : b.table.resolve names = .ok x)
     (read : versionCtimeOnly a.table names = some v) (now : versionCtimeOnly b.table names = some v) :
-    b.table.get x = a.table.get x :=
+    (b.table.get x).map Inode.sansAtime = (a.table.get x).map Inode.sansAtime :=
   if_version_ctime_only_same_inode r inv ra rb read now
 
 /-! ## Leases (`LeaseProofs.lean`, `LeaseTree.lean`) -/
@@ -233,10 +242,10 @@ theorem plain_own_upload_never_wins (s : Plain.Seen) (t : Nat) (h : s.intent = s
   Plain.own_upload_never_wins s t h changed
 
 /-- `localize` commits each part only while the file keeps the ctime it read: it then writes
-onto the very inode value it copied from. -/
+onto the very inode value it copied from, but for its atime. -/
 theorem localize_writes_only_unchanged_file {a b : Head} (r : Reach a b)
     (inv : Table.CtimeLe a.table a.seq) {x : Ino} {n n' : Inode} (hn : a.table.get x = some n)
-    (hn' : b.table.get x = some n') (guard : n'.ctime = n.ctime) : n' = n :=
+    (hn' : b.table.get x = some n') (guard : n'.ctime = n.ctime) : n'.sansAtime = n.sansAtime :=
   same_ctime_same_inode r inv hn hn' guard
 
 /-! ## Lazy loading of a mount's table (`Lazy.lean`) -/

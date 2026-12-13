@@ -161,13 +161,51 @@ theorem api_path_stays_inside {path : List Char} {names : List Name}
    fun n hn => ⟨(components_safe h n hn).1, (components_safe h n hn).2.1,
                  (components_safe h n hn).2.2.1⟩⟩
 
+/-- A table that differs from another only in atimes lists the same entries everywhere. -/
+theorem dir_sansAtime {t t' : Table}
+    (h : ∀ j, (t'.get j).map Inode.sansAtime = (t.get j).map Inode.sansAtime) :
+    t'.dir = t.dir := by
+  funext j
+  have hj := h j
+  unfold Table.dir
+  cases e1 : t'.get j <;> cases e2 : t.get j <;> simp only [e1, e2, Option.map] at hj ⊢
+  · cases hj
+  · cases hj
+  · rename_i n' n
+    have hk := congrArg Inode.kind (Option.some.inj hj)
+    have he := congrArg Inode.entries (Option.some.inj hj)
+    simp only [Inode.sansAtime] at hk he
+    rw [hk, he]
+
+/-- A read (`Op::Accessed`) keeps the version of every path: `if_version` never refuses a write
+because someone read the file. -/
+theorem accessed_keeps_version (t : Table) (i : Ino) (a : Nat) (names : List Name) :
+    version (t.accessed i a) names = version t names := by
+  have h := Table.accessed_sansAtime t i a
+  have hr : (t.accessed i a).resolve names = t.resolve names := by
+    unfold Table.resolve
+    rw [dir_sansAtime h]
+  unfold version
+  rw [hr]
+  split
+  · rename_i x _
+    have hx := h x
+    cases e1 : (t.accessed i a).get x <;> cases e2 : t.get x <;>
+      simp only [e1, e2, Option.map] at hx ⊢
+    · cases hx
+    · cases hx
+    · have := congrArg Inode.ctime (Option.some.inj hx)
+      simp only [Inode.sansAtime] at this
+      rw [this]
+  · rfl
+
 /-- `if_version` as the code checks it: a write it lets through reaches the inode that was
-read, unchanged since. -/
+read, unchanged since but for its atime. -/
 theorem if_version_sound {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.table a.seq)
     {names : List Name} {v : Ino × Nat} (read : version a.table names = some v)
     (now : version b.table names = some v) :
     ∃ x, a.table.resolve names = .ok x ∧ b.table.resolve names = .ok x ∧
-      b.table.get x = a.table.get x := by
+      (b.table.get x).map Inode.sansAtime = (a.table.get x).map Inode.sansAtime := by
   unfold version at read now
   split at read
   · rename_i x hx
@@ -185,7 +223,9 @@ theorem if_version_sound {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.tab
           obtain ⟨e1, e2⟩ := read
           subst e1
           refine ⟨x, hx, hy, ?_⟩
-          rw [hb, same_ctime_same_inode r inv ha hb e2.symm, ha]
+          rw [hb, ha]
+          simp only [Option.map_some]
+          rw [same_ctime_same_inode r inv ha hb e2.symm]
     · cases now
   · cases read
 
@@ -195,7 +235,7 @@ theorem if_version_ctime_only_same_inode {a b : Head} (r : Reach a b)
     (inv : Table.CtimeLe a.table a.seq) {names : List Name} {x : Ino} {v : Nat}
     (ra : a.table.resolve names = .ok x) (rb : b.table.resolve names = .ok x)
     (read : versionCtimeOnly a.table names = some v) (now : versionCtimeOnly b.table names = some v) :
-    b.table.get x = a.table.get x := by
+    (b.table.get x).map Inode.sansAtime = (a.table.get x).map Inode.sansAtime := by
   unfold versionCtimeOnly at read now
   rw [ra] at read
   rw [rb] at now
@@ -206,6 +246,7 @@ theorem if_version_ctime_only_same_inode {a b : Head} (r : Reach a b)
     | none => simp [hb] at now
     | some n' =>
       simp only [ha, hb, Option.map_some, Option.some.injEq] at read now
+      simp only [Option.map_some]
       rw [same_ctime_same_inode r inv ha hb (now.trans read.symm)]
 
 end Byeol

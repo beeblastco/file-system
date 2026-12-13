@@ -8,6 +8,7 @@ Abstractions, all named in `README.md`:
 - File bytes are a list, not extents; plain bookkeeping (`objects`, `uploads`, `source`) and mtimes
   are left out here (`Plain.lean` models the bucket side).
 - uid and gid are not tracked.
+- atime is kept: a read moves it (`accessed`) without stamping the ctime, as relatime does.
 -/
 
 namespace Byeol
@@ -64,8 +65,12 @@ structure Inode where
   target : List Char
   mode : Nat
   nlink : Nat
+  atime : Nat
   ctime : Nat
   deriving DecidableEq, Repr, Inhabited
+
+/-- An inode as `if_version` and a reader of its content see it: everything but the atime. -/
+def Inode.sansAtime (n : Inode) : Inode := { n with atime := 0 }
 
 /-- All inodes of a disk, as a map, and the next inode number the server hands out. -/
 structure Table where
@@ -78,7 +83,8 @@ inductive Op where
       (target : Option (List Char))
   | link (parent : Ino) (name : Name) (ino : Ino)
   | rename (parent : Ino) (name : Name) (newParent : Ino) (newName : Name)
-  | setattr (ino : Ino) (mode : Option Nat) (size : Option Nat)
+  | setattr (ino : Ino) (mode : Option Nat) (size : Option Nat) (atime : Option Nat)
+  | accessed (ino : Ino) (atime : Nat)
   | unlink (parent : Ino) (name : Name)
   | write (ino : Ino) (offset : Nat) (data : List Nat)
   | reserve (first count : Nat)
@@ -98,7 +104,7 @@ def fresh (mode : Nat) (time : Nat) : Table :=
   { get := fun j =>
       if j = rootIno then
         some { kind := .dir, entries := [], parent := rootIno, data := [], target := [],
-               mode := mode % 4096, nlink := 1, ctime := time }
+               mode := mode % 4096, nlink := 1, atime := time, ctime := time }
       else none
     nextIno := rootIno + 1 }
 
@@ -190,7 +196,7 @@ def create (t : Table) (parent : Ino) (name : Name) (ino : Ino) (kind : Kind) (m
   | .error e => .error e
   | .ok tg =>
   let n : Inode := { kind := kind, entries := [], parent := parent, data := [], target := tg,
-                     mode := mode % 4096, nlink := 1, ctime := time }
+                     mode := mode % 4096, nlink := 1, atime := time, ctime := time }
   match (t.put ino n time).entriesMut parent (fun es => insertEntry es name ino) time with
   | .error e => .error e
   | .ok t2 => .ok { t2 with nextIno := max t2.nextIno (ino + 1) }
@@ -268,14 +274,23 @@ def resized (n : Inode) : Option Nat → Except Nat Inode
     | .dir => .error Errno.EISDIR
     | .symlink => .error Errno.EINVAL
 
-def setattr (t : Table) (ino : Ino) (mode : Option Nat) (size : Option Nat) (time : Nat) :
-    Except Nat Table :=
+def setattr (t : Table) (ino : Ino) (mode : Option Nat) (size : Option Nat) (atime : Option Nat)
+    (time : Nat) : Except Nat Table :=
   match t.get ino with
   | none => .error Errno.ENOENT
   | some n =>
     match resized n size with
     | .error e => .error e
-    | .ok n1 => .ok (t.put ino { n1 with mode := (mode.map (· % 4096)).getD n1.mode } time)
+    | .ok n1 => .ok (t.put ino { n1 with mode := (mode.map (· % 4096)).getD n1.mode,
+                                         atime := atime.getD n1.atime } time)
+
+/-- `Op::Accessed`: a read moves the atime forward, leaves the ctime as it is and skips an inode
+that is gone. -/
+def accessed (t : Table) (ino : Ino) (atime : Nat) : Table :=
+  match t.get ino with
+  | none => t
+  | some n => { t with get := fun j => if j = ino then some { n with atime := max n.atime atime }
+                                       else t.get j }
 
 /-- True for a directory with entries. -/
 def nonEmptyDir (t : Table) (i : Ino) : Bool :=
@@ -315,7 +330,8 @@ def applyOp (t : Table) (op : Op) (time : Nat) : Except Nat Table :=
   | .create p n i k m tg => t.create p n i k m tg time
   | .link p n i => t.link p n i time
   | .rename p n np nn => t.rename p n np nn time
-  | .setattr i m s => t.setattr i m s time
+  | .setattr i m s a => t.setattr i m s a time
+  | .accessed i a => .ok (t.accessed i a)
   | .unlink p n => t.unlink p n time
   | .write i o d => t.write i o d time
   | .reserve first count => .ok { t with nextIno := max t.nextIno (first + count) }

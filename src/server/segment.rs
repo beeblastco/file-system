@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PREFIX_BYTES: usize = 20;
 
-const MAGIC: u32 = 0x314c_5942;
+/// "BYL2": records of an older layout do not parse, nothing older was ever deployed.
+const MAGIC: u32 = 0x324c_5942;
 
 /// What a commit did. A `Restore` record carries the whole restored table as its data.
 /// `Snapshot` names the tree as it is at that record; `DropSnapshot` deletes a snapshot.

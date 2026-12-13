@@ -266,8 +266,15 @@ fn ops_json(ops: &[Op]) -> Value {
             "parent": parent, "name": String::from_utf8_lossy(name),
             "new_parent": new_parent, "new_name": String::from_utf8_lossy(new_name) } }),
         Op::SetAttr {
-            ino, mode, size, ..
-        } => json!({ "setattr": { "ino": ino, "mode": mode, "size": size } }),
+            ino,
+            mode,
+            size,
+            atime_ns,
+            ..
+        } => json!({ "setattr": { "ino": ino, "mode": mode, "size": size, "atime": atime_ns } }),
+        Op::Accessed { ino, atime_ns } => {
+            json!({ "accessed": { "ino": ino, "atime": atime_ns } })
+        }
         Op::Unlink { parent, name } => {
             json!({ "unlink": { "parent": parent, "name": String::from_utf8_lossy(name) } })
         }
@@ -562,7 +569,7 @@ fn replay_file_api() {
 
 /// A path that comes to name another file with the same ctime: one mount commit makes `/d/f`
 /// and `/e/f`, two renames swap them, and a write with the version read from the first lands
-/// on the second (FINDINGS F2).
+/// on the second (FINDINGS F2). A read's atime (`Accessed`) then keeps the version.
 #[test]
 fn replay_if_version_across_inodes() {
     let server = Harness::start(&[]);
@@ -599,7 +606,22 @@ fn replay_if_version_across_inodes() {
         version.as_deref(),
     );
     read(&mut trace, &server, "aba", "/d/f");
-    read(&mut trace, &server, "aba", "/x/f");
+    let moved = read(&mut trace, &server, "aba", "/x/f")["version"]
+        .as_str()
+        .map(str::to_string);
+    let now = unix_now();
+    trace.hello(&server, "m2", &claims("aba", now + 600, now, true), true);
+    let atime_ns = 1_000_000_000 * now as i64;
+    trace.commit("m2", 1, true, vec![Op::Accessed { ino: 4, atime_ns }]);
+    trace.bye("m2");
+    write_file(
+        &mut trace,
+        &server,
+        "aba",
+        "/x/f",
+        "read, not changed",
+        moved.as_deref(),
+    );
     trace.save();
 }
 

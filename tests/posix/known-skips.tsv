@@ -43,9 +43,4 @@ pjdfstest/rmdir/06.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod a
 pjdfstest/symlink/08.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/unlink/00.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
 pjdfstest/unlink/11.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)
-pjdfstest/utimensat/00.t	Byeol keeps no atime: it reads as mtime and utimensat does not set it
-pjdfstest/utimensat/02.t	Byeol keeps no atime: it reads as mtime and utimensat does not set it
-pjdfstest/utimensat/04.t	Byeol keeps no atime: it reads as mtime and utimensat does not set it
-pjdfstest/utimensat/05.t	Byeol keeps no atime: it reads as mtime and utimensat does not set it
-pjdfstest/utimensat/08.t	Byeol keeps no atime: it reads as mtime and utimensat does not set it
-pjdfstest/utimensat/09.t	Byeol keeps no atime: it reads as mtime and utimensat does not set it
+pjdfstest/utimensat/00.t	Byeol makes no FIFOs, device nodes or Unix sockets: mknod and bind get EPERM (BS-19)

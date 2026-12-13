@@ -55,7 +55,7 @@ pub const ANSWER_ENTRIES: usize = 50_000;
 /// How long a reading of the data dir's free space is trusted.
 const FREE_SPACE_EVERY: Duration = Duration::from_secs(1);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
-const FORMAT: u32 = 7;
+const FORMAT: u32 = 8;
 /// How many inode numbers a mount with delegations gets set aside at a time.
 const INO_POOL: u64 = 1 << 16;
 /// Where local copies of bucket objects that removed files still read are made.

@@ -448,6 +448,24 @@ theorem K_prune_forgets_a_revoked_key :
       Security.refusesTimed (Security.prune 1 20 r) 5 (some "s3-k") = true := by
   decide
 
+/-! ### atime -/
+
+/-- A disk with one file `f`, inode 2, made at seq 1. -/
+def atimeDisk : Table :=
+  match (Table.fresh 0o755 0).create rootIno ['f'] 2 .file 0o644 none 1 with
+  | .ok t => t
+  | .error _ => Table.fresh 0o755 0
+
+/-- K: a read recorded as a utimensat (`setattr` with only an atime), which stamps the ctime.
+The version of `f` moves at seq 2 and `if_version` refuses a write that only followed a read.
+`Op::Accessed` keeps it. -/
+theorem K_accessed_stamping_breaks_if_version :
+    (match atimeDisk.setattr 2 none none (some 9) 2 with
+      | .ok t => version t [['f']]
+      | .error _ => none) ≠ version atimeDisk [['f']] ∧
+      version (atimeDisk.accessed 2 9) [['f']] = version atimeDisk [['f']] := by
+  decide
+
 /-! ### Appends across mounts -/
 
 /-- K: appends as positional writes at the end each mount last saw. Two mounts both saw an

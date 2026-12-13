@@ -152,6 +152,9 @@ impl Entry {
                     self.cut.push(*ino);
                 }
             }
+            // Not sent to other mounts: one that holds a delegation over the inode is ahead of
+            // the server there, and only a recall may make it take the server's node.
+            LogOp::Change(Op::Accessed { .. }) => {}
             LogOp::Change(Op::Unlink { parent, name }) => {
                 self.touched.push(*parent);
                 self.touched.extend(named(parent, name));
@@ -216,6 +219,7 @@ mod tests {
             uid: None,
             gid: None,
             size: Some(0),
+            atime_ns: None,
             mtime_ns: None,
         });
         let unlink = LogOp::Change(Op::Unlink {

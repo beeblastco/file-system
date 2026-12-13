@@ -375,6 +375,7 @@ async fn chmod_file(
             uid: None,
             gid: None,
             size: None,
+            atime_ns: None,
             mtime_ns: None,
         };
 
@@ -1460,6 +1461,7 @@ pub(super) fn upload_ops(
             uid: owner.uid,
             gid: owner.gid,
             size: Some(0),
+            atime_ns: None,
             mtime_ns: None,
         }));
     }
