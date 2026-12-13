@@ -14,6 +14,9 @@ Three parts:
    round in flight (`gated`, the F4 fix). `changeExclude` is `POST /v1/disks/{id}/exclude`.
 3. `takesBucket`: what a listing does with a changed object at the key of a file (plain.rs:881,
    `upload_outrun` plain.rs:1667).
+4. `Slot`: one key of the bucket while a large file goes up in parts (`upload`): the object
+   appears only when every part is in, and a failure or a crash mid-upload leaves the object
+   the key had.
 -/
 
 namespace Byeol.Plain
@@ -253,5 +256,146 @@ theorem changes_commute {cur a1 r1 a2 r2 : List Key} (d1 : ∀ k ∈ a1, k ∉ r
       · exact ⟨Or.inl ⟨Or.inl c, n1⟩, n2⟩
       · exact ⟨Or.inr a2m, n2⟩
     · exact ⟨Or.inl ⟨Or.inr a1m, n1⟩, d1 k a1m⟩
+
+/-! ### Multipart uploads (`upload`) -/
+
+/-- One key of the bucket. `object` is what a GET answers; `inflight` is an upload this server
+started: the content it puts and the bytes sent in parts so far. -/
+structure Slot where
+  object : List Nat
+  inflight : Option (List Nat × List Nat)
+  deriving Repr, DecidableEq
+
+inductive UInput where
+  /-- A round starts an upload of the file as it is (`put_multipart`). -/
+  | begin (content : List Nat)
+  /-- The next `n` bytes go up as a part (`WriteMultipart::put`). -/
+  | part (n : Nat)
+  /-- `writer.finish()`: the store completes the upload, and the parts become the object. -/
+  | finish
+  /-- A read or a part failed: the upload is aborted. -/
+  | fail
+  /-- The process dies. The store keeps the parts but never completes an upload by itself. -/
+  | crash
+  deriving Repr
+
+/-- How the upload is broken, for the controls: `early` completes before every part is in,
+`inPlace` writes each part into the object as it goes, as a store without multipart would. -/
+structure UBroken where
+  early : Bool := false
+  inPlace : Bool := false
+
+def ustep (b : UBroken) (k : Slot) : UInput → Slot
+  | .begin c => if k.inflight.isNone then { k with inflight := some (c, []) } else k
+  | .part n =>
+    match k.inflight with
+    | some (c, sent) =>
+      let sent' := sent ++ (c.drop sent.length).take n
+      { object := if b.inPlace then sent' else k.object, inflight := some (c, sent') }
+    | none => k
+  | .finish =>
+    match k.inflight with
+    | some (c, sent) =>
+      if b.early || sent.length == c.length then { object := sent, inflight := none } else k
+    | none => k
+  | .fail => { k with inflight := none }
+  | .crash => { k with inflight := none }
+
+def urun (b : UBroken) (k : Slot) (inputs : List UInput) : Slot := inputs.foldl (ustep b) k
+
+/-- What the key may show after `inputs`: what it had, or the whole content of an upload. -/
+def UInv (allowed : List (List Nat)) (k : Slot) : Prop :=
+  k.object ∈ allowed ∧ ∀ c sent, k.inflight = some (c, sent) → c ∈ allowed ∧ sent <+: c
+
+theorem sent_prefix {sent c : List Nat} (h : sent <+: c) (n : Nat) :
+    sent ++ (c.drop sent.length).take n <+: c := by
+  have hc : c = sent ++ c.drop sent.length := by
+    conv => lhs; rw [← List.take_append_drop sent.length c]
+    rw [← List.prefix_iff_eq_take.1 h]
+  rw [hc]
+  simp only [List.length_append, List.drop_left]
+  exact (List.prefix_append_right_inj sent).2 (List.take_prefix n _)
+
+theorem uinv_step {allowed : List (List Nat)} {k : Slot} (h : UInv allowed k) (i : UInput)
+    (hi : ∀ c, i = .begin c → c ∈ allowed) : UInv allowed (ustep {} k i) := by
+  obtain ⟨ho, hf⟩ := h
+  cases i with
+  | begin c =>
+    simp only [ustep]
+    split
+    · refine ⟨ho, fun c' sent' he => ?_⟩
+      simp only [Option.some.injEq, Prod.mk.injEq] at he
+      obtain ⟨rfl, rfl⟩ := he
+      exact ⟨hi c rfl, List.nil_prefix⟩
+    · exact ⟨ho, hf⟩
+  | part n =>
+    simp only [ustep]
+    split
+    · rename_i c sent he
+      refine ⟨ho, fun c' sent' he' => ?_⟩
+      simp only [Option.some.injEq, Prod.mk.injEq] at he'
+      obtain ⟨rfl, rfl⟩ := he'
+      obtain ⟨hc, hp⟩ := hf c sent he
+      exact ⟨hc, sent_prefix hp n⟩
+    · exact ⟨ho, hf⟩
+  | finish =>
+    simp only [ustep]
+    split
+    · rename_i c sent he
+      obtain ⟨hc, hp⟩ := hf c sent he
+      split
+      · rename_i hl
+        simp only [Bool.false_or, beq_iff_eq] at hl
+        refine ⟨?_, fun _ _ he' => by cases he'⟩
+        rw [hp.eq_of_length hl]
+        exact hc
+      · exact ⟨ho, hf⟩
+    · exact ⟨ho, hf⟩
+  | fail => exact ⟨ho, fun _ _ he => by cases he⟩
+  | crash => exact ⟨ho, fun _ _ he => by cases he⟩
+
+/-- Whatever happens, the key shows either what it had before or the whole content of an
+upload: never a part of one. -/
+theorem upload_shows_only_whole (k : Slot) (idle : k.inflight = none) (inputs : List UInput) :
+    (urun {} k inputs).object = k.object ∨
+      ∃ c, UInput.begin c ∈ inputs ∧ (urun {} k inputs).object = c := by
+  let allowed := k.object :: inputs.filterMap (fun i => match i with | .begin c => some c | _ => none)
+  suffices ∀ (rest : List UInput) (s : Slot), (∀ i ∈ rest, i ∈ inputs) → UInv allowed s →
+      UInv allowed (rest.foldl (ustep {}) s) by
+    have h := (this inputs k (fun _ h => h) ⟨List.mem_cons_self, fun _ _ he => by simp [idle] at he⟩).1
+    rcases List.mem_cons.1 h with h | h
+    · exact Or.inl h
+    · obtain ⟨i, hi, hc⟩ := List.mem_filterMap.1 h
+      cases i <;> simp at hc
+      subst hc
+      exact Or.inr ⟨_, hi, rfl⟩
+  intro rest
+  induction rest with
+  | nil => intro s _ h; exact h
+  | cons i rest ih =>
+    intro s hin h
+    refine ih _ (fun j hj => hin j (List.mem_cons_of_mem _ hj)) (uinv_step h i ?_)
+    intro c hc
+    subst hc
+    exact List.mem_cons_of_mem _ (List.mem_filterMap.2 ⟨_, hin _ List.mem_cons_self, rfl⟩)
+
+/-- An upload that a failure or a crash ends before `finish` leaves the key as it was, however
+many parts went up. -/
+theorem crash_mid_upload_keeps_object (k : Slot) (idle : k.inflight = none) (c : List Nat)
+    (parts : List Nat) (stop : UInput) (hstop : stop = .crash ∨ stop = .fail) :
+    (urun {} k (.begin c :: parts.map .part ++ [stop])).object = k.object := by
+  have hp : ∀ (ps : List Nat) (s : Slot), s.object = k.object →
+      ((ps.map UInput.part).foldl (ustep {}) s).object = k.object := by
+    intro ps
+    induction ps with
+    | nil => intro s h; exact h
+    | cons n ps ih =>
+      intro s h
+      apply ih
+      simp only [ustep]
+      split <;> simp [h]
+  simp only [urun, List.foldl_cons, List.foldl_append, List.foldl_nil]
+  rcases hstop with rfl | rfl <;>
+    exact hp parts _ (by simp [ustep, idle])
 
 end Byeol.Plain

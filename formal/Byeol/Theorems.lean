@@ -269,6 +269,20 @@ theorem plain_own_upload_never_wins (s : Plain.Seen) (t : Nat) (h : s.intent = s
     (changed : s.localTag ≠ t) : Plain.takesBucket s = false :=
   Plain.own_upload_never_wins s t h changed
 
+/-- A large file goes up in parts, and its key never shows a part of it: only what it held
+before, or the whole content of an upload. -/
+theorem plain_multipart_never_shows_a_part (k : Plain.Slot) (idle : k.inflight = none)
+    (inputs : List Plain.UInput) :
+    (Plain.urun {} k inputs).object = k.object ∨
+      ∃ c, Plain.UInput.begin c ∈ inputs ∧ (Plain.urun {} k inputs).object = c :=
+  Plain.upload_shows_only_whole k idle inputs
+
+/-- A crash or a failure in the middle of a multipart upload leaves the object the key had. -/
+theorem plain_crash_mid_upload_keeps_object (k : Plain.Slot) (idle : k.inflight = none)
+    (c parts : List Nat) (stop : Plain.UInput) (hstop : stop = .crash ∨ stop = .fail) :
+    (Plain.urun {} k (.begin c :: parts.map .part ++ [stop])).object = k.object :=
+  Plain.crash_mid_upload_keeps_object k idle c parts stop hstop
+
 /-- `localize` commits each part only while the file keeps the ctime it read: it then writes
 onto the very inode value it copied from, but for its atime. -/
 theorem localize_writes_only_unchanged_file {a b : Head} (r : Reach a b)

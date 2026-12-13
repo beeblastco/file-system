@@ -130,6 +130,23 @@ theorem K2_without_intents_own_upload_wins :
     Plain.takesBucket { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } = false := by
   decide
 
+/-! ### Multipart uploads -/
+
+/-- Completing before every part is in shows the first part as the object: neither what the key
+had nor the file. -/
+theorem MP_complete_early_shows_a_part :
+    let k := Plain.urun { early := true } { object := [1], inflight := none }
+      [.begin [2, 3, 4], .part 1, .finish]
+    k.object = [2] ∧ k.object ≠ [1] ∧ k.object ≠ [2, 3, 4] := by
+  decide
+
+/-- Writing each part into the object as it goes, a crash after the first part leaves that part
+as the object. -/
+theorem MP_parts_in_place_crash_leaves_a_part :
+    (Plain.urun { inPlace := true } { object := [1], inflight := none }
+      [.begin [2, 3], .part 1, .crash]).object = [2] := by
+  decide
+
 /-! ### K3: revocation with `<=` -/
 
 theorem K3_revocation_or_equal_refuses_a_valid_token :

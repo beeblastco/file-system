@@ -1,4 +1,4 @@
-AUDIT PASSED: 2571 declarations, 1143 theorems, standard axioms only
+AUDIT PASSED: 2680 declarations, 1183 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -267,6 +267,17 @@ Byeol.Prealloc.Survives 1 stale stale ∧
   Byeol.Prealloc.recover stale = [1, 99] ∧
     (¬∃ k, List.take k [1] = [1, 99]) ∧ Byeol.Prealloc.recover (Byeol.Prealloc.file [1] 1) = [1]
 
+Byeol.Controls.MP_complete_early_shows_a_part
+  have k :=
+  Byeol.Plain.urun { early := true } { object := [1], inflight := none }
+    [Byeol.Plain.UInput.begin [2, 3, 4], Byeol.Plain.UInput.part 1, Byeol.Plain.UInput.finish];
+k.object = [2] ∧ k.object ≠ [1] ∧ k.object ≠ [2, 3, 4]
+
+Byeol.Controls.MP_parts_in_place_crash_leaves_a_part
+  (Byeol.Plain.urun { inPlace := true } { object := [1], inflight := none }
+      [Byeol.Plain.UInput.begin [2, 3], Byeol.Plain.UInput.part 1, Byeol.Plain.UInput.crash]).object =
+  [2]
+
 Byeol.Controls.N2_was_live_holder_keeps_lease
   have s :=
   have __src := Byeol.Lease.empty;
@@ -463,6 +474,15 @@ Byeol.Theorems.orphan_readable_while_held
                 | x, other => True) →
                 (ino, r) ∈ (Byeol.Orphans.step s i).files ∧ m ∈ (Byeol.Orphans.step s i).mounts
 
+Byeol.Theorems.plain_crash_mid_upload_keeps_object
+  ∀ (k : Byeol.Plain.Slot),
+  k.inflight = none →
+    ∀ (c parts : List Nat) (stop : Byeol.Plain.UInput),
+      stop = Byeol.Plain.UInput.crash ∨ stop = Byeol.Plain.UInput.fail →
+        (Byeol.Plain.urun { } k
+              (Byeol.Plain.UInput.begin c :: List.map Byeol.Plain.UInput.part parts ++ [stop])).object =
+          k.object
+
 Byeol.Theorems.plain_exclude_check_sees_every_op
   ∀ {prefixes : List Byeol.Plain.Prefix} {bs : List (Option Byeol.Ino)} {t : Byeol.Table} {ops : List Byeol.Op},
   Byeol.Plain.checkLoop false prefixes bs t ops = Except.ok () →
@@ -473,6 +493,13 @@ Byeol.Theorems.plain_exclude_check_sees_every_op
 
 Byeol.Theorems.plain_import_keeps_newer_local
   ∀ (s : Byeol.Plain.Seen), Byeol.Plain.takesBucket s = true → s.dirty = true → s.ctime ≤ s.modified
+
+Byeol.Theorems.plain_multipart_never_shows_a_part
+  ∀ (k : Byeol.Plain.Slot),
+  k.inflight = none →
+    ∀ (inputs : List Byeol.Plain.UInput),
+      (Byeol.Plain.urun { } k inputs).object = k.object ∨
+        ∃ c, Byeol.Plain.UInput.begin c ∈ inputs ∧ (Byeol.Plain.urun { } k inputs).object = c
 
 Byeol.Theorems.plain_never_touches_excluded
   ∀ (inputs : List Byeol.Plain.MInput) (p : Byeol.Plain.Key × List Byeol.Plain.Key),
