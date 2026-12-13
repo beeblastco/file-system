@@ -24,3 +24,4 @@ Only the latest release gets security fixes.
 - Test fault hooks (`BYEOL_FAULT`) exist only in builds with the `faults` cargo feature; release builds have none.
 - Quotas and connection limits bound what one client can use.
 - Data at rest is encrypted by the store and the volumes that hold it, not by Byeol. `--sse-kms-key` asks S3 for SSE-KMS with a given key on every put. See "Encryption at rest" in the README.
+- The Kubernetes CSI node plugin runs privileged and holds the token secret: it mints each pod a token of its own (`sub` is the pod uid, 24 h, renewed after 12 h) and keeps it in memory-backed storage. A node that runs it can mount any disk. The CSI controller holds the admin secret.

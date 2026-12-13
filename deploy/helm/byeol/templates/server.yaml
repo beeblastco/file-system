@@ -1,0 +1,181 @@
+{{- if .Values.server.enabled }}
+{{- $fullname := include "byeol.fullname" . }}
+{{- if not .Values.server.store }}
+{{- fail "server.store is required: s3://bucket/prefix or gs://bucket/prefix" }}
+{{- end }}
+{{- if and (not .Values.server.tls.secretName) (not .Values.server.insecure) }}
+{{- fail "server.tls.secretName is required (or server.insecure=true for a test cluster)" }}
+{{- end }}
+{{- if not .Values.server.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $fullname }}-data
+  labels:
+    {{- include "byeol.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.server.persistence.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.server.persistence.size }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "byeol.labels" . | nindent 4 }}
+spec:
+  # One server per store prefix: never two at once, so updates stop the old one first.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "byeol.selector" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- include "byeol.selector" . | nindent 8 }}
+        app.kubernetes.io/component: server
+      {{- with .Values.server.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.server.terminationGracePeriodSeconds }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          command: [/usr/local/bin/byeol]
+          args:
+            - serve
+            - --listen
+            - "0.0.0.0:7070"
+            - --admin
+            - "0.0.0.0:7071"
+            - --data-dir
+            - /data
+            - --store
+            - {{ .Values.server.store | quote }}
+            {{- if .Values.server.tls.secretName }}
+            - --tls-cert
+            - /tls/tls.crt
+            - --tls-key
+            - /tls/tls.key
+            {{- else }}
+            - --insecure
+            {{- end }}
+            {{- range .Values.server.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: BYEOL_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ include "byeol.secretName" . }}, key: token-secret }
+            - name: BYEOL_TOKEN_SECRET_PREVIOUS
+              valueFrom:
+                secretKeyRef: { name: {{ include "byeol.secretName" . }}, key: token-secret-previous, optional: true }
+            - name: BYEOL_ADMIN_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ include "byeol.secretName" . }}, key: admin-secret }
+            {{- with .Values.server.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.server.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - { name: mount, containerPort: 7070 }
+            - { name: admin, containerPort: 7071 }
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+              scheme: {{ ternary "HTTPS" "HTTP" (ne .Values.server.tls.secretName "") }}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+            {{- if .Values.server.tls.secretName }}
+            - { name: tls, mountPath: /tls, readOnly: true }
+            {{- end }}
+          {{- with .Values.server.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.server.persistence.existingClaim | default (printf "%s-data" $fullname) }}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.server.tls.secretName }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.server.tls.secretName }}
+        {{- end }}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "byeol.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.server.service.type }}
+  selector:
+    {{- include "byeol.selector" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - { name: mount, port: {{ .Values.server.service.port }}, targetPort: mount }
+---
+# The admin port stays inside the cluster whatever the mount Service's type is.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-admin
+  labels:
+    {{- include "byeol.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "byeol.selector" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - { name: admin, port: {{ .Values.server.service.adminPort }}, targetPort: admin }
+{{- end }}

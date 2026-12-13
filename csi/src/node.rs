@@ -1,0 +1,518 @@
+//! The node plugin: each pod's volume is its own `byeol mount` at the pod's target path, with a
+//! token minted for that pod (`sub` is the pod uid) that lasts 24 h and is renewed after 12 h.
+
+use crate::csi::node_server::{Node as NodeApi, NodeServer};
+use crate::csi::volume_capability::access_mode::Mode;
+use crate::csi::{
+    NodeGetCapabilitiesRequest, NodeGetCapabilitiesResponse, NodeGetInfoRequest,
+    NodeGetInfoResponse, NodePublishVolumeRequest, NodePublishVolumeResponse,
+    NodeUnpublishVolumeRequest, NodeUnpublishVolumeResponse,
+};
+use anyhow::{Context, bail};
+use byeol::proto::{Audience, Claims, MIN_SECRET_BYTES, is_sub, mint_token, unix_now};
+use std::collections::HashMap;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tonic::{Request, Response, Status};
+use zeroize::Zeroizing;
+
+const MOUNT_WAIT: Duration = Duration::from_secs(30);
+const POD_UID: &str = "csi.storage.k8s.io/pod.uid";
+const RENEW_AFTER_SECONDS: u64 = 12 * 3600;
+const RENEW_EVERY: Duration = Duration::from_secs(600);
+const TOKEN_TTL_SECONDS: u64 = 24 * 3600;
+/// How long `byeol mount` may take to ship what it holds after SIGTERM before it is killed.
+const UNMOUNT_WAIT: Duration = Duration::from_secs(25);
+
+pub struct Node {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    byeol: PathBuf,
+    ca: Option<PathBuf>,
+    cache_dir: PathBuf,
+    mounts: Mutex<HashMap<PathBuf, Mount>>,
+    node_id: String,
+    secret: Zeroizing<Vec<u8>>,
+    server: String,
+    tls: bool,
+    token_dir: PathBuf,
+}
+
+/// One pod's mount: its `byeol mount` process and the token file that process reads.
+struct Mount {
+    child: Child,
+    claims: Claims,
+    last_error: Arc<Mutex<String>>,
+    token_file: PathBuf,
+}
+
+/// What `byeol mount` runs with for one publish.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    claims: Claims,
+    target: PathBuf,
+}
+
+impl Node {
+    /// Reads BYEOL_SERVER, BYEOL_TOKEN_SECRET, BYEOL_TLS, BYEOL_CA, BYEOL_BIN, BYEOL_CSI_TOKEN_DIR
+    /// and BYEOL_CSI_CACHE_DIR, and starts renewing tokens.
+    pub fn from_env(node_id: String) -> anyhow::Result<Self> {
+        let secret = crate::env("BYEOL_TOKEN_SECRET")?;
+        if secret.len() < MIN_SECRET_BYTES {
+            bail!("BYEOL_TOKEN_SECRET is shorter than {MIN_SECRET_BYTES} bytes");
+        }
+        let token_dir = PathBuf::from(
+            std::env::var("BYEOL_CSI_TOKEN_DIR").unwrap_or_else(|_| "/run/byeol-csi".into()),
+        );
+        std::fs::create_dir_all(&token_dir)?;
+        std::fs::set_permissions(&token_dir, std::fs::Permissions::from_mode(0o700))?;
+        let inner = Arc::new(Inner {
+            byeol: std::env::var("BYEOL_BIN")
+                .unwrap_or_else(|_| "byeol".into())
+                .into(),
+            ca: std::env::var("BYEOL_CA").ok().map(PathBuf::from),
+            cache_dir: std::env::var("BYEOL_CSI_CACHE_DIR")
+                .unwrap_or_else(|_| "/var/cache/byeol-csi".into())
+                .into(),
+            mounts: Mutex::new(HashMap::new()),
+            node_id: node_id,
+            secret: Zeroizing::new(secret.into_bytes()),
+            server: crate::env("BYEOL_SERVER")?,
+            tls: std::env::var("BYEOL_TLS").is_ok_and(|tls| tls == "true" || tls == "1"),
+            token_dir: token_dir,
+        });
+        let renewer = Arc::clone(&inner);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RENEW_EVERY).await;
+                renewer.renew();
+            }
+        });
+
+        Ok(Self { inner: inner })
+    }
+}
+
+pub fn service(node: Node) -> NodeServer<Node> {
+    NodeServer::new(node)
+}
+
+#[tonic::async_trait]
+impl NodeApi for Node {
+    async fn node_get_capabilities(
+        &self,
+        _request: Request<NodeGetCapabilitiesRequest>,
+    ) -> Result<Response<NodeGetCapabilitiesResponse>, Status> {
+        Ok(Response::new(NodeGetCapabilitiesResponse::default()))
+    }
+
+    async fn node_get_info(
+        &self,
+        _request: Request<NodeGetInfoRequest>,
+    ) -> Result<Response<NodeGetInfoResponse>, Status> {
+        Ok(Response::new(NodeGetInfoResponse {
+            node_id: self.inner.node_id.clone(),
+            ..Default::default()
+        }))
+    }
+
+    async fn node_publish_volume(
+        &self,
+        request: Request<NodePublishVolumeRequest>,
+    ) -> Result<Response<NodePublishVolumeResponse>, Status> {
+        let plan = plan(&request.into_inner(), unix_now())
+            .map_err(|error| Status::invalid_argument(format!("{error:#}")))?;
+        self.inner
+            .publish(plan)
+            .await
+            .map_err(|error| Status::internal(format!("{error:#}")))?;
+
+        Ok(Response::new(NodePublishVolumeResponse {}))
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        request: Request<NodeUnpublishVolumeRequest>,
+    ) -> Result<Response<NodeUnpublishVolumeResponse>, Status> {
+        let request = request.into_inner();
+        if request.volume_id.is_empty() || request.target_path.is_empty() {
+            return Err(Status::invalid_argument(
+                "volume id and target path are required",
+            ));
+        }
+        self.inner
+            .unpublish(Path::new(&request.target_path))
+            .await
+            .map_err(|error| Status::internal(format!("{error:#}")))?;
+
+        Ok(Response::new(NodeUnpublishVolumeResponse {}))
+    }
+}
+
+impl Inner {
+    /// Mounts the disk at the target with a token of its own, and returns once the mount is up.
+    /// A target that is already mounted by this plugin is left as it is.
+    async fn publish(&self, plan: Plan) -> anyhow::Result<()> {
+        if let Some(mount) = self.mounts.lock().unwrap().get(&plan.target) {
+            if mount.claims.disk != plan.claims.disk || mount.claims.write != plan.claims.write {
+                bail!(
+                    "{} is already mounted with another volume or mode",
+                    plan.target.display()
+                );
+            }
+            return Ok(());
+        }
+        std::fs::create_dir_all(&plan.target)?;
+        std::fs::create_dir_all(&self.cache_dir)?;
+        let token_file = self.token_dir.join(token_name(&plan.target));
+        write_token(&token_file, &mint_token(&self.secret, &plan.claims))?;
+        let mut command = Command::new(&self.byeol);
+        command.args(mount_args(self, &plan, &token_file));
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false);
+        let mut child = command.spawn().context("starting byeol mount")?;
+        let last_error = Arc::new(Mutex::new(String::new()));
+        forward_log(&mut child, &plan.target, Arc::clone(&last_error));
+        let deadline = tokio::time::Instant::now() + MOUNT_WAIT;
+        while !is_mounted(&plan.target) {
+            if let Some(status) = child.try_wait()? {
+                let _ = std::fs::remove_file(&token_file);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                bail!(
+                    "byeol mount exited with {status}: {}",
+                    last_error.lock().unwrap()
+                );
+            }
+            if tokio::time::Instant::now() > deadline {
+                let _ = child.kill().await;
+                let _ = std::fs::remove_file(&token_file);
+                bail!(
+                    "byeol mount did not come up in {MOUNT_WAIT:?}: {}",
+                    last_error.lock().unwrap()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.mounts.lock().unwrap().insert(
+            plan.target,
+            Mount {
+                child: child,
+                claims: plan.claims,
+                last_error: last_error,
+                token_file: token_file,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Writes a fresh token for every mount whose token is older than RENEW_AFTER_SECONDS.
+    /// `byeol mount` reads the file again when the server drops it for the old token's expiry.
+    fn renew(&self) {
+        let now = unix_now();
+        let mut mounts = self.mounts.lock().unwrap();
+        for mount in mounts.values_mut() {
+            if now < mount.claims.iat + RENEW_AFTER_SECONDS {
+                continue;
+            }
+            mount.claims.iat = now;
+            mount.claims.exp = now + TOKEN_TTL_SECONDS;
+            if let Err(error) =
+                write_token(&mount.token_file, &mint_token(&self.secret, &mount.claims))
+            {
+                eprintln!(
+                    "byeol-csi: renewing a token for disk {}: {error:#}",
+                    mount.claims.disk
+                );
+            }
+        }
+    }
+
+    /// Stops the mount at the target, letting `byeol mount` ship what it holds, and removes the
+    /// target. A target this plugin does not know (it restarted) is unmounted lazily.
+    async fn unpublish(&self, target: &Path) -> anyhow::Result<()> {
+        let mount = self.mounts.lock().unwrap().remove(target);
+        match mount {
+            Some(mut mount) => {
+                if let Some(pid) = mount.child.id() {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                }
+                if tokio::time::timeout(UNMOUNT_WAIT, mount.child.wait())
+                    .await
+                    .is_err()
+                {
+                    eprintln!(
+                        "byeol-csi: byeol mount at {} did not stop: {}",
+                        target.display(),
+                        mount.last_error.lock().unwrap()
+                    );
+                    let _ = mount.child.kill().await;
+                }
+                let _ = std::fs::remove_file(&mount.token_file);
+            }
+            None => {
+                let _ = std::fs::remove_file(self.token_dir.join(token_name(target)));
+            }
+        }
+        if is_mounted(target) {
+            lazy_unmount(target)?;
+        }
+        match std::fs::remove_dir(target) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Reads one publish request into the claims of the pod's token. The volume is read-only when
+/// the pod or PV asks (`readOnly`), the access mode is a reader mode, or the volume attribute
+/// `readOnly` is "true".
+fn plan(request: &NodePublishVolumeRequest, now: u64) -> anyhow::Result<Plan> {
+    if request.volume_id.is_empty() || request.target_path.is_empty() {
+        bail!("volume id and target path are required");
+    }
+    let capability = request
+        .volume_capability
+        .as_ref()
+        .context("no volume capability")?;
+    crate::controller::check_capabilities(std::slice::from_ref(capability))
+        .map_err(|status| anyhow::anyhow!(status.message().to_string()))?;
+    let mode = capability.access_mode.as_ref().map(|mode| mode.mode());
+    let reader = matches!(
+        mode,
+        Some(Mode::SingleNodeReaderOnly | Mode::MultiNodeReaderOnly)
+    );
+    let attribute = request
+        .volume_context
+        .get("readOnly")
+        .is_some_and(|value| value == "true");
+    let sub = request.volume_context.get(POD_UID).cloned();
+    if sub.as_deref().is_some_and(|sub| !is_sub(sub)) {
+        bail!("the pod uid cannot be a token session id");
+    }
+
+    Ok(Plan {
+        claims: Claims {
+            aud: Audience::Mount,
+            disk: request.volume_id.clone(),
+            exp: now + TOKEN_TTL_SECONDS,
+            iat: now,
+            write: !(request.readonly || reader || attribute),
+            sub: sub,
+        },
+        target: PathBuf::from(&request.target_path),
+    })
+}
+
+fn mount_args(inner: &Inner, plan: &Plan, token_file: &Path) -> Vec<String> {
+    let mut args = vec![
+        "mount".to_string(),
+        "--server".to_string(),
+        inner.server.clone(),
+        "--token-file".to_string(),
+        token_file.display().to_string(),
+        "--cache-dir".to_string(),
+        inner.cache_dir.display().to_string(),
+    ];
+    if inner.tls {
+        args.push("--tls".to_string());
+        if let Some(ca) = &inner.ca {
+            args.extend(["--ca".to_string(), ca.display().to_string()]);
+        }
+    }
+    if !plan.claims.write {
+        args.push("--read-only".to_string());
+    }
+    args.push(plan.target.display().to_string());
+
+    args
+}
+
+/// Copies the mount's stderr to the plugin's, prefixed with the target, keeping the last line
+/// for the error a failed publish returns.
+fn forward_log(child: &mut Child, target: &Path, last: Arc<Mutex<String>>) {
+    let Some(stderr) = child.stderr.take() else {
+        return;
+    };
+    let target = target.display().to_string();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("byeol-csi: {target}: {line}");
+            *last.lock().unwrap() = line;
+        }
+    });
+}
+
+fn is_mounted(target: &Path) -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let target = target.display().to_string();
+    mounts
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .any(|point| unescape_mount_path(point) == target)
+}
+
+fn lazy_unmount(target: &Path) -> anyhow::Result<()> {
+    let path = std::ffi::CString::new(target.as_os_str().as_encoded_bytes())?;
+    if unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("unmounting");
+    }
+
+    Ok(())
+}
+
+/// A token file name for a target path: the kubelet's paths hold the pod uid and volume name,
+/// so slashes become underscores and the name stays unique.
+fn token_name(target: &Path) -> String {
+    let flat: String = target
+        .display()
+        .to_string()
+        .chars()
+        .map(|character| if character == '/' { '_' } else { character })
+        .collect();
+    format!("{flat}.token")
+}
+
+/// Mountinfo escapes space, tab, newline and backslash as octal.
+fn unescape_mount_path(field: &str) -> String {
+    field
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Writes a token where only the plugin reads it, replacing the old one in one rename.
+fn write_token(path: &Path, token: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let temporary = path.with_extension("new");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(token.as_bytes())?;
+    std::fs::rename(&temporary, path)?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::csi::VolumeCapability;
+    use crate::csi::volume_capability::{AccessMode, AccessType, MountVolume};
+
+    fn request(mode: Mode, readonly: bool, context: &[(&str, &str)]) -> NodePublishVolumeRequest {
+        NodePublishVolumeRequest {
+            volume_id: "pvc-1".to_string(),
+            target_path: "/var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc-1/mount"
+                .to_string(),
+            volume_capability: Some(VolumeCapability {
+                access_mode: Some(AccessMode { mode: mode as i32 }),
+                access_type: Some(AccessType::Mount(MountVolume::default())),
+            }),
+            readonly: readonly,
+            volume_context: context
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_pod_gets_a_day_long_token_for_its_own_session() {
+        let plan = plan(
+            &request(Mode::MultiNodeMultiWriter, false, &[(POD_UID, "0b1c-pod")]),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(plan.claims.disk, "pvc-1");
+        assert_eq!(plan.claims.sub.as_deref(), Some("0b1c-pod"));
+        assert_eq!(plan.claims.exp, 1000 + 24 * 3600);
+        assert!(plan.claims.write);
+    }
+
+    #[test]
+    fn read_only_comes_from_the_pod_the_mode_or_the_attribute() {
+        let read_only = |mode, readonly, context: &[(&str, &str)]| {
+            !plan(&request(mode, readonly, context), 0)
+                .unwrap()
+                .claims
+                .write
+        };
+        assert!(read_only(Mode::MultiNodeMultiWriter, true, &[]));
+        assert!(read_only(Mode::MultiNodeReaderOnly, false, &[]));
+        assert!(read_only(Mode::SingleNodeReaderOnly, false, &[]));
+        assert!(read_only(
+            Mode::SingleNodeWriter,
+            false,
+            &[("readOnly", "true")]
+        ));
+        assert!(!read_only(
+            Mode::SingleNodeWriter,
+            false,
+            &[("readOnly", "false")]
+        ));
+    }
+
+    #[test]
+    fn a_bad_pod_uid_is_refused() {
+        assert!(
+            plan(
+                &request(Mode::SingleNodeWriter, false, &[(POD_UID, "a b")]),
+                0
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mount_arguments_carry_tls_and_read_only() {
+        let inner = Inner {
+            byeol: "byeol".into(),
+            ca: Some("/tls/ca.crt".into()),
+            cache_dir: "/cache".into(),
+            mounts: Mutex::new(HashMap::new()),
+            node_id: "n".to_string(),
+            secret: Zeroizing::new(vec![0; 32]),
+            server: "byeol.ns.svc:7070".to_string(),
+            tls: true,
+            token_dir: "/run/byeol-csi".into(),
+        };
+        let plan = plan(&request(Mode::MultiNodeReaderOnly, false, &[]), 0).unwrap();
+        let args = mount_args(&inner, &plan, Path::new("/run/byeol-csi/t.token"));
+        assert_eq!(
+            args.join(" "),
+            "mount --server byeol.ns.svc:7070 --token-file /run/byeol-csi/t.token --cache-dir /cache \
+             --tls --ca /tls/ca.crt --read-only /var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc-1/mount"
+        );
+    }
+
+    #[test]
+    fn token_files_are_private_and_replaced_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(token_name(Path::new("/a/b")));
+        write_token(&path, "one").unwrap();
+        write_token(&path, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(unescape_mount_path("/a\\040b"), "/a b");
+    }
+}
