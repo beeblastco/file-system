@@ -51,10 +51,12 @@ main() {
 	echo "byeol $VERSION installed at $(command -v byeol)"
 }
 
-# Puts the static binary in /usr/local/bin. Mounting also needs fusermount3 from fuse3.
+# Puts the static binary in /usr/local/bin, and mount.byeol for mount(8) and fstab in /sbin.
+# Mounting also needs fusermount3 from fuse3.
 install_static() {
 	fetch "byeol-$arch-unknown-linux-musl"
 	$sudo install -m 0755 "$work/byeol-$arch-unknown-linux-musl" /usr/local/bin/byeol
+	$sudo ln -sf /usr/local/bin/byeol /sbin/mount.byeol
 	command -v fusermount3 >/dev/null || echo "byeol: install fuse3 to mount: fusermount3 is missing" >&2
 }
 

@@ -20,7 +20,7 @@ aarch64) NFPM_ARCH=arm64 ;;
 	;;
 esac
 export VERSION NFPM_ARCH
-cp "$(dirname "$0")/nfpm.yaml" "$(dirname "$0")/../LICENSE.md" "$WORK/"
+cp "$(dirname "$0")/nfpm.yaml" "$(dirname "$0")/byeol-mount@.service" "$(dirname "$0")/../LICENSE.md" "$WORK/"
 cd "$WORK"
 for format in deb rpm apk; do
 	nfpm package --config nfpm.yaml --packager "$format" \

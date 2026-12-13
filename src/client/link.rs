@@ -711,6 +711,7 @@ fn tls(
         .server
         .rsplit_once(':')
         .map_or(target.server.as_str(), |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = ServerName::try_from(host.to_string()).context("bad server name for TLS")?;
     let connection = rustls::ClientConnection::new(Arc::new(config), name)?;
 

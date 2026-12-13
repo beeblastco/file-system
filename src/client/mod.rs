@@ -39,6 +39,7 @@
 mod acl;
 pub mod control;
 mod fs;
+pub mod helper;
 mod link;
 mod ranges;
 mod shared;
@@ -96,6 +97,8 @@ struct Options {
     xattrs: bool,
     /// A workload identity in place of a mount token: `--oidc-token-file` or `--aws-iam`.
     identity: Option<TokenSource>,
+    /// The source /proc/mounts shows: `byeol`, or what `mount.byeol` was given.
+    fsname: String,
 }
 
 /// Mounts a disk. `args` are the command line arguments after `mount`.
@@ -210,8 +213,11 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         options.xattrs,
         options.mountpoint.clone(),
     );
-    let mut session = match Session::new(filesystem, &options.mountpoint, &mount_options(read_only))
-    {
+    let mut session = match Session::new(
+        filesystem,
+        &options.mountpoint,
+        &mount_options(read_only, &options.fsname),
+    ) {
         Ok(session) => session,
         Err(error) => {
             shared.bye();
@@ -288,9 +294,9 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
 
 /// How the kernel mounts the disk. `NoSuid` and `NoDev`: a file another writer of the disk made
 /// never runs with its owner's rights or opens a device on this host.
-fn mount_options(read_only: bool) -> Vec<MountOption> {
+fn mount_options(read_only: bool, fsname: &str) -> Vec<MountOption> {
     let mut options = vec![
-        MountOption::FSName("byeol".to_string()),
+        MountOption::FSName(fsname.to_string()),
         MountOption::Subtype("byeol".to_string()),
         MountOption::DefaultPermissions,
         MountOption::NoAtime,
@@ -324,6 +330,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut tls = false;
     let mut token_file = None;
     let mut xattrs = false;
+    let mut fsname = "byeol".to_string();
     let mut disk = None;
     let mut oidc_token_file = None;
     let mut aws_iam = false;
@@ -353,6 +360,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
             "--tls" => tls = true,
             "--token-file" => token_file = Some(PathBuf::from(value()?)),
             "--xattrs" => xattrs = true,
+            "--fsname" => fsname = value()?.clone(),
             "--disk" => disk = Some(value()?.clone()),
             "--oidc-token-file" => oidc_token_file = Some(PathBuf::from(value()?)),
             "--aws-iam" => aws_iam = true,
@@ -417,6 +425,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         token_file: token_file,
         xattrs: xattrs,
         identity: identity,
+        fsname: fsname,
     })
 }
 

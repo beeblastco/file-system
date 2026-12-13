@@ -1,0 +1,21 @@
+# One byeol mount per instance: byeol-mount@<name>.service reads /etc/byeol/<name>.env, which
+# sets BYEOL_SERVER, BYEOL_MOUNTPOINT, BYEOL_TOKEN_FILE and optionally BYEOL_MOUNT_FLAGS
+# (such as --tls or --exclusive). Stopping it unmounts after everything reached the server.
+[Unit]
+Description=byeol mount %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/byeol/%i.env
+ExecStartPre=/usr/bin/mkdir -p ${BYEOL_MOUNTPOINT}
+ExecStart=/usr/bin/byeol mount --server ${BYEOL_SERVER} --token-file ${BYEOL_TOKEN_FILE} --cache-dir /var/cache/byeol/%i $BYEOL_MOUNT_FLAGS ${BYEOL_MOUNTPOINT}
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

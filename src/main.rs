@@ -3,7 +3,12 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     no_core_dumps();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let program = std::env::args().next().unwrap_or_default();
+    let helper = std::path::Path::new(&program)
+        .file_name()
+        .is_some_and(|name| name == "mount.byeol" || name == "mount.fuse.byeol");
     let result = match args.first().map(String::as_str) {
+        _ if helper => byeol::client::helper::main(&args),
         Some("serve") => byeol::server::main(&args[1..]),
         Some("mount") => byeol::client::main(&args[1..]),
         Some("token") => byeol::proto::token_main(&args[1..]),

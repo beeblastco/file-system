@@ -24,6 +24,8 @@ gh attestation verify install.sh --repo beeblastco/byeol
 sh install.sh
 ```
 
+The packages and `install.sh` also install `mount.byeol`, so a disk mounts from fstab or with `mount -t byeol`, and the systemd unit `byeol-mount@.service`: see [docs/platforms/linux.md](docs/platforms/linux.md) for both, IPv6 included, and [docs/platforms/containers.md](docs/platforms/containers.md) for Docker Compose and sandbox platforms. `--fsname <name>` sets the source `/proc/mounts` shows (`byeol` by default; `mount.byeol` passes its first argument).
+
 Running a newer release's `install.sh` upgrades. `packaging/test.sh` installs each package in debian:stable, AL2023 minimal and alpine, runs `install.sh` in ubuntu and AL2023 minimal, and does a mount round trip in each; the release workflow runs it before publishing.
 
 ## Running `byeol serve` in production
