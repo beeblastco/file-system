@@ -121,6 +121,10 @@ pub struct Table {
     kernel_keeps_times: bool,
     next_ino: Ino,
     open_files: HashMap<Ino, File>,
+    /// Directories a pull or reload brought without their entries after this table had listed
+    /// them, with the entries they had: unlisted again until listed, which then tells the
+    /// kernel every name that changed, as a pull that brought them would have.
+    outdated: HashMap<Ino, BTreeMap<Vec<u8>, Ino>>,
     /// One append-only file for the bytes of small new files. Making a cache file per small
     /// file was the largest cost of creating one.
     slab: Option<File>,
@@ -215,6 +219,7 @@ impl Table {
             lacking: Cell::new(None),
             next_ino: next_ino,
             open_files: HashMap::new(),
+            outdated: HashMap::new(),
             pending: Vec::new(),
             pool: (0, 0),
             shared: shared,
@@ -1189,6 +1194,14 @@ impl Table {
             }
         }
         self.take_named(fresh);
+        if let Some(old) = self.outdated.remove(&dir) {
+            let moved = old
+                .iter()
+                .filter(|(name, child)| entries.get(*name) != Some(child));
+            let added = entries.keys().filter(|name| !old.contains_key(*name));
+            let names = moved.map(|(name, _)| name).chain(added);
+            stale.extend(names.map(|name| Stale::Entry(dir, name.clone())));
+        }
         if let Some(Body::Dir {
             entries: known,
             listed,
@@ -1201,6 +1214,12 @@ impl Table {
         self.adopt_children(dir);
 
         Ok(stale)
+    }
+
+    /// The directories that came without their entries since they were listed: listed again
+    /// at once, so the kernel hears of every name that changed in them.
+    pub fn outdated(&self) -> Vec<Ino> {
+        self.outdated.keys().copied().collect()
     }
 
     /// Fills in nodes the table lacks, each with the directory that names it. A directory
@@ -1370,7 +1389,8 @@ impl Table {
     /// this mount last knew as a removed inode, or as one of another kind, now belongs to a new
     /// inode: a mount that lost its lease had given it to something the server never heard of.
     /// The kernel is told a new generation for it. A listed directory that comes without its
-    /// entries, too many for one answer, is unlisted and listed again when it is next used.
+    /// entries, too many for one answer or never listed on this server, is unlisted until it
+    /// is listed again (`outdated`).
     fn adopt_node(&mut self, node: Node, data: Overwrite, stale: &mut Vec<Stale>) {
         let ino = node.attr.ino;
         let outdated = self
@@ -1416,7 +1436,7 @@ impl Table {
                 },
                 None,
             ) => {
-                entries.clear();
+                self.outdated.insert(ino, std::mem::take(entries));
                 *listed = false;
                 stale.push(Stale::Attr(ino));
             }
@@ -1759,6 +1779,7 @@ impl Table {
 
     fn remove(&mut self, ino: Ino) {
         self.open_files.remove(&ino);
+        self.outdated.remove(&ino);
         self.unlinked.remove(&ino);
         self.dropped.remove(&ino);
         if let Some(Inode {

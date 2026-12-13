@@ -939,6 +939,19 @@ impl Shared {
         self.table().take_named(named.collect());
     }
 
+    /// Lists again the directories that came without their entries, while the caller holds the
+    /// connection. One that changes between pages is left for its next use.
+    fn relist(&self, link: &mut Link) {
+        let give_up = Instant::now() + READ_TIMEOUT;
+        let outdated = self.table().outdated();
+        for dir in outdated {
+            if let Ok(Listing::Agreed(listing)) = read_listing(link, dir, give_up) {
+                let stale = self.table().take_listing(dir, listing);
+                self.notice(stale.unwrap_or_default());
+            }
+        }
+    }
+
     /// Acts on the lease the server says this mount has. The caller holds the backlog.
     fn follow_lease(&self, backlog: &mut Backlog, lease: Lease, recall: bool, next_ino: Ino) {
         let mine = lock(&self.link).lease();
@@ -1123,6 +1136,7 @@ impl Shared {
                 self.notice(stale);
                 link.saw(head_seq);
                 self.fill(&mut link, missing);
+                self.relist(&mut link);
                 drop(link);
             }
             None if self.works_ahead() => {
@@ -1206,6 +1220,7 @@ impl Shared {
             table.missing_in(&table.listed_dirs())
         };
         self.fill(&mut link, missing);
+        self.relist(&mut link);
 
         restored.is_some()
     }
