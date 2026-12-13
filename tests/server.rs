@@ -2886,3 +2886,31 @@ fn prefetch_warms_segments_without_a_mount() {
         .0;
     assert_eq!(status, 413);
 }
+
+/// The active log is zeroed ahead of its records, so a durable commit overwrites zeros instead
+/// of growing the file. After a crash recovery stops at the zeros and cuts them off.
+#[test]
+fn log_is_zeroed_ahead_and_recovery_cuts_the_zeros() {
+    let mut server = Harness::start(&["--upload-delay-ms", "600000"]);
+    assert_eq!(server.json("PUT", "/v1/disks/zero", None).0, 201);
+    let mut client = server.connect(&server.token("zero", true), "m").unwrap();
+    let seq = client.commit(
+        vec![create(ROOT_INO, "f", 2, Kind::File), write(2, 0, b"kept")],
+        true,
+    );
+    let wal = server.data_dir.join("disks/zero/wal");
+    let log = || {
+        let entry = std::fs::read_dir(&wal).unwrap().next().unwrap().unwrap();
+        std::fs::read(entry.path()).unwrap()
+    };
+    let bytes = log();
+    assert!(bytes.len() >= 128 << 10, "only {} bytes", bytes.len());
+    let zeros = bytes.iter().rev().take_while(|byte| **byte == 0).count();
+    assert!(zeros >= 64 << 10, "only {zeros} zero bytes at the end");
+    server.kill();
+    server.restart();
+    let mut client = server.connect(&server.token("zero", true), "m").unwrap();
+    assert_eq!(client.head_seq, seq);
+    assert_eq!(client.read(2, 0, 100), b"kept");
+    assert_eq!(log().len(), bytes.len() - zeros);
+}

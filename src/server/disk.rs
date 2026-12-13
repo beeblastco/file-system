@@ -71,6 +71,9 @@ const MIN_BACKOFF: Duration = Duration::from_millis(100);
 /// How often an API write that waits for a recalled delegation asks again, at the latest.
 const RECALL_POLL: Duration = Duration::from_millis(50);
 const ROLL_BYTES: u64 = 64 << 20;
+/// How far ahead of its records the active log is zeroed. A commit then overwrites zeros: an
+/// fdatasync of it flushes the data alone, where one that grows the file also commits the size.
+const ZERO_AHEAD: u64 = 256 << 10;
 const SMALL_WRITE: usize = 128 << 10;
 const WAIT_AHEAD_BYTES: u64 = 8 << 20;
 
@@ -375,11 +378,13 @@ pub struct Writers {
     latest_ns: i64,
 }
 
-/// The log file that commits are appended to.
+/// The log file that commits are appended to. Past `len` it holds zeros up to `zeroed`, written
+/// ahead, so a commit overwrites zeros and its fdatasync flushes data, not a new file size.
 struct Active {
     obj: u64,
     file: Arc<File>,
     len: u64,
+    zeroed: u64,
 }
 
 /// A snapshot put or delete that the store has not seen yet. It may run once the store has
@@ -1838,17 +1843,20 @@ impl Disk {
                 return Err(Refusal::new(libc::EDQUOT, "the disk is over its limit"));
             }
         }
-        let file = match &state.active {
-            Some(active) => active.file.clone(),
-            None => Arc::new(self.new_log(obj).map_err(storage)?),
+        let (file, zeroed) = match &state.active {
+            Some(active) => (active.file.clone(), active.zeroed),
+            None => (Arc::new(self.new_log(obj).map_err(storage)?), 0),
         };
         state.active = Some(Active {
             obj: obj,
             file: file.clone(),
             len: at,
+            zeroed: at,
         });
-        let end = match write_record(&file, at, head, &parts) {
-            Ok(end) => end,
+        let written = write_record(&file, at, head, &parts)
+            .and_then(|end| Ok((end, zero_ahead(&file, end, zeroed)?)));
+        let (end, zeroed) = match written {
+            Ok(written) => written,
             Err(error) => {
                 let _ = file.set_len(at);
                 return Err(storage(error));
@@ -1858,6 +1866,7 @@ impl Disk {
             obj: obj,
             file: file,
             len: end,
+            zeroed: zeroed,
         });
         state.clock_ns = time_ns;
         state.usage_bytes = usage_bytes;
@@ -3461,11 +3470,18 @@ fn replay(mut recovered: Recovered, obj: u64, bytes: &[u8]) -> anyhow::Result<(R
     Ok((recovered, good))
 }
 
-/// Closes the active log file so the uploader can take it.
+/// Closes the active log file so the uploader can take it, without the zeros past its last
+/// record. Zeros left by a failed cut only make the segment longer: a parse stops at them.
 fn seal(state: &mut State) {
     let Some(active) = state.active.take_if(|active| active.len > 0) else {
         return;
     };
+    if let Err(error) = active.file.set_len(active.len) {
+        eprintln!(
+            "byeol: could not cut the zeros off log {}: {error}",
+            active.obj
+        );
+    }
     state.sealed.push_back(Sealed {
         obj: active.obj,
         file: active.file,
@@ -3532,6 +3548,19 @@ fn unpin(shared: &Shared, id: &str) {
 
 /// Writes a record at `at`: `head`, then the data parts. Small parts are joined into one write.
 /// Returns the offset after the record.
+/// Keeps at least `ZERO_AHEAD / 2` of zeros past a record that ends at `end` in a log zeroed up
+/// to `zeroed`: writes `ZERO_AHEAD` more when less is left. Returns how far it is zeroed now.
+fn zero_ahead(file: &File, end: u64, zeroed: u64) -> std::io::Result<u64> {
+    if zeroed >= end + ZERO_AHEAD / 2 {
+        return Ok(zeroed);
+    }
+    let from = zeroed.max(end);
+    let to = end + ZERO_AHEAD;
+    file.write_all_at(&vec![0; (to - from) as usize], from)?;
+
+    Ok(to)
+}
+
 fn write_record(file: &File, mut at: u64, head: Vec<u8>, parts: &[&[u8]]) -> std::io::Result<u64> {
     let mut buffer = head;
     for part in parts {

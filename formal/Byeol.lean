@@ -2,6 +2,7 @@ import Byeol.Table
 import Byeol.TableProofs
 import Byeol.Api
 import Byeol.Wal
+import Byeol.Prealloc
 import Byeol.Lease
 import Byeol.LeaseProofs
 import Byeol.LeaseTree

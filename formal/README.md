@@ -29,6 +29,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `Table`, `TableProofs`              | `table.rs`               | The inode table and every op: create, link, rename, setattr, accessed (a read's atime), unlink, write, reserve; resolve; restore's ctime stamping. Logical time: a ctime is the seq of the record that set it. |
 | `Api`, `Admin`                      | `admin.rs`               | Path checks (`components`), versions (`<ino>-<ctime>`), `if_version`, the ops each file call commits, HTTP status per errno.                                                        |
 | `Wal`                               | `disk.rs`                | The log, its synced prefix, the store's prefix, acknowledged durable commits; process crash and power loss as inputs; recovery. The commit clock across restarts.                   |
+| `Prealloc`                          | `disk.rs`, `segment.rs`  | The local log file over a tail zeroed ahead of its records, a power loss that keeps synced cells and tears or keeps later ones, and recovery up to the first record that fails its check. |
 | `Lease`, `LeaseProofs`, `LeaseTree` | `lease.rs`, `disk.rs`    | Whole lease, shared writers, delegations, recall with a deadline, shipping extension, the nest check on resume, flushes for snapshots. An operator's eviction (`evict`).                                              |
 | `Token`                             | `proto.rs`, `conn.rs`    | Admission (signature, audience, expiry, revocation `iat < before`) and the life of a connection: the 5 s grace after expiry or revocation, read-only commits.                       |
 | `Snapshot`                          | `disk.rs`                | Snapshots, restore (one record, with or without `save_as`), branches as separate disks.                                                                                             |
@@ -45,6 +46,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` has them as the kernel holds them. In short:
 
 - An fsync the server acknowledged survives any crash, and recovery yields a state reachable without the crash.
+- Recovery of a log written over a zeroed tail yields the synced records and maybe more of what was written, in order: never a record not written in that file, never a hole. Right after a sync of everything, exactly what was written.
 - The commit clock: a new record is later than every ctime across restarts, and every record is later than all before it.
 - A file whose version (`<ino>-<ctime>`) is unchanged is the very inode that was read, unchanged since but for its atime: `if_version` refuses a write after any change, and after the path came to name another file. A read moves only the atime and keeps every version.
 - No path the API accepts escapes the disk: no empty, `.`, `..`, `/` or NUL name, at most 255 bytes, and a plain disk's key splits back into the same names.
@@ -77,7 +79,7 @@ Seven scenarios: file API, `if_version` across inodes, snapshots and restore, to
 
 ## Assumptions
 
-- A1: fsync means what POSIX says: synced bytes survive power loss. After a power loss a log keeps its synced prefix and maybe more, never a hole (the CRC catches a torn record).
+- A1: fsync means what POSIX says: synced bytes survive power loss, and a region never written reads as zeros. After a power loss a log keeps its synced prefix and maybe more, never a hole (the CRC catches a torn record); `Prealloc` derives this for one log file over its zeroed tail from the cell-level rule.
 - A2: the object store is durable once a put returns, and one server runs per store prefix.
 - A3: HMAC-SHA256 signatures cannot be forged.
 - A4: the `conflicts` walk, with its `walked` set, reaches every ancestor; the model asks the question the walk answers.

@@ -39,7 +39,7 @@ Both secrets are at least 32 bytes. While rotating the token secret, put the old
 
 ### Why the requirements below
 
-The server acknowledges a commit once it is durable in its data dir, and uploads it to the store after, within `--upload-delay-ms`. A plain disk (a workspace in the customer's own bucket) keeps its whole log in the data dir and mirrors files to the bucket seconds later. Ownership of a disk moves to whichever server opens it last: the previous server notices at its next upload and stops, and what it acknowledged but had not uploaded is lost. A `file://` store has no conditional put, so there two servers can both believe they own a disk.
+The server acknowledges a commit once it is durable in its data dir, and uploads it to the store after, within `--upload-delay-ms`. The log in the data dir is zeroed ahead of its records, so the fdatasync behind an fsync flushes the record alone and not a new file size (on ext4 about 0.5 ms instead of 1 ms); recovery stops at the first record whose check fails, which the zeros always do. A plain disk (a workspace in the customer's own bucket) keeps its whole log in the data dir and mirrors files to the bucket seconds later. Ownership of a disk moves to whichever server opens it last: the previous server notices at its next upload and stops, and what it acknowledged but had not uploaded is lost. A `file://` store has no conditional put, so there two servers can both believe they own a disk.
 
 ### Requirements
 

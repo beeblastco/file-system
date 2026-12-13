@@ -45,6 +45,24 @@ theorem commit_clock_strictly_monotonic (inputs : List Clock.Input) (now : Nat) 
     ∀ r ∈ (Clock.run true inputs).recs, r.time < (Clock.step true (Clock.run true inputs) (.record now stamps)).clock :=
   Clock.fixed_clock_strictly_monotonic inputs now stamps
 
+/-- The log over a zeroed tail: after a power loss, recovery yields the synced records and
+maybe more of what was written, in order, never a record not written in this file and never
+a hole (`Controls.K_unzeroed_tail_replays_a_stale_record`,
+`Controls.K_skipping_recovery_leaves_a_hole`). -/
+theorem zeroed_log_recovers_a_prefix (written : List Nat) (zeros s : Nat)
+    (after : List Prealloc.Cell) (hs : s ≤ written.length)
+    (survives : Prealloc.Survives s (Prealloc.file written zeros) after) :
+    ∃ k, s ≤ k ∧ k ≤ written.length ∧ Prealloc.recover after = written.take k :=
+  Prealloc.recover_after_power_loss written zeros s after hs survives
+
+/-- A power loss right after a sync of everything written: recovery yields exactly the
+durable prefix. -/
+theorem zeroed_log_recovers_exactly_what_was_synced (written : List Nat) (zeros : Nat)
+    (after : List Prealloc.Cell)
+    (survives : Prealloc.Survives written.length (Prealloc.file written zeros) after) :
+    Prealloc.recover after = written :=
+  Prealloc.recover_synced_is_exact written zeros after survives
+
 /-- An inode that has the same ctime later is the same inode value but for its atime: nothing
 but reads touched it. -/
 theorem same_ctime_means_unchanged {a b : Head} (r : Reach a b) (inv : Table.CtimeLe a.table a.seq)

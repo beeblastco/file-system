@@ -1,4 +1,4 @@
-AUDIT PASSED: 2398 declarations, 1041 theorems, standard axioms only
+AUDIT PASSED: 2477 declarations, 1068 theorems, standard axioms only
 Byeol.Controls.F1_was_acked_survives_fails
   ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
     (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
@@ -244,6 +244,17 @@ Byeol.Security.refuses (Byeol.Security.revoke r none (some "b")) 5 (some "b") = 
 Byeol.Controls.K_revoke_forgets_breaks_monotone
   Byeol.Security.refuses { before := 0, subs := ["a"] } 5 (some "a") = true ∧
   Byeol.Security.refuses (Byeol.Controls.revokeForgets { before := 0, subs := ["a"] } "b") 5 (some "a") = false
+
+Byeol.Controls.K_skipping_recovery_leaves_a_hole
+  have after := [Byeol.Prealloc.Cell.record 1, Byeol.Prealloc.Cell.bad, Byeol.Prealloc.Cell.record 3];
+Byeol.Prealloc.Survives 1 (Byeol.Prealloc.file [1, 2, 3] 0) after ∧
+  Byeol.Prealloc.recoverSkipping after = [1, 3] ∧ Byeol.Prealloc.recover after = [1]
+
+Byeol.Controls.K_unzeroed_tail_replays_a_stale_record
+  have stale := [Byeol.Prealloc.Cell.record 1, Byeol.Prealloc.Cell.record 99];
+Byeol.Prealloc.Survives 1 stale stale ∧
+  Byeol.Prealloc.recover stale = [1, 99] ∧
+    (¬∃ k, List.take k [1] = [1, 99]) ∧ Byeol.Prealloc.recover (Byeol.Prealloc.file [1] 1) = [1]
 
 Byeol.Controls.N2_was_live_holder_keeps_lease
   have s :=
@@ -603,4 +614,15 @@ Byeol.Theorems.token_never_revokes_another_session
 Byeol.Theorems.whole_lease_single_writer
   ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h c conn : Nat},
   (Byeol.Lease.run parent inputs).whole = some h → (Byeol.Lease.run parent inputs).writes c conn = true → c = h
+
+Byeol.Theorems.zeroed_log_recovers_a_prefix
+  ∀ (written : List Nat) (zeros s : Nat) (after : List Byeol.Prealloc.Cell),
+  s ≤ written.length →
+    Byeol.Prealloc.Survives s (Byeol.Prealloc.file written zeros) after →
+      ∃ k, s ≤ k ∧ k ≤ written.length ∧ Byeol.Prealloc.recover after = List.take k written
+
+Byeol.Theorems.zeroed_log_recovers_exactly_what_was_synced
+  ∀ (written : List Nat) (zeros : Nat) (after : List Byeol.Prealloc.Cell),
+  Byeol.Prealloc.Survives written.length (Byeol.Prealloc.file written zeros) after →
+    Byeol.Prealloc.recover after = written
 

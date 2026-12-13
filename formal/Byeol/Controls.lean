@@ -1,5 +1,6 @@
 import Byeol.Api
 import Byeol.Wal
+import Byeol.Prealloc
 import Byeol.LeaseTree
 import Byeol.Token
 import Byeol.Snapshot
@@ -447,6 +448,31 @@ theorem K_prune_forgets_a_revoked_key :
     Security.refusesTimed (pruneEverySession 1 20 r) 5 (some "s3-k") = false ∧
       Security.refusesTimed (Security.prune 1 20 r) 5 (some "s3-k") = true := by
   decide
+
+/-! ### A zeroed log tail -/
+
+/-- K: a log tail that was not zeroed, as in a recycled file, still holds an old record (99).
+Record 1 is synced and survives, and recovery reads the stale record as if it were written
+here: no prefix of what was written is what comes back. Over zeros it reads `[1]`. -/
+theorem K_unzeroed_tail_replays_a_stale_record :
+    let stale := [Prealloc.Cell.record 1, .record 99]
+    Prealloc.Survives 1 stale stale ∧ Prealloc.recover stale = [1, 99] ∧
+      (¬ ∃ k, [1].take k = [1, 99]) ∧
+      Prealloc.recover (Prealloc.file [1] 1) = [1] := by
+  refine ⟨.synced _ (.kept _ (.nil 0)), rfl, ?_, rfl⟩
+  intro ⟨k, h⟩
+  have := congrArg List.length h
+  simp at this
+  omega
+
+/-- K: a recovery that reads past a cell failing the check. Record 1 is synced, record 2 is
+torn and record 3 reached the disk: skipping the torn one brings back 3 without 2, a hole.
+Stopping at the first bad cell, as `replay` does, gives `[1]`. -/
+theorem K_skipping_recovery_leaves_a_hole :
+    let after := [Prealloc.Cell.record 1, .bad, .record 3]
+    Prealloc.Survives 1 (Prealloc.file [1, 2, 3] 0) after ∧
+      Prealloc.recoverSkipping after = [1, 3] ∧ Prealloc.recover after = [1] := by
+  exact ⟨.synced _ (.torn _ (.kept _ (.nil 0))), rfl, rfl⟩
 
 /-! ### atime -/
 
