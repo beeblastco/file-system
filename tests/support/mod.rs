@@ -110,7 +110,7 @@ impl Mount {
             == root_device
         {
             assert!(Instant::now() < deadline, "the mount did not come up");
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(2));
         }
 
         Some(mount)

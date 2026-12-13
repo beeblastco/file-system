@@ -1,56 +1,358 @@
 //! Measurements, not assertions. Run with
 //! `cargo test --release --test bench -- --ignored --nocapture --test-threads 1`.
+//! docs/limits.md holds the latest numbers next to Archil's published ones.
 
 mod common;
+mod support;
 
-use byeol::proto::{Kind, Op, ROOT_INO, Request, Response};
-use common::{Harness, create, write};
+use byeol::proto::{Audience, Claims, Kind, Op, ROOT_INO, Request, Response, mint_token, unix_now};
+use common::{Harness, TOKEN_SECRET, create, write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use support::{Mount, Server};
+
+/// Larger than the 4 MiB a mount fetches whole, so a 4 KiB miss brings one 128 KiB chunk.
+const LARGE_FILE_BYTES: u64 = 5 << 20;
+/// Protocol clients on one disk in `many_clients`, as Archil's limit of connected clients.
+const MANY_CLIENTS: usize = 5_000;
+/// Commits `many_clients` waits to see on every client.
+const MANY_CLIENTS_ROUNDS: usize = 20;
+/// Samples per latency in the small-disk and FUSE benches.
+const SAMPLES: usize = 50;
 
 fn percentile(sorted: &[Duration], percent: usize) -> Duration {
     sorted[(sorted.len() * percent / 100).min(sorted.len() - 1)]
 }
 
-#[test]
-#[ignore]
-fn disk_create_and_small_durable_commits() {
-    let server = Harness::start(&[]);
-    let mut creates: Vec<Duration> = (0..50)
+/// Prints p50 and p95 of `samples` under `label`.
+fn report(label: &str, mut samples: Vec<Duration>) {
+    samples.sort();
+    println!(
+        "{label} over {}: p50 {:.2} ms, p95 {:.2} ms",
+        samples.len(),
+        millis(percentile(&samples, 50)),
+        millis(percentile(&samples, 95))
+    );
+}
+
+fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+/// Runs `step` `SAMPLES` times and returns how long each run took.
+fn timed(mut step: impl FnMut(usize)) -> Vec<Duration> {
+    (0..SAMPLES)
         .map(|index| {
             let started = Instant::now();
-            assert_eq!(
-                server
-                    .json("PUT", &format!("/v1/disks/bench-{index}"), None)
-                    .0,
-                201
-            );
+            step(index);
             started.elapsed()
         })
-        .collect();
-    creates.sort();
-    println!(
-        "disk create over 50: p50 {:?}, p95 {:?}",
-        percentile(&creates, 50),
-        percentile(&creates, 95)
-    );
+        .collect()
+}
 
-    let mut client = server
-        .connect(&server.token("bench-0", true), "bench")
-        .unwrap();
-    client.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], true);
+/// A token for `disk` that may write or only read.
+fn token(disk: &str, write: bool) -> String {
+    mint_token(
+        TOKEN_SECRET.as_bytes(),
+        &Claims {
+            aud: Audience::Mount,
+            disk: disk.to_string(),
+            exp: unix_now() + 3600,
+            iat: unix_now(),
+            write: write,
+            sub: None,
+        },
+    )
+}
+
+/// Admin API latencies on small disks: create, new disk to first durable write, checkpoint,
+/// branch from a checkpoint and delete, and the 4 KiB durable commit over the wire.
+#[test]
+#[ignore]
+fn disk_operations() {
+    let server = Harness::start(&[]);
+    let put = |path: &str, body: Option<serde_json::Value>, wanted: u16| {
+        let (status, answer) = server.json("PUT", path, body);
+        assert_eq!(status, wanted, "{path}: {answer}");
+    };
+    let post = |path: &str, body: serde_json::Value| {
+        let (status, answer) = server.json("POST", path, Some(body));
+        assert_eq!(status, 201, "{path}: {answer}");
+    };
+    report(
+        "disk create",
+        timed(|index| put(&format!("/v1/disks/bench-{index}"), None, 201)),
+    );
     let block = vec![0xabu8; 4096];
-    let mut commits: Vec<Duration> = (0..500u64)
+    report(
+        "new disk to first durable 4 KiB write",
+        timed(|index| {
+            put(&format!("/v1/disks/first-{index}"), None, 201);
+            let disk = format!("first-{index}");
+            let mut client = server.connect(&token(&disk, true), "bench").unwrap();
+            client.commit(
+                vec![create(ROOT_INO, "file", 2, Kind::File), write(2, 0, &block)],
+                true,
+            );
+        }),
+    );
+    let mut client = server.connect(&token("bench-0", true), "bench").unwrap();
+    client.commit(
+        vec![create(ROOT_INO, "file", 2, Kind::File), write(2, 0, &block)],
+        true,
+    );
+    client.bye();
+    report(
+        "checkpoint (snapshot) of a one-file disk",
+        timed(|index| {
+            post(
+                "/v1/disks/bench-0/snapshots",
+                serde_json::json!({ "name": format!("s{index}") }),
+            )
+        }),
+    );
+    report(
+        "branch from a checkpoint",
+        timed(|index| {
+            post(
+                "/v1/disks/bench-0/branches",
+                serde_json::json!({ "new_disk": format!("fork-{index}"), "from_snapshot": format!("s{index}") }),
+            )
+        }),
+    );
+    report(
+        "disk delete (to the trash)",
+        timed(|index| {
+            let path = format!("/v1/disks/first-{index}");
+            assert_eq!(server.json("DELETE", &path, None).0, 204, "{path}");
+        }),
+    );
+    let mut client = server.connect(&token("bench-0", true), "bench").unwrap();
+    let commits: Vec<Duration> = (0..500u64)
         .map(|index| {
             let started = Instant::now();
             client.commit(vec![write(2, index * 4096, &block)], true);
             started.elapsed()
         })
         .collect();
-    commits.sort();
+    report("4 KiB durable commit over the wire", commits);
+}
+
+/// Through a real FUSE mount on one host: mount, 4 KiB cache-miss read, 4 KiB O_SYNC write,
+/// create+write+fsync+close, a second mount reading what the first just wrote, and 1 GiB
+/// sequential write and read. Skips without /dev/fuse.
+#[test]
+#[ignore]
+fn fuse_latency_and_throughput() {
+    let server = Server::start(false);
+    let Some(first) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let (mut mounts, mut logged) = (Vec::new(), Vec::new());
+    for _ in 0..SAMPLES {
+        let started = Instant::now();
+        let mount = Mount::start(&server.mounts, &server.read_token(), &[]).unwrap();
+        mounts.push(started.elapsed());
+        let (_, printed) = mount.stop();
+        logged.extend(mounted_ms(&printed));
+    }
+    report("mount, wall time with process start", mounts);
+    report("mount, as the client logs it", logged);
+
+    let root = first.path();
+    fs::create_dir(root.join("small")).unwrap();
+    let block = vec![0x5au8; 4096];
+    report(
+        "create + write 4 KiB + fsync + close",
+        timed(|index| {
+            let mut file = File::create(root.join(format!("small/{index}"))).unwrap();
+            file.write_all(&block).unwrap();
+            file.sync_all().unwrap();
+        }),
+    );
+
+    fs::create_dir(root.join("large")).unwrap();
+    let chunk = vec![0x6bu8; 128 << 10];
+    for index in 0..SAMPLES {
+        let mut file = File::create(root.join(format!("large/{index}"))).unwrap();
+        file.write_all(&chunk).unwrap();
+        file.set_len(LARGE_FILE_BYTES).unwrap();
+        file.sync_all().unwrap();
+    }
+    let fresh = Mount::start(&server.mounts, &server.read_token(), &[]).unwrap();
+    let mut buffer = vec![0u8; 4096];
+    report(
+        "open + 4 KiB read of a small file on a fresh mount, neighbours prefetched",
+        timed(|index| {
+            let file = File::open(fresh.path().join(format!("small/{index}"))).unwrap();
+            assert_eq!(file.read_at(&mut buffer, 0).unwrap(), 4096);
+        }),
+    );
+    let (mut opens, mut reads) = (Vec::new(), Vec::new());
+    for index in 0..SAMPLES {
+        let started = Instant::now();
+        let file = File::open(fresh.path().join(format!("large/{index}"))).unwrap();
+        opens.push(started.elapsed());
+        let started = Instant::now();
+        assert_eq!(file.read_at(&mut buffer, 0).unwrap(), 4096);
+        reads.push(started.elapsed());
+    }
+    report("4 KiB read that misses the mount cache", reads);
+    report("open on a fresh mount", opens);
+
+    report(
+        "second mount opens and reads what the first just wrote and fsynced",
+        timed(|index| {
+            let name = format!("small/seen-{index}");
+            let mut file = File::create(root.join(&name)).unwrap();
+            file.write_all(&block).unwrap();
+            file.sync_all().unwrap();
+            let started = Instant::now();
+            while fs::read(fresh.path().join(&name)).ok().as_deref() != Some(&block[..]) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "{name} never showed up"
+                );
+            }
+        }),
+    );
+
+    let target = root.join("random");
+    File::create(&target).unwrap().set_len(64 << 20).unwrap();
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_SYNC)
+        .open(&target)
+        .unwrap();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let writes: Vec<Duration> = (0..500)
+        .map(|_| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let offset = (seed >> 33) % ((64 << 20) / 4096) * 4096;
+            let started = Instant::now();
+            file.write_at(&block, offset).unwrap();
+            started.elapsed()
+        })
+        .collect();
+    report("4 KiB O_SYNC random write, one at a time", writes);
+
+    let chunk = vec![0x33u8; 1 << 20];
+    let started = Instant::now();
+    let mut big = File::create(root.join("big")).unwrap();
+    for _ in 0..1024 {
+        big.write_all(&chunk).unwrap();
+    }
+    big.sync_all().unwrap();
+    let elapsed = started.elapsed();
     println!(
-        "4 KiB durable commit over 500: p50 {:?}, p95 {:?}",
-        percentile(&commits, 50),
-        percentile(&commits, 95)
+        "1 GiB sequential write + fsync: {:.0} MB/s",
+        1073.741824 / elapsed.as_secs_f64()
+    );
+    drop(fresh);
+    let reader = Mount::start(&server.mounts, &server.read_token(), &[]).unwrap();
+    let started = Instant::now();
+    let mut big = File::open(reader.path().join("big")).unwrap();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut total = 0usize;
+    loop {
+        let read = big.read(&mut buffer).unwrap();
+        if read == 0 {
+            break;
+        }
+        total += read;
+    }
+    assert_eq!(total, 1 << 30);
+    println!(
+        "1 GiB sequential read on a fresh mount: {:.0} MB/s",
+        1073.741824 / started.elapsed().as_secs_f64()
+    );
+}
+
+/// `MANY_CLIENTS` read-only clients on one disk, each with its mount connection and its
+/// notification connection, as a mount has. A writer commits `MANY_CLIENTS_ROUNDS` times;
+/// each client pulls when told and the time from commit to pull answered is reported.
+#[test]
+#[ignore]
+fn many_clients() {
+    let limit = (MANY_CLIENTS * 2 + 16).to_string();
+    let server = Harness::start(&[
+        "--max-connections",
+        &limit,
+        "--max-disk-connections",
+        &limit,
+        "--idle-secs",
+        "3600",
+    ]);
+    assert_eq!(server.json("PUT", "/v1/disks/crowd", None).0, 201);
+    let mut writer = server.connect(&token("crowd", true), "writer").unwrap();
+    writer.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], true);
+    let round_started = Arc::new(Mutex::new(Instant::now()));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let samples = Arc::new(Mutex::new(Vec::with_capacity(
+        MANY_CLIENTS * MANY_CLIENTS_ROUNDS,
+    )));
+    let started = Instant::now();
+    let reader_token = token("crowd", false);
+    let readers: Vec<_> = (0..MANY_CLIENTS)
+        .map(|index| {
+            let id = format!("reader-{index}");
+            let mut client = server.connect(&reader_token, &id).unwrap();
+            let mut watcher = server.watch(&reader_token, &id);
+            let (round_started, seen, samples) =
+                (round_started.clone(), seen.clone(), samples.clone());
+            std::thread::Builder::new()
+                .stack_size(128 << 10)
+                .spawn(move || {
+                    let mut head = client.head_seq;
+                    for _ in 0..MANY_CLIENTS_ROUNDS {
+                        loop {
+                            match watcher.listen() {
+                                Some(Response::Notify { head_seq, .. }) if head_seq > head => break,
+                                Some(Response::Notify { .. }) => {}
+                                other => panic!("expected Notify, got {other:?}"),
+                            }
+                        }
+                        client.pull(head, false);
+                        head = client.head_seq;
+                        let elapsed = round_started.lock().unwrap().elapsed();
+                        samples.lock().unwrap().push(elapsed);
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .unwrap()
+        })
+        .collect();
+    println!(
+        "{MANY_CLIENTS} clients connected, two connections each, in {:?}",
+        started.elapsed()
+    );
+    for round in 1..=MANY_CLIENTS_ROUNDS {
+        *round_started.lock().unwrap() = Instant::now();
+        writer.commit(vec![write(2, 0, format!("round {round}").as_bytes())], true);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while seen.load(Ordering::SeqCst) < round * MANY_CLIENTS {
+            assert!(
+                Instant::now() < deadline,
+                "round {round} never reached every client"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    let mut samples = samples.lock().unwrap().clone();
+    samples.sort();
+    println!(
+        "commit to visible on {MANY_CLIENTS} clients over {} samples: p50 {:.1} ms, p99 {:.1} ms, max {:.1} ms",
+        samples.len(),
+        millis(percentile(&samples, 50)),
+        millis(percentile(&samples, 99)),
+        millis(samples[samples.len() - 1])
     );
 }
 
@@ -234,4 +536,15 @@ fn cold_read(after_checkpoint: bool) {
 fn cold_read_of_five_megabytes() {
     cold_read(false);
     cold_read(true);
+}
+
+/// The milliseconds in the line a mount prints once it is up.
+fn mounted_ms(printed: &str) -> Option<Duration> {
+    let line = printed
+        .lines()
+        .find(|line| line.contains("byeol: mounted"))?;
+    let (_, after) = line.split_once(" in ")?;
+    let ms: u64 = after.split_whitespace().next()?.parse().ok()?;
+
+    Some(Duration::from_millis(ms))
 }
