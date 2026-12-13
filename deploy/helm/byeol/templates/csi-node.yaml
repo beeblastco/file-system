@@ -48,6 +48,12 @@ spec:
             - name: BYEOL_TOKEN_SECRET
               valueFrom:
                 secretKeyRef: { name: {{ include "byeol.secretName" . }}, key: token-secret }
+            # Unpublishing a volume revokes the pod's session through the admin API.
+            - name: BYEOL_ADMIN_URL
+              value: {{ include "byeol.adminUrl" . | quote }}
+            - name: BYEOL_ADMIN_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ include "byeol.secretName" . }}, key: admin-secret }
             {{- if include "byeol.caSecretName" . }}
             - name: BYEOL_CA
               value: /ca/ca.crt

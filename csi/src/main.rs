@@ -2,6 +2,7 @@
 //! through the admin API; `node` mounts a disk into each pod with `byeol mount` and a token of
 //! its own. Settings come from the environment the Helm chart sets.
 
+mod admin;
 mod controller;
 mod node;
 

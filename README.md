@@ -69,6 +69,8 @@ helm install byeol deploy/helm/byeol --namespace byeol \
   --set server.envFrom[0].secretRef.name=byeol-aws
 ```
 
+Each `v*` tag pushes the images `ghcr.io/beeblastco/byeol` and `ghcr.io/beeblastco/byeol-csi` for linux/amd64 and linux/arm64, tagged with the version (no `v`), with build provenance and an SBOM in the image and a GitHub attestation: `gh attestation verify oci://ghcr.io/beeblastco/byeol:0.1.0 --repo beeblastco/byeol`.
+
 The certificate names both Services: `<release>.<namespace>.svc` and `<release>-admin.<namespace>.svc` (the release name gets a `-byeol` suffix when it does not contain `byeol`).
 
 | Value | Default | What |
@@ -105,8 +107,9 @@ How the driver behaves:
 
 - Every access mode works, ReadWriteMany included: Byeol's leases keep one file tree across any number of writers. ReadWriteOnce is not an exclusive mount. Raw block volumes are refused.
 - Each pod's volume is its own `byeol mount`, with a token for that pod: its `sub` is the pod uid, it lasts 24 h and the node plugin renews it after 12 h. The node plugin holds the token secret to mint them, so it can mount any disk.
+- When the pod goes, the node plugin stops its mount and revokes the pod's session on the disk (`POST /v1/disks/{id}/revoke` with the pod uid as `sub`), so a copy of its token no longer works. For that the node plugin holds the admin secret too.
 - A volume is read-only when the pod or PV says `readOnly`, the access mode is a reader mode, or the volume attribute `readOnly` is `"true"`. The token is read-only then, so the server refuses writes.
 - A static PV names an existing disk as its `volumeHandle`, with `csi.driver: byeol.csi.beeblast.co`.
 - Capacity is not enforced: a disk grows as needed.
 
-`deploy/helm/test-kind.sh` installs the chart on a kind cluster with TLS, mounts an RWX PVC in two pods on two nodes that read each other's writes, checks a read-only pod, a static PV and that deleting the PVC trashes the disk, then deletes the cluster.
+`deploy/helm/test-kind.sh` installs the chart on a kind cluster with TLS, mounts an RWX PVC in two pods on two nodes that read each other's writes, checks a read-only pod, a static PV, that deleting a pod revokes its session and that deleting the PVC trashes the disk, then deletes the cluster.

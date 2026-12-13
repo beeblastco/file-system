@@ -1,6 +1,8 @@
 //! The node plugin: each pod's volume is its own `byeol mount` at the pod's target path, with a
 //! token minted for that pod (`sub` is the pod uid) that lasts 24 h and is renewed after 12 h.
+//! Unpublishing revokes that session on the disk, so a copy of the token is worth nothing.
 
+use crate::admin::Admin;
 use crate::csi::node_server::{Node as NodeApi, NodeServer};
 use crate::csi::volume_capability::access_mode::Mode;
 use crate::csi::{
@@ -9,7 +11,8 @@ use crate::csi::{
     NodeUnpublishVolumeRequest, NodeUnpublishVolumeResponse,
 };
 use anyhow::{Context, bail};
-use byeol::proto::{Audience, Claims, MIN_SECRET_BYTES, is_sub, mint_token, unix_now};
+use byeol::proto::{Audience, Claims, MIN_SECRET_BYTES, is_sub, mint_token, read_claims, unix_now};
+use serde_json::json;
 use std::collections::HashMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -34,6 +37,7 @@ pub struct Node {
 }
 
 struct Inner {
+    admin: Admin,
     byeol: PathBuf,
     ca: Option<PathBuf>,
     cache_dir: PathBuf,
@@ -61,8 +65,8 @@ struct Plan {
 }
 
 impl Node {
-    /// Reads BYEOL_SERVER, BYEOL_TOKEN_SECRET, BYEOL_TLS, BYEOL_CA, BYEOL_BIN, BYEOL_CSI_TOKEN_DIR
-    /// and BYEOL_CSI_CACHE_DIR, and starts renewing tokens.
+    /// Reads BYEOL_SERVER, BYEOL_TOKEN_SECRET, BYEOL_TLS, BYEOL_CA, BYEOL_BIN, BYEOL_CSI_TOKEN_DIR,
+    /// BYEOL_CSI_CACHE_DIR and the admin API settings, and starts renewing tokens.
     pub fn from_env(node_id: String) -> anyhow::Result<Self> {
         let secret = crate::env("BYEOL_TOKEN_SECRET")?;
         if secret.len() < MIN_SECRET_BYTES {
@@ -74,6 +78,7 @@ impl Node {
         std::fs::create_dir_all(&token_dir)?;
         std::fs::set_permissions(&token_dir, std::fs::Permissions::from_mode(0o700))?;
         let inner = Arc::new(Inner {
+            admin: Admin::from_env()?,
             byeol: std::env::var("BYEOL_BIN")
                 .unwrap_or_else(|_| "byeol".into())
                 .into(),
@@ -238,11 +243,14 @@ impl Inner {
         }
     }
 
-    /// Stops the mount at the target, letting `byeol mount` ship what it holds, and removes the
-    /// target. A target this plugin does not know (it restarted) is unmounted lazily.
+    /// Stops the mount at the target, letting `byeol mount` ship what it holds, revokes the pod's
+    /// session on the disk and removes the target. A target this plugin does not know (it
+    /// restarted) is unmounted lazily, its session found in the token file it left. The token
+    /// file goes only once the revoke succeeded, so a retry still finds the session.
     async fn unpublish(&self, target: &Path) -> anyhow::Result<()> {
+        let token_file = self.token_dir.join(token_name(target));
         let mount = self.mounts.lock().unwrap().remove(target);
-        match mount {
+        let claims = match mount {
             Some(mut mount) => {
                 if let Some(pid) = mount.child.id() {
                     unsafe { libc::kill(pid as i32, libc::SIGTERM) };
@@ -258,15 +266,34 @@ impl Inner {
                     );
                     let _ = mount.child.kill().await;
                 }
-                let _ = std::fs::remove_file(&mount.token_file);
+                Some(mount.claims)
             }
-            None => {
-                let _ = std::fs::remove_file(self.token_dir.join(token_name(target)));
-            }
-        }
+            None => std::fs::read_to_string(&token_file)
+                .ok()
+                .and_then(|token| read_claims(token.trim()).ok()),
+        };
         if is_mounted(target) {
             lazy_unmount(target)?;
         }
+        if let Some(Claims {
+            disk,
+            sub: Some(sub),
+            ..
+        }) = claims
+        {
+            self.admin
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/v1/disks/{disk}/revoke"),
+                    &[],
+                    Some(json!({ "sub": sub }).to_string()),
+                )
+                .await
+                .map_err(|status| {
+                    anyhow::anyhow!("revoking session {sub}: {}", status.message())
+                })?;
+        }
+        let _ = std::fs::remove_file(&token_file);
         match std::fs::remove_dir(target) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -485,6 +512,7 @@ mod tests {
     #[test]
     fn mount_arguments_carry_tls_and_read_only() {
         let inner = Inner {
+            admin: Admin::new("http://127.0.0.1:9", String::new(), None).unwrap(),
             byeol: "byeol".into(),
             ca: Some("/tls/ca.crt".into()),
             cache_dir: "/cache".into(),
@@ -502,6 +530,60 @@ mod tests {
             "mount --server byeol.ns.svc:7070 --token-file /run/byeol-csi/t.token --cache-dir /cache \
              --tls --ca /tls/ca.crt --read-only /var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc-1/mount"
         );
+    }
+
+    #[tokio::test]
+    async fn unpublish_revokes_the_session_of_the_token_file_left_behind() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !String::from_utf8_lossy(&request).contains("\"sub\"") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("pods/u/mount");
+        std::fs::create_dir_all(&target).unwrap();
+        let inner = Inner {
+            admin: Admin::new(&url, "admin".to_string(), None).unwrap(),
+            byeol: "byeol".into(),
+            ca: None,
+            cache_dir: dir.path().join("cache"),
+            mounts: Mutex::new(HashMap::new()),
+            node_id: "n".to_string(),
+            secret: Zeroizing::new(vec![7; 32]),
+            server: "byeol:7070".to_string(),
+            tls: false,
+            token_dir: dir.path().to_path_buf(),
+        };
+        let mut claims = plan(
+            &request(Mode::MultiNodeMultiWriter, false, &[(POD_UID, "pod-1")]),
+            0,
+        )
+        .unwrap()
+        .claims;
+        claims.disk = "disk-a".to_string();
+        let token_file = inner.token_dir.join(token_name(&target));
+        write_token(&token_file, &mint_token(&inner.secret, &claims)).unwrap();
+        inner.unpublish(&target).await.unwrap();
+        let request = seen.await.unwrap();
+        assert!(
+            request.starts_with("POST /v1/disks/disk-a/revoke "),
+            "{request}"
+        );
+        assert!(request.contains("authorization: Bearer admin"), "{request}");
+        assert!(request.ends_with(r#"{"sub":"pod-1"}"#), "{request}");
+        assert!(!token_file.exists() && !target.exists());
     }
 
     #[test]

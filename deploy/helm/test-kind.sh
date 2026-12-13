@@ -1,8 +1,8 @@
 #!/bin/sh
 # End-to-end test of the chart on a throwaway kind cluster: installs the server and the CSI
 # driver with TLS, provisions an RWX PVC, mounts it in two pods on two nodes that read each
-# other's writes, checks a read-only mount, a static PV and that deleting the PVC trashes the
-# disk, then deletes the cluster. Needs docker, kind, helm, kubectl, openssl and curl.
+# other's writes, checks a read-only mount, a static PV, that deleting a pod revokes its session
+# and that deleting the PVC trashes the disk, then deletes the cluster. Needs docker, kind, helm, kubectl, openssl and curl.
 # Usage: deploy/helm/test-kind.sh. KEEP=1 keeps the cluster for debugging.
 set -eu
 
@@ -86,6 +86,18 @@ check_rwx_across_nodes() {
 	wait_for writer-a /data/from-b "hello from b"
 }
 
+# check_session_revoked <disk> <pod uid>: unpublishing the pod's volume revoked its session,
+# as the disk's revocation record in the server's store shows.
+check_session_revoked() {
+	step "deleting a pod revokes its session on the disk"
+	for _ in $(seq 30); do
+		kubectl -n "$NS" exec deploy/byeol -- cat "/data/store/disks/$1/revoked" 2>/dev/null |
+			grep -q "\"$2\"" && return 0
+		sleep 1
+	done
+	fail "session $2 is not revoked on disk $1"
+}
+
 check_static_pv() {
 	step "a static PV mounts a disk made through the admin API"
 	admin PUT /v1/disks/static-disk -o /dev/null
@@ -111,7 +123,9 @@ check_static_pv() {
 	EOF
 	pod static-writer "$WORKER_B" static false
 	kubectl -n "$NS" exec static-writer -- sh -c 'echo static > /data/s.txt && sync'
+	POD_UID=$(kubectl -n "$NS" get pod static-writer -o jsonpath='{.metadata.uid}')
 	kubectl -n "$NS" delete pod static-writer --wait=true >/dev/null
+	check_session_revoked static-disk "$POD_UID"
 	[ "$(admin GET '/v1/disks/static-disk/file?path=s.txt')" = static ] ||
 		fail "the static disk does not hold what the pod wrote"
 	kubectl -n "$NS" delete pvc static --wait=true >/dev/null

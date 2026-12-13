@@ -1,6 +1,7 @@
 //! The controller plugin: a PVC of the `byeol` StorageClass becomes a Byeol disk made through
 //! the admin API, and deleting the PV moves that disk to the server's trash.
 
+use crate::admin::Admin;
 use crate::csi::controller_server::{Controller as ControllerApi, ControllerServer};
 use crate::csi::controller_service_capability::{Rpc, rpc};
 use crate::csi::validate_volume_capabilities_response::Confirmed;
@@ -11,13 +12,10 @@ use crate::csi::{
     DeleteVolumeResponse, ValidateVolumeCapabilitiesRequest, ValidateVolumeCapabilitiesResponse,
     Volume, VolumeCapability,
 };
-use anyhow::Context;
 use reqwest::StatusCode;
 use serde_json::json;
 use std::collections::HashMap;
-use std::time::Duration;
 use tonic::{Request, Response, Status};
-use zeroize::Zeroizing;
 
 const MAX_DISK_ID_BYTES: usize = 64;
 /// StorageClass parameters passed on to the admin API as the root directory's owner and mode.
@@ -26,62 +24,14 @@ const PVC_NAME: &str = "csi.storage.k8s.io/pvc/name";
 const PVC_NAMESPACE: &str = "csi.storage.k8s.io/pvc/namespace";
 
 pub struct Controller {
-    admin_url: String,
-    client: reqwest::Client,
-    secret: Zeroizing<String>,
+    admin: Admin,
 }
 
 impl Controller {
-    /// Reads BYEOL_ADMIN_URL, BYEOL_ADMIN_SECRET and, for a private CA, BYEOL_CA.
+    /// Reads the admin API settings (see `Admin::from_env`).
     pub fn from_env() -> anyhow::Result<Self> {
-        let mut client = reqwest::Client::builder().timeout(Duration::from_secs(30));
-        if let Ok(ca) = std::env::var("BYEOL_CA") {
-            let pem = std::fs::read(&ca).with_context(|| format!("reading {ca}"))?;
-            for certificate in reqwest::Certificate::from_pem_bundle(&pem)? {
-                client = client.add_root_certificate(certificate);
-            }
-        }
-
         Ok(Self {
-            admin_url: crate::env("BYEOL_ADMIN_URL")?
-                .trim_end_matches('/')
-                .to_string(),
-            client: client.build()?,
-            secret: Zeroizing::new(crate::env("BYEOL_ADMIN_SECRET")?),
-        })
-    }
-
-    async fn call(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        query: &[(&str, String)],
-        body: Option<String>,
-    ) -> Result<StatusCode, Status> {
-        let mut request = self
-            .client
-            .request(method, format!("{}{path}", self.admin_url))
-            .bearer_auth(self.secret.as_str())
-            .query(query);
-        if let Some(body) = body {
-            request = request
-                .header("content-type", "application/json")
-                .body(body);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Status::unavailable(format!("admin API: {error}")))?;
-        let status = response.status();
-        if status.is_success() || status == StatusCode::NOT_FOUND {
-            return Ok(status);
-        }
-        let message = response.text().await.unwrap_or_default();
-
-        Err(match status {
-            StatusCode::BAD_REQUEST => Status::invalid_argument(message),
-            StatusCode::CONFLICT => Status::already_exists(message),
-            _ => Status::internal(format!("admin API answered {status}: {message}")),
+            admin: Admin::from_env()?,
         })
     }
 }
@@ -124,13 +74,14 @@ impl ControllerApi for Controller {
         let id = disk_id(&request.name);
         let query = owner_query(&request.parameters)?;
         let body = label(&request.parameters).map(|label| json!({ "label": label }).to_string());
-        self.call(
-            reqwest::Method::PUT,
-            &format!("/v1/disks/{id}"),
-            &query,
-            body,
-        )
-        .await?;
+        self.admin
+            .call(
+                reqwest::Method::PUT,
+                &format!("/v1/disks/{id}"),
+                &query,
+                body,
+            )
+            .await?;
         let capacity = request
             .capacity_range
             .map(|range| range.required_bytes)
@@ -153,13 +104,14 @@ impl ControllerApi for Controller {
         if id.is_empty() {
             return Err(Status::invalid_argument("no volume id"));
         }
-        self.call(
-            reqwest::Method::DELETE,
-            &format!("/v1/disks/{id}"),
-            &[],
-            None,
-        )
-        .await?;
+        self.admin
+            .call(
+                reqwest::Method::DELETE,
+                &format!("/v1/disks/{id}"),
+                &[],
+                None,
+            )
+            .await?;
 
         Ok(Response::new(DeleteVolumeResponse {}))
     }
@@ -174,7 +126,12 @@ impl ControllerApi for Controller {
         }
         check_capabilities(&request.volume_capabilities)?;
         let path = format!("/v1/disks/{}", request.volume_id);
-        if self.call(reqwest::Method::GET, &path, &[], None).await? == StatusCode::NOT_FOUND {
+        if self
+            .admin
+            .call(reqwest::Method::GET, &path, &[], None)
+            .await?
+            == StatusCode::NOT_FOUND
+        {
             return Err(Status::not_found("no such disk"));
         }
 
