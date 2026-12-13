@@ -50,9 +50,21 @@ type Api<T> = Result<T, ApiError>;
 type App = State<Arc<Server>>;
 
 /// An error answer: an HTTP status and a JSON body, `{"error": ...}` and sometimes more.
-struct ApiError {
+pub(super) struct ApiError {
     status: StatusCode,
     body: serde_json::Value,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.status, self.body)
+    }
+}
+
+/// Flags of a disk delete: `purge=1` deletes it now instead of moving it to the trash.
+#[derive(Deserialize)]
+struct DeleteQuery {
+    purge: Option<u8>,
 }
 
 /// Flags of a POST to a file: `append=1` is required, `create=1` makes a missing file first.
@@ -403,6 +415,12 @@ async fn create_disk(
         check_label(label)?;
     }
     let _lifecycle = server.lifecycle.lock().await;
+    if server.trash().contains_key(&id) {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            "the disk is in the trash: undelete it, or delete it with ?purge=1",
+        ));
+    }
     if server.knows(&id) {
         if let Some(disk) = server.disk(&id).await? {
             match (&disk.plain, &request.plain) {
@@ -490,13 +508,53 @@ async fn create_snapshot(
         .into_response())
 }
 
-/// Deletes a disk that no writable mount holds and no branch reads. From the check on, no
-/// writable mount may join; when the delete stops short before removing anything, they may
-/// again. Once objects are being removed the disk stays closed even when that fails, as part
-/// of its data may be gone: a second delete finishes the job.
-async fn delete_disk(State(server): App, Path(id): Path<String>) -> Api<StatusCode> {
+/// Moves a disk to the trash: its tokens issued so far are revoked, so live connections end
+/// within the token grace, it no longer opens, and it closes once quiet; its data stays until
+/// `--trash-days` pass or `undelete` brings it back. `?purge=1` deletes it now instead.
+async fn delete_disk(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteQuery>,
+) -> Api<StatusCode> {
     let _lifecycle = server.lifecycle.lock().await;
+    if query.purge.is_some_and(|purge| purge != 0) {
+        check_disk_id(&id)?;
+        purge(&server, &id).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let disk = existing(&server, &id).await?;
+    let now = crate::proto::unix_now();
+    disk.revoke(Some(now + 1), None).await?;
+    server.set_trashed(&id, Some(now)).await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes a disk out of the trash. Tokens issued before its delete stay revoked.
+async fn undelete_disk(State(server): App, Path(id): Path<String>) -> Api<StatusCode> {
+    check_disk_id(&id)?;
+    let _lifecycle = server.lifecycle.lock().await;
+    if !server.trash().contains_key(&id) {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            "the disk is not in the trash",
+        ));
+    }
+    server.set_trashed(&id, None).await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes disk `id` for good, in the trash or not: refused while a writable mount holds it or
+/// a branch reads it. From the check on, no writable mount may join; when the delete stops short
+/// before removing anything, they may again. Once objects are being removed the disk stays
+/// closed even when that fails, as part of its data may be gone: a second purge finishes the
+/// job. The caller holds `lifecycle`.
+pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
+    let disk = server
+        .open_disk(id)
+        .await?
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))?;
     disk.begin_delete()?;
     let ready = async {
         if super::fault("pause-delete") {
@@ -519,9 +577,9 @@ async fn delete_disk(State(server): App, Path(id): Path<String>) -> Api<StatusCo
         return Err(error);
     }
     disk.destroy().await?;
-    server.forget(&id);
+    server.forget(id);
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn collect_garbage(State(server): App, Path(id): Path<String>) -> Api<Json<disk::Collected>> {
@@ -585,10 +643,22 @@ async fn get_disk(State(server): App, Path(id): Path<String>) -> Api<Json<disk::
     Ok(Json(existing(&server, &id).await?.status()))
 }
 
-/// Every disk id, sorted, and the labels of those that have one.
+/// Every disk id, sorted, the labels of those that have one, and the disks in the trash with
+/// when each was deleted (they are not in `disks`).
 async fn list_disks(State(server): App) -> Api<Json<serde_json::Value>> {
+    let trash = server.trash();
+    let disks: Vec<String> = server
+        .known_ids()
+        .into_iter()
+        .filter(|id| !trash.contains_key(id))
+        .collect();
+    let trash: serde_json::Map<String, serde_json::Value> = trash
+        .into_iter()
+        .map(|(id, deleted_at)| (id, json!({ "deleted_at": deleted_at })))
+        .collect();
+
     Ok(Json(
-        json!({ "disks": server.known_ids(), "labels": server.labels() }),
+        json!({ "disks": disks, "labels": server.labels(), "trash": trash }),
     ))
 }
 
@@ -820,6 +890,7 @@ fn router(server: Arc<Server>) -> Router {
         .route("/v1/disks/{id}/files", get(list_files))
         .route("/v1/disks/{id}/rename", post(rename_file))
         .route("/v1/disks/{id}/revoke", post(revoke_tokens))
+        .route("/v1/disks/{id}/undelete", post(undelete_disk))
         .route(
             "/v1/disks/{id}/snapshots",
             post(create_snapshot).get(list_snapshots),
@@ -1023,14 +1094,9 @@ fn components(path: &str) -> Result<Vec<Vec<u8>>, Refusal> {
         .collect()
 }
 
-/// The open disk for a request, or the 404 that says it does not exist.
+/// The open disk for a request, or the 404 that says it does not exist or is in the trash.
 async fn existing(server: &Server, id: &str) -> Api<Arc<Disk>> {
-    if !is_disk_id(id) {
-        return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "disk ids are 1 to 64 of a-z, 0-9 and -",
-        ));
-    }
+    check_disk_id(id)?;
 
     server
         .disk(id)
@@ -1167,6 +1233,17 @@ fn parent_ops(
     }
 
     Ok((ops, parent))
+}
+
+fn check_disk_id(id: &str) -> Api<()> {
+    if !is_disk_id(id) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "disk ids are 1 to 64 of a-z, 0-9 and -",
+        ));
+    }
+
+    Ok(())
 }
 
 fn refuse(status: StatusCode, message: &str) -> ApiError {

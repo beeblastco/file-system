@@ -746,3 +746,87 @@ fn binary_without_faults_has_no_hooks() {
     let binary = std::fs::read(env!("CARGO_BIN_EXE_byeol")).unwrap();
     assert!(!binary.windows(11).any(|window| window == b"BYEOL_FAULT"));
 }
+
+/// 12: a delete moves the disk to the trash: its tokens are cut, live connections included, it
+/// no longer opens or takes its id again, and it comes back whole with `undelete`, after a
+/// restart too. `?purge=1` deletes it at once, and `--trash-days` purges it unasked.
+#[test]
+fn deleted_disks_go_to_the_trash() {
+    let mut server = common::Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/bin", None).0, 201);
+    let put = server.http(
+        "PUT",
+        "/v1/disks/bin/file?path=/kept",
+        Some(b"still here"),
+        &[],
+    );
+    assert_eq!(put.0, 200);
+    let (welcome, mut live) = hello(&server.mounts_address(), &token("bin", true), "live");
+    assert!(matches!(welcome, byeol::proto::Response::Welcome { .. }));
+
+    assert_eq!(server.json("DELETE", "/v1/disks/bin", None).0, 204);
+    let started = Instant::now();
+    while !closed(&mut live) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the live connection was not cut"
+        );
+    }
+    assert_eq!(server.json("GET", "/v1/disks/bin", None).0, 404);
+    let listed = server.json("GET", "/v1/disks", None).1;
+    assert!(listed["trash"]["bin"]["deleted_at"].is_u64(), "{listed}");
+    assert!(
+        !listed["disks"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("bin"))
+    );
+    let refused = hello(&server.mounts_address(), &token("bin", true), "late").0;
+    assert!(
+        matches!(refused, byeol::proto::Response::Error { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(server.json("PUT", "/v1/disks/bin", None).0, 409);
+
+    server.kill();
+    server.restart();
+    assert_eq!(
+        server.json("GET", "/v1/disks/bin", None).0,
+        404,
+        "the trash outlives a restart"
+    );
+    assert_eq!(server.json("POST", "/v1/disks/bin/undelete", None).0, 204);
+    let read = server.http("GET", "/v1/disks/bin/file?path=/kept", None, &[]);
+    assert_eq!(read, (200, b"still here".to_vec()));
+    std::thread::sleep(Duration::from_millis(1100));
+    let welcome = hello(&server.mounts_address(), &token("bin", false), "next").0;
+    assert!(
+        matches!(welcome, byeol::proto::Response::Welcome { .. }),
+        "{welcome:?}"
+    );
+
+    assert_eq!(server.json("DELETE", "/v1/disks/bin?purge=1", None).0, 204);
+    let listed = server.json("GET", "/v1/disks", None).1;
+    assert!(listed["trash"].as_object().unwrap().is_empty(), "{listed}");
+    assert_eq!(
+        server.json("PUT", "/v1/disks/bin", None).0,
+        201,
+        "a purged id is free again"
+    );
+
+    let soon = common::Harness::start(&["--trash-days", "0"]);
+    assert_eq!(soon.json("PUT", "/v1/disks/gone", None).0, 201);
+    assert_eq!(soon.json("DELETE", "/v1/disks/gone", None).0, 204);
+    let started = Instant::now();
+    while soon.json("GET", "/v1/disks", None).1["trash"]
+        .as_object()
+        .is_some_and(|trash| !trash.is_empty())
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the trash was never purged"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(soon.json("PUT", "/v1/disks/gone", None).0, 201);
+}

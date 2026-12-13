@@ -82,7 +82,6 @@ pub fn owner(disk: &str) -> Path {
     Path::from(format!("disks/{disk}/owner"))
 }
 
-/// Which tokens of the disk are revoked, as JSON `{"before": <unix seconds>}`.
 /// The most the disk may hold, as `{"bytes": n, "inodes": n}`.
 pub fn limits(disk: &str) -> Path {
     Path::from(format!("disks/{disk}/limits"))
@@ -93,8 +92,14 @@ pub fn label(disk: &str) -> Path {
     Path::from(format!("disks/{disk}/label"))
 }
 
+/// Which tokens of the disk are revoked, as JSON `{"before": <unix seconds>, "subs": [...]}`.
 pub fn revoked(disk: &str) -> Path {
     Path::from(format!("disks/{disk}/revoked"))
+}
+
+/// Set while the disk is in the trash, as `{"deleted_at": <unix seconds>}`.
+pub fn trashed(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/trashed"))
 }
 
 pub fn seg(disk: &str, obj: u64) -> Path {

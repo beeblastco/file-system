@@ -638,7 +638,7 @@ fn newer_change_wins_between_a_mount_and_the_bucket() {
         bucket.object("other.txt").as_deref(),
         Some(&b"older write in the bucket"[..])
     );
-    let (status, _) = server.json("DELETE", "/v1/disks/own", None);
+    let (status, _) = server.json("DELETE", "/v1/disks/own?purge=1", None);
     assert_eq!(status, 204);
     assert_eq!(
         bucket.object("other.txt").as_deref(),
@@ -1158,8 +1158,11 @@ fn real_bucket_round_trip() {
         started.elapsed()
     );
     let started = Instant::now();
-    assert_eq!(server.json("DELETE", "/v1/disks/real", None).0, 204);
-    assert_eq!(server.json("DELETE", "/v1/disks/again", None).0, 204);
+    assert_eq!(server.json("DELETE", "/v1/disks/real?purge=1", None).0, 204);
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/again?purge=1", None).0,
+        204
+    );
     println!("both disks deleted in {:?}", started.elapsed());
 }
 

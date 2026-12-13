@@ -54,7 +54,9 @@ const DEFAULT_MAX_CONNECTIONS: &str = "4096";
 const DEFAULT_MAX_DISK_CONNECTIONS: &str = "512";
 const DEFAULT_MAX_HANDSHAKES: &str = "256";
 const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
-const FLAGS: [&str; 21] = [
+const DEFAULT_TRASH_DAYS: &str = "7";
+const FLAGS: [&str; 22] = [
+    "trash-days",
     "evict-after-secs",
     "disk-idle-secs",
     "max-open-disks",
@@ -89,7 +91,7 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
 [--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--max-connections <n>] [--max-disk-connections <n>] \
-[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
+[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
 secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
 
 /// Everything one server process holds: its secrets and the disks it has opened. `known` is
@@ -104,6 +106,10 @@ pub struct Server {
     limits: Limits,
     disks: Mutex<HashMap<String, Arc<OnceCell<Arc<Disk>>>>>,
     known: Mutex<BTreeSet<String>>,
+    /// Known disks in the trash, with when they went there in Unix seconds. They do not open.
+    trash: Mutex<BTreeMap<String, u64>>,
+    /// How long a disk stays in the trash before it is purged.
+    trash_after: Duration,
     labels: Mutex<BTreeMap<String, String>>,
     /// Disks being closed for being idle: whoever opens one again waits for this to be true.
     closing: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
@@ -132,6 +138,7 @@ struct Config {
     min_free: u64,
     plain_backlog: u64,
     evict_after: u64,
+    trash_days: u64,
     allow_file_plain: bool,
     allow_private_endpoints: bool,
     insecure: bool,
@@ -147,8 +154,17 @@ struct Config {
 }
 
 impl Server {
-    /// The open disk `id`, opening it on first use. None when the store has no such disk.
+    /// The open disk `id`, opening it on first use. None when the store has no such disk or it
+    /// is in the trash.
     async fn disk(&self, id: &str) -> Result<Option<Arc<Disk>>, Refusal> {
+        if self.trashed(id) {
+            return Ok(None);
+        }
+        self.open_disk(id).await
+    }
+
+    /// The disk `id`, opened even when it is in the trash, for purging it.
+    async fn open_disk(&self, id: &str) -> Result<Option<Arc<Disk>>, Refusal> {
         let cell = self
             .disks
             .lock()
@@ -200,7 +216,8 @@ impl Server {
         open.sort_by_key(|(_, disk)| disk.last_used());
         let mut over = open.len().saturating_sub(self.limits.max_open_disks);
         for (id, disk) in open {
-            let idle = now.saturating_duration_since(disk.last_used()) >= self.limits.disk_idle;
+            let idle = self.trashed(&id)
+                || now.saturating_duration_since(disk.last_used()) >= self.limits.disk_idle;
             if !(idle || over > 0) || !block_in_place(|| disk.quiet()) {
                 continue;
             }
@@ -227,7 +244,7 @@ impl Server {
                 .remove(&id);
             sender.send_replace(true);
             over = over.saturating_sub(1);
-            eprintln!("byeol: disk {id}: closed while idle, it opens again on demand");
+            eprintln!("byeol: disk {id}: closed while idle or in the trash");
         }
     }
 
@@ -273,6 +290,51 @@ impl Server {
         };
     }
 
+    /// Purges the disks that have been in the trash for `trash_after`. One that cannot go yet,
+    /// such as one a branch reads, stays and is tried again at the next round.
+    async fn purge_due(&self) {
+        let now = crate::proto::unix_now();
+        let after = self.trash_after.as_secs();
+        let due: Vec<String> = lock(&self.trash)
+            .iter()
+            .filter(|(_, deleted_at)| now >= deleted_at.saturating_add(after))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            let _lifecycle = self.lifecycle.lock().await;
+            match admin::purge(self, &id).await {
+                Ok(()) => eprintln!("byeol: disk {id}: purged from the trash"),
+                Err(error) => eprintln!("byeol: disk {id}: not purged from the trash yet: {error}"),
+            }
+        }
+    }
+
+    /// Puts disk `id` in the trash, durably, or takes it out with None. The caller holds
+    /// `lifecycle`.
+    async fn set_trashed(&self, id: &str, deleted_at: Option<u64>) -> Result<(), Refusal> {
+        let store =
+            meta_store(&self.shared, id).map_err(|error| disk::storage(format!("{error:#}")))?;
+        disk::write_trashed(store.as_ref(), id, deleted_at)
+            .await
+            .map_err(|error| disk::storage(format!("disk {id}: {error:#}")))?;
+        let mut trash = lock(&self.trash);
+        match deleted_at {
+            Some(deleted_at) => trash.insert(id.to_string(), deleted_at),
+            None => trash.remove(id),
+        };
+
+        Ok(())
+    }
+
+    /// The disks in the trash, with when each went there in Unix seconds.
+    fn trash(&self) -> BTreeMap<String, u64> {
+        lock(&self.trash).clone()
+    }
+
+    fn trashed(&self, id: &str) -> bool {
+        lock(&self.trash).contains_key(id)
+    }
+
     /// Every disk id this server knows, sorted.
     fn known_ids(&self) -> Vec<String> {
         self.known
@@ -291,9 +353,10 @@ impl Server {
             .insert(id.to_string());
     }
 
-    /// Drops a deleted disk from the open set, the known ids and the labels.
+    /// Drops a deleted disk from the open set, the known ids, the trash and the labels.
     fn forget(&self, id: &str) {
         self.note_label(id, None);
+        lock(&self.trash).remove(id);
         self.known
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -427,6 +490,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
         min_free: number("min-free-bytes", DEFAULT_MIN_FREE_BYTES)?,
         plain_backlog: number("plain-backlog-bytes", DEFAULT_PLAIN_BACKLOG_BYTES)?,
         evict_after: number("evict-after-secs", DEFAULT_EVICT_AFTER_SECS)?,
+        trash_days: number("trash-days", DEFAULT_TRASH_DAYS)?,
         allow_file_plain: switches.contains("allow-file-plain"),
         allow_private_endpoints: switches.contains("allow-private-endpoints"),
         insecure: switches.contains("insecure"),
@@ -522,6 +586,8 @@ async fn run(
         limits: config.limits,
         disks: Mutex::new(HashMap::new()),
         known: Mutex::new(stored.chain(local_only).collect()),
+        trash: Mutex::new(BTreeMap::new()),
+        trash_after: Duration::from_secs(config.trash_days.saturating_mul(86_400)),
         labels: Mutex::new(BTreeMap::new()),
         closing: Mutex::new(HashMap::new()),
         lifecycle: tokio::sync::Mutex::new(()),
@@ -529,24 +595,25 @@ async fn run(
         shared: shared,
         token_secrets: token_secrets,
     });
-    let labels = futures_util::stream::iter(server.known_ids())
+    let records = futures_util::stream::iter(server.known_ids())
         .map(|id| {
             let shared = server.shared.clone();
             async move {
-                let store = match plain::is_plain(&shared, &id) {
-                    true => plain::local_store(&shared, &id).ok()?.0,
-                    false => shared.store.clone(),
-                };
-                let label = disk::read_label(store.as_ref(), &id).await.ok()??;
+                let store = meta_store(&shared, &id).ok()?;
+                let label = disk::read_label(store.as_ref(), &id).await.ok()?;
+                let trashed = disk::read_trashed(store.as_ref(), &id).await.ok()?;
 
-                Some((id, label))
+                Some((id, label, trashed))
             }
         })
         .buffer_unordered(LABELS_AT_ONCE)
         .collect::<Vec<_>>()
         .await;
-    for (id, label) in labels.into_iter().flatten() {
-        server.note_label(&id, Some(label));
+    for (id, label, trashed) in records.into_iter().flatten() {
+        server.note_label(&id, label);
+        if let Some(deleted_at) = trashed {
+            lock(&server.trash).insert(id, deleted_at);
+        }
     }
     let closer = server.clone();
     tokio::spawn(async move {
@@ -555,6 +622,15 @@ async fn run(
         loop {
             tokio::time::sleep(every).await;
             closer.close_idle().await;
+        }
+    });
+    let purger = server.clone();
+    tokio::spawn(async move {
+        let every =
+            (purger.trash_after / 4).clamp(Duration::from_secs(1), Duration::from_secs(3600));
+        loop {
+            tokio::time::sleep(every).await;
+            purger.purge_due().await;
         }
     });
     for id in unfinished {
@@ -655,4 +731,17 @@ fn tls_acceptor(cert: &Path, key: &Path) -> anyhow::Result<TlsAcceptor> {
         .with_single_cert(certs, key)?;
 
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The store that holds disk `id`'s label, limits and trash record: the server's, or a plain
+/// disk's own.
+fn meta_store(shared: &Shared, id: &str) -> anyhow::Result<Arc<dyn object_store::ObjectStore>> {
+    match plain::is_plain(shared, id) {
+        true => Ok(plain::local_store(shared, id)?.0),
+        false => Ok(shared.store.clone()),
+    }
 }

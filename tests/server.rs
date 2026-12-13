@@ -411,7 +411,7 @@ fn core_path() {
         server.http("GET", "/v1/disks/fork-v1/file?path=/docs/readme", None, &[]),
         (200, expected.clone())
     );
-    assert_eq!(server.json("DELETE", "/v1/disks/main", None).0, 409);
+    assert_eq!(server.json("DELETE", "/v1/disks/main?purge=1", None).0, 409);
 
     // File API round trip: write with parents, list, overwrite, range, delete.
     let body = vec![7u8; 300_000];
@@ -530,10 +530,13 @@ fn core_path() {
         .set("Authorization", "Bearer wrong-secret-wrong")
         .call();
     assert!(matches!(unauthorized, Err(ureq::Error::Status(401, _))));
-    assert_eq!(server.json("DELETE", "/v1/disks/fork", None).0, 204);
+    assert_eq!(server.json("DELETE", "/v1/disks/fork?purge=1", None).0, 204);
     assert_eq!(server.json("GET", "/v1/disks/fork", None).0, 404);
-    assert_eq!(server.json("DELETE", "/v1/disks/fork-v1", None).0, 204);
-    assert_eq!(server.json("DELETE", "/v1/disks/main", None).0, 204);
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/fork-v1?purge=1", None).0,
+        204
+    );
+    assert_eq!(server.json("DELETE", "/v1/disks/main?purge=1", None).0, 204);
     assert_eq!(
         server.json("GET", "/v1/disks", None).1["disks"],
         serde_json::json!([])
@@ -1125,7 +1128,10 @@ fn garbage_collection_deletes_dead_segments() {
     );
 
     // Nothing points into them once the branch is gone: they are deleted, the rest still reads.
-    assert_eq!(server.json("DELETE", "/v1/disks/gc-old", None).0, 204);
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/gc-old?purge=1", None).0,
+        204
+    );
     assert!(
         collect(&server) < pinned,
         "the store holds no fewer segments than before"
@@ -1281,7 +1287,10 @@ fn lifecycle_survives_a_crash_before_upload() {
             .0,
         409
     );
-    assert_eq!(server.json("DELETE", "/v1/disks/local", None).0, 409);
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/local?purge=1", None).0,
+        409
+    );
 
     // A restore.
     assert_eq!(
@@ -1374,10 +1383,26 @@ fn lifecycle_survives_a_crash_before_upload() {
             .0,
         200
     );
-    assert_eq!(server.json("DELETE", "/v1/disks/local", None).0, 409);
-    assert_eq!(server.json("DELETE", "/v1/disks/branch-one", None).0, 204);
-    assert_eq!(server.json("DELETE", "/v1/disks/branch-head", None).0, 204);
-    assert_eq!(server.json("DELETE", "/v1/disks/local", None).0, 204);
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/local?purge=1", None).0,
+        409
+    );
+    assert_eq!(
+        server
+            .json("DELETE", "/v1/disks/branch-one?purge=1", None)
+            .0,
+        204
+    );
+    assert_eq!(
+        server
+            .json("DELETE", "/v1/disks/branch-head?purge=1", None)
+            .0,
+        204
+    );
+    assert_eq!(
+        server.json("DELETE", "/v1/disks/local?purge=1", None).0,
+        204
+    );
 }
 
 /// A disk id is reserved in the store by its owner object. A disk made locally whose id turns
@@ -2428,7 +2453,7 @@ fn delete_keeps_new_writers_out_until_it_stops() {
     );
 
     let (deleted, joined) = std::thread::scope(|scope| {
-        let deleting = scope.spawn(|| server.json("DELETE", "/v1/disks/main", None));
+        let deleting = scope.spawn(|| server.json("DELETE", "/v1/disks/main?purge=1", None));
         std::thread::sleep(Duration::from_millis(500));
         let joined = server.connect(&server.token("main", true), "writer").err();
 
@@ -2447,7 +2472,7 @@ fn delete_keeps_new_writers_out_until_it_stops() {
         .unwrap();
     assert_eq!(writer.lease, Lease::Whole);
     assert_eq!(
-        server.json("DELETE", "/v1/disks/main", None),
+        server.json("DELETE", "/v1/disks/main?purge=1", None),
         (409, json!({ "error": "a client has the disk mounted" }))
     );
 }
@@ -2538,6 +2563,6 @@ fn disk_labels_are_kept_and_listed() {
     assert_eq!(listed["labels"], json!({ "lab": "ünïcode ok" }));
     let status = server.json("GET", "/v1/disks/lab", None).1;
     assert_eq!(status["label"].as_str(), Some("ünïcode ok"));
-    assert_eq!(server.json("DELETE", "/v1/disks/lab", None).0, 204);
+    assert_eq!(server.json("DELETE", "/v1/disks/lab?purge=1", None).0, 204);
     assert_eq!(server.json("GET", "/v1/disks", None).1["labels"], json!({}));
 }

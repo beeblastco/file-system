@@ -351,6 +351,11 @@ struct Seed {
 
 /// The label of a disk as the store keeps it.
 #[derive(Deserialize, Serialize)]
+struct TrashRecord {
+    deleted_at: u64,
+}
+
+#[derive(Deserialize, Serialize)]
 struct LabelRecord {
     label: String,
 }
@@ -2882,6 +2887,40 @@ pub async fn read_label(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Opt
     let record: LabelRecord = serde_json::from_slice(&bytes).context("bad label")?;
 
     Ok(Some(record.label))
+}
+
+/// When disk `id` went to the trash, in Unix seconds. None when it is not in the trash.
+pub async fn read_trashed(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Option<u64>> {
+    let bytes = match store.get(&store::trashed(id)).await {
+        Ok(found) => found.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let record: TrashRecord = serde_json::from_slice(&bytes).context("bad trash record")?;
+
+    Ok(Some(record.deleted_at))
+}
+
+/// Puts disk `id` in the trash at `deleted_at`, in Unix seconds, or takes it out with None.
+pub async fn write_trashed(
+    store: &dyn ObjectStore,
+    id: &str,
+    deleted_at: Option<u64>,
+) -> anyhow::Result<()> {
+    match deleted_at {
+        Some(deleted_at) => {
+            let bytes = serde_json::to_vec(&TrashRecord {
+                deleted_at: deleted_at,
+            })?;
+            store.put(&store::trashed(id), bytes.into()).await?;
+        }
+        None => match store.delete(&store::trashed(id)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        },
+    }
+
+    Ok(())
 }
 
 async fn read_revoked(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Revocation> {
