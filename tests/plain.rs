@@ -239,14 +239,13 @@ fn walk(dir: &Path, prefix: &str, found: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries {
-        let entry = entry.unwrap();
+    for entry in entries.flatten() {
         let key = format!("{prefix}{}", entry.file_name().to_string_lossy());
-        if entry.file_type().unwrap().is_dir() {
-            walk(&entry.path(), &format!("{key}/"), found);
-        } else {
-            let body = fs::read(entry.path()).unwrap();
-            found.push(format!("{key}={}", String::from_utf8_lossy(&body)));
+        match (entry.file_type(), fs::read(entry.path())) {
+            (Ok(kind), _) if kind.is_dir() => walk(&entry.path(), &format!("{key}/"), found),
+            (_, Ok(body)) => found.push(format!("{key}={}", String::from_utf8_lossy(&body))),
+            // The store renames its temporary files into place while the test looks.
+            _ => {}
         }
     }
 }
