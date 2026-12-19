@@ -4057,3 +4057,107 @@ fn branch_owned_bytes_counts_only_new_writes() {
     assert_eq!(removed.0, 200);
     assert_eq!(usage(&server, "fork"), (0, 0, 0));
 }
+
+/// The change feed names what the commits after a seq created, changed and removed, with the
+/// version each path has now, page by page, and answers 410 once the server no longer keeps
+/// commits that far back, so the caller walks the disk again.
+#[test]
+fn change_feed_lists_paths_and_says_when_to_walk_again() {
+    let mut server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let put = |path: &str| {
+        let url = format!("/v1/disks/main/file?path={path}");
+        assert_eq!(server.http("PUT", &url, Some(b"x"), &[]).0, 200);
+    };
+    put("/kept.txt");
+    let since = server.json("GET", "/v1/disks/main", None).1["head_seq"]
+        .as_u64()
+        .unwrap();
+    put("/a/x.txt");
+    put("/a/y.txt");
+    put("/kept.txt");
+    let rename = json!({ "from": "/a/y.txt", "to": "/a/z.txt" });
+    assert_eq!(
+        server.json("POST", "/v1/disks/main/rename", Some(rename)).0,
+        200
+    );
+    let deleted = server.http("DELETE", "/v1/disks/main/file?path=/a/x.txt", None, &[]);
+    assert_eq!(deleted.0, 200);
+    let (status, feed) = server.json(
+        "GET",
+        &format!("/v1/disks/main/changes?since={since}"),
+        None,
+    );
+    assert_eq!(status, 200, "{feed}");
+    assert_eq!(
+        (&feed["more"], &feed["to"]),
+        (&json!(false), &feed["head_seq"])
+    );
+    let listed: std::collections::BTreeMap<String, (String, String)> = feed["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| {
+            let path = change["path"].as_str().unwrap().to_string();
+            let what = change["change"].as_str().unwrap().to_string();
+            (path, (what, change["kind"].as_str().unwrap().to_string()))
+        })
+        .collect();
+    let expected = [
+        ("/", "changed", "dir"),
+        ("/a", "created", "dir"),
+        ("/a/x.txt", "removed", "file"),
+        ("/a/y.txt", "removed", "file"),
+        ("/a/z.txt", "created", "file"),
+        ("/kept.txt", "changed", "file"),
+    ];
+    let expected: std::collections::BTreeMap<String, (String, String)> = expected
+        .iter()
+        .map(|(path, what, kind)| (path.to_string(), (what.to_string(), kind.to_string())))
+        .collect();
+    assert_eq!(listed, expected, "{feed}");
+    let version = feed["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["path"] == "/a/z.txt")
+        .unwrap()["version"]
+        .clone();
+    let read = versioned(&server, "GET", "/v1/disks/main/file?path=/a/z.txt");
+    assert_eq!(
+        (read.0, read.1.map(serde_json::Value::from)),
+        (200, Some(version))
+    );
+
+    let mut at = since;
+    let mut pages = 0;
+    let mut paged = std::collections::BTreeSet::new();
+    loop {
+        let path = format!("/v1/disks/main/changes?since={at}&limit=1");
+        let (status, page) = server.json("GET", &path, None);
+        assert_eq!(status, 200, "{page}");
+        for change in page["changes"].as_array().unwrap() {
+            paged.insert(change["path"].as_str().unwrap().to_string());
+        }
+        pages += 1;
+        at = page["to"].as_u64().unwrap();
+        if page["more"] == false {
+            break;
+        }
+        assert!(pages < 20, "{page}");
+    }
+    assert!(pages > 2, "{pages} pages");
+    assert_eq!(paged, expected.keys().cloned().collect());
+    let head = feed["head_seq"].as_u64().unwrap();
+    let after = format!("/v1/disks/main/changes?since={}", head + 1);
+    assert_eq!(server.json("GET", &after, None).0, 400);
+    server.restart();
+    let (status, gone) = server.json(
+        "GET",
+        &format!("/v1/disks/main/changes?since={since}"),
+        None,
+    );
+    assert_eq!((status, &gone["oldest"]), (410, &json!(head)), "{gone}");
+    let (status, empty) = server.json("GET", &format!("/v1/disks/main/changes?since={head}"), None);
+    assert_eq!((status, &empty["changes"]), (200, &json!([])));
+}

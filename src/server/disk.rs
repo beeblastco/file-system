@@ -388,6 +388,29 @@ pub struct Status {
     pub consumed: BTreeMap<String, Consumed>,
 }
 
+/// One stretch of the change feed: what the commits after `since` up to `to` changed, as the
+/// head has it. `more` while commits after `to` wait for the next call.
+#[derive(Serialize)]
+pub struct ChangeFeed {
+    pub since: u64,
+    pub to: u64,
+    pub head_seq: u64,
+    pub more: bool,
+    pub changes: Vec<FeedChange>,
+}
+
+/// One path in the change feed: `change` is `created`, `changed` or `removed`; a path that is
+/// there has the version of its inode now. A directory whose entries changed is `changed`; a
+/// removed directory took everything under its path with it.
+#[derive(Serialize)]
+pub struct FeedChange {
+    pub path: String,
+    pub change: &'static str,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
 /// What a disk remembers about the clients that wrote it: per client the id and seq of its
 /// last commit, so a resend is spotted, and who changed the tree last, so a client that comes
 /// back with changes made on an older tree is spotted. `other_seq` is the latest change by
@@ -1021,6 +1044,58 @@ impl Disk {
     /// The client that holds this disk exclusively.
     pub fn exclusive(&self) -> Option<String> {
         self.lock().leases.exclusive().map(str::to_string)
+    }
+
+    /// What the commits after `since` changed, about `limit` paths at a time, for a caller
+    /// that keeps an index of the disk. Err with the oldest seq the history still holds when
+    /// `since` is older: the caller walks the tree again.
+    pub fn change_feed(&self, since: u64, limit: usize) -> Result<ChangeFeed, u64> {
+        let state = self.lock();
+        let floor = state.changes.floor();
+        let feed = state
+            .changes
+            .feed(since, state.head.seq, limit)
+            .ok_or(floor)?;
+        let table = &state.head.table;
+        let made: HashSet<Ino> = feed.made.iter().copied().collect();
+        let mut seen = HashSet::new();
+        let mut changes = Vec::new();
+        for ino in feed.touched.iter().filter(|ino| seen.insert(**ino)) {
+            let (Some((path, kind)), Some(inode)) = (table.path_of(*ino), table.inodes.get(ino))
+            else {
+                continue;
+            };
+            changes.push(FeedChange {
+                path: path,
+                change: if made.contains(ino) {
+                    "created"
+                } else {
+                    "changed"
+                },
+                kind: table::kind_name(kind),
+                version: Some(super::admin::version_of(*ino, inode.ctime_ns)),
+            });
+        }
+        let there: HashSet<String> = changes.iter().map(|change| change.path.clone()).collect();
+        let mut removed = HashSet::new();
+        for (path, kind) in feed.gone {
+            if !there.contains(&path) && removed.insert(path.clone()) {
+                changes.push(FeedChange {
+                    path: path,
+                    change: "removed",
+                    kind: table::kind_name(kind),
+                    version: None,
+                });
+            }
+        }
+
+        Ok(ChangeFeed {
+            since: since,
+            to: feed.to,
+            head_seq: state.head.seq,
+            more: feed.to < state.head.seq,
+            changes: changes,
+        })
     }
 
     /// Takes the delegation on `dir` back at an operator's word: its holder is asked to ship

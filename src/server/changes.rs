@@ -1,8 +1,9 @@
 //! What the latest commits of a disk touched, kept in memory so a mount can ask what other
-//! clients changed since a seq. A mount that asks for more than is kept reloads the whole tree.
+//! clients changed since a seq, and the admin change feed which paths. A caller that asks for
+//! more than is kept reloads the whole tree.
 
 use super::table::{LogOp, PlainOp, Table};
-use crate::proto::{Ino, Op, Overwrite};
+use crate::proto::{Ino, Kind, Op, Overwrite};
 use std::collections::{BTreeMap, VecDeque};
 
 const MAX_ENTRIES: usize = 4096;
@@ -10,6 +11,15 @@ const MAX_INOS: usize = 1 << 20;
 /// A pull that would name more inodes than this is answered with "reload the tree".
 const MAX_PULL_INOS: usize = 20_000;
 const MAX_RANGES: usize = 64;
+
+/// What the change feed answers for one stretch of commits: the inodes they touched and the
+/// ones they made, and the paths they removed, oldest first; `to` is the last seq covered.
+pub struct Feed {
+    pub touched: Vec<Ino>,
+    pub made: Vec<Ino>,
+    pub gone: Vec<(String, Kind)>,
+    pub to: u64,
+}
 
 /// The inodes the commits after `floor` touched, oldest first.
 pub struct Changes {
@@ -19,8 +29,12 @@ pub struct Changes {
 }
 
 /// What one commit touched. `writer` is the mount client behind it, None for the admin API.
+/// `made` are the inodes it created; `gone` the paths it removed or renamed away, with their
+/// kind, as they were before it.
 pub struct Entry {
     cut: Vec<Ino>,
+    gone: Vec<(String, Kind)>,
+    made: Vec<Ino>,
     seq: u64,
     touched: Vec<Ino>,
     writer: Option<String>,
@@ -62,6 +76,39 @@ impl Changes {
             self.inos -= oldest.touched.len();
             self.floor = oldest.seq;
         }
+    }
+
+    /// The oldest seq a change feed or a pull can start from.
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+
+    /// What the commits after `since` touched, from the oldest on, stopping at the end of the
+    /// commit that brings the inodes and paths to `limit` or more; `to` is `head` once every
+    /// commit is in. None when `since` is older than the history.
+    pub fn feed(&self, since: u64, head: u64, limit: usize) -> Option<Feed> {
+        if since < self.floor {
+            return None;
+        }
+        let mut feed = Feed {
+            touched: Vec::new(),
+            made: Vec::new(),
+            gone: Vec::new(),
+            to: head,
+        };
+        let mut covered = since;
+        for entry in self.entries.iter().filter(|entry| entry.seq > since) {
+            if feed.touched.len() + feed.gone.len() >= limit {
+                feed.to = covered;
+                break;
+            }
+            feed.touched.extend(&entry.touched);
+            feed.made.extend(&entry.made);
+            feed.gone.extend(entry.gone.iter().cloned());
+            covered = entry.seq;
+        }
+
+        Some(feed)
     }
 
     /// Forgets everything: the tree at `seq` was replaced as a whole.
@@ -116,6 +163,8 @@ impl Entry {
     pub fn new(seq: u64, writer: Option<String>) -> Entry {
         Entry {
             cut: Vec::new(),
+            gone: Vec::new(),
+            made: Vec::new(),
             seq: seq,
             touched: Vec::new(),
             writer: writer,
@@ -133,7 +182,11 @@ impl Entry {
                 .copied()
         };
         match op {
-            LogOp::Change(Op::Create { parent, ino, .. } | Op::Link { parent, ino, .. }) => {
+            LogOp::Change(Op::Create { parent, ino, .. }) => {
+                self.touched.extend([*parent, *ino]);
+                self.made.push(*ino);
+            }
+            LogOp::Change(Op::Link { parent, ino, .. }) => {
                 self.touched.extend([*parent, *ino]);
             }
             LogOp::Change(
@@ -153,6 +206,7 @@ impl Entry {
                 self.touched.extend([*parent, *new_parent]);
                 self.touched.extend(named(parent, name));
                 self.touched.extend(named(new_parent, new_name));
+                self.gone.extend(gone(table, *parent, name));
             }
             LogOp::Change(Op::SetXattr { ino, .. } | Op::RemoveXattr { ino, .. }) => {
                 self.touched.push(*ino);
@@ -169,6 +223,7 @@ impl Entry {
             LogOp::Change(Op::Unlink { parent, name }) => {
                 self.touched.push(*parent);
                 self.touched.extend(named(parent, name));
+                self.gone.extend(gone(table, *parent, name));
             }
             LogOp::Change(Op::Write { .. } | Op::Append { .. }) => {}
             LogOp::Write {
@@ -189,6 +244,21 @@ impl Entry {
     pub fn touched(&self) -> &[Ino] {
         &self.touched
     }
+}
+
+/// The path `name` in directory `parent` has before an op takes it away, with its kind.
+fn gone(table: &Table, parent: Ino, name: &[u8]) -> Option<(String, Kind)> {
+    let kind = table.kind(*table.dir(parent).ok()?.get(name)?)?;
+    let dir = table.dir_path(parent)?;
+
+    Some((
+        format!(
+            "{}/{}",
+            dir.trim_end_matches('/'),
+            String::from_utf8_lossy(name)
+        ),
+        kind,
+    ))
 }
 
 #[cfg(test)]

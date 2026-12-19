@@ -95,6 +95,13 @@ struct NetworkRequest {
     allowed_ips: Vec<String>,
 }
 
+/// Where a change feed call starts and how many paths it answers at most.
+#[derive(Deserialize)]
+struct ChangesQuery {
+    since: u64,
+    limit: Option<usize>,
+}
+
 /// What an archive holds: the disk or the path `prefix` on it, as the head or the checkpoint `at`
 /// has it.
 #[derive(Deserialize)]
@@ -1166,6 +1173,33 @@ async fn get_principals(
     Ok(Json(json!({ "principals": principals })))
 }
 
+/// The change feed: the paths the commits after `since` created, changed and removed, about
+/// `limit` (1 to 10,000, default 1,000) at a time; `to` is where the next call starts. 410
+/// with `oldest` when the server no longer keeps commits that far back.
+async fn list_changes(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<ChangesQuery>,
+) -> Api<Json<disk::ChangeFeed>> {
+    let limit = query.limit.unwrap_or(1000);
+    if !(1..=10_000).contains(&limit) {
+        return Err(refuse(StatusCode::BAD_REQUEST, "limit is 1 to 10000"));
+    }
+    let disk = existing(&server, &id).await?;
+    if query.since > disk.head().1 {
+        return Err(refuse(StatusCode::BAD_REQUEST, "since is after the head"));
+    }
+    disk.change_feed(query.since, limit)
+        .map(Json)
+        .map_err(|oldest| ApiError {
+            status: StatusCode::GONE,
+            body: json!({
+                "error": "the server no longer keeps changes that far back: walk the disk again",
+                "oldest": oldest,
+            }),
+        })
+}
+
 async fn list_clients(State(server): App, Path(id): Path<String>) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
 
@@ -1430,6 +1464,7 @@ fn router(server: Arc<Server>) -> Router {
         )
         .route("/v1/disks/{id}/archive", get(archive_disk))
         .route("/v1/disks/{id}/branches", post(create_branch))
+        .route("/v1/disks/{id}/changes", get(list_changes))
         .route("/v1/disks/{id}/clients", get(list_clients))
         .route(
             "/v1/disks/{id}/delegations",

@@ -471,6 +471,31 @@ impl Table {
         Some(format!("/{}", names.join("/")))
     }
 
+    /// The kind of inode `ino`.
+    pub fn kind(&self, ino: Ino) -> Option<Kind> {
+        self.inodes.get(&ino).map(kind_of)
+    }
+
+    /// One path of `ino` and its kind: a directory's own, a file's under the first directory
+    /// that links it. None for an inode the table does not hold.
+    pub fn path_of(&self, ino: Ino) -> Option<(String, Kind)> {
+        let inode = self.inodes.get(&ino)?;
+        let kind = kind_of(inode);
+        if kind == Kind::Dir {
+            return Some((self.dir_path(ino)?, kind));
+        }
+        let parent = *inode.links.first()?;
+        let (name, _) = self
+            .dir(parent)
+            .ok()?
+            .iter()
+            .find(|(_, child)| **child == ino)?;
+        let dir = self.dir_path(parent)?;
+        let name = String::from_utf8_lossy(name);
+
+        Some((format!("{}/{name}", dir.trim_end_matches('/')), kind))
+    }
+
     /// An empty disk: only the root directory.
     pub fn fresh(disk: &str, root: Owner, time_ns: i64) -> Table {
         let inode = Inode {
