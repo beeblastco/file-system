@@ -1,4 +1,4 @@
-AUDIT PASSED: 3903 declarations, 1731 theorems, standard axioms only
+AUDIT PASSED: 3945 declarations, 1757 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -345,16 +345,26 @@ Byeol.Controls.L_grant_without_the_check_lets_two_writers_in
   have inputs :=
   [Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 9 true) false 0,
     Byeol.Locks.Input.set (Byeol.Controls.lk 2 0 0 0 true) false 0];
-(List.foldl Byeol.Controls.grantAlways { held := [], left := [] } inputs).held =
+(List.foldl Byeol.Controls.grantAlways { held := [], left := [], waiting := [] } inputs).held =
     [Byeol.Controls.lk 1 0 0 9 true, Byeol.Controls.lk 2 0 0 0 true] ∧
-  (Byeol.Locks.run { held := [], left := [] } inputs).held = [Byeol.Controls.lk 1 0 0 9 true]
+  (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs).held = [Byeol.Controls.lk 1 0 0 9 true]
+
+Byeol.Controls.L_ignored_cancel_grants_a_cancelled_waiter
+  have inputs :=
+  [Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 9 true) false 0,
+    Byeol.Locks.Input.wait 7 (Byeol.Controls.lk 2 0 0 9 true), Byeol.Locks.Input.cancel 7,
+    Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 9 true) true 1, Byeol.Locks.Input.retry 7 1];
+(List.foldl Byeol.Controls.stepNoCancel { held := [], left := [], waiting := [] } inputs).held =
+    [Byeol.Controls.lk 2 0 0 9 true] ∧
+  (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs).held = []
 
 Byeol.Controls.L_locks_of_a_dead_mount_kept_block_for_good
   have inputs :=
   [Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 0 true) false 0, Byeol.Locks.Input.leave 1 false 1,
     Byeol.Locks.Input.set (Byeol.Controls.lk 2 0 0 0 true) false 6];
-(List.foldl Byeol.Controls.stepKeep { held := [], left := [] } inputs).held = [Byeol.Controls.lk 1 0 0 0 true] ∧
-  (Byeol.Locks.run { held := [], left := [] } inputs).held = [Byeol.Controls.lk 2 0 0 0 true]
+(List.foldl Byeol.Controls.stepKeep { held := [], left := [], waiting := [] } inputs).held =
+    [Byeol.Controls.lk 1 0 0 0 true] ∧
+  (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs).held = [Byeol.Controls.lk 2 0 0 0 true]
 
 Byeol.Controls.MP_complete_early_shows_a_part
   have k :=
@@ -465,6 +475,12 @@ Byeol.Theorems.branch_never_affects_source
         | Byeol.Snap.FleetInput.branch src_1 dst fromSnap => dst ≠ src) →
     (Byeol.Snap.fleetRun f inputs).disks src = f.disks src
 
+Byeol.Theorems.cancelled_waiter_never_granted
+  ∀ (s : Byeol.Locks.State) (w now : Nat) (inputs : List Byeol.Locks.Input),
+  (∀ (i : Byeol.Locks.Input), i ∈ inputs → ∀ (l : Byeol.Locks.Lock), i ≠ Byeol.Locks.Input.wait w l) →
+    have t := Byeol.Locks.run (Byeol.Locks.step s (Byeol.Locks.Input.cancel w)) inputs;
+    Byeol.Locks.step t (Byeol.Locks.Input.retry w now) = t
+
 Byeol.Theorems.checkpoint_immutable
   ∀ (d : Byeol.Snap.Disk) (n : Byeol.Name) (t : Byeol.Table),
   d.snaps n = some t →
@@ -541,7 +557,8 @@ Byeol.Theorems.exclusive_mount_writes_alone
     ∀ (w : Nat), w ∈ (Byeol.Exclusive.run true inputs).writers → w = h
 
 Byeol.Theorems.file_locks_exclude
-  ∀ (inputs : List Byeol.Locks.Input), Byeol.Locks.Exclusive (Byeol.Locks.run { held := [], left := [] } inputs)
+  ∀ (inputs : List Byeol.Locks.Input),
+  Byeol.Locks.Exclusive (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs)
 
 Byeol.Theorems.identity_admits_only_trusted
   ∀ (principals : List Byeol.Identity.Principal) (disk now : Nat) (cred : Byeol.Identity.Credential) (w : Bool),

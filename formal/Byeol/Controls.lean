@@ -722,8 +722,8 @@ def grantAlways (s : Locks.State) : Locks.Input → Locks.State
 
 theorem L_grant_without_the_check_lets_two_writers_in :
     let inputs := [Locks.Input.set (lk 1 0 0 9 true) false 0, .set (lk 2 0 0 0 true) false 0]
-    (inputs.foldl grantAlways ⟨[], []⟩).held = [lk 1 0 0 9 true, lk 2 0 0 0 true] ∧
-      (Locks.run ⟨[], []⟩ inputs).held = [lk 1 0 0 9 true] := by
+    (inputs.foldl grantAlways ⟨[], [], []⟩).held = [lk 1 0 0 9 true, lk 2 0 0 0 true] ∧
+      (Locks.run ⟨[], [], []⟩ inputs).held = [lk 1 0 0 9 true] := by
   decide
 
 /-- A check that compares mounts only: two processes of one mount both write byte 0. -/
@@ -745,8 +745,21 @@ def stepKeep (s : Locks.State) : Locks.Input → Locks.State
 theorem L_locks_of_a_dead_mount_kept_block_for_good :
     let inputs := [Locks.Input.set (lk 1 0 0 0 true) false 0, .leave 1 false 1,
       .set (lk 2 0 0 0 true) false 6]
-    (inputs.foldl stepKeep ⟨[], []⟩).held = [lk 1 0 0 0 true] ∧
-      (Locks.run ⟨[], []⟩ inputs).held = [lk 2 0 0 0 true] := by
+    (inputs.foldl stepKeep ⟨[], [], []⟩).held = [lk 1 0 0 0 true] ∧
+      (Locks.run ⟨[], [], []⟩ inputs).held = [lk 2 0 0 0 true] := by
+  decide
+
+/-- A mount that never learns of the signal, as with fuser answering FUSE_INTERRUPT with ENOSYS:
+the waiter of a killed process asks on and takes the lock once it is free. -/
+def stepNoCancel (s : Locks.State) : Locks.Input → Locks.State
+  | .cancel _ => s
+  | i => Locks.step s i
+
+theorem L_ignored_cancel_grants_a_cancelled_waiter :
+    let inputs := [Locks.Input.set (lk 1 0 0 9 true) false 0, .wait 7 (lk 2 0 0 9 true),
+      .cancel 7, .set (lk 1 0 0 9 true) true 1, .retry 7 1]
+    (inputs.foldl stepNoCancel ⟨[], [], []⟩).held = [lk 2 0 0 9 true] ∧
+      (Locks.run ⟨[], [], []⟩ inputs).held = [] := by
   decide
 
 /-! ### Store ack: the local ack, the owner read before the put, a put without its condition -/

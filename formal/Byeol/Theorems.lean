@@ -566,14 +566,23 @@ overlap are held with one of them writing, also when they are on different mount
 processes of one mount. `Controls.L_grant_without_the_check_lets_two_writers_in`,
 `Controls.L_check_by_mount_lets_two_owners_of_one_mount_in`. -/
 theorem file_locks_exclude (inputs : List Locks.Input) :
-    Locks.Exclusive (Locks.run ⟨[], []⟩ inputs) :=
-  Locks.run_exclusive ⟨[], []⟩ inputs (by intro a ha; simp at ha)
+    Locks.Exclusive (Locks.run ⟨[], [], []⟩ inputs) :=
+  Locks.run_exclusive ⟨[], [], []⟩ inputs (by intro a ha; simp at ha)
 
 /-- The locks of a mount that left without a goodbye hold nothing once the grace has passed.
 `Controls.L_locks_of_a_dead_mount_kept_block_for_good`. -/
 theorem dead_mount_locks_go (s : Locks.State) (c t now : Nat) (hl : (c, t) ∈ s.left)
     (hn : t + Locks.grace ≤ now) : ∀ l ∈ (Locks.expire s now).held, l.client ≠ c :=
   Locks.departed_locks_go s c t now hl hn
+
+/-- A lock that waits and is cancelled (its process got a signal) never later gets the lock:
+whatever comes after the cancel, as long as that waiter does not wait again, its retry changes
+nothing. `Controls.L_ignored_cancel_grants_a_cancelled_waiter`. -/
+theorem cancelled_waiter_never_granted (s : Locks.State) (w now : Nat) (inputs : List Locks.Input)
+    (h : ∀ i ∈ inputs, ∀ l, i ≠ .wait w l) :
+    let t := Locks.run (Locks.step s (.cancel w)) inputs
+    Locks.step t (.retry w now) = t :=
+  Locks.retry_not_waiting _ w now (Locks.cancelled_stays_out s w inputs h)
 
 /-! ## Store-durable acknowledgement (`StoreAck.lean`) -/
 

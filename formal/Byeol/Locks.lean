@@ -3,7 +3,9 @@ File locks across mounts (`Locks` in `src/server/locks.rs`). A lock is held by a
 mount (`client`, `owner`) on bytes `start` to `stop`, for reading or writing. The server grants
 a lock only when no lock of another owner overlaps it with either one writing; the owner's own
 locks there are cut away first, as fcntl replaces them. A mount's locks go when it says goodbye,
-and `grace` after it left otherwise; a mount that comes back in time keeps them.
+and `grace` after it left otherwise; a mount that comes back in time keeps them. A lock that
+waits (F_SETLKW, in the mount's `setlk`) asks again until it is granted, or is cancelled when
+its process gets a signal; a cancelled waiter asks no more.
 
 Not modelled: the data a lock makes the mount ship and pull, flock's whole-file locks (the code
 takes them as locks on every byte), the pid reported to F_GETLK.
@@ -32,6 +34,8 @@ structure State where
   held : List Lock
   /-- Mounts whose last connection ended without a goodbye, and when. -/
   left : List (Nat × Nat)
+  /-- Locks that wait, by waiter: each asks again until granted or cancelled. -/
+  waiting : List (Nat × Lock)
 
 /-- Locks of mounts gone for the grace go. -/
 def expire (s : State) (now : Nat) : State :=
@@ -48,16 +52,33 @@ inductive Input where
   | set (l : Lock) (unlock : Bool) (now : Nat)
   | leave (client : Nat) (clean : Bool) (now : Nat)
   | join (client : Nat)
+  /-- Waiter `w` starts waiting for `l`. -/
+  | wait (w : Nat) (l : Lock)
+  /-- Waiter `w` asks again. -/
+  | retry (w : Nat) (now : Nat)
+  /-- Waiter `w`'s process got a signal: it answers EINTR and stops asking. -/
+  | cancel (w : Nat)
+
+/-- Sets `l`, or with `unlock` drops it, when no lock of another owner stands in the way. -/
+def setLock (s : State) (l : Lock) (unlock : Bool) (now : Nat) : State :=
+  let e := expire s now
+  if !unlock && e.held.any (conflicts l) then e
+  else { e with held := e.held.flatMap (cut l) ++ (if unlock then [] else [l]) }
 
 def step (s : State) : Input → State
-  | .set l unlock now =>
-    let e := expire s now
-    if !unlock && e.held.any (conflicts l) then e
-    else { e with held := e.held.flatMap (cut l) ++ (if unlock then [] else [l]) }
+  | .set l unlock now => setLock s l unlock now
   | .leave c clean now =>
-    if clean then { held := s.held.filter (·.client != c), left := s.left.filter (·.1 != c) }
+    if clean then { s with held := s.held.filter (·.client != c), left := s.left.filter (·.1 != c) }
     else { s with left := (c, now) :: s.left.filter (·.1 != c) }
   | .join c => { s with left := s.left.filter (·.1 != c) }
+  | .wait w l => { s with waiting := (w, l) :: s.waiting }
+  | .retry w now =>
+    match s.waiting.find? (·.1 == w) with
+    | none => s
+    | some (_, l) =>
+      if (expire s now).held.any (conflicts l) then setLock s l false now
+      else { setLock s l false now with waiting := s.waiting.filter (·.1 != w) }
+  | .cancel w => { s with waiting := s.waiting.filter (·.1 != w) }
 
 def run (s : State) (inputs : List Input) : State := inputs.foldl step s
 
@@ -108,10 +129,9 @@ theorem expire_sub (s : State) (now : Nat) : ∀ l ∈ (expire s now).held, l �
 theorem same_no_conflict (a b : Lock) (h : same a b = true) : conflicts a b = false := by
   simp [conflicts, h]
 
-/-- Every step keeps the locks held exclusive. -/
-theorem step_exclusive (s : State) (i : Input) (h : Exclusive s) : Exclusive (step s i) := by
-  cases i with
-  | set l unlock now =>
+/-- Setting or dropping a lock keeps the locks held exclusive. -/
+theorem setLock_exclusive (s : State) (l : Lock) (unlock : Bool) (now : Nat) (h : Exclusive s) :
+    Exclusive (setLock s l unlock now) := by
     have he : Exclusive (expire s now) := fun a ha b hb =>
       h a (expire_sub s now a ha) b (expire_sub s now b hb)
     have pieces : ∀ a ∈ (expire s now).held.flatMap (cut l),
@@ -124,7 +144,7 @@ theorem step_exclusive (s : State) (i : Input) (h : Exclusive s) : Exclusive (st
       · have := conflicts_within x a y b (cut_within l x a ax) (cut_within l y b bx) hc
         rw [he x hx y hy] at this
         exact absurd this (by simp)
-    simp only [step]
+    simp only [setLock]
     split
     · exact he
     · rename_i hfree
@@ -151,6 +171,11 @@ theorem step_exclusive (s : State) (i : Input) (h : Exclusive s) : Exclusive (st
         subst ha; rw [conflicts_comm]; exact fresh b hb rfl
       · cases unlock <;> simp at ha hb
         rw [ha, hb]; exact same_no_conflict l l (by simp [same])
+
+/-- Every step keeps the locks held exclusive. -/
+theorem step_exclusive (s : State) (i : Input) (h : Exclusive s) : Exclusive (step s i) := by
+  cases i with
+  | set l unlock now => exact setLock_exclusive s l unlock now h
   | leave c clean now =>
     simp only [step]
     split
@@ -158,6 +183,15 @@ theorem step_exclusive (s : State) (i : Input) (h : Exclusive s) : Exclusive (st
       exact h a (List.mem_filter.mp ha).1 b (List.mem_filter.mp hb).1
     · exact h
   | join c => exact h
+  | wait w l => exact h
+  | retry w now =>
+    simp only [step]
+    split
+    · exact h
+    · split
+      · exact setLock_exclusive s _ false now h
+      · exact setLock_exclusive s _ false now h
+  | cancel w => exact h
 
 /-- Whatever mounts lock, unlock, leave and come back, no two locks of different owners that
 overlap are held with one of them writing. -/
@@ -175,5 +209,56 @@ theorem departed_locks_go (s : State) (c t now : Nat) (hl : (c, t) ∈ s.left)
   simp only [Bool.not_eq_true', List.any_eq_false] at this
   have := this (c, t) hl
   simp [hc, hn] at this
+
+/-- Whatever happens after waiter `w` is cancelled, as long as `w` does not wait again, `w` is
+not waiting. -/
+theorem cancelled_stays_out (s : State) (w : Nat) (inputs : List Input)
+    (h : ∀ i ∈ inputs, ∀ l, i ≠ .wait w l) :
+    ∀ x ∈ (run (step s (.cancel w)) inputs).waiting, x.1 ≠ w := by
+  have base : ∀ x ∈ (step s (.cancel w)).waiting, x.1 ≠ w := by
+    intro x hx
+    simp only [step, List.mem_filter, bne_iff_ne] at hx
+    exact hx.2
+  generalize step s (.cancel w) = t at base
+  induction inputs generalizing t with
+  | nil => exact base
+  | cons i rest ih =>
+    apply ih (fun j hj => h j (List.mem_cons_of_mem i hj)) (step t i)
+    intro x hx
+    cases i with
+    | set l unlock now =>
+      simp only [step, setLock] at hx
+      split at hx <;> exact base x hx
+    | leave c clean now =>
+      simp only [step] at hx
+      split at hx <;> exact base x hx
+    | join c => exact base x hx
+    | wait v l =>
+      simp only [step, List.mem_cons] at hx
+      rcases hx with hx | hx
+      · subst hx
+        intro hv
+        exact h (.wait v l) (List.mem_cons_self ..) l (by simp only at hv; rw [hv])
+      · exact base x hx
+    | retry v now =>
+      simp only [step] at hx
+      split at hx
+      · exact base x hx
+      · split at hx
+        · simp only [setLock] at hx
+          split at hx <;> exact base x hx
+        · exact base x (List.mem_filter.mp hx).1
+    | cancel v =>
+      simp only [step, List.mem_filter] at hx
+      exact base x hx.1
+
+/-- A retry of a waiter that is not waiting changes nothing. -/
+theorem retry_not_waiting (s : State) (w now : Nat) (h : ∀ x ∈ s.waiting, x.1 ≠ w) :
+    step s (.retry w now) = s := by
+  have : s.waiting.find? (·.1 == w) = none := by
+    rw [List.find?_eq_none]
+    intro x hx
+    simpa using h x hx
+  simp only [step, this]
 
 end Byeol.Locks

@@ -50,6 +50,13 @@ const CATCH_UP_PULLS: usize = 3;
 const PULL_INTERVAL: Duration = Duration::from_secs(1);
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// An unlock of every byte of a file.
+const UNLOCK_ALL: FileLock = FileLock {
+    start: 0,
+    end: u64::MAX,
+    typ: libc::F_UNLCK,
+    pid: 0,
+};
 /// The first and the longest wait before a change that waits for another mount to give up a
 /// delegation is sent again, and when the caller gets EAGAIN instead.
 const RECALL_FIRST_NAP: Duration = Duration::from_millis(1);
@@ -81,8 +88,11 @@ pub struct Shared {
     in_flight_bytes: AtomicU64,
     link: Mutex<Link>,
     /// The files and lock owners this mount may hold a lock for on the server, to give those
-    /// up when the owner closes the file.
-    locked: Mutex<HashSet<(Ino, u64)>>,
+    /// up when the owner closes the file, and the open file each owner last locked through.
+    locked: Mutex<HashMap<(Ino, u64), u64>>,
+    /// Locks of released open files that the server may still hold. Every lock call gives
+    /// them up first, so a lock asked after a close never meets one the close gave up.
+    released: Mutex<Vec<(Ino, u64)>>,
     /// Set when the lease was lost while changes had not reached the server.
     lost: AtomicBool,
     max_dirty_bytes: u64,
@@ -192,7 +202,8 @@ impl Shared {
             closing: closing,
             in_flight_bytes: AtomicU64::new(0),
             link: Mutex::new(link),
-            locked: Mutex::new(HashSet::new()),
+            locked: Mutex::new(HashMap::new()),
+            released: Mutex::new(Vec::new()),
             lost: AtomicBool::new(false),
             max_dirty_bytes: max_dirty_bytes,
             notices: notices,
@@ -508,17 +519,33 @@ impl Shared {
         Ok((files, bytes))
     }
 
-    /// Takes, changes or drops the lock of `owner` on `range` of `ino` on the server, so it excludes the
-    /// locks of every mount, or with `test` only asks what is in the way. Answers the lock in
-    /// the way; a set that meets one is not taken. Before a lock goes or turns into a read
-    /// lock, what this mount kept back reaches the server (the caller has the kernel hand over
-    /// what it holds first), and so does a file the server does not know yet; once a lock is
-    /// taken, the mount and the kernel drop what they
-    /// cached that others changed before it was granted.
+    /// Takes, changes or drops the lock of `owner` on `range` of `ino`, asked through the open
+    /// file `handle`, on the server, so it excludes the locks of every mount, or with `test`
+    /// only asks what is in the way. Answers the lock in the way; a set that meets one is not
+    /// taken. The locks of open files released before go first.
     pub fn file_lock(
         &self,
         ino: Ino,
         owner: u64,
+        handle: u64,
+        range: FileLock,
+        test: bool,
+    ) -> Result<Option<FileLock>, Errno> {
+        self.give_up_released();
+
+        self.lock_on_server(ino, owner, handle, range, test)
+    }
+
+    /// `file_lock` without the released locks. Before a lock goes or turns into a read lock,
+    /// what this mount kept back reaches the server (the caller has the kernel hand over what
+    /// it holds first), and so does a file the server does not know yet; once a lock is taken,
+    /// the mount and the kernel drop what they cached that others changed before it was
+    /// granted.
+    fn lock_on_server(
+        &self,
+        ino: Ino,
+        owner: u64,
+        handle: u64,
         range: FileLock,
         test: bool,
     ) -> Result<Option<FileLock>, Errno> {
@@ -550,7 +577,7 @@ impl Shared {
             _ if test || conflict.is_some() => {}
             libc::F_UNLCK if whole => drop(lock(&self.locked).remove(&(ino, owner))),
             libc::F_UNLCK => {}
-            _ => drop(lock(&self.locked).insert((ino, owner))),
+            _ => drop(lock(&self.locked).insert((ino, owner), handle)),
         }
         if !test && conflict.is_none() && range.typ != libc::F_UNLCK {
             let mut backlog = lock(&self.backlog);
@@ -570,18 +597,40 @@ impl Shared {
     /// Gives up every lock `owner` may hold on `ino`, as a close does. A failure leaves them to
     /// the server, which drops them with the mount.
     pub fn drop_locks(&self, ino: Ino, owner: u64) {
-        let everything = FileLock {
-            start: 0,
-            end: u64::MAX,
-            typ: libc::F_UNLCK,
-            pid: 0,
-        };
-        let _ = self.file_lock(ino, owner, everything, false);
+        let _ = self.file_lock(ino, owner, 0, UNLOCK_ALL, false);
+    }
+
+    /// Gives up the locks `release_locks` set aside. It holds them while it does, so a lock
+    /// call that comes later waits for them.
+    pub fn give_up_released(&self) {
+        let mut released = lock(&self.released);
+        for (ino, owner) in released.drain(..) {
+            let _ = self.lock_on_server(ino, owner, 0, UNLOCK_ALL, false);
+        }
+    }
+
+    /// Sets aside the locks on `ino` taken through the open file `handle`, for
+    /// `give_up_released`: an open file description (OFD) lock and a flock belong to the open
+    /// file, and only its release tells the mount it closed. False when there are none.
+    pub fn release_locks(&self, ino: Ino, handle: u64) -> bool {
+        let mut owners = Vec::new();
+        lock(&self.locked).retain(|&(at, owner), through| {
+            let mine = at == ino && *through == handle;
+            if mine {
+                owners.push((ino, owner));
+            }
+
+            !mine
+        });
+        let any = !owners.is_empty();
+        lock(&self.released).extend(owners);
+
+        any
     }
 
     /// True when `owner` may hold a lock on `ino`.
     pub fn may_lock(&self, ino: Ino, owner: u64) -> bool {
-        lock(&self.locked).contains(&(ino, owner))
+        lock(&self.locked).contains_key(&(ino, owner))
     }
 
     /// Sets the extended attribute `name` of an inode, or removes it with None, on the server

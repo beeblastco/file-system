@@ -53,7 +53,7 @@ Not run, mostly for what a FUSE file system cannot offer: reflink and dedupe (15
 | Cause | Tests | What fails |
 | - | - | - |
 | File handles: `open_by_handle_at` answers ESTALE | 426, 467, 477, 756, 777 | The mount exports no handles the kernel can open again. |
-| OFD locks | 478, 504 | 478 hung: an `F_OFD_SETLKW` waited in the mount and SIGKILL did not end it; the run went on after the test mount's FUSE connection was aborted. 504: FUSE locks are not in `/proc/locks`. |
+| OFD locks | 504 | FUSE locks are not in `/proc/locks`. 478 hung in this run (a closed descriptor kept its OFD lock, and a waiter ignored SIGKILL); it passes since 2026-12-19. |
 | ACLs and setgid | 099, 319, 375, 444, 683 | Listings of default ACLs and inherited masks differ; setgid is not cleared by `chmod`, `setfacl` or `fallocate` as the kernel's own file systems clear it, and a subdirectory made by a non-member keeps it. |
 | atime | 003 | strictatime and an atime moved by the first read; and the ctime changes after a remount. |
 | Directory reads | 471 | Names added after `opendir` do not show after `rewinddir`. |

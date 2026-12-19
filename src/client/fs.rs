@@ -120,7 +120,8 @@ pub struct ByeolFs {
     banner: Banner,
     dir_handles: DirHandles,
     jobs: Sender<Job>,
-    next_dir_handle: u64,
+    /// The handle the next open file or directory gets.
+    next_handle: u64,
     ops: Arc<OpStats>,
     shared: Arc<Shared>,
     /// Ask the kernel for its writeback cache. Only a mount that starts as the lone writer
@@ -231,7 +232,7 @@ impl ByeolFs {
             banner: banner,
             dir_handles: Arc::default(),
             jobs: jobs,
-            next_dir_handle: 1,
+            next_handle: 1,
             ops: ops,
             shared: shared,
             writeback: writeback,
@@ -285,6 +286,14 @@ impl ByeolFs {
                 reply_empty(result, reply);
             },
         );
+    }
+
+    /// A new handle for an open file or directory: the kernel names it in each later call on
+    /// that open file, and in its release.
+    fn handle(&mut self) -> u64 {
+        self.next_handle += 1;
+
+        self.next_handle - 1
     }
 
     /// Runs `run` on a worker thread.
@@ -458,6 +467,7 @@ impl Filesystem for ByeolFs {
     ) {
         let _timed = self.ops.time(0);
         let (uid, gid, xattrs) = (request.uid(), request.gid(), self.xattrs);
+        let handle = self.handle();
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
         self.change(&[parent], local, move |shared| {
@@ -487,7 +497,7 @@ impl Filesystem for ByeolFs {
             match made {
                 Ok(found) => {
                     let attr = file_attr(&found.attr);
-                    reply.created(&ttl(shared), &attr, found.generation, 0, 0);
+                    reply.created(&ttl(shared), &attr, found.generation, handle, 0);
                 }
                 Err(code) => reply.error(code),
             }
@@ -624,7 +634,7 @@ impl Filesystem for ByeolFs {
         &mut self,
         _request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         owner: u64,
         start: u64,
         end: u64,
@@ -640,7 +650,7 @@ impl Filesystem for ByeolFs {
             pid: pid,
         };
         self.later(
-            move |shared| match shared.file_lock(ino, owner, lock, true) {
+            move |shared| match shared.file_lock(ino, owner, handle, lock, true) {
                 Ok(Some(found)) => reply.locked(found.start, found.end, found.typ, found.pid),
                 Ok(None) => reply.locked(start, end, libc::F_UNLCK, 0),
                 Err(code) => reply.error(code),
@@ -764,16 +774,16 @@ impl Filesystem for ByeolFs {
     /// then looks the path up again and opens what the name holds now.
     fn open(&mut self, request: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
         let _timed = self.ops.time(10);
-        match self.shared.table().open_is_stale(ino, request.pid()) {
+        let stale = self.shared.table().open_is_stale(ino, request.pid());
+        match stale {
             true => reply.error(libc::ESTALE),
-            false => reply.opened(0, fuser::consts::FOPEN_KEEP_CACHE),
+            false => reply.opened(self.handle(), fuser::consts::FOPEN_KEEP_CACHE),
         }
     }
 
     fn opendir(&mut self, _request: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
         let _timed = self.ops.time(11);
-        let handle = self.next_dir_handle;
-        self.next_dir_handle += 1;
+        let handle = self.handle();
         let entries = self.shared.table().entries(ino);
         match entries {
             Err(NOT_LISTED) => {
@@ -887,24 +897,25 @@ impl Filesystem for ByeolFs {
         }
     }
 
-    /// A close of the last descriptor of an open file: its flock locks go.
+    /// A close of the last descriptor of an open file: the locks taken through it go, flock
+    /// and OFD locks, whose owner is the open file. A process's fcntl locks went at its close.
     fn release(
         &mut self,
         _request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         _flags: i32,
-        lock_owner: Option<u64>,
+        _lock_owner: Option<u64>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        match lock_owner.filter(|owner| self.shared.may_lock(ino, *owner)) {
-            Some(owner) => self.later(move |shared| {
-                shared.drop_locks(ino, owner);
-                reply.ok();
-            }),
-            None => reply.ok(),
+        if !self.shared.release_locks(ino, handle) {
+            return reply.ok();
         }
+        self.later(move |shared| {
+            shared.give_up_released();
+            reply.ok();
+        });
     }
 
     fn releasedir(
@@ -1023,13 +1034,13 @@ impl Filesystem for ByeolFs {
     }
 
     /// fcntl F_SETLK and F_SETLKW, and flock, which the kernel sends as a lock on the whole
-    /// file. A lock that waits (`sleep`) asks the server again until it gets it, on a thread
-    /// of its own so the workers stay free.
+    /// file. A lock that waits (`sleep`) asks the server again until it gets it, or with EINTR
+    /// once the waiting thread has a signal, on a thread of its own so the workers stay free.
     fn setlk(
         &mut self,
-        _request: &Request,
+        request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         owner: u64,
         start: u64,
         end: u64,
@@ -1046,6 +1057,7 @@ impl Filesystem for ByeolFs {
             pid: pid,
         };
         let (shared, root) = (Arc::clone(&self.shared), Arc::clone(&self.mountpoint));
+        let thread = request.pid();
         let take = move || {
             if typ != libc::F_WRLCK
                 && let Err(code) = write_back(&root)
@@ -1054,8 +1066,9 @@ impl Filesystem for ByeolFs {
             }
             let mut nap = LOCK_FIRST_NAP;
             loop {
-                match shared.file_lock(ino, owner, lock, false) {
+                match shared.file_lock(ino, owner, handle, lock, false) {
                     Ok(None) => return reply.ok(),
+                    Ok(Some(_)) if sleep && signalled(thread) => return reply.error(libc::EINTR),
                     Ok(Some(_)) if sleep => std::thread::sleep(nap),
                     Ok(Some(_)) => return reply.error(libc::EAGAIN),
                     Err(code) => return reply.error(code),
@@ -1326,6 +1339,21 @@ fn reply_entry(shared: &Shared, result: Result<Found, Errno>, reply: ReplyEntry)
         Ok(found) => reply.entry(&ttl(shared), &file_attr(&found.attr), found.generation),
         Err(code) => reply.error(code),
     }
+}
+
+/// True when thread `tid` has a signal pending that it does not block. fuser answers
+/// FUSE_INTERRUPT with ENOSYS, so a lock that waits looks for the signal itself.
+fn signalled(tid: u32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{tid}/status")) else {
+        return false;
+    };
+    let mask = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+            .unwrap_or(0)
+    };
+
+    (mask("SigPnd:") | mask("ShdPnd:")) & !mask("SigBlk:") != 0
 }
 
 fn to_ns(time: SystemTime) -> i64 {

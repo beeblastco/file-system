@@ -2053,15 +2053,14 @@ fn admin_force_release_turns_holder_read_only() {
     );
 }
 
-/// fcntl on `file`: F_SETLK, or F_SETLKW with `wait`, of `typ` on bytes `start..start + len`.
-/// The errno on failure.
-fn set_lock(file: &File, typ: i32, start: i64, len: i64, wait: bool) -> Result<(), i32> {
+/// fcntl `command` (F_SETLK, F_SETLKW or their F_OFD_ forms) on `file` of `typ` on bytes
+/// `start..start + len`. The errno on failure.
+fn set_lock(file: &File, typ: i32, start: i64, len: i64, command: i32) -> Result<(), i32> {
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
     lock.l_type = typ as i16;
     lock.l_whence = libc::SEEK_SET as i16;
     lock.l_start = start;
     lock.l_len = len;
-    let command = if wait { libc::F_SETLKW } else { libc::F_SETLK };
     match unsafe { libc::fcntl(file.as_raw_fd(), command, &lock) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
@@ -2110,37 +2109,37 @@ fn fcntl_lock_excludes_across_mounts() {
     };
     let (on_a, on_b) = (open(&first), open(&second));
 
-    set_lock(&on_a, libc::F_WRLCK, 0, 10, false).unwrap();
+    set_lock(&on_a, libc::F_WRLCK, 0, 10, libc::F_SETLK).unwrap();
     assert_eq!(
-        set_lock(&on_b, libc::F_WRLCK, 5, 1, false),
+        set_lock(&on_b, libc::F_WRLCK, 5, 1, libc::F_SETLK),
         Err(libc::EAGAIN)
     );
     assert_eq!(
-        set_lock(&on_b, libc::F_RDLCK, 9, 5, false),
+        set_lock(&on_b, libc::F_RDLCK, 9, 5, libc::F_SETLK),
         Err(libc::EAGAIN)
     );
     assert_eq!(lock_in_the_way(&on_b, 0, 1), (libc::F_WRLCK, 0));
-    set_lock(&on_b, libc::F_RDLCK, 20, 10, false).unwrap();
+    set_lock(&on_b, libc::F_RDLCK, 20, 10, libc::F_SETLK).unwrap();
     let waited = std::thread::scope(|scope| {
         let waiting = scope.spawn(|| {
             let started = Instant::now();
-            set_lock(&on_b, libc::F_WRLCK, 0, 10, true).unwrap();
+            set_lock(&on_b, libc::F_WRLCK, 0, 10, libc::F_SETLKW).unwrap();
             started.elapsed()
         });
         std::thread::sleep(Duration::from_millis(300));
         assert!(!waiting.is_finished(), "the waiting lock did not wait");
-        set_lock(&on_a, libc::F_UNLCK, 0, 10, false).unwrap();
+        set_lock(&on_a, libc::F_UNLCK, 0, 10, libc::F_SETLK).unwrap();
 
         waiting.join().unwrap()
     });
     assert!(waited < Duration::from_secs(2), "{waited:?}");
     assert_eq!(
-        set_lock(&on_a, libc::F_RDLCK, 0, 1, false),
+        set_lock(&on_a, libc::F_RDLCK, 0, 1, libc::F_SETLK),
         Err(libc::EAGAIN)
     );
     drop(on_b);
-    set_lock(&on_a, libc::F_WRLCK, 0, 0, false).unwrap();
-    set_lock(&on_a, libc::F_UNLCK, 0, 0, false).unwrap();
+    set_lock(&on_a, libc::F_WRLCK, 0, 0, libc::F_SETLK).unwrap();
+    set_lock(&on_a, libc::F_UNLCK, 0, 0, libc::F_SETLK).unwrap();
 
     let flocked = open(&first);
     assert_eq!(
@@ -2158,11 +2157,11 @@ fn fcntl_lock_excludes_across_mounts() {
     drop(other);
 
     eventually("the flock on b to go", SEEN_WITHIN, || {
-        set_lock(&on_a, libc::F_WRLCK, 0, 0, false).is_ok()
+        set_lock(&on_a, libc::F_WRLCK, 0, 0, libc::F_SETLK).is_ok()
     });
     let on_b = open(&second);
     assert_eq!(
-        set_lock(&on_b, libc::F_WRLCK, 0, 1, false),
+        set_lock(&on_b, libc::F_WRLCK, 0, 1, libc::F_SETLK),
         Err(libc::EAGAIN)
     );
     first.kill();
@@ -2170,10 +2169,147 @@ fn fcntl_lock_excludes_across_mounts() {
     let freed = eventually(
         "the dead mount's lock to go",
         Duration::from_secs(15),
-        || set_lock(&on_b, libc::F_WRLCK, 0, 1, false).is_ok(),
+        || set_lock(&on_b, libc::F_WRLCK, 0, 1, libc::F_SETLK).is_ok(),
     );
     eprintln!("a dead mount's lock went after {freed:?} (grace 5 s)");
     drop(on_b);
+    assert!(second.stop().0);
+}
+
+/// A python3 process that takes an OFD write lock on bytes 0..10 of `path` with F_OFD_SETLKW,
+/// prints `locked` once it has it and with `alarm` raises out of the wait after a second.
+fn ofd_waiter(path: &Path, alarm: bool) -> std::process::Child {
+    let code = r#"
+import fcntl, os, signal, struct, sys
+class Interrupted(Exception): pass
+def interrupted(*_): raise Interrupted()
+signal.signal(signal.SIGALRM, interrupted)
+fd = os.open(sys.argv[1], os.O_RDWR)
+if sys.argv[2] == "alarm": signal.alarm(1)
+try:
+    fcntl.fcntl(fd, fcntl.F_OFD_SETLKW, struct.pack("hhqqi4x", fcntl.F_WRLCK, 0, 0, 10, 0))
+    print("locked", flush=True)
+except Interrupted:
+    print("interrupted", flush=True)
+"#;
+    let mode = if alarm { "alarm" } else { "wait" };
+    Command::new("python3")
+        .args(["-I", "-c", code])
+        .arg(path)
+        .arg(mode)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Waits up to `limit` for `child` to exit and answers how long it took, None when it did not.
+fn exited_within(child: &mut std::process::Child, limit: Duration) -> Option<Duration> {
+    let started = Instant::now();
+    while started.elapsed() < limit {
+        if child.try_wait().unwrap().is_some() {
+            return Some(started.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    None
+}
+
+/// Open file description (OFD) locks, as xfstests generic/478 takes them: two descriptors of
+/// one mount and descriptors of two mounts exclude each other, a waiting F_OFD_SETLKW gets the
+/// lock once it goes, a close gives the lock up before the mount answers the next lock call,
+/// and a waiter that is killed or interrupted ends at once and never takes the lock later.
+#[test]
+fn ofd_locks_wait_and_a_killed_waiter_ends() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    fs::write(first.path().join("ofd"), "data").unwrap();
+    eventually("the file on b", SEEN_WITHIN, || {
+        second.path().join("ofd").exists()
+    });
+    let open = |mount: &Mount| {
+        let path = mount.path().join("ofd");
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    };
+    let (one, two) = (open(&first), open(&first));
+    set_lock(&one, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
+    assert_eq!(
+        set_lock(&two, libc::F_WRLCK, 5, 1, libc::F_OFD_SETLK),
+        Err(libc::EAGAIN)
+    );
+    let waited = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let started = Instant::now();
+            set_lock(&two, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLKW).unwrap();
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "the waiting OFD lock did not wait");
+        set_lock(&one, libc::F_UNLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
+
+        waiting.join().unwrap()
+    });
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+
+    set_lock(&two, libc::F_UNLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
+    let on_b = open(&second);
+    set_lock(&on_b, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
+
+    let path = first.path().join("ofd");
+    let mut killed = ofd_waiter(&path, false);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        killed.try_wait().unwrap().is_none(),
+        "the OFD waiter did not wait"
+    );
+    killed.kill().unwrap();
+    let died = exited_within(&mut killed, Duration::from_secs(2));
+    let mut interrupted = ofd_waiter(&path, true);
+    let ended = exited_within(&mut interrupted, Duration::from_secs(3));
+    if died.is_none() || ended.is_none() {
+        first.kill();
+        panic!("an OFD waiter did not end: killed {died:?}, interrupted {ended:?}");
+    }
+    eprintln!("a killed OFD waiter ended in {died:?}, an interrupted one in {ended:?} (alarm 1 s)");
+    set_lock(&on_b, libc::F_UNLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
+    let (killed, interrupted) = (killed.wait_with_output(), interrupted.wait_with_output());
+    let printed = String::from_utf8(interrupted.unwrap().stdout).unwrap();
+    assert_eq!(printed, "interrupted\n");
+    assert!(killed.unwrap().stdout.is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    let fresh = open(&second);
+    assert_eq!(lock_in_the_way(&fresh, 0, 10).0, libc::F_UNLCK);
+
+    drop(two);
+    for round in 0..200 {
+        let closing = open(&first);
+        set_lock(&closing, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
+        closing.write_all_at(b"written under the lock", 0).unwrap();
+        drop(closing);
+        let after = set_lock(&one, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK);
+        assert_eq!(
+            after,
+            Ok(()),
+            "round {round}: the lock of a closed descriptor is in the way"
+        );
+        set_lock(&one, libc::F_UNLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
+    }
+    let closing = open(&first);
+    set_lock(&closing, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
+    drop(closing);
+    eventually("a closed descriptor's OFD lock to go", SEEN_WITHIN, || {
+        set_lock(&on_b, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK).is_ok()
+    });
+    drop((on_b, fresh, one));
+    assert!(first.stop().0);
     assert!(second.stop().0);
 }
 
