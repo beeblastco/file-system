@@ -21,6 +21,9 @@ Measured 2026-12-13 on Byeol `0.1.0` at commit `97027e1`, on one 4-core, 15 GiB 
 | Servers per store prefix           | exactly 1: all of a disk's reads and writes go through one server                                                        | metadata and data spread over many servers | README, Requirements                                                      |
 | Disk size and inode quota          | set per disk by the operator, none by default                                                                            | not stated                                 | admin API `limits`                                                        |
 | Snapshot name, disk label          | 1 to 64 bytes; up to 255 bytes                                                                                           | branch names up to 100 chars               | `src/server/admin.rs`                                                     |
+| Named checkpoints per disk | no limit by default (`--max-snapshots`) | not stated | `src/server/disk.rs` `admits_snapshot` |
+| File locks | 10,000 per mount, 100,000 per disk | not stated | `src/server/locks.rs` |
+| Objects one bucket listing takes in | 1,000,000 new ones (`--max-listed-objects`), 600 s (`--listing-secs`) | not stated | `src/server/plain.rs` `ListingCaps` |
 | Deleted disk kept in the trash     | 7 days (`--trash-days`)                                                                                                  | not stated                                     |                                                                           |
 | Commit acknowledged                | durable in the server's data dir; in the store within `--upload-delay-ms` (200 ms). Per disk `ack: store`: in the store | after replication across zones             | README                                                                    |
 
