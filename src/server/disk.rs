@@ -125,6 +125,7 @@ pub struct Disk {
     pub counters: super::metrics::DiskCounters,
     /// Mount connections to this disk now, notification connections included.
     connections: Arc<AtomicUsize>,
+    checkpoint_bytes: Mutex<Option<u64>>,
     /// What the store has as the disk's usage, to write it only when it changed.
     measured: Mutex<Option<Measured>>,
     mounts: Mounts,
@@ -298,6 +299,8 @@ pub struct Shared {
     pub max_token_life: u64,
     /// How much of a customer's bucket one listing may take in, and how long a request waits.
     pub listing: plain::ListingCaps,
+    /// The most named checkpoints one disk may have; 0 for no cap.
+    pub max_snapshots: u64,
     /// Where disks keep their logs, and the free space below which no commit is taken.
     pub data_dir: PathBuf,
     pub min_free: u64,
@@ -312,6 +315,19 @@ impl Shared {
     pub fn revocation_kept(&self) -> u64 {
         self.max_token_life
             .saturating_add(super::conn::TOKEN_GRACE.as_secs())
+    }
+
+    /// Refuses one more snapshot on a disk that has `held`, once that is `--max-snapshots`.
+    fn admits_snapshot(&self, held: usize) -> Result<(), Refusal> {
+        match self.max_snapshots > 0 && held as u64 >= self.max_snapshots {
+            true => Err(Refusal::new(
+                libc::EDQUOT,
+                &format!(
+                    "the disk has {held} checkpoints, the most this server keeps for one (--max-snapshots): delete one first"
+                ),
+            )),
+            false => Ok(()),
+        }
     }
 
     /// True while the data dir has `min_free` bytes free, read at most once a second.
@@ -375,6 +391,10 @@ pub struct Status {
     pub owned_bytes: u64,
     /// File data a branch still reads from the segments of the disk it branched from.
     pub shared_bytes: u64,
+    /// Bytes of the disk's segments that only its checkpoints still read, as the latest garbage
+    /// collection found them. None before the first since the disk opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_bytes: Option<u64>,
     pub next_ino: Ino,
     /// The client that holds the whole lease. None while the disk is shared or not mounted.
     pub lease_holder: Option<String>,
@@ -1448,6 +1468,7 @@ impl Disk {
             commit_kick: Notify::new(),
             counters: Default::default(),
             connections: Arc::new(AtomicUsize::new(0)),
+            checkpoint_bytes: Mutex::new(None),
             measured: Mutex::new(None),
             mounts: Arc::default(),
             flush_kick: Notify::new(),
@@ -1735,8 +1756,12 @@ impl Disk {
     /// before the restore, under the same hold of the disk lock, so no commit falls between.
     pub async fn restore(&self, name: &str, save_as: Option<&str>) -> Result<u64, Refusal> {
         if let Some(save_as) = save_as {
-            if self.lock().snapshots.contains_key(save_as) {
-                return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
+            {
+                let state = self.lock();
+                if state.snapshots.contains_key(save_as) {
+                    return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
+                }
+                self.shared.admits_snapshot(state.snapshots.len())?;
             }
             self.flush_mounts().await?;
         }
@@ -2047,17 +2072,23 @@ impl Disk {
     /// and no file data or table is copied. The snapshot object reaches the store in the
     /// background, after the segments it points into.
     pub async fn snapshot(&self, name: &str) -> Result<u64, Refusal> {
-        if self.lock().snapshots.contains_key(name) {
-            return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
+        {
+            let state = self.lock();
+            if state.snapshots.contains_key(name) {
+                return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
+            }
+            self.shared.admits_snapshot(state.snapshots.len())?;
         }
         self.flush_mounts().await?;
         let mut maintenance = self.maintenance.lock().await;
         let committed = block_in_place(|| {
             self.commit_with(true, None, |state| {
-                match state.snapshots.contains_key(name) {
-                    true => Err(Refusal::new(libc::EEXIST, "snapshot already exists")),
-                    false => Ok(Change::Snapshot(name.to_string())),
+                if state.snapshots.contains_key(name) {
+                    return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
                 }
+                self.shared.admits_snapshot(state.snapshots.len())?;
+
+                Ok(Change::Snapshot(name.to_string()))
             })
         })?;
         maintenance.snapshot_segments.remove(name);
@@ -2153,6 +2184,10 @@ impl Disk {
                 bytes: state.usage.bytes,
                 owned_bytes: state.usage.owned,
                 shared_bytes: state.usage.shared,
+                checkpoint_bytes: *self
+                    .checkpoint_bytes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
                 next_ino: state.head.table.next_ino,
                 lease_holder: state.leases.whole().map(str::to_string),
                 writers: state.leases.writers(),
@@ -2395,6 +2430,9 @@ impl Disk {
             && state.snapshots.contains_key(name)
         {
             return Err(Refusal::new(libc::EEXIST, "snapshot already exists"));
+        }
+        if let Change::Restore(_, Some(_)) = &change {
+            self.shared.admits_snapshot(state.snapshots.len())?;
         }
         let quota = matches!(change, Change::Ops(..)) && client != Some(plain::BUCKET_WRITER);
         let data_bytes: u64 = match &change {
@@ -3052,12 +3090,13 @@ impl Disk {
                 "another server took over this disk",
             ));
         }
-        let stored: Vec<u64> = store::list(store, &store::segs(&self.id))
+        let sizes: HashMap<u64, u64> = store::list(store, &store::segs(&self.id))
             .await
             .map_err(storage)?
             .iter()
-            .filter_map(|meta| store::tail_number(&meta.location))
+            .filter_map(|meta| Some((store::tail_number(&meta.location)?, meta.size)))
             .collect();
+        let stored: Vec<u64> = sizes.keys().copied().collect();
         let (table, horizon, snapshots, orphaned) = {
             let state = self.lock();
 
@@ -3070,6 +3109,7 @@ impl Disk {
         };
         let mut live = block_in_place(|| table.segments(table.own_disk()));
         live.extend(orphaned);
+        let mut in_snapshots: HashSet<u64> = HashSet::new();
         maintenance
             .snapshot_segments
             .retain(|name, _| snapshots.contains(name));
@@ -3079,7 +3119,7 @@ impl Disk {
                 let segments = block_in_place(|| table.segments(table.own_disk()));
                 maintenance.snapshot_segments.insert(name.clone(), segments);
             }
-            live.extend(
+            in_snapshots.extend(
                 maintenance
                     .snapshot_segments
                     .get(&name)
@@ -3101,6 +3141,15 @@ impl Disk {
             live.extend(bincode::deserialize::<Vec<u64>>(&bytes).map_err(storage)?);
         }
         live.extend(self.pending_pins().into_iter().flatten());
+        let checkpoint_bytes = in_snapshots
+            .difference(&live)
+            .filter_map(|obj| sizes.get(obj))
+            .sum();
+        *self
+            .checkpoint_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(checkpoint_bytes);
+        live.extend(in_snapshots);
         let dead: HashSet<u64> = stored
             .iter()
             .copied()
