@@ -7,16 +7,27 @@
 
 use super::table::Refusal;
 use crate::identity::{AWS_LIFE_SECS, CALLER_IDENTITY, DISK_HEADER, SignedRequest};
-use crate::proto::{Audience, Claims};
+use crate::proto::{Audience, Claims, MAX_IAT_AHEAD_SECS};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// How far a signature's time or a token's `nbf` and `iat` may be from the server's clock.
+/// How far a signature's time or a token's `nbf` may be from the server's clock.
 const CLOCK_SKEW_SECS: u64 = 300;
 pub const MAX_PRINCIPALS: usize = 100;
+/// The headers a signed `GetCallerIdentity` request may have, each once: what the server sends
+/// on to STS is the request it checked, with nothing slipped in beside.
+const STS_HEADERS: [&str; 7] = [
+    "authorization",
+    "content-type",
+    "host",
+    "x-amz-content-sha256",
+    "x-amz-date",
+    "x-amz-security-token",
+    DISK_HEADER,
+];
 /// The most of an STS answer that is read.
 const STS_ANSWER_BYTES: u64 = 64 << 10;
 const STS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -86,7 +97,7 @@ struct JwtClaims {
     aud: Audiences,
     sub: String,
     exp: u64,
-    iat: Option<u64>,
+    iat: u64,
     nbf: Option<u64>,
 }
 
@@ -167,7 +178,7 @@ pub fn admit_oidc(
     let signature = decode(signature).ok_or_else(refused)?;
     if claims.exp <= now
         || claims.nbf.is_some_and(|nbf| nbf > now + CLOCK_SKEW_SECS)
-        || claims.iat.is_some_and(|iat| iat > now + CLOCK_SKEW_SECS)
+        || claims.iat > now + MAX_IAT_AHEAD_SECS
     {
         return Err(Refusal::new(libc::EACCES, "the identity token has expired"));
     }
@@ -196,12 +207,12 @@ pub fn admit_oidc(
         .reduce(|a, b| a || b);
 
     write
-        .map(|write| identity_claims(disk, write, claims.iat.unwrap_or(now).min(now), claims.exp))
+        .map(|write| identity_claims(disk, write, claims.iat.min(now), claims.exp))
         .ok_or_else(refused)
 }
 
 /// The claims a signed `GetCallerIdentity` request gets for `disk`: the request must name the
-/// disk in a signed header and be fresh; STS answers who signed it, which one of `principals`
+/// disk and its time in signed headers and be fresh; STS answers who signed it, which one of `principals`
 /// must be.
 pub async fn admit_aws(
     principals: &[Principal],
@@ -211,6 +222,20 @@ pub async fn admit_aws(
     now: u64,
 ) -> Result<Claims, Refusal> {
     let refused = |why: &str| Refusal::new(libc::EACCES, why);
+    let mut names: Vec<String> = request
+        .headers
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    names.sort_unstable();
+    let twice = names.windows(2).any(|pair| pair[0] == pair[1]);
+    if twice
+        || names
+            .iter()
+            .any(|name| !STS_HEADERS.contains(&name.as_str()))
+    {
+        return Err(refused("the signed request has a header it may not have"));
+    }
     let signed_headers = request
         .header("authorization")
         .and_then(|value| value.split("SignedHeaders=").nth(1))
@@ -220,6 +245,7 @@ pub async fn admit_aws(
     if request.header(DISK_HEADER) != Some(disk)
         || !signed.contains(&DISK_HEADER)
         || !signed.contains(&"host")
+        || !signed.contains(&"x-amz-date")
     {
         return Err(refused("the signed request does not name this disk"));
     }

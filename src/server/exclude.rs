@@ -115,7 +115,8 @@ impl Placed {
     }
 
     /// Moves the placement along with `op`, `after` being the table the op left. Refuses an op
-    /// that put a directory with entries in a prefix's place.
+    /// that put a directory with entries, or anything but a directory, in a prefix's place, as a
+    /// rename of a directory above it can.
     pub fn follow(&mut self, op: &LogOp, after: &Table) -> Result<(), Refusal> {
         for (dir, name) in names_changed(op).1 {
             let Some(child) = self
@@ -135,7 +136,18 @@ impl Placed {
                     && !old.contains(&(*node, *ino))
                     && after.dir(*ino).is_ok_and(|entries| !entries.is_empty())
             });
-            if filled {
+            let blocked = new.iter().any(|(node, ino)| {
+                let children = &self.prefixes.nodes[*node].children;
+                !old.contains(&(*node, *ino))
+                    && children.iter().any(|(name, child)| {
+                        self.prefixes.nodes[*child].terminal
+                            && after
+                                .dir(*ino)
+                                .is_ok_and(|entries| entries.contains_key(name))
+                            && dir_entry(after, *ino, name).is_none()
+                    })
+            });
+            if filled || blocked {
                 return Err(refused());
             }
         }

@@ -3860,6 +3860,12 @@ fn oidc_token_mounts_bound_disk_only() {
         changed[field] = value;
         refused.push(id_token(&key, "k1", changed));
     }
+    let mut ahead = claims("writer");
+    ahead["iat"] = json!(now + 120);
+    refused.push(id_token(&key, "k1", ahead));
+    let mut undated = claims("writer");
+    undated.as_object_mut().unwrap().remove("iat");
+    refused.push(id_token(&key, "k1", undated));
     refused.push(id_token(&other_key, "k1", claims("writer")));
     let (head, rest) = writer.split_once('.').unwrap();
     let signature = rest.split_once('.').unwrap().1;
@@ -4001,6 +4007,35 @@ fn iam_hello_matches_principal() {
     let for_b = signed("b", "AKIDAGENT", now);
     let moved = for_b.replacen("byeol-aws:b:", "byeol-aws:a:", 1);
     assert_eq!(hello(&moved), Err(libc::EACCES));
+    let changed = |change: &dyn Fn(&mut Vec<(String, String)>)| {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let token = signed("a", "AKIDAGENT", now);
+        let encoded = token.strip_prefix("byeol-aws:a:").unwrap();
+        let mut request: byeol::identity::SignedRequest =
+            serde_json::from_slice(&b64.decode(encoded).unwrap()).unwrap();
+        change(&mut request.headers);
+
+        format!(
+            "byeol-aws:a:{}",
+            b64.encode(serde_json::to_vec(&request).unwrap())
+        )
+    };
+    assert!(hello(&changed(&|_| {})).is_ok());
+    let header = |name: &str, value: &str| (name.to_string(), value.to_string());
+    let extra = changed(&|headers| headers.push(header("transfer-encoding", "chunked")));
+    assert_eq!(hello(&extra), Err(libc::EACCES));
+    let twice = changed(&|headers| headers.push(header("Host", "sts.amazonaws.com")));
+    assert_eq!(hello(&twice), Err(libc::EACCES));
+    let unsigned_date = changed(&|headers| {
+        for (_, value) in headers
+            .iter_mut()
+            .filter(|(name, _)| name == "authorization")
+        {
+            *value = value.replace("x-amz-date;", "");
+        }
+    });
+    assert_eq!(hello(&unsigned_date), Err(libc::EACCES));
     let bad = json!({ "principals": [{ "type": "aws", "arn": "arn:aws:iam::1:role/x" }] });
     assert_eq!(
         server.json("PUT", "/v1/disks/a/principals", Some(bad)).0,

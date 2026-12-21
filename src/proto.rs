@@ -637,8 +637,12 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// How far ahead of the server's clock a token's `iat` may be. One further ahead would outlive a
+/// revocation of what was issued before now.
+pub const MAX_IAT_AHEAD_SECS: u64 = 60;
+
 /// The claims of a token signed with one of `secrets` (the current and the previous one),
-/// picked by its key id, and not expired.
+/// picked by its key id, not expired and not issued in the future.
 pub fn verify_token(secrets: &[&[u8]], token: &str) -> anyhow::Result<Claims> {
     let (kid_part, claims_part, signature) = token_parts(token)?;
     let secret = secrets
@@ -657,6 +661,9 @@ pub fn verify_token(secrets: &[&[u8]], token: &str) -> anyhow::Result<Claims> {
     let claims = read_claims(token)?;
     if claims.exp < unix_now() {
         bail!("token expired");
+    }
+    if claims.iat > unix_now().saturating_add(MAX_IAT_AHEAD_SECS) {
+        bail!("token issued in the future");
     }
 
     Ok(claims)
@@ -729,6 +736,18 @@ mod tests {
         assert!(verify_token(&[b"other"], &token).is_err());
         let relabeled = token.replacen(&kid(b"secret"), &kid(b"other"), 1);
         assert!(verify_token(&[b"other", b"secret"], &relabeled).is_err());
+        let issued_in = |secs: u64| {
+            let iat = unix_now() + secs;
+            let ahead = Claims {
+                iat: iat,
+                exp: iat + 60,
+                ..claims.clone()
+            };
+
+            verify_token(&[b"secret"], &mint_token(b"secret", &ahead))
+        };
+        assert!(issued_in(30).is_ok());
+        assert!(issued_in(MAX_IAT_AHEAD_SECS + 30).is_err());
         let expired = mint_token(b"secret", &Claims { exp: 1, ..claims });
         assert!(verify_token(&[b"secret"], &expired).is_err());
     }
