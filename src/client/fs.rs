@@ -4,6 +4,7 @@
 //! and the close of a file with data not shipped yet.
 
 use crate::client::acl;
+use crate::client::replace;
 use crate::client::shared::Shared;
 use crate::client::table::{
     Change, Errno, Found, Located, NOT_LISTED, NewInode, Table, Xattrs, now_ns,
@@ -15,8 +16,8 @@ use fuser::consts::{
 };
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyLock, ReplyOpen, ReplyStatfs, ReplyWrite,
-    ReplyXattr, Request, TimeOrNow,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyLock, ReplyOpen, ReplyStatfs,
+    ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -40,7 +41,7 @@ const STATFS_BLOCKS: u64 = 1 << 32;
 /// The first and the longest wait before a lock that waits asks the server again.
 const LOCK_FIRST_NAP: Duration = Duration::from_millis(1);
 const LOCK_LONGEST_NAP: Duration = Duration::from_millis(50);
-const OP_NAMES: [&str; 30] = [
+const OP_NAMES: [&str; 31] = [
     "create",
     "flush",
     "forget",
@@ -71,6 +72,7 @@ const OP_NAMES: [&str; 30] = [
     "setxattr",
     "getlk",
     "setlk",
+    "ioctl",
 ];
 /// A cached read of at least this much is copied and answered on a worker, so the kernel's
 /// read-ahead requests run side by side; a smaller one is answered at once.
@@ -658,6 +660,36 @@ impl Filesystem for ByeolFs {
         );
     }
 
+    /// The requests of `byeol file-version` and `byeol replace` on an open file, see
+    /// `client::replace`. ENOTTY for any other.
+    fn ioctl(
+        &mut self,
+        _request: &Request,
+        ino: u64,
+        _handle: u64,
+        _flags: u32,
+        command: u32,
+        data: &[u8],
+        _out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        let _timed = self.ops.time(30);
+        match command {
+            replace::GET_VERSION => self.later(move |shared| match shared.version(ino) {
+                Ok(ctime_ns) => reply.ioctl(0, &replace::encode(ino, ctime_ns)),
+                Err(code) => reply.error(code),
+            }),
+            replace::REPLACE_IF => match replace::decode(data) {
+                Some(expected) => {
+                    self.shared.arm(ino, expected);
+                    reply.ioctl(0, &[]);
+                }
+                None => reply.error(libc::EINVAL),
+            },
+            _ => reply.error(libc::ENOTTY),
+        }
+    }
+
     fn getxattr(
         &mut self,
         _request: &Request,
@@ -955,6 +987,19 @@ impl Filesystem for ByeolFs {
         }
         let (uid, gid) = (request.uid(), request.gid());
         let (name, new_name) = (name.as_bytes().to_vec(), new_name.as_bytes().to_vec());
+        if let Some(expected) = self.shared.take_armed(parent, &name) {
+            let root = Arc::clone(&self.mountpoint);
+            self.later(move |shared| {
+                let replaced = match flags {
+                    0 => write_back(&root).and_then(|()| {
+                        shared.replace((parent, &name), (new_parent, &new_name), expected)
+                    }),
+                    _ => Err(libc::EINVAL),
+                };
+                reply_empty(replaced, reply);
+            });
+            return;
+        }
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
         self.change(&[parent, new_parent], local, move |shared| {
             let whiteout = NewInode {

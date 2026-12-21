@@ -960,13 +960,18 @@ impl Table {
     /// True when this mount alone changes the names of `ino`: a directory inside one of its
     /// delegations, or a file with one link whose directory is.
     pub fn owns(&self, ino: Ino) -> bool {
+        self.owner_of(ino).is_some()
+    }
+
+    /// The delegation of this mount that covers `ino`, the nearest one above it.
+    pub fn owner_of(&self, ino: Ino) -> Option<Ino> {
         if self.delegations.is_empty() {
-            return false;
+            return None;
         }
         let mut at = ino;
         for _ in 0..MAX_PATH_DEPTH {
             if self.delegations.contains(&at) {
-                return true;
+                return Some(at);
             }
             let up = match self.inodes.get(&at) {
                 Some(Inode {
@@ -978,15 +983,15 @@ impl Table {
                     body: Body::File(file),
                     ..
                 }) if attr.nlink == 1 => file.home,
-                _ => return false,
+                _ => return None,
             };
             if up == at {
-                return false;
+                return None;
             }
             at = up;
         }
 
-        false
+        None
     }
 
     /// The path of an inode as this mount knows it, for messages. A part it cannot name is

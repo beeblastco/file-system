@@ -309,7 +309,7 @@ impl Link {
             Some(stream) => stream,
             None => self.reconnect()?,
         };
-        if let [Request::Commit { id, .. }] = requests
+        if let [Request::Commit { id, .. } | Request::Replace { id, .. }] = requests
             && *id <= self.welcome.last_commit
         {
             self.stream = Some(stream);

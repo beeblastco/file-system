@@ -122,6 +122,16 @@ enum Incoming<'a> {
         lock: FileLock,
         test: bool,
     },
+    Replace {
+        id: u64,
+        seen: u64,
+        parent: Ino,
+        name: Vec<u8>,
+        new_parent: Ino,
+        new_name: Vec<u8>,
+        ino: Ino,
+        ctime_ns: i64,
+    },
 }
 
 /// `proto::Op` as it is read off the wire, in the same order, with borrowed write data.
@@ -558,8 +568,10 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
         _ if session.reader && !matches!(request, Incoming::Read { .. }) => {
             Err(Refusal::new(libc::EPROTO, "a reader connection only reads"))
         }
-        Incoming::Commit { id: 0, .. } => Err(Refusal::new(libc::EINVAL, "commit ids start at 1")),
-        Incoming::Commit { .. } if !session.write => {
+        Incoming::Commit { id: 0, .. } | Incoming::Replace { id: 0, .. } => {
+            Err(Refusal::new(libc::EINVAL, "commit ids start at 1"))
+        }
+        Incoming::Commit { .. } | Incoming::Replace { .. } if !session.write => {
             Err(Refusal::new(libc::EROFS, "this mount is read-only"))
         }
         Incoming::Commit {
@@ -574,10 +586,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                     .disk
                     .commit(durable, origin, Some(seen), |leases, table| {
                         if !leases.writes(&session.client_id, session.connection) {
-                            return Err(Refusal::new(
-                                libc::ESTALE,
-                                "this connection lost its write lease",
-                            ));
+                            return Err(lost_place());
                         }
                         let whole = leases.whole() == Some(session.client_id.as_str());
                         let mut ops = ops;
@@ -752,6 +761,58 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             Ok(Response::Lock {
                 head_seq: head_seq,
                 conflict: conflict,
+            })
+        }
+        Incoming::Replace {
+            id,
+            seen,
+            parent,
+            name,
+            new_parent,
+            new_name,
+            ino,
+            ctime_ns,
+        } => {
+            let origin = Some((session.client_id.as_str(), id));
+            let committed = block_in_place(|| {
+                session
+                    .disk
+                    .commit(true, origin, Some(seen), |leases, table| {
+                        if !leases.writes(&session.client_id, session.connection) {
+                            return Err(lost_place());
+                        }
+                        let mut ops = [IncomingOp::Rename {
+                            parent: parent,
+                            name: name,
+                            new_parent: new_parent,
+                            new_name: new_name.clone(),
+                        }];
+                        if let Some(root) = session.root {
+                            confine(root, table, &mut ops)?;
+                        }
+                        let there = table.dir(session.inbound(new_parent))?.get(&new_name);
+                        let unchanged = there == Some(&ino)
+                            && table
+                                .inodes
+                                .get(&ino)
+                                .is_some_and(|inode| inode.ctime_ns == ctime_ns);
+                        if !unchanged {
+                            return Err(Refusal::new(
+                                libc::ECANCELED,
+                                "the file changed since that version",
+                            ));
+                        }
+                        let (ops, data) = log_ops(ops.into(), table, false);
+
+                        Ok(Change::Ops(ops, data))
+                    })
+            })?;
+
+            Ok(Response::Committed {
+                seq: committed.seq,
+                created: Vec::new(),
+                delegated: Vec::new(),
+                inos: None,
             })
         }
         Incoming::Usage => {
@@ -1011,6 +1072,11 @@ fn inbound(root: Option<Ino>, ino: Ino) -> Ino {
         Some(root) if ino == ROOT_INO => root,
         _ => ino,
     }
+}
+
+/// What a mount that is no longer among the writers gets for a commit.
+fn lost_place() -> Refusal {
+    Refusal::new(libc::ESTALE, "this connection lost its write lease")
 }
 
 /// What a confined session gets for anything outside its root: as if it did not exist.
@@ -1354,7 +1420,7 @@ async fn talk(
                 io.requests.fetch_add(1, Ordering::Relaxed);
                 io.bytes_in
                     .fetch_add(frame.len() as u64 + 4, Ordering::Relaxed);
-                let commit = matches!(request, Incoming::Commit { .. });
+                let commit = matches!(request, Incoming::Commit { .. } | Incoming::Replace { .. });
                 let response = answer(&session, request).await.unwrap_or_else(refused);
                 if commit && matches!(response, Response::Committed { .. }) {
                     io.commits.fetch_add(1, Ordering::Relaxed);
@@ -1825,6 +1891,22 @@ mod tests {
             decode(&locked).unwrap(),
             Incoming::Lock { ino: 7, owner: 8, lock: found, test: true } if found == lock
         ));
+        let replace = bincode::serialize(&Request::Replace {
+            id: 1,
+            seen: 2,
+            parent: 3,
+            name: b"a".to_vec(),
+            new_parent: 4,
+            new_name: b"b".to_vec(),
+            ino: 5,
+            ctime_ns: 6,
+        })
+        .unwrap();
+        assert!(matches!(
+            decode(&replace).unwrap(),
+            Incoming::Replace { id: 1, seen: 2, parent: 3, name, new_parent: 4, new_name, ino: 5, ctime_ns: 6 }
+                if name == b"a" && new_name == b"b"
+        ));
         let xattrs = bincode::serialize(&Request::Xattrs { ino: 7 }).unwrap();
         assert!(matches!(
             decode(&xattrs).unwrap(),
@@ -1855,7 +1937,8 @@ mod tests {
                 | Request::RevokeSelf { .. }
                 | Request::Reader { .. }
                 | Request::Xattrs { .. }
-                | Request::Lock { .. } => {}
+                | Request::Lock { .. }
+                | Request::Replace { .. } => {}
             }
         }
     }

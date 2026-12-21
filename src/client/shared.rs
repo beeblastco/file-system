@@ -81,6 +81,9 @@ pub struct Shared {
     backlog: Mutex<Backlog>,
     /// Set when the disk moved past what this mount has seen; pulled within `CATCH_UP_GAP`.
     behind: AtomicBool,
+    /// Files that the next rename of puts in place only while the file there has this inode
+    /// and ctime, see `arm`.
+    armed: Mutex<HashMap<Ino, (Ino, i64)>>,
     cache_dir: PathBuf,
     /// Set when the mount is going away.
     closing: Arc<AtomicBool>,
@@ -198,6 +201,7 @@ impl Shared {
                 releasing: Vec::new(),
             }),
             behind: AtomicBool::new(false),
+            armed: Mutex::new(HashMap::new()),
             cache_dir: cache_dir,
             closing: closing,
             in_flight_bytes: AtomicU64::new(0),
@@ -222,6 +226,24 @@ impl Shared {
             woken: Mutex::new(false),
             works_ahead: AtomicBool::new(works_ahead),
         }
+    }
+
+    /// Makes the next rename of file `ino` a `replace` that expects `expected`, for `byeol
+    /// replace`.
+    pub fn arm(&self, ino: Ino, expected: (Ino, i64)) {
+        lock(&self.armed).insert(ino, expected);
+    }
+
+    /// What the rename of `name` in `parent` expects in its place, when it was armed. It holds
+    /// for one rename.
+    pub fn take_armed(&self, parent: Ino, name: &[u8]) -> Option<(Ino, i64)> {
+        let mut armed = lock(&self.armed);
+        if armed.is_empty() {
+            return None;
+        }
+        let ino = self.table().child(parent, name).ok()?;
+
+        armed.remove(&ino)
     }
 
     /// Ends the session with the server after the last ship.
@@ -871,6 +893,83 @@ impl Shared {
         self.catch_up(&mut backlog);
 
         Ok(())
+    }
+
+    /// Renames a file over another, only while the one there still is inode `ino` with ctime
+    /// `ctime_ns` on the server, which checks that in the commit itself: ECANCELED when anyone
+    /// wrote, renamed or deleted it since, through this mount, another one or the API. What
+    /// this mount kept back is shipped first, so its own changes count too. Meanwhile the table
+    /// does not work ahead, under the whole lease either, so no name changes here before the
+    /// server has answered. Durable when it returns.
+    pub fn replace(
+        &self,
+        (parent, name): (Ino, &[u8]),
+        (new_parent, new_name): (Ino, &[u8]),
+        (ino, ctime_ns): (Ino, i64),
+    ) -> Result<(), Errno> {
+        for dir in [parent, new_parent] {
+            self.list(dir)?;
+        }
+        let mut backlog = lock(&self.backlog);
+        if self.read_only() {
+            return Err(libc::EROFS);
+        }
+        let request = |id, seen| Request::Replace {
+            id: id,
+            seen: seen,
+            parent: parent,
+            name: name.to_vec(),
+            new_parent: new_parent,
+            new_name: new_name.to_vec(),
+            ino: ino,
+            ctime_ns: ctime_ns,
+        };
+        let replaced = self.replace_shipped(&mut backlog, &[parent, new_parent], request);
+        if replaced.is_ok() {
+            let mut table = self.table();
+            let _ = self.applied(table.rename(parent, name, new_parent, new_name, false, false));
+        }
+        if lock(&self.link).lease() == Lease::Whole {
+            self.table().set_shared(false);
+            self.works_ahead.store(true, Ordering::Relaxed);
+        }
+        self.catch_up(&mut backlog);
+        self.release_parked();
+
+        replaced
+    }
+
+    /// The version of file `ino` on the server, its ctime, once the server has what this mount
+    /// changed and this mount and its kernel have what others did before that version: what is
+    /// read after this is that version or a later one. ESTALE when the file is gone; its name then
+    /// leads to what is there now.
+    pub fn version(&self, ino: Ino) -> Result<i64, Errno> {
+        let mut backlog = lock(&self.backlog);
+        if !self.read_only() {
+            self.ship_all(&mut backlog, false).map_err(|_| libc::EIO)?;
+        }
+        let give_up = Instant::now() + READ_TIMEOUT;
+        loop {
+            let asked = fetch_nodes(&mut lock(&self.link), &[(ino, false)]);
+            let (head_seq, _, nodes) = asked.ok_or(libc::EIO)?;
+            let Some(node) = nodes.into_iter().flatten().next() else {
+                self.pull(&mut backlog, false);
+                drop(backlog);
+                self.told();
+                return Err(libc::ESTALE);
+            };
+            if lock(&self.link).seen() < head_seq {
+                self.pull(&mut backlog, false);
+            }
+            if lock(&self.link).seen() >= head_seq {
+                drop(backlog);
+                self.told();
+                return Ok(node.attr.ctime_ns);
+            }
+            if Instant::now() >= give_up {
+                return Err(libc::EIO);
+            }
+        }
     }
 
     /// The background loop of every mount: ships about once a second or sooner when asked,
@@ -1725,6 +1824,69 @@ impl Shared {
         backlog.last_error.clear();
 
         Ok(())
+    }
+
+    /// Ships the backlog and sends `request` (its commit id and the seq the table stands at)
+    /// after it, once no delegation of this mount covers `dirs`, again while another mount
+    /// gives up one that does. The table stops working ahead for it, which a pull in between
+    /// may have started; the caller, who holds the backlog, lets it go on.
+    fn replace_shipped(
+        &self,
+        backlog: &mut Backlog,
+        dirs: &[Ino],
+        request: impl Fn(u64, u64) -> Request,
+    ) -> Result<(), Errno> {
+        let give_up = Instant::now() + RECALL_TIMEOUT;
+        let mut nap = RECALL_FIRST_NAP;
+        loop {
+            {
+                let mut table = self.table();
+                let (items, bytes) = table.take();
+                table.set_shared(true);
+                self.works_ahead.store(false, Ordering::Relaxed);
+                self.in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
+                backlog.items.extend(items);
+            }
+            let owned: Vec<Ino> = {
+                let table = self.table();
+                dirs.iter().filter_map(|dir| table.owner_of(*dir)).collect()
+            };
+            if !owned.is_empty() {
+                if !self.give_up(backlog, &owned) {
+                    return Err(libc::EIO);
+                }
+                continue;
+            }
+            self.ship_all(backlog, false).map_err(|_| libc::EIO)?;
+            let id = backlog.next_id;
+            backlog.next_id += 1;
+            backlog.durable = false;
+            let request = request(id, lock(&self.link).seen());
+            match self.exchange(&request, Some(Instant::now() + READ_TIMEOUT)) {
+                Ok(_) => return Ok(()),
+                Err(Failed::Refused(libc::EAGAIN, _)) if Instant::now() < give_up => {
+                    self.pull(backlog, false);
+                    std::thread::sleep(nap);
+                    nap = (nap * 2).min(RECALL_LONGEST_NAP);
+                }
+                Err(Failed::Refused(libc::ESTALE, _)) => {
+                    self.pull(backlog, false);
+                    return Err(match self.read_only() {
+                        true => libc::EROFS,
+                        false => libc::ECANCELED,
+                    });
+                }
+                Err(Failed::Refused(code, _)) => {
+                    self.pull_soon();
+                    return Err(code);
+                }
+                Err(Failed::Broken(error)) => {
+                    eprintln!("byeol: nobody knows whether a replace went through: {error:#}");
+                    self.reload_soon();
+                    return Err(libc::EIO);
+                }
+            }
+        }
     }
 
     /// Stores what a read brought, `FILL_SLICE` at a time, so reads from the cache get the

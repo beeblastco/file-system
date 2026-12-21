@@ -1,3 +1,4 @@
+use byeol::client::replace;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -21,15 +22,19 @@ fn main() -> ExitCode {
             command @ ("status" | "delegations" | "update-token" | "invalidate" | "speed-test"
             | "prefetch"),
         ) => byeol::client::control::main(command, &args[1..]),
+        Some(command @ ("file-version" | "replace")) => replace::main(command, &args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: byeol serve|mount|token|status|delegations|update-token|invalidate|speed-test|prefetch|revoke-self|--version [options]"
+            "usage: byeol serve|mount|token|status|delegations|update-token|invalidate|speed-test|prefetch|file-version|replace|revoke-self|--version [options]"
         )),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("byeol: {error:#}");
-            ExitCode::FAILURE
+            match error.is::<replace::Changed>() {
+                true => ExitCode::from(replace::Changed::EXIT_CODE),
+                false => ExitCode::FAILURE,
+            }
         }
     }
 }

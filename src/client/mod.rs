@@ -42,6 +42,7 @@ mod fs;
 pub mod helper;
 mod link;
 mod ranges;
+pub mod replace;
 mod shared;
 mod table;
 

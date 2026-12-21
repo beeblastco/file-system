@@ -269,6 +269,20 @@ pub enum Request {
         lock: FileLock,
         test: bool,
     },
+    /// A durable commit with its own `id` that renames `name` in `parent` over `new_name` in
+    /// `new_parent`, only while that entry is still inode `ino` with ctime `ctime_ns`: no write,
+    /// rename or delete of anyone came since. Refused with ECANCELED otherwise. Answered with
+    /// `Committed`.
+    Replace {
+        id: u64,
+        seen: u64,
+        parent: Ino,
+        name: Vec<u8>,
+        new_parent: Ino,
+        new_name: Vec<u8>,
+        ino: Ino,
+        ctime_ns: i64,
+    },
 }
 
 /// A byte range lock: `start` to `end` inclusive, `typ` `F_RDLCK`, `F_WRLCK` or `F_UNLCK`, and
