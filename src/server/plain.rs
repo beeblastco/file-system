@@ -33,10 +33,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential};
 use object_store::azure::{AzureCredential, MicrosoftAzureBuilder};
-use object_store::client::{
-    ClientOptions, DnsFuture, DnsResolver, HttpClient, HttpConnector, HttpRequestBody,
-    ReqwestConnector,
-};
+use object_store::client::{ClientOptions, HttpClient, HttpConnector, HttpRequestBody};
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
@@ -48,9 +45,10 @@ use object_store::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::error::Error;
 use std::fs::File;
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,6 +61,7 @@ use zeroize::{Zeroize, Zeroizing};
 /// The writer a listing commits as: what it brings in reflects the bucket, so no quota stops it.
 pub const BUCKET_WRITER: &str = "bucket";
 const CONFIG_FILE: &str = "plain.json";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The region an `s3://` bucket is signed for when none is given and it names none itself.
 const DEFAULT_REGION: &str = "us-east-1";
 /// Where a `gs://` bucket is without an endpoint.
@@ -85,6 +84,8 @@ const MAX_PARTS: u64 = 10_000;
 const MAX_PART_BYTES: u64 = 5 << 30;
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MIRRORS_AT_ONCE: usize = 16;
+/// The longest one bucket request may take, its body included.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The smallest part of a multipart upload; larger files get larger parts, see `part_bytes`.
 const PART_BYTES: usize = 16 << 20;
 const PROBES_AT_ONCE: usize = 32;
@@ -1090,8 +1091,7 @@ pub async fn check_bucket(
             .map(str::to_string)
     }) && !reach.private
     {
-        PublicOnly
-            .resolve(host.trim_matches(['[', ']']))
+        PublicOnly::addresses(host.trim_matches(['[', ']']))
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
     }
@@ -1368,7 +1368,8 @@ fn azure_store(
         bail!("the store names no container: use az://account/container/prefix");
     }
     let mut builder = MicrosoftAzureBuilder::new()
-        .with_client_options(client_options(config, reach)?)
+        .with_client_options(ClientOptions::new().with_allow_http(takes_http(config)))
+        .with_http_connector(connector(config, reach)?)
         .with_account(account)
         .with_container_name(container);
     if let Some(endpoint) = &config.endpoint {
@@ -1448,7 +1449,7 @@ async fn bucket_region(
         AwsAuthorizer::new(&aws_credential(keys), "s3", DEFAULT_REGION)
             .try_authorize(&mut request, None)?;
     }
-    let client = ReqwestConnector::default().connect(&client_options(config, reach)?)?;
+    let client = connector(config, reach)?.connect(&ClientOptions::new())?;
     let response = client.execute(request).await?;
     let region = response
         .headers()
@@ -1493,22 +1494,17 @@ fn clean(table: &Table, key: &str, want: &Want) -> bool {
     }
 }
 
-/// HTTP options for a bucket client: plain HTTP only to an `http://` endpoint and, unless
+/// How a bucket client connects: plain HTTP only to an `http://` endpoint and, unless
 /// `reach.private`, public addresses only.
-fn client_options(config: &Config, reach: Reach) -> anyhow::Result<ClientOptions> {
-    let plain_http = config
-        .endpoint
-        .as_deref()
-        .is_some_and(|endpoint| endpoint.starts_with("http://"));
-    let mut options = ClientOptions::new().with_allow_http(plain_http);
-    if !reach.private {
-        if let Some(endpoint) = &config.endpoint {
-            refuse_private_literal(endpoint)?;
-        }
-        options = options.with_dns_resolver(Arc::new(PublicOnly));
+fn connector(config: &Config, reach: Reach) -> anyhow::Result<NoRedirects> {
+    if let Some(endpoint) = config.endpoint.as_deref().filter(|_| !reach.private) {
+        refuse_private_literal(endpoint)?;
     }
 
-    Ok(options)
+    Ok(NoRedirects {
+        http: takes_http(config),
+        private: reach.private,
+    })
 }
 
 /// Commits `op` with `data` to file `ino` while it still has ctime `ctime_ns`, checked under the
@@ -1765,7 +1761,8 @@ fn gcs_store(
 ) -> anyhow::Result<Arc<dyn ObjectStore>> {
     let name = url.host_str().context("the store names no bucket")?;
     let builder = GoogleCloudStorageBuilder::new()
-        .with_client_options(client_options(config, reach)?)
+        .with_client_options(ClientOptions::new().with_allow_http(takes_http(config)))
+        .with_http_connector(connector(config, reach)?)
         .with_bucket_name(name)
         .with_base_url(config.endpoint.as_deref().unwrap_or(GCS_BASE_URL));
     let builder = match keys {
@@ -2175,9 +2172,9 @@ fn s3_store(
         .as_deref()
         .or(config.bucket_region.as_deref())
         .unwrap_or(DEFAULT_REGION);
-    let options = client_options(config, reach)?;
     let mut builder = AmazonS3Builder::new()
-        .with_client_options(options.clone())
+        .with_client_options(ClientOptions::new().with_allow_http(takes_http(config)))
+        .with_http_connector(connector(config, reach)?)
         .with_bucket_name(name)
         .with_region(region);
     if let Some(endpoint) = &config.endpoint {
@@ -2209,7 +2206,7 @@ fn s3_store(
         None => format!("https://s3.{region}.amazonaws.com/{name}"),
     };
     let signer = Signer {
-        client: ReqwestConnector::default().connect(&options)?,
+        client: connector(config, reach)?.connect(&ClientOptions::new())?,
         credential: Arc::new(aws_credential(keys)),
         region: region.to_string(),
         base: base,
@@ -2217,6 +2214,14 @@ fn s3_store(
     };
 
     Ok((store, Some(signer)))
+}
+
+/// True for an `http://` endpoint, which a request may then go to in the clear.
+fn takes_http(config: &Config) -> bool {
+    config
+        .endpoint
+        .as_deref()
+        .is_some_and(|endpoint| endpoint.starts_with("http://"))
 }
 
 /// True when two etags name the same object version. Azure quotes an etag in some answers
@@ -2569,25 +2574,63 @@ pub(super) async fn within<T>(
     }
 }
 
+/// Makes the HTTP client of a bucket: it follows no redirect, whose target could be a private
+/// address given as an IP, which no resolver sees; reaches public addresses only unless
+/// `private`; and takes plain HTTP only with `http`. object_store's own client cannot be told
+/// not to follow redirects.
+#[derive(Clone, Copy, Debug)]
+struct NoRedirects {
+    http: bool,
+    private: bool,
+}
+
+impl HttpConnector for NoRedirects {
+    fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(!self.http)
+            .http1_only()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent(concat!("byeol/", env!("CARGO_PKG_VERSION")));
+        if !self.private {
+            builder = builder.dns_resolver(Arc::new(PublicOnly));
+        }
+        let client = builder
+            .build()
+            .map_err(|error| object_store::Error::Generic {
+                store: "bucket",
+                source: Box::new(error),
+            })?;
+
+        Ok(HttpClient::new(client))
+    }
+}
+
 /// Resolves bucket hosts to public addresses only, at every connect, so a name that later
 /// resolves to this host, its network or a metadata service is refused then.
 #[derive(Debug)]
 struct PublicOnly;
 
-impl DnsResolver for PublicOnly {
-    fn resolve(&self, host: &str) -> DnsFuture {
-        let host = host.to_string();
-        Box::pin(async move {
-            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let public: Vec<IpAddr> = found
-                .map(|address| address.ip())
-                .filter(|ip| is_public(*ip))
-                .collect();
-            if public.is_empty() {
-                return Err(format!("{host} has no public address: start the server with --allow-private-endpoints to reach it").into());
-            }
+impl PublicOnly {
+    /// The public addresses of `host`, an error when it has none.
+    async fn addresses(host: &str) -> Result<Vec<SocketAddr>, Box<dyn Error + Send + Sync>> {
+        let found = tokio::net::lookup_host((host, 0)).await?;
+        let public: Vec<SocketAddr> = found.filter(|address| is_public(address.ip())).collect();
+        if public.is_empty() {
+            return Err(format!("{host} has no public address: start the server with --allow-private-endpoints to reach it").into());
+        }
 
-            Ok(public)
+        Ok(public)
+    }
+}
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let public = PublicOnly::addresses(name.as_str()).await?;
+
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }

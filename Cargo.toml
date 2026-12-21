@@ -28,6 +28,7 @@ mime_guess = "2"
 object_store = { version = "0.14.2", features = ["aws", "azure", "gcp"] }
 percent-encoding = "2"
 regex = "1.13.2"
+reqwest = { version = "0.13", default-features = false }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
