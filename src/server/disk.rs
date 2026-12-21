@@ -144,8 +144,8 @@ pub struct Disk {
     owner: OnceLock<OwnerRecord>,
     /// Tokens issued before this, in Unix seconds, are refused. Kept in the store.
     revoked: watch::Sender<Arc<Revocation>>,
-    /// Held while a revocation or the access record is written to the store, so the store
-    /// keeps the latest one.
+    /// Held while a revocation, the access record, the label or the limits are written to the
+    /// store, so the store keeps the latest one.
     revoking: tokio::sync::Mutex<()>,
     /// Immutability, the address allowlist and the one-use sessions used. Kept in the store.
     access: watch::Sender<Arc<Access>>,
@@ -1730,8 +1730,13 @@ impl Disk {
         *self.limits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the most the disk may hold, durably in its store, from the next commit on.
+    /// Sets the most the disk may hold, durably in its store, from the next commit on. Limits
+    /// already in force are not written again.
     pub async fn set_limits(&self, limits: DiskLimits) -> Result<(), Refusal> {
+        let _changing = self.revoking.lock().await;
+        if self.limits() == limits {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec(&limits).map_err(storage)?;
         self.store
             .put(&store::limits(&self.id), bytes.into())
@@ -1750,8 +1755,13 @@ impl Disk {
             .clone()
     }
 
-    /// Names the disk `label`, durably in its store, from now on and after restarts.
+    /// Names the disk `label`, durably in its store, from now on and after restarts. The label
+    /// it has already is not written again.
     pub async fn set_label(&self, label: &str) -> Result<(), Refusal> {
+        let _changing = self.revoking.lock().await;
+        if self.label().as_deref() == Some(label) {
+            return Ok(());
+        }
         let record = LabelRecord {
             label: label.to_string(),
         };
@@ -1849,6 +1859,9 @@ impl Disk {
                 libc::EBUSY,
                 "a plain disk keeps its log in the data dir: ack store is for managed disks",
             ));
+        }
+        if self.access.borrow().ack == ack {
+            return Ok(());
         }
         self.change_access(|access| {
             access.ack = ack;
