@@ -47,7 +47,7 @@ use object_store::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::net::IpAddr;
@@ -136,6 +136,7 @@ pub struct Credentials {
 /// The bucket side of one plain disk. The mirror task in `run` does the bucket work; everyone
 /// else reads through `read` and kicks the mirror.
 pub struct Plain {
+    caps: ListingCaps,
     reach: Reach,
     /// Bytes of files the tree holds that the bucket does not have yet: recounted by each
     /// round, raised by each commit in between. Writes stop at `backlog_cap`.
@@ -162,6 +163,46 @@ pub struct Plain {
     not_imported: Mutex<BTreeMap<String, String>>,
     /// The source of a managed disk's import (`import.rs`), not a plain disk's own bucket.
     import: bool,
+}
+
+/// What one listing of a customer's bucket may take: `objects` the disk does not know yet, and
+/// for a listing a request waits for, `time`.
+#[derive(Clone, Copy, Debug)]
+pub struct ListingCaps {
+    pub objects: usize,
+    pub time: Duration,
+}
+
+/// A listing that was given up because it went over `ListingCaps`.
+#[derive(Debug)]
+pub enum OverCap {
+    Objects(usize),
+    Time(Duration),
+}
+
+impl std::fmt::Display for OverCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverCap::Objects(max) => write!(
+                f,
+                "the bucket prefix holds more than {max} new objects, the most this server takes in (--max-listed-objects)"
+            ),
+            OverCap::Time(time) => write!(
+                f,
+                "the bucket was not listed within {} s (--listing-secs)",
+                time.as_secs()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OverCap {}
+
+/// What a bucket held when an import listed it: the arrivals to commit, and the keys left out
+/// with why.
+pub struct ImportListing {
+    arrivals: Vec<Arrival>,
+    not_imported: BTreeMap<String, String>,
 }
 
 /// Which buckets this server lets a plain disk use beyond public endpoints: `file` for
@@ -385,10 +426,9 @@ impl Plain {
             .bucket()
             .map_err(|why| anyhow::anyhow!("credentials are {why}"))?;
         let _gate = self.gate.lock().await;
+        let listed = within(self.caps.time, self.relist(disk, &bucket)).await;
 
-        self.relist(disk, &bucket)
-            .await
-            .map_err(|error| anyhow::anyhow!(bucket.scrub(format!("{error:#}"))))
+        listed.map_err(|error| bucket.scrubbed(error))
     }
 
     /// The plain config of disk `id`, with the mirror settings of this server. None when the
@@ -409,23 +449,23 @@ impl Plain {
         Plain::build(shared, config, PathBuf::new(), true)
     }
 
-    /// Lists the bucket once and commits what it holds into `disk`, a managed disk, as the
-    /// writer `bucket`: each file reads its bytes from its object, if it still has the etag
-    /// listed. Returns each file taken as `(key, etag, size)`. A file without an etag is not
-    /// taken, so a read can never get bytes of another version.
-    pub async fn import_into(&self, disk: &Disk) -> anyhow::Result<Vec<(String, String, u64)>> {
+    /// Leaves the key prefixes in `exclude` out of an import that has not listed its bucket yet.
+    pub fn exclude_from_import(&self, exclude: &[String]) {
+        *lock(&self.prefixes) = Arc::new(Prefixes::new(exclude));
+        lock(&self.config).exclude = exclude.to_vec();
+    }
+
+    /// Lists the bucket once for an import into `disk`, and changes nothing. A file without an
+    /// etag is left out, so a read can never get bytes of another version.
+    pub async fn import_listing(&self, disk: &Disk) -> anyhow::Result<ImportListing> {
         let bucket = self
             .bucket()
             .map_err(|why| anyhow::anyhow!("credentials are {why}"))?;
-        let _gate = self.gate.lock().await;
-        let listed = async {
-            let listed: Vec<ObjectMeta> = bucket.store.list(None).try_collect().await?;
-
-            arrivals(&bucket, &disk.head().0, listed, self.markers()).await
-        };
-        let listed = listed
+        let (table, _) = disk.head();
+        let listing = self.arrivals(&bucket, &table);
+        let listed = within(self.caps.time, listing)
             .await
-            .map_err(|error| anyhow::anyhow!(bucket.scrub(format!("{error:#}"))))?;
+            .map_err(|error| bucket.scrubbed(error))?;
         let mut not_imported = BTreeMap::new();
         let mut taken = Vec::new();
         for arrival in listed {
@@ -436,6 +476,26 @@ impl Plain {
                 _ => taken.push(arrival),
             }
         }
+
+        Ok(ImportListing {
+            arrivals: taken,
+            not_imported: not_imported,
+        })
+    }
+
+    /// Commits a listing into `disk`, a managed disk, as the writer `bucket`: each file reads
+    /// its bytes from its object, if it still has the etag listed. Returns each file taken as
+    /// `(key, etag, size)`.
+    pub async fn import_commit(
+        &self,
+        disk: &Disk,
+        listing: ImportListing,
+    ) -> anyhow::Result<Vec<(String, String, u64)>> {
+        let _gate = self.gate.lock().await;
+        let ImportListing {
+            arrivals: taken,
+            mut not_imported,
+        } = listing;
         let mut files = Vec::new();
         for batch in taken.chunks(IMPORT_BATCH) {
             let (_, skipped) = import_ops(&disk.head().0, batch, now_ns());
@@ -658,6 +718,7 @@ impl Plain {
         let read_only = config.anonymous;
 
         Ok(Plain {
+            caps: shared.listing,
             reach: shared.plain_reach,
             backlog: AtomicU64::new(0),
             backlog_cap: shared.plain_backlog_cap,
@@ -705,20 +766,103 @@ impl Plain {
         lock(&self.config).store.starts_with("s3://")
     }
 
+    /// What the bucket's listing changed, compared with what the table knows, without the
+    /// excluded prefixes. Objects are taken in as the listing brings them, and it is given up
+    /// once it brought more than `caps.objects` the table does not know. Small objects that are
+    /// new or changed are fetched to see whether they are symlinks, and empty ones probed to
+    /// tell a file from a `dir/` object, which object_store lists under the same name: those
+    /// wait for the end of the listing, which tells what lies below them.
+    async fn arrivals(&self, bucket: &Bucket, table: &Table) -> anyhow::Result<Vec<Arrival>> {
+        let (markers, prefixes) = (self.markers(), self.prefixes());
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut arrived = Vec::new();
+        let mut probes = Vec::new();
+        let mut empty = Vec::new();
+        let mut new = 0;
+        let mut listing = bucket.store.list(None);
+        while let Some(meta) = listing.try_next().await? {
+            let key = meta.location.as_ref().to_string();
+            if prefixes.hides(&key) {
+                continue;
+            }
+            let known = table.objects.get(&key);
+            if known.is_none() && !table.objects.contains_key(&format!("{key}/")) {
+                new += 1;
+                if new > self.caps.objects {
+                    return Err(OverCap::Objects(self.caps.objects).into());
+                }
+            }
+            if meta.size == 0 {
+                empty.push(meta);
+                continue;
+            }
+            let same = known.is_some_and(|known| same_etag(&known.etag, &meta.e_tag));
+            seen.insert(key.clone());
+            match same {
+                true => {}
+                false if markers && meta.size <= table::MAX_TARGET_BYTES as u64 => {
+                    probes.push(meta);
+                }
+                false => arrived.push(Arrival::Arrived(key, found_file(&meta))),
+            }
+        }
+        let holds_more = parents_among(&empty, &seen);
+        for meta in empty {
+            let key = meta.location.as_ref().to_string();
+            let marker = format!("{key}/");
+            let known_marker =
+                table.objects.contains_key(&marker) && !table.objects.contains_key(&key);
+            let is_dir = seen.contains(&key) || holds_more.contains(&key);
+            if !markers && is_dir {
+                continue;
+            }
+            if markers && (is_dir || known_marker) {
+                if seen.insert(marker.clone()) && !table.objects.contains_key(&marker) {
+                    arrived.push(Arrival::Arrived(marker, Found::Marker));
+                }
+                continue;
+            }
+            let known = table.objects.get(&key);
+            let same = known.is_some_and(|known| same_etag(&known.etag, &meta.e_tag));
+            seen.insert(key.clone());
+            match same {
+                true => {}
+                false if markers => probes.push(meta),
+                false => arrived.push(Arrival::Arrived(key, found_file(&meta))),
+            }
+        }
+        let probed: Vec<Option<(String, Found)>> = futures_util::stream::iter(probes)
+            .map(|meta| probe(bucket, meta))
+            .buffer_unordered(PROBES_AT_ONCE)
+            .try_collect()
+            .await?;
+        for (key, found) in probed.into_iter().flatten() {
+            if matches!(found, Found::Marker) && table.objects.contains_key(&key) {
+                seen.insert(key);
+                continue;
+            }
+            seen.insert(key.clone());
+            arrived.push(Arrival::Arrived(key, found));
+        }
+        arrived.sort_by(|a, b| arrival_key(a).cmp(arrival_key(b)));
+        let gone = table
+            .objects
+            .keys()
+            .filter(|key| !seen.contains(*key))
+            .map(|key| Arrival::Gone(key.clone()));
+
+        Ok(arrived.into_iter().chain(gone).collect())
+    }
+
     /// Lists the whole bucket and commits what changed there, as the writer `bucket`. Called
     /// under the gate.
     async fn relist(&self, disk: &Disk, bucket: &Bucket) -> anyhow::Result<()> {
-        let prefixes = self.prefixes();
-        let listed: Vec<ObjectMeta> = bucket
-            .store
-            .list(None)
-            .try_filter(|meta| std::future::ready(!prefixes.hides(meta.location.as_ref())))
-            .try_collect()
-            .await?;
-        *lock(&self.listed_at) = Some(Instant::now());
-        self.relist.store(false, Ordering::SeqCst);
         let (table, _) = disk.head();
-        let arrivals = arrivals(bucket, &table, listed, self.markers()).await?;
+        self.relist.store(false, Ordering::SeqCst);
+        let arrivals = self.arrivals(bucket, &table).await.inspect_err(|_| {
+            self.relist.store(true, Ordering::SeqCst);
+        })?;
+        *lock(&self.listed_at) = Some(Instant::now());
         let mut not_imported = BTreeMap::new();
         for batch in arrivals.chunks(IMPORT_BATCH) {
             let (ops, skipped) = import_ops(&disk.head().0, batch, now_ns());
@@ -868,6 +1012,15 @@ impl Plain {
 }
 
 impl Bucket {
+    /// An error with every credential value cut out of its text. An `OverCap` holds none and
+    /// stays as it is, for the caller to tell it from a failure.
+    fn scrubbed(&self, error: anyhow::Error) -> anyhow::Error {
+        match error.is::<OverCap>() {
+            true => error,
+            false => anyhow::anyhow!(self.scrub(format!("{error:#}"))),
+        }
+    }
+
     /// Error text with every credential value cut out.
     pub(super) fn scrub(&self, text: impl std::fmt::Display) -> String {
         scrub(&self.secrets, text)
@@ -915,7 +1068,8 @@ pub async fn create(
     config: &Config,
     credentials: Option<&Credentials>,
 ) -> anyhow::Result<()> {
-    let config = check_bucket(shared, config, credentials).await?;
+    let check = check_bucket(shared, config, credentials);
+    let config = within(shared.listing.time, check).await?;
 
     block_in_place(|| write_config(&config_path(shared, id), &config))
 }
@@ -1052,75 +1206,6 @@ pub async fn run(disk: Arc<Disk>) {
             tokio::time::sleep(SETTLE).await;
         }
     }
-}
-
-/// What a listing changed, compared with what the table knows. Small objects that are new or
-/// changed are fetched to see whether they are symlinks, and empty ones probed to tell a file
-/// from a `dir/` object, which object_store lists under the same name.
-async fn arrivals(
-    bucket: &Bucket,
-    table: &Table,
-    listed: Vec<ObjectMeta>,
-    markers: bool,
-) -> anyhow::Result<Vec<Arrival>> {
-    let names: BTreeSet<String> = listed
-        .iter()
-        .map(|meta| meta.location.as_ref().to_string())
-        .collect();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut arrived = Vec::new();
-    let mut probes = Vec::new();
-    for meta in listed {
-        let key = meta.location.as_ref().to_string();
-        let marker = format!("{key}/");
-        let below = names
-            .range(marker.clone()..)
-            .next()
-            .is_some_and(|next| next.starts_with(&marker));
-        let repeated = seen.contains(&key);
-        let known_marker = table.objects.contains_key(&marker) && !table.objects.contains_key(&key);
-        if !markers && meta.size == 0 && (repeated || below) {
-            continue;
-        }
-        if markers && meta.size == 0 && (repeated || below || known_marker) {
-            if seen.insert(marker.clone()) && !table.objects.contains_key(&marker) {
-                arrived.push(Arrival::Arrived(marker, Found::Marker));
-            }
-            continue;
-        }
-        seen.insert(key.clone());
-        let known = table.objects.get(&key);
-        if known.is_some_and(|known| same_etag(&known.etag, &meta.e_tag)) {
-            continue;
-        }
-        let small = meta.size > 0 && meta.size <= table::MAX_TARGET_BYTES as u64;
-        if markers && (meta.size == 0 || small) {
-            probes.push(meta);
-            continue;
-        }
-        arrived.push(Arrival::Arrived(key, found_file(&meta)));
-    }
-    let probed: Vec<Option<(String, Found)>> = futures_util::stream::iter(probes)
-        .map(|meta| probe(bucket, meta))
-        .buffer_unordered(PROBES_AT_ONCE)
-        .try_collect()
-        .await?;
-    for (key, found) in probed.into_iter().flatten() {
-        if matches!(found, Found::Marker) && table.objects.contains_key(&key) {
-            seen.insert(key);
-            continue;
-        }
-        seen.insert(key.clone());
-        arrived.push(Arrival::Arrived(key, found));
-    }
-    arrived.sort_by(|a, b| arrival_key(a).cmp(arrival_key(b)));
-    let gone = table
-        .objects
-        .keys()
-        .filter(|key| !seen.contains(*key))
-        .map(|key| Arrival::Gone(key.clone()));
-
-    Ok(arrived.into_iter().chain(gone).collect())
 }
 
 fn arrival_key(arrival: &Arrival) -> &str {
@@ -1994,6 +2079,23 @@ fn prefixed(store: Arc<dyn ObjectStore>, prefix: &str) -> anyhow::Result<Arc<dyn
     })
 }
 
+/// The keys of the empty objects in `empty` that other listed keys lie below.
+fn parents_among(empty: &[ObjectMeta], seen: &HashSet<String>) -> HashSet<String> {
+    let wanted: HashSet<&str> = empty.iter().map(|meta| meta.location.as_ref()).collect();
+    if wanted.is_empty() {
+        return HashSet::new();
+    }
+    let keys = seen
+        .iter()
+        .map(String::as_str)
+        .chain(wanted.iter().copied());
+
+    keys.flat_map(|key| key.match_indices('/').map(move |(at, _)| &key[..at]))
+        .filter(|above| wanted.contains(above))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Finds out what a small or empty object is: a symlink, a file, or a `dir/` object. None when
 /// it went away meanwhile.
 async fn probe(bucket: &Bucket, meta: ObjectMeta) -> anyhow::Result<Option<(String, Found)>> {
@@ -2454,6 +2556,17 @@ fn write_config(path: &std::path::Path, config: &Config) -> anyhow::Result<()> {
     File::open(dir)?.sync_all()?;
 
     Ok(())
+}
+
+/// Runs `listing` for at most `time`, else gives it up as `OverCap::Time`.
+pub(super) async fn within<T>(
+    time: Duration,
+    listing: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(time, listing).await {
+        Ok(listed) => listed,
+        Err(_) => Err(OverCap::Time(time).into()),
+    }
 }
 
 /// Resolves bucket hosts to public addresses only, at every connect, so a name that later

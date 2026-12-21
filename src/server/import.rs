@@ -80,6 +80,9 @@ pub struct Status {
     pub store: String,
     pub region: Option<String>,
     pub endpoint: Option<String>,
+    /// The key prefixes the import left out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
     pub credentials: &'static str,
     pub state: &'static str,
     pub files: u64,
@@ -107,11 +110,14 @@ struct Progress {
     failed: BTreeMap<String, String>,
 }
 
-/// The import as kept in the store. `listed` is set once the create committed the listing;
+/// The import as kept in the store. `committing` is set before the first commit of the listing,
+/// `listed` once the create committed all of it;
 /// `deleting` once `delete_source` started, and `source_deleted` counts what it deleted.
 #[derive(Clone, Deserialize, Serialize)]
 struct Record {
     source: Config,
+    #[serde(default)]
+    committing: bool,
     listed: bool,
     files: u64,
     bytes: u64,
@@ -167,10 +173,32 @@ impl Import {
             .is_none_or(|listing| listing.len() > progress.done.len() + progress.failed.len())
     }
 
-    /// Lists the bucket and commits what it holds into `disk`, for the create. Answers once
-    /// the listing is kept in the store; the copier starts then.
-    pub async fn list(&self, disk: &Disk, store: &dyn ObjectStore) -> anyhow::Result<()> {
-        let files = self.source.import_into(disk).await?;
+    /// Lists the bucket and commits what it holds into `disk`, for the create, without the key
+    /// prefixes in `exclude`. Answers once the listing is kept in the store; the copier starts
+    /// then. When it fails before `unusable`, it may be called again.
+    pub async fn list(
+        &self,
+        disk: &Disk,
+        store: &dyn ObjectStore,
+        exclude: &[String],
+    ) -> anyhow::Result<()> {
+        self.source.exclude_from_import(exclude);
+        let listed = self.source.import_listing(disk).await?;
+        let mut record = lock(&self.record).clone();
+        record.source.exclude = exclude.to_vec();
+        record.committing = true;
+        self.save(store, record).await?;
+        let files = match self.source.import_commit(disk, listed).await {
+            Ok(files) => files,
+            Err(error) => {
+                if disk.last_commit(plain::BUCKET_WRITER) == 0 {
+                    let mut record = lock(&self.record).clone();
+                    record.committing = false;
+                    self.save(store, record).await?;
+                }
+                return Err(error);
+            }
+        };
         let listing: Vec<Listed> = files
             .into_iter()
             .map(|(key, etag, size)| Listed {
@@ -198,6 +226,14 @@ impl Import {
 
     pub fn listed(&self) -> bool {
         lock(&self.record).listed
+    }
+
+    /// True when the server stopped while it committed the listing: the disk holds part of the
+    /// bucket and the create cannot go on.
+    pub fn unusable(&self) -> bool {
+        let record = lock(&self.record);
+
+        record.committing && !record.listed
     }
 
     pub fn same_source(&self, config: &Config) -> bool {
@@ -237,6 +273,7 @@ impl Import {
             store: record.source.store,
             region: record.source.region,
             endpoint: record.source.endpoint,
+            exclude: record.source.exclude,
             credentials: self.source.bucket().err().unwrap_or("valid"),
             state: state,
             files: record.files,
@@ -503,7 +540,12 @@ pub async fn prepare(
     credentials: Option<&Credentials>,
 ) -> anyhow::Result<()> {
     let record = Record {
-        source: plain::check_bucket(shared, config, credentials).await?,
+        source: plain::within(
+            shared.listing.time,
+            plain::check_bucket(shared, config, credentials),
+        )
+        .await?,
+        committing: false,
         listed: false,
         files: 0,
         bytes: 0,

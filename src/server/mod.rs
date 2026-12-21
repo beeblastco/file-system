@@ -55,6 +55,9 @@ const DEFAULT_UPLOAD_DELAY_MS: &str = "200";
 const DEFAULT_DISK_IDLE_SECS: &str = "600";
 const DEFAULT_EVICT_AFTER_SECS: &str = "600";
 const DEFAULT_IDLE_SECS: &str = "120";
+/// 10 minutes: how long a request may take to list a customer's bucket.
+const DEFAULT_LISTING_SECS: &str = "600";
+const DEFAULT_MAX_LISTED_OBJECTS: &str = "1000000";
 const DEFAULT_MAX_OPEN_DISKS: &str = "1024";
 /// 1 GiB: below this much free space in the data dir no commit is taken.
 const DEFAULT_MIN_FREE_BYTES: &str = "1073741824";
@@ -69,7 +72,9 @@ const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
 const DEFAULT_TRASH_DAYS: &str = "7";
 /// 24 hours, the life of a mount token Broods mints.
 const DEFAULT_MAX_TOKEN_LIFE: &str = "86400";
-const FLAGS: [&str; 29] = [
+const FLAGS: [&str; 31] = [
+    "listing-secs",
+    "max-listed-objects",
     "min-client-version",
     "warn-client-version",
     "max-token-life",
@@ -111,7 +116,7 @@ const RAMFS_MAGIC: i64 = 0x8584_58f6;
 const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
-[--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--max-connections <n>] [--max-disk-connections <n>] \
+[--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--listing-secs <n>] [--max-listed-objects <n>] [--max-connections <n>] [--max-disk-connections <n>] \
 [--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--min-client-version <x.y.z>] [--warn-client-version <x.y.z>] [--sse-kms-key <kms key id or arn>] [--sts-endpoint <url>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
 secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
 
@@ -134,7 +139,8 @@ pub struct Server {
     labels: Mutex<BTreeMap<String, String>>,
     /// Disks being closed for being idle: whoever opens one again waits for this to be true.
     closing: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
-    lifecycle: tokio::sync::Mutex<()>,
+    /// The turn of each disk that a request makes, changes or deletes now, by id.
+    turns: Mutex<HashMap<String, Turn>>,
     next_connection: AtomicU64,
     shared: Arc<Shared>,
     /// The current token secret, then the previous one when a rotation is under way.
@@ -143,6 +149,11 @@ pub struct Server {
     /// Where signed AWS identity requests go.
     sts: identity::Sts,
 }
+
+/// Orders the requests that make, change or delete one disk: held shared by those that need it
+/// to stay, alone by those that make or remove it. Store and bucket I/O under it holds up that
+/// disk only.
+type Turn = Arc<tokio::sync::RwLock<()>>;
 
 /// The oldest mount client let in (`--min-client-version`) and the oldest not warned that it
 /// is deprecated (`--warn-client-version`), as `[major, minor, patch]`.
@@ -173,6 +184,7 @@ struct Config {
     evict_after: u64,
     trash_days: u64,
     max_token_life: u64,
+    listing: plain::ListingCaps,
     allow_file_plain: bool,
     allow_private_endpoints: bool,
     insecure: bool,
@@ -368,7 +380,14 @@ impl Server {
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
-            let _lifecycle = self.lifecycle.lock().await;
+            let turn = self.turn(&id);
+            let _alone = turn.write().await;
+            let still_due = lock(&self.trash)
+                .get(&id)
+                .is_some_and(|deleted_at| now >= deleted_at.saturating_add(after));
+            if !still_due {
+                continue;
+            }
             match admin::purge(self, &id).await {
                 Ok(()) => eprintln!("byeol: disk {id}: purged from the trash"),
                 Err(error) => eprintln!("byeol: disk {id}: not purged from the trash yet: {error}"),
@@ -376,8 +395,8 @@ impl Server {
         }
     }
 
-    /// Puts disk `id` in the trash, durably, or takes it out with None. The caller holds
-    /// `lifecycle`.
+    /// Puts disk `id` in the trash, durably, or takes it out with None. The caller holds the
+    /// disk's turn alone.
     async fn set_trashed(&self, id: &str, deleted_at: Option<u64>) -> Result<(), Refusal> {
         let store =
             meta_store(&self.shared, id).map_err(|error| disk::storage(format!("{error:#}")))?;
@@ -391,6 +410,14 @@ impl Server {
         };
 
         Ok(())
+    }
+
+    /// The lock that orders the requests that make, change or delete disk `id`.
+    fn turn(&self, id: &str) -> Turn {
+        let mut turns = lock(&self.turns);
+        turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+
+        turns.entry(id.to_string()).or_default().clone()
     }
 
     /// The disks in the trash, with when each went there in Unix seconds.
@@ -594,6 +621,10 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
         evict_after: number("evict-after-secs", DEFAULT_EVICT_AFTER_SECS)?,
         trash_days: number("trash-days", DEFAULT_TRASH_DAYS)?,
         max_token_life: number("max-token-life", DEFAULT_MAX_TOKEN_LIFE)?,
+        listing: plain::ListingCaps {
+            objects: number("max-listed-objects", DEFAULT_MAX_LISTED_OBJECTS)? as usize,
+            time: Duration::from_secs(number("listing-secs", DEFAULT_LISTING_SECS)?.max(1)),
+        },
         allow_file_plain: switches.contains("allow-file-plain"),
         allow_private_endpoints: switches.contains("allow-private-endpoints"),
         insecure: switches.contains("insecure"),
@@ -671,6 +702,7 @@ async fn run(
         },
         evict_after: Duration::from_secs(config.evict_after),
         max_token_life: config.max_token_life,
+        listing: config.listing,
         store: store,
         upload_delay: Duration::from_millis(config.upload_delay_ms),
         data_dir: config.data_dir.clone(),
@@ -699,7 +731,7 @@ async fn run(
         trash_after: Duration::from_secs(config.trash_days.saturating_mul(86_400)),
         labels: Mutex::new(BTreeMap::new()),
         closing: Mutex::new(HashMap::new()),
-        lifecycle: tokio::sync::Mutex::new(()),
+        turns: Mutex::new(HashMap::new()),
         next_connection: AtomicU64::new(1),
         shared: shared,
         token_secrets: token_secrets,

@@ -294,6 +294,8 @@ pub struct Shared {
     pub upload_delay: Duration,
     /// The longest a mount token may live, `exp - iat` in seconds: a longer one is refused.
     pub max_token_life: u64,
+    /// How much of a customer's bucket one listing may take in, and how long a request waits.
+    pub listing: plain::ListingCaps,
     /// Where disks keep their logs, and the free space below which no commit is taken.
     pub data_dir: PathBuf,
     pub min_free: u64,

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use tokio::task::block_in_place;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -139,7 +139,8 @@ struct BranchRequest {
 
 /// The optional body of a disk create. With `plain` the disk keeps its files as plain objects
 /// in that bucket instead of in the server's store. With `import` it is a managed disk that
-/// starts with the files of that bucket prefix and copies them in (`import.rs`). `label` names
+/// starts with the files of that bucket prefix, less the key prefixes in its `exclude`, and
+/// copies them in (`import.rs`). `label` names
 /// the disk for people; sent again it replaces the one there is. `ack: "store"` acknowledges
 /// durable commits once the store holds them.
 #[derive(Default, Deserialize)]
@@ -617,11 +618,9 @@ async fn create_branch(
 ) -> Api<Response> {
     let parent = existing(&server, &id).await?;
     checkpoints(&parent)?;
-    if !is_disk_id(&body.new_disk) {
-        return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "disk ids are 1 to 64 of a-z, 0-9 and -",
-        ));
+    check_disk_id(&body.new_disk)?;
+    if body.new_disk == id {
+        return Err(refuse(StatusCode::CONFLICT, "disk already exists"));
     }
     if body
         .from_snapshot
@@ -630,7 +629,11 @@ async fn create_branch(
     {
         return Err(refuse(StatusCode::BAD_REQUEST, "bad snapshot name"));
     }
-    let _lifecycle = server.lifecycle.lock().await;
+    let (parents, news) = (server.turn(&id), server.turn(&body.new_disk));
+    let (_stays, _alone) = both(&id, &parents, &body.new_disk, &news).await;
+    if server.trashed(&id) || !server.knows(&id) {
+        return Err(refuse(StatusCode::NOT_FOUND, "no such disk"));
+    }
     if server.knows(&body.new_disk) {
         return Err(refuse(StatusCode::CONFLICT, "disk already exists"));
     }
@@ -650,161 +653,40 @@ async fn create_branch(
 
 /// Makes a disk, or answers the one there is. A body with `plain` makes a plain disk, which
 /// imports what its bucket prefix already holds before this answers; asked again for the same
-/// bucket, it takes the credentials of the request.
+/// bucket, it takes the credentials of the request. Only requests for the same disk wait for
+/// each other. The disk is made to the end even when the caller hangs up; asked again
+/// meanwhile, the call waits for that.
 async fn create_disk(
     State(server): App,
     Path(id): Path<String>,
     Query(owner): Query<OwnerQuery>,
     body: Bytes,
 ) -> Api<Response> {
-    if !is_disk_id(&id) {
-        return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "disk ids are 1 to 64 of a-z, 0-9 and -",
-        ));
-    }
+    check_disk_id(&id)?;
     check_mode(&owner)?;
     let request: CreateRequest = match body.is_empty() {
         true => CreateRequest::default(),
         false => serde_json::from_slice(&body)
             .map_err(|error| refuse(StatusCode::BAD_REQUEST, &format!("bad body: {error}")))?,
     };
-    if let Some(asked) = &request.plain {
-        plain::check_exclude(&asked.config.exclude)?;
-    }
-    if let Some(asked) = &request.import
-        && (request.plain.is_some() || !asked.config.exclude.is_empty())
+    check_create(&request)?;
+    let turn = server.turn(&id);
     {
-        return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "an import takes no exclude and no plain bucket",
-        ));
-    }
-    if let Some(label) = &request.label {
-        check_label(label)?;
-    }
-    if request.ack == Some(disk::Ack::Store) && request.plain.is_some() {
-        return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "a plain disk keeps its log in the data dir: ack store is for managed disks",
-        ));
-    }
-    let _lifecycle = server.lifecycle.lock().await;
-    if server.trash().contains_key(&id) {
-        return Err(refuse(
-            StatusCode::CONFLICT,
-            "the disk is in the trash: undelete it, or delete it with ?purge=1",
-        ));
-    }
-    if server.knows(&id) {
-        if let Some(disk) = server.disk(&id).await? {
-            if let Some(asked) = &request.import {
-                let Some(import) = disk
-                    .import
-                    .as_ref()
-                    .filter(|import| import.same_source(&asked.config))
-                else {
-                    return Err(refuse(
-                        StatusCode::CONFLICT,
-                        "disk already exists with another store",
-                    ));
-                };
-                if !import.listed() {
-                    return Err(refuse(
-                        StatusCode::CONFLICT,
-                        "the import stopped before it listed the bucket: delete the disk with ?purge=1 and create it again",
-                    ));
-                }
-                if let Some(credentials) = &asked.credentials {
-                    import.set_credentials(credentials).map_err(bad_bucket)?;
-                }
-            }
-            match (&disk.plain, &request.plain) {
-                (_, None) => {}
-                (Some(plain), Some(asked)) if same_bucket(&plain.config(), &asked.config) => {
-                    if let Some(credentials) = &asked.credentials {
-                        plain.set_credentials(credentials).map_err(bad_bucket)?;
-                    }
-                    if plain.config().exclude != asked.config.exclude {
-                        let exclude = asked.config.exclude.clone();
-                        disk.change_exclude(|_| exclude).await?;
-                    }
-                }
-                _ => {
-                    return Err(refuse(
-                        StatusCode::CONFLICT,
-                        "disk already exists with another store",
-                    ));
-                }
-            }
-            if let Some(label) = &request.label {
-                disk.set_label(label).await?;
-                server.note_label(&id, Some(label.clone()));
-            }
-            if let Some(limits) = request.limits {
-                disk.set_limits(limits).await?;
-            }
-            if let Some(ack) = request.ack {
-                disk.set_ack(ack).await?;
-            }
+        let _stays = turn.read().await;
+        if let Some(disk) = settled(&server, &id, &request).await? {
             return Ok(Json(disk.status()).into_response());
         }
     }
-    if let Some(asked) = &request.plain {
-        plain::create(
-            &server.shared,
-            &id,
-            &asked.config,
-            asked.credentials.as_ref(),
-        )
-        .await
-        .map_err(bad_bucket)?;
-    }
-    let root = Owner {
-        mode: owner.mode.unwrap_or(DEFAULT_ROOT_MODE),
-        uid: owner.uid.unwrap_or(0),
-        gid: owner.gid.unwrap_or(0),
-    };
-    if let Some(asked) = &request.import {
-        import::prepare(
-            &server.shared,
-            &id,
-            &asked.config,
-            asked.credentials.as_ref(),
-        )
-        .await
-        .map_err(bad_bucket)?;
-    }
-    disk::create(&server.shared, &id, root)?;
-    server.learn(&id);
-    let disk = existing(&server, &id).await?;
-    if let Some(label) = &request.label {
-        disk.set_label(label).await?;
-        server.note_label(&id, Some(label.clone()));
-    }
-    if let Some(limits) = request.limits {
-        disk.set_limits(limits).await?;
-    }
-    if let Some(ack) = request.ack {
-        disk.set_ack(ack).await?;
-    }
-    if let (Some(plain), Some(asked)) = (&disk.plain, &request.plain) {
-        if let Some(credentials) = &asked.credentials {
-            plain.set_credentials(credentials).map_err(bad_bucket)?;
+    let making = tokio::spawn(async move {
+        let _alone = turn.write().await;
+        if let Some(disk) = settled(&server, &id, &request).await? {
+            return Ok(Json(disk.status()).into_response());
         }
-        plain.list(&disk).await.map_err(bad_bucket)?;
-    }
-    if let (Some(import), Some(asked)) = (&disk.import, &request.import) {
-        if let Some(credentials) = &asked.credentials {
-            import.set_credentials(credentials).map_err(bad_bucket)?;
-        }
-        import
-            .list(&disk, server.shared.store.as_ref())
-            .await
-            .map_err(bad_bucket)?;
-    }
 
-    Ok((StatusCode::CREATED, Json(disk.status())).into_response())
+        make_disk(&server, &id, &owner, &request).await
+    });
+
+    making.await.map_err(internal)?
 }
 
 async fn create_snapshot(
@@ -837,7 +719,8 @@ async fn delete_disk(
     Path(id): Path<String>,
     Query(query): Query<DeleteQuery>,
 ) -> Api<StatusCode> {
-    let _lifecycle = server.lifecycle.lock().await;
+    let turn = server.turn(&id);
+    let _alone = turn.write().await;
     if query.purge.is_some_and(|purge| purge != 0) {
         check_disk_id(&id)?;
         purge(&server, &id).await?;
@@ -854,7 +737,8 @@ async fn delete_disk(
 /// Takes a disk out of the trash. Tokens issued before its delete stay revoked.
 async fn undelete_disk(State(server): App, Path(id): Path<String>) -> Api<StatusCode> {
     check_disk_id(&id)?;
-    let _lifecycle = server.lifecycle.lock().await;
+    let turn = server.turn(&id);
+    let _alone = turn.write().await;
     if !server.trash().contains_key(&id) {
         return Err(refuse(
             StatusCode::NOT_FOUND,
@@ -870,7 +754,7 @@ async fn undelete_disk(State(server): App, Path(id): Path<String>) -> Api<Status
 /// a branch reads it. From the check on, no writable mount may join; when the delete stops short
 /// before removing anything, they may again. Once objects are being removed the disk stays
 /// closed even when that fails, as part of its data may be gone: a second purge finishes the
-/// job. The caller holds `lifecycle`.
+/// job. The caller holds the disk's turn alone.
 pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
     let disk = server
         .open_disk(id)
@@ -1668,10 +1552,34 @@ fn append_ops(
     Ok((ops, size + len, ino))
 }
 
-/// The answer when a plain disk's bucket cannot be reached or set up. The detail is about the
-/// bucket and never holds credentials.
+/// The answer when a plain disk's bucket cannot be reached or set up: 413 when it holds more
+/// than a listing takes in, 504 when it was not listed in time, 502 for the rest. The detail is
+/// about the bucket and never holds credentials.
 fn bad_bucket(error: anyhow::Error) -> ApiError {
-    refuse(StatusCode::BAD_GATEWAY, &format!("bucket: {error:#}"))
+    let status = match error.downcast_ref::<plain::OverCap>() {
+        Some(plain::OverCap::Objects(_)) => StatusCode::PAYLOAD_TOO_LARGE,
+        Some(plain::OverCap::Time(_)) => StatusCode::GATEWAY_TIMEOUT,
+        None => StatusCode::BAD_GATEWAY,
+    };
+
+    refuse(status, &format!("bucket: {error:#}"))
+}
+
+/// Holds the turn of a branch's parent, so it stays, and the new disk's alone, in the order of
+/// their ids, so that branches of two disks into each other's names never wait in a ring.
+async fn both<'a>(
+    parent: &str,
+    parents: &'a RwLock<()>,
+    new: &str,
+    news: &'a RwLock<()>,
+) -> (RwLockReadGuard<'a, ()>, RwLockWriteGuard<'a, ()>) {
+    if parent < new {
+        let stays = parents.read().await;
+        return (stays, news.write().await);
+    }
+    let alone = news.write().await;
+
+    (parents.read().await, alone)
 }
 
 /// Parses a `Range` header for a file of `size` bytes into `[start, end)`. None means serve the
@@ -1689,6 +1597,31 @@ fn byte_range(header: &str, size: u64) -> Option<Option<(u64, u64)>> {
     };
 
     Some((range.0 < range.1).then_some(range))
+}
+
+/// Refuses a create whose parts do not go together or are not valid.
+fn check_create(request: &CreateRequest) -> Api<()> {
+    let buckets = [&request.plain, &request.import];
+    for asked in buckets.into_iter().flatten() {
+        plain::check_exclude(&asked.config.exclude)?;
+    }
+    if request.import.is_some() && request.plain.is_some() {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "a disk is over a plain bucket or an import, not both",
+        ));
+    }
+    if let Some(label) = &request.label {
+        check_label(label)?;
+    }
+    if request.ack == Some(disk::Ack::Store) && request.plain.is_some() {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "a plain disk keeps its log in the data dir: ack store is for managed disks",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Refuses a label longer than 255 bytes or holding a control character (NUL included).
@@ -1822,6 +1755,128 @@ fn file_ops(
     }));
 
     Ok((ops, parent.next_ino, None))
+}
+
+/// Makes disk `id`, or lists the bucket of one whose import never got that far. The caller
+/// holds its turn alone, and `settled` found no disk that is done.
+async fn make_disk(
+    server: &Server,
+    id: &str,
+    owner: &OwnerQuery,
+    request: &CreateRequest,
+) -> Api<Response> {
+    let made_before = server.disk(id).await?.is_some();
+    if !made_before {
+        if let Some(asked) = &request.plain {
+            let keys = asked.credentials.as_ref();
+            plain::create(&server.shared, id, &asked.config, keys)
+                .await
+                .map_err(bad_bucket)?;
+        }
+        if let Some(asked) = &request.import {
+            let keys = asked.credentials.as_ref();
+            import::prepare(&server.shared, id, &asked.config, keys)
+                .await
+                .map_err(bad_bucket)?;
+        }
+        let root = Owner {
+            mode: owner.mode.unwrap_or(DEFAULT_ROOT_MODE),
+            uid: owner.uid.unwrap_or(0),
+            gid: owner.gid.unwrap_or(0),
+        };
+        disk::create(&server.shared, id, root)?;
+        server.learn(id);
+    }
+    let disk = existing(server, id).await?;
+    settle(server, &disk, request).await?;
+    if let (Some(plain), Some(asked)) = (&disk.plain, &request.plain) {
+        if let Some(credentials) = &asked.credentials {
+            plain.set_credentials(credentials).map_err(bad_bucket)?;
+        }
+        plain.list(&disk).await.map_err(bad_bucket)?;
+    }
+    if let (Some(import), Some(asked)) = (&disk.import, &request.import) {
+        if let Some(credentials) = &asked.credentials {
+            import.set_credentials(credentials).map_err(bad_bucket)?;
+        }
+        let store = server.shared.store.as_ref();
+        import
+            .list(&disk, store, &asked.config.exclude)
+            .await
+            .map_err(bad_bucket)?;
+    }
+
+    Ok((StatusCode::CREATED, Json(disk.status())).into_response())
+}
+
+/// Puts the label, the limits and the acknowledgement of a create in force. What is in force
+/// already is not written again.
+async fn settle(server: &Server, disk: &Disk, request: &CreateRequest) -> Api<()> {
+    if let Some(label) = &request.label {
+        disk.set_label(label).await?;
+        server.note_label(&disk.id, Some(label.clone()));
+    }
+    if let Some(limits) = request.limits {
+        disk.set_limits(limits).await?;
+    }
+    if let Some(ack) = request.ack {
+        disk.set_ack(ack).await?;
+    }
+
+    Ok(())
+}
+
+/// The disk a create asks for when it is there and done, with what the request sets in force.
+/// None when it has yet to be made, or its import has yet to list the bucket: only a caller
+/// that holds the disk's turn alone may do that. 409 for one in the trash or over another
+/// bucket.
+async fn settled(server: &Server, id: &str, request: &CreateRequest) -> Api<Option<Arc<Disk>>> {
+    let conflict = |message: &str| refuse(StatusCode::CONFLICT, message);
+    if server.trashed(id) {
+        return Err(conflict(
+            "the disk is in the trash: undelete it, or delete it with ?purge=1",
+        ));
+    }
+    if !server.knows(id) {
+        return Ok(None);
+    }
+    let Some(disk) = server.disk(id).await? else {
+        return Ok(None);
+    };
+    if let Some(asked) = &request.import {
+        let import = disk
+            .import
+            .as_ref()
+            .filter(|import| import.same_source(&asked.config))
+            .ok_or_else(|| conflict("disk already exists with another store"))?;
+        if import.unusable() {
+            return Err(conflict(
+                "the import stopped while it took the bucket's listing in: delete the disk with ?purge=1 and create it again",
+            ));
+        }
+        if !import.listed() {
+            return Ok(None);
+        }
+        if let Some(credentials) = &asked.credentials {
+            import.set_credentials(credentials).map_err(bad_bucket)?;
+        }
+    }
+    match (&disk.plain, &request.plain) {
+        (_, None) => {}
+        (Some(plain), Some(asked)) if same_bucket(&plain.config(), &asked.config) => {
+            if let Some(credentials) = &asked.credentials {
+                plain.set_credentials(credentials).map_err(bad_bucket)?;
+            }
+            if plain.config().exclude != asked.config.exclude {
+                let exclude = asked.config.exclude.clone();
+                disk.change_exclude(|_| exclude).await?;
+            }
+        }
+        _ => return Err(conflict("disk already exists with another store")),
+    }
+    settle(server, &disk, request).await?;
+
+    Ok(Some(disk))
 }
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
