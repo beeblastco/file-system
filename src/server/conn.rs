@@ -718,6 +718,15 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             lock,
             test,
         } => {
+            if ![libc::F_RDLCK, libc::F_WRLCK, libc::F_UNLCK].contains(&lock.typ) {
+                return Err(Refusal::new(libc::EINVAL, "unknown lock type"));
+            }
+            if lock.typ == libc::F_WRLCK && !test && !session.write {
+                return Err(Refusal::new(
+                    libc::EROFS,
+                    "a read-only mount takes no write locks",
+                ));
+            }
             let ino = session.inbound(ino);
             let (table, ..) = session.disk.tree();
             if !session.reaches(&table, ino) || table.attr(ino).is_none() {
@@ -731,7 +740,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 typ: lock.typ,
                 pid: lock.pid,
             };
-            let (head_seq, conflict) = session.disk.file_lock(ino, held, test);
+            let (head_seq, conflict) = session.disk.file_lock(ino, held, test)?;
             let client = &session.client_id;
             let conflict = conflict.map(|held| FileLock {
                 start: held.start,

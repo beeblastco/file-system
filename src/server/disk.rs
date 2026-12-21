@@ -19,7 +19,7 @@ use super::conn::TOKEN_GRACE;
 use super::exclude::Placed;
 use super::extent::{BUCKET, Extent, ExtentMap, Piece};
 use super::lease::{Join, LeaseTable, Resume};
-use super::locks::{Held, Locks};
+use super::locks::{Denied, Held, Locks};
 use super::orphans::Orphans;
 use super::plain::{self, Plain};
 use super::segment::{self, Body, Header, Writer};
@@ -1138,16 +1138,28 @@ impl Disk {
     }
 
     /// Takes, changes or drops a file lock of a mount, or with `test` only looks. Answers the
-    /// head seq and the lock of another owner in the way, None when there is none.
-    pub fn file_lock(&self, ino: Ino, lock: Held, test: bool) -> (u64, Option<Held>) {
+    /// head seq and the lock of another owner in the way, None when there is none; ENOLCK when
+    /// the mount or the disk holds as many locks as it may.
+    pub fn file_lock(
+        &self,
+        ino: Ino,
+        lock: Held,
+        test: bool,
+    ) -> Result<(u64, Option<Held>), Refusal> {
         let mut state = self.lock();
         let now = Instant::now();
         let conflict = match test {
             true => state.locks.test(ino, &lock, now),
-            false => state.locks.set(ino, lock, now).err(),
+            false => match state.locks.set(ino, lock, now) {
+                Ok(()) => None,
+                Err(Denied::Conflict(conflict)) => Some(conflict),
+                Err(Denied::TooMany) => {
+                    return Err(Refusal::new(libc::ENOLCK, "too many file locks are held"));
+                }
+            },
         };
 
-        (state.head.seq, conflict)
+        Ok((state.head.seq, conflict))
     }
 
     /// How many connections the disk has now.
