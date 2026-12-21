@@ -137,6 +137,8 @@ pub struct Server {
     /// How long a disk stays in the trash before it is purged.
     trash_after: Duration,
     labels: Mutex<BTreeMap<String, String>>,
+    /// What the known disks that are not open held when they were last measured.
+    usages: Mutex<BTreeMap<String, disk::Measured>>,
     /// Disks being closed for being idle: whoever opens one again waits for this to be true.
     closing: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     /// The turn of each disk that a request makes, changes or deletes now, by id.
@@ -288,6 +290,7 @@ impl Server {
                     .insert(id.clone(), closed);
             }
             disk.retire().await;
+            lock(&self.usages).insert(id.clone(), disk.measure());
             self.closing
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -298,10 +301,31 @@ impl Server {
         }
     }
 
+    /// What each known disk whose id starts with `prefix` holds: as it is now for an open one,
+    /// as last measured for the others, which are not opened for it. A disk that was never
+    /// measured is left out.
+    fn usages(&self, prefix: &str) -> BTreeMap<String, disk::Measured> {
+        let mut found: BTreeMap<String, disk::Measured> = lock(&self.usages)
+            .range(prefix.to_string()..)
+            .take_while(|(id, _)| id.starts_with(prefix))
+            .map(|(id, held)| (id.clone(), *held))
+            .collect();
+        let open = self.open_disks().into_iter();
+        found.extend(
+            open.filter(|disk| disk.id.starts_with(prefix))
+                .map(|disk| (disk.id.clone(), disk.measure())),
+        );
+
+        found
+    }
+
     /// Pushes every open disk to the store before the process exits.
     async fn flush_all(&self) {
         let open = self.open_disks();
-        let flushes = futures_util::future::join_all(open.iter().map(|disk| disk.flush()));
+        let flushes = futures_util::future::join_all(open.iter().map(|disk| async move {
+            let _ = disk.flush().await;
+            disk.keep_usage().await;
+        }));
         if tokio::time::timeout(SHUTDOWN_FLUSH, flushes).await.is_err() {
             eprintln!(
                 "byeol: not every disk reached the store before shutdown; the rest stays in the data dir"
@@ -451,6 +475,7 @@ impl Server {
     fn forget(&self, id: &str) {
         self.note_label(id, None);
         lock(&self.trash).remove(id);
+        lock(&self.usages).remove(id);
         self.known
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -730,6 +755,7 @@ async fn run(
         trash: Mutex::new(BTreeMap::new()),
         trash_after: Duration::from_secs(config.trash_days.saturating_mul(86_400)),
         labels: Mutex::new(BTreeMap::new()),
+        usages: Mutex::new(BTreeMap::new()),
         closing: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         next_connection: AtomicU64::new(1),
@@ -747,15 +773,19 @@ async fn run(
                 let store = meta_store(&shared, &id).ok()?;
                 let label = disk::read_label(store.as_ref(), &id).await.ok()?;
                 let trashed = disk::read_trashed(store.as_ref(), &id).await.ok()?;
+                let usage = disk::read_usage(store.as_ref(), &id).await.ok().flatten();
 
-                Some((id, label, trashed))
+                Some((id, label, trashed, usage))
             }
         })
         .buffer_unordered(LABELS_AT_ONCE)
         .collect::<Vec<_>>()
         .await;
-    for (id, label, trashed) in records.into_iter().flatten() {
+    for (id, label, trashed, usage) in records.into_iter().flatten() {
         server.note_label(&id, label);
+        if let Some(usage) = usage {
+            lock(&server.usages).insert(id.clone(), usage);
+        }
         if let Some(deleted_at) = trashed {
             lock(&server.trash).insert(id, deleted_at);
         }

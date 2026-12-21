@@ -20,6 +20,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::StreamExt;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,7 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,6 +42,11 @@ use tokio_rustls::server::TlsStream;
 
 const CHECKPOINTS_REFUSED: &str = "checkpoints are not available on a workspace in your own bucket";
 const DEFAULT_ROOT_MODE: u32 = 0o755;
+/// Entries in one page of a recursive listing when the caller names no `limit`, and at most.
+const DEFAULT_TREE_PAGE: usize = 1_000;
+const MAX_TREE_PAGE: usize = 10_000;
+/// The most entries a recursive delete removes in one commit.
+const DELETE_BATCH: usize = 10_000;
 const DEFAULT_FILE_MODE: u32 = 0o644;
 /// How long the `pause-delete` test hook holds a delete after it started, to let a mount try.
 const FAULT_PAUSE: Duration = Duration::from_secs(2);
@@ -62,6 +70,8 @@ const VERSION_HEADER: &str = "x-byeol-version";
 
 type Api<T> = Result<T, ApiError>;
 type App = State<Arc<Server>>;
+/// An entry of a tree listing: its path from the top, and its inode.
+type Placed = (Vec<Vec<u8>>, Ino);
 
 /// An error answer: an HTTP status and a JSON body, `{"error": ...}` and sometimes more.
 pub(super) struct ApiError {
@@ -227,6 +237,29 @@ struct PathQuery {
 struct ReadQuery {
     path: String,
     at: Option<String>,
+}
+
+/// Which disks to list, and with `usage=1` with what each holds.
+#[derive(Deserialize)]
+struct DisksQuery {
+    prefix: Option<String>,
+    usage: Option<u8>,
+}
+
+/// A directory to list, as `ReadQuery`; `recursive=1` lists all below it, page by page.
+#[derive(Deserialize)]
+struct ListQuery {
+    path: String,
+    at: Option<String>,
+    recursive: Option<u8>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+/// `recursive=1` deletes a directory with what is in it.
+#[derive(Deserialize)]
+struct TreeQuery {
+    recursive: Option<u8>,
 }
 
 /// Where a plain disk's bucket is and the keys to reach it.
@@ -835,15 +868,27 @@ async fn delete_import_source(
     }
 }
 
-/// Removes a file, symlink or empty directory. A directory with entries is refused with 409.
+/// Removes a file, symlink or empty directory. A directory with entries is refused with 409,
+/// unless `recursive=1`: then it goes with everything in it. Up to `DELETE_BATCH` entries go in
+/// one commit; a larger tree goes from its leaves up in several, and is gone when this answers.
 async fn delete_file(
     State(server): App,
     Path(id): Path<String>,
     Query(query): Query<PathQuery>,
+    Query(flags): Query<TreeQuery>,
     Query(condition): Query<VersionQuery>,
 ) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
     let names = components(&query.path)?;
+    if flags.recursive == Some(1) {
+        if condition.if_version.is_some() {
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "if_version is for one entry, not with recursive",
+            ));
+        }
+        return delete_tree(&disk, &names).await;
+    }
     let committed = commit_if(&disk, &names, &condition, |table| {
         let (name, parents) = names
             .split_last()
@@ -931,23 +976,34 @@ async fn get_disk(State(server): App, Path(id): Path<String>) -> Api<Json<disk::
     Ok(Json(existing(&server, &id).await?.status()))
 }
 
-/// Every disk id, sorted, the labels of those that have one, and the disks in the trash with
-/// when each was deleted (they are not in `disks`).
-async fn list_disks(State(server): App) -> Api<Json<serde_json::Value>> {
-    let trash = server.trash();
+/// Every disk id that starts with `prefix`, sorted, the labels of those that have one, and the
+/// disks in the trash with when each was deleted (they are not in `disks`). With `usage=1` also
+/// what each of them holds, the ones in the trash included, without opening a disk: one that
+/// was never measured is not in `usage`.
+async fn list_disks(
+    State(server): App,
+    Query(query): Query<DisksQuery>,
+) -> Json<serde_json::Value> {
+    let prefix = query.prefix.as_deref().unwrap_or_default();
+    let mut trash = server.trash();
+    trash.retain(|id, _| id.starts_with(prefix));
+    let mut labels = server.labels();
+    labels.retain(|id, _| id.starts_with(prefix));
     let disks: Vec<String> = server
         .known_ids()
         .into_iter()
-        .filter(|id| !trash.contains_key(id))
+        .filter(|id| id.starts_with(prefix) && !trash.contains_key(id))
         .collect();
     let trash: serde_json::Map<String, serde_json::Value> = trash
         .into_iter()
         .map(|(id, deleted_at)| (id, json!({ "deleted_at": deleted_at })))
         .collect();
+    let mut answer = json!({ "disks": disks, "labels": labels, "trash": trash });
+    if query.usage == Some(1) {
+        answer["usage"] = json!(server.usages(prefix));
+    }
 
-    Ok(Json(
-        json!({ "disks": disks, "labels": server.labels(), "trash": trash }),
-    ))
+    Json(answer)
 }
 
 /// Adds and removes key prefixes of a plain disk's exclude list in one change, which never
@@ -1090,20 +1146,56 @@ async fn list_clients(State(server): App, Path(id): Path<String>) -> Api<Json<se
     Ok(Json(json!({ "clients": disk.clients() })))
 }
 
+/// The entries of a directory. With `recursive=1` everything below it instead, a page of at most
+/// `limit` at a time: each entry has its `path` on the disk, a directory comes before what is in
+/// it, and `next_cursor` is where the next page starts, null on the last. `seq` is the disk's
+/// when the page was read; a page read later may show later changes.
 async fn list_files(
     State(server): App,
     Path(id): Path<String>,
-    Query(query): Query<ReadQuery>,
+    Query(query): Query<ListQuery>,
 ) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
+    let names = components(&query.path)?;
+    if query.recursive != Some(1) {
+        let table = read_table(&disk, query.at.as_deref()).await?;
+        let entries = table.dir(table.resolve(&names)?)?;
+        let files: Vec<FileInfo> = entries
+            .iter()
+            .filter_map(|(name, ino)| Some(file_info(name, table.attr(*ino)?)))
+            .collect();
+        return Ok(Json(json!({ "files": files })));
+    }
+    let limit = query.limit.unwrap_or(DEFAULT_TREE_PAGE);
+    if !(1..=MAX_TREE_PAGE).contains(&limit) {
+        return Err(refuse(StatusCode::BAD_REQUEST, "limit is 1 to 10000"));
+    }
+    let after = query.cursor.as_deref().map(read_cursor).transpose()?;
+    let seq = disk.head().1;
     let table = read_table(&disk, query.at.as_deref()).await?;
-    let entries = table.dir(table.resolve(&components(&query.path)?)?)?;
-    let files: Vec<FileInfo> = entries
+    let top = table.resolve(&names)?;
+    let mut found = block_in_place(|| below(&table, top, after.as_deref(), limit + 1))?;
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let next_cursor = found.last().filter(|_| more).map(|(path, _)| cursor(path));
+    let files: Vec<serde_json::Value> = found
         .iter()
-        .filter_map(|(name, ino)| Some(file_info(name, table.attr(*ino)?)))
+        .filter_map(|(path, ino)| {
+            let mut entry = json!(file_info(path.last()?, table.attr(*ino)?));
+            let full: Vec<_> = names
+                .iter()
+                .chain(path)
+                .map(|name| String::from_utf8_lossy(name))
+                .collect();
+            entry["path"] = json!(format!("/{}", full.join("/")));
+
+            Some(entry)
+        })
         .collect();
 
-    Ok(Json(json!({ "files": files })))
+    Ok(Json(
+        json!({ "files": files, "next_cursor": next_cursor, "seq": seq }),
+    ))
 }
 
 /// Who writes a disk: the holder of the whole lease, every writer and every delegation.
@@ -1688,6 +1780,54 @@ async fn commit_if<'a>(
     }
 }
 
+/// Up to `limit` entries below directory `top`, each with its path from there: a directory
+/// first, then what is in it, names in byte order. `after` is the path of the entry the page
+/// before ended with, which need not be there any more.
+fn below(
+    table: &Table,
+    top: Ino,
+    after: Option<&[Vec<u8>]>,
+    limit: usize,
+) -> Result<Vec<Placed>, Refusal> {
+    let mut found = Vec::new();
+    // Directories to go through, deepest last: path, inode, and the name to go on after with
+    // whether that entry itself is done.
+    let mut stack = vec![(Vec::new(), top, None)];
+    for (depth, name) in after.unwrap_or_default().iter().enumerate() {
+        let Some((path, dir, resume)) = stack.last_mut() else {
+            break;
+        };
+        *resume = Some(name.clone());
+        let mut path: Vec<Vec<u8>> = path.clone();
+        path.truncate(depth);
+        path.push(name.clone());
+        match table.dir(*dir)?.get(name) {
+            Some(child) if table.dir(*child).is_ok() => stack.push((path, *child, None)),
+            _ => break,
+        }
+    }
+    while let Some((path, dir, resume)) = stack.pop() {
+        let entries = table.dir(dir)?;
+        let from = resume.map_or(Bound::Unbounded, Bound::Excluded);
+        let next = entries.range((from, Bound::Unbounded)).next();
+        let Some((name, child)) = next else {
+            continue;
+        };
+        if found.len() == limit {
+            break;
+        }
+        let mut at = path.clone();
+        at.push(name.clone());
+        stack.push((path, dir, Some(name.clone())));
+        if table.dir(*child).is_ok() {
+            stack.push((at.clone(), *child, None));
+        }
+        found.push((at, *child));
+    }
+
+    Ok(found)
+}
+
 /// Splits an API path into names. Empty parts are skipped, so `/a//b/` is `a`, `b`; `.`, `..`
 /// and NUL are refused.
 pub(super) fn components(path: &str) -> Result<Vec<Vec<u8>>, Refusal> {
@@ -1705,6 +1845,51 @@ pub(super) async fn existing(server: &Server, id: &str) -> Api<Arc<Disk>> {
         .disk(id)
         .await?
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))
+}
+
+/// Where a page of a recursive listing ended, for the next one: opaque to callers.
+fn cursor(path: &[Vec<u8>]) -> String {
+    URL_SAFE_NO_PAD.encode(path.join(&b'/'))
+}
+
+/// Removes the entry at `names` with everything below it, in as many commits as it takes. What
+/// others make inside meanwhile goes too. Answers how many entries went.
+async fn delete_tree(disk: &Disk, names: &[Vec<u8>]) -> Api<Json<serde_json::Value>> {
+    let (name, parents) = names
+        .split_last()
+        .ok_or_else(|| Refusal::new(libc::EINVAL, "the root cannot be deleted"))?;
+    let mut deleted = 0;
+    loop {
+        let batch = Mutex::new((0, false));
+        let committed = disk
+            .commit_shared(None, |table| {
+                let parent = table.resolve(parents)?;
+                let top = *table
+                    .dir(parent)?
+                    .get(name)
+                    .ok_or_else(|| Refusal::new(libc::ENOENT, "no such file or directory"))?;
+                let mut entries = Vec::new();
+                leaves(table, (parent, name, top), &mut entries);
+                let whole = entries
+                    .last()
+                    .is_some_and(|(dir, last)| *dir == parent && last == name);
+                *batch.lock().unwrap_or_else(PoisonError::into_inner) = (entries.len(), whole);
+                let unlinks = entries.into_iter().map(|(dir, name)| {
+                    LogOp::Change(Op::Unlink {
+                        parent: dir,
+                        name: name,
+                    })
+                });
+
+                Ok(Change::Ops(unlinks.collect(), Vec::new()))
+            })
+            .await?;
+        let (count, whole) = batch.into_inner().unwrap_or_else(PoisonError::into_inner);
+        deleted += count;
+        if whole {
+            return Ok(Json(json!({ "seq": committed.seq, "deleted": deleted })));
+        }
+    }
 }
 
 fn file_info(name: &[u8], attr: Attr) -> FileInfo {
@@ -1901,6 +2086,25 @@ pub(super) fn now_ns() -> i64 {
         .map_or(0, |elapsed| elapsed.as_nanos() as i64)
 }
 
+/// The entries at and below `entry` (its directory, name and inode), up to `DELETE_BATCH` of
+/// them, in an order they can be removed in: what is in a directory before the directory.
+fn leaves(table: &Table, entry: (Ino, &[u8], Ino), entries: &mut Vec<(Ino, Vec<u8>)>) {
+    let mut stack = vec![(entry.0, entry.1.to_vec(), entry.2, false)];
+    while let Some((parent, name, ino, opened)) = stack.pop() {
+        if entries.len() == DELETE_BATCH {
+            return;
+        }
+        match table.dir(ino) {
+            Ok(children) if !opened && !children.is_empty() => {
+                stack.push((parent, name, ino, true));
+                let below = children.iter();
+                stack.extend(below.map(|(name, child)| (ino, name.clone(), *child, false)));
+            }
+            _ => entries.push((parent, name)),
+        }
+    }
+}
+
 /// Walks `names` down from the root and returns a create for each directory that is missing,
 /// with the last directory. A new directory takes its parent's mode, and its parent's owner
 /// unless `owner` names one. `Parent::owner` is what an entry made in that directory takes.
@@ -1976,6 +2180,18 @@ fn importing(disk: &Disk) -> Api<&Arc<import::Import>> {
     disk.import
         .as_ref()
         .ok_or_else(|| refuse(StatusCode::CONFLICT, "the disk has no import"))
+}
+
+/// The path a `cursor` stands for.
+fn read_cursor(text: &str) -> Api<Vec<Vec<u8>>> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(text)
+        .map_err(|_| refuse(StatusCode::BAD_REQUEST, "bad cursor"))?;
+
+    Ok(bytes
+        .split(|byte| *byte == b'/')
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 fn refuse(status: StatusCode, message: &str) -> ApiError {

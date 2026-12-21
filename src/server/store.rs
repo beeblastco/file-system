@@ -111,6 +111,11 @@ pub fn label(disk: &str) -> Path {
     Path::from(format!("disks/{disk}/label"))
 }
 
+/// What the disk held when it was last measured, as `disk::Measured` in JSON.
+pub fn usage(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/usage"))
+}
+
 /// Which tokens of the disk are revoked, as JSON `{"before": <unix seconds>, "subs": [...]}`.
 pub fn revoked(disk: &str) -> Path {
     Path::from(format!("disks/{disk}/revoked"))

@@ -125,6 +125,8 @@ pub struct Disk {
     pub counters: super::metrics::DiskCounters,
     /// Mount connections to this disk now, notification connections included.
     connections: Arc<AtomicUsize>,
+    /// What the store has as the disk's usage, to write it only when it changed.
+    measured: Mutex<Option<Measured>>,
     mounts: Mounts,
     flush_kick: Notify,
     /// What the operator calls the disk. Kept in the store.
@@ -346,6 +348,16 @@ pub struct SnapshotInfo {
     pub name: String,
     pub created: String,
     pub in_store: bool,
+}
+
+/// What a disk holds, for `GET /v1/disks?usage=1`. Kept in the store when the disk closes and
+/// at each checkpoint, so it is known of a disk that is not open.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Measured {
+    pub bytes: u64,
+    pub owned_bytes: u64,
+    pub shared_bytes: u64,
+    pub inodes: u64,
 }
 
 /// `in_store` is true when the store holds everything this disk was asked to keep.
@@ -938,6 +950,43 @@ impl Disk {
         for task in tasks {
             let _ = task.await;
         }
+        self.keep_usage().await;
+    }
+
+    /// What the disk holds now.
+    pub fn measure(&self) -> Measured {
+        let state = self.lock();
+
+        Measured {
+            bytes: state.usage.bytes,
+            owned_bytes: state.usage.owned,
+            shared_bytes: state.usage.shared,
+            inodes: state.head.table.inodes.len() as u64,
+        }
+    }
+
+    /// Puts what the disk holds in the store when it changed since the last time, for a server
+    /// that lists the disk without opening it. Best effort: a failure only makes it older.
+    pub async fn keep_usage(&self) {
+        let now = self.measure();
+        let kept = *self.measured.lock().unwrap_or_else(PoisonError::into_inner);
+        let ours = {
+            let state = self.lock();
+            !state.closed && state.fenced.is_none()
+        };
+        if kept == Some(now) || !ours {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&now) else {
+            return;
+        };
+        match self.store.put(&store::usage(&self.id), bytes.into()).await {
+            Ok(_) => {
+                let mut measured = self.measured.lock().unwrap_or_else(PoisonError::into_inner);
+                *measured = Some(now);
+            }
+            Err(error) => eprintln!("byeol: disk {}: its usage was not kept: {error}", self.id),
+        }
     }
 
     /// A place for one more connection, or None when the disk has `max` already. `mount` is
@@ -1399,6 +1448,7 @@ impl Disk {
             commit_kick: Notify::new(),
             counters: Default::default(),
             connections: Arc::new(AtomicUsize::new(0)),
+            measured: Mutex::new(None),
             mounts: Arc::default(),
             flush_kick: Notify::new(),
             label: Mutex::new(label),
@@ -2907,6 +2957,7 @@ impl Disk {
                 }
             }
             drop(gate);
+            self.keep_usage().await;
             let Ok(maintenance) = self.maintenance.try_lock() else {
                 continue;
             };
@@ -3754,6 +3805,15 @@ async fn read_limits(store: &dyn ObjectStore, id: &str) -> anyhow::Result<DiskLi
     };
 
     serde_json::from_slice(&bytes).context("bad limits")
+}
+
+/// What disk `id` held when it was last measured, None when it never was.
+pub async fn read_usage(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Option<Measured>> {
+    match store.get(&store::usage(id)).await {
+        Ok(found) => Ok(Some(serde_json::from_slice(&found.bytes().await?)?)),
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The label of disk `id` in `store`, None when it has none.
