@@ -716,6 +716,63 @@ fn ask(command: &str, mountpoint: &Path) -> serde_json::Value {
     serde_json::from_str(&printed).unwrap()
 }
 
+/// A token of another session in the token file is not used: the mount keeps its own over a
+/// reconnect, with its lease and what it had not shipped, says why in `byeol status` and its
+/// log, and refuses it from `update-token` too. A new token of its own session is used.
+#[test]
+fn a_token_of_another_session_is_not_used() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let proxy = Proxy::start(server.mounts.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("token");
+    put_token(&token_file, &server.token_for("box-1", unix_now() + 300));
+    let mount = Mount::start_with_token_file(&proxy.address, &token_file, &[]).unwrap();
+    let root = mount.path();
+    write_synced(&root.join("first.txt"), b"first");
+    let theirs = server.token_for("box-2", unix_now() + 600);
+    put_token(&token_file, &theirs);
+    for round in 0..3 {
+        fs::write(root.join(format!("kept-{round}.txt")), b"kept back").unwrap();
+        proxy.cut();
+        write_synced(&root.join(format!("cut-{round}.txt")), b"after a cut");
+    }
+    let status = ask("status", &root);
+    assert_eq!(
+        (&status["lost"], &status["read_only"], &status["lease"]),
+        (&false.into(), &false.into(), &"whole".into()),
+        "{status}"
+    );
+    let refused = status["token_refused"].as_str().unwrap();
+    assert!(
+        refused.contains("box-2") && refused.contains("box-1"),
+        "{refused}"
+    );
+    let (ok, answer) = byeol(&["update-token", root.to_str().unwrap()], &theirs);
+    assert!(!ok && answer.contains("box-2"), "{answer}");
+
+    put_token(&token_file, &server.token_for("box-1", unix_now() + 900));
+    proxy.cut();
+    write_synced(&root.join("last.txt"), b"last");
+    assert_eq!(
+        ask("status", &root)["token_refused"],
+        serde_json::Value::Null
+    );
+    for file in ["/kept-0.txt", "/kept-2.txt", "/cut-2.txt", "/last.txt"] {
+        assert!(server.read(file).is_some(), "{file} was lost");
+    }
+    let (clean, printed) = mount.stop();
+    assert!(clean, "{printed}");
+    assert_eq!(
+        printed.matches("a new mount token is not used").count(),
+        1,
+        "{printed}"
+    );
+    assert!(!printed.contains(&theirs), "a token was logged");
+}
+
 #[test]
 fn version_prints_crate_version() {
     let expected = format!("byeol {}\n", env!("CARGO_PKG_VERSION"));

@@ -58,6 +58,18 @@ pub struct Target {
     /// A token given with `byeol update-token`, used instead of `token` from then on. Shared
     /// by the clones of one mount's target.
     pub given: Arc<Mutex<Option<String>>>,
+    /// The token the mount uses, for one session as long as the mount lives. Shared like `given`.
+    pub session: Arc<Mutex<Session>>,
+}
+
+/// The session a mount works under. The server knows its writer by the token's `sub`: under
+/// another one it would be a new writer, and lose its lease with what it had not shipped.
+#[derive(Default)]
+pub struct Session {
+    /// The latest token of this session.
+    token: Option<String>,
+    /// Why the token the source holds now is not used, for the log and `byeol status`.
+    refused: Option<String>,
 }
 
 /// Where the token comes from. A file is read again on every connect, so whoever writes it can
@@ -250,6 +262,16 @@ impl Link {
         in_step
     }
 
+    /// Refuses a token for another disk or session than this mount's.
+    pub fn check_session(&self, token: &str) -> anyhow::Result<()> {
+        self.target.check_session(token)
+    }
+
+    /// Why the token the source holds is not used, None when it is.
+    pub fn refused_token(&self) -> Option<String> {
+        self.target.refused_token()
+    }
+
     pub fn delegated(&self) -> &[Ino] {
         &self.delegated
     }
@@ -411,9 +433,67 @@ impl Drop for Link {
 }
 
 impl Target {
-    /// The token to say `Hello` with: the one given with `byeol update-token`, else the
-    /// source's. It must not have expired.
+    /// Refuses a token for another disk or session than the one this mount works under.
+    pub fn check_session(&self, token: &str) -> anyhow::Result<()> {
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(current) = &session.token else {
+            return Ok(());
+        };
+        let (Ok(ours), Ok(theirs)) = (read_claims(current), read_claims(token)) else {
+            return Ok(());
+        };
+        if ours.disk != theirs.disk {
+            bail!(
+                "the token is for disk {}, this mount has {}",
+                theirs.disk,
+                ours.disk
+            );
+        }
+        if ours.sub != theirs.sub {
+            let name = |sub: &Option<String>| sub.clone().unwrap_or_else(|| "no session".into());
+            bail!(
+                "the token is for {}, this mount works under {}: unmount and mount again to change it",
+                name(&theirs.sub),
+                name(&ours.sub)
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Why the token the source holds is not used: it is for another disk or session.
+    pub fn refused_token(&self) -> Option<String> {
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+
+        session.refused.clone()
+    }
+
+    /// The token to say `Hello` with. One for another disk or session than the mount's is not
+    /// used: the mount keeps the token it has while that lives, and says so once.
     pub fn read_token(&self) -> anyhow::Result<String> {
+        let token = self.offered_token()?;
+        let checked = self.check_session(&token);
+        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let Err(error) = checked else {
+            session.refused = None;
+            session.token = Some(token.clone());
+            return Ok(token);
+        };
+        let why = format!("{error:#}");
+        if session.refused.as_ref() != Some(&why) {
+            eprintln!("byeol: a new mount token is not used: {why}");
+            session.refused = Some(why.clone());
+        }
+        match &session.token {
+            Some(kept) if read_claims(kept).is_ok_and(|claims| claims.exp > unix_now()) => {
+                Ok(kept.clone())
+            }
+            _ => bail!("the mount's token has expired and {why}"),
+        }
+    }
+
+    /// The token given with `byeol update-token`, else the source's. It must not have expired.
+    fn offered_token(&self) -> anyhow::Result<String> {
         let given = self
             .given
             .lock()

@@ -405,6 +405,24 @@ impl Server {
         self.mint_at(write, exp, None)
     }
 
+    /// A token that may write, for session `sub`, that expires at `exp`.
+    pub fn token_for(&self, sub: &str, exp: u64) -> String {
+        mint_token(
+            TOKEN_SECRET.as_bytes(),
+            &Claims {
+                aud: Audience::Mount,
+                disk: "main".to_string(),
+                exp: exp,
+                iat: unix_now(),
+                write: true,
+                sub: Some(sub.to_string()),
+                root: None,
+                once: false,
+                anywhere: false,
+            },
+        )
+    }
+
     /// A token that may write, confined to the directory `root` of the disk.
     pub fn token_at(&self, root: &str) -> String {
         self.mint_at(true, unix_now() + 600, Some(root))

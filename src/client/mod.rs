@@ -144,6 +144,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         tls: options.tls,
         token: token,
         given: Arc::default(),
+        session: Arc::default(),
     };
     let watch_target = target.clone();
     let readers = (1..options.connections)
@@ -478,6 +479,7 @@ pub fn revoke_self(
         tls: tls,
         token: token,
         given: Arc::default(),
+        session: Arc::default(),
     })
 }
 

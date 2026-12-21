@@ -720,7 +720,7 @@ impl Shared {
     /// The lease, `read_only`, its reason and `lost` change together under the link lock, so
     /// they are read under it too.
     pub fn status(&self) -> serde_json::Value {
-        let (lease, seen, read_only, reason, lost) = {
+        let (lease, seen, read_only, reason, lost, token_refused) = {
             let link = lock(&self.link);
             (
                 link.lease(),
@@ -728,6 +728,7 @@ impl Shared {
                 self.read_only(),
                 lock(&self.read_only_reason).clone(),
                 self.lost(),
+                link.refused_token(),
             )
         };
         let (loaded, unshipped, delegations) = {
@@ -746,6 +747,7 @@ impl Shared {
             "read_only": read_only,
             "read_only_reason": reason,
             "lost": lost,
+            "token_refused": token_refused,
             "seen_seq": seen,
             "delegations": delegations,
             "loaded_inodes": loaded,
@@ -759,18 +761,13 @@ impl Shared {
         })
     }
 
-    /// Uses `token` from now on, for `byeol update-token`. It must be for this disk. A writable
+    /// Uses `token` from now on, for `byeol update-token`. It must be for this disk and for the
+    /// session the mount works under. A writable
     /// mount first ships what it kept back, as the switch gives its lease up. With a read-only
     /// token it turns read-only; a mount that is read-only stays so.
     pub fn update_token(&self, token: String) -> anyhow::Result<()> {
         let claims = read_claims(&token).context("that is no byeol token")?;
-        let disk = lock(&self.link).welcome().disk.clone();
-        if claims.disk != disk {
-            bail!(
-                "the token is for disk {}, this mount has {disk}",
-                claims.disk
-            );
-        }
+        lock(&self.link).check_session(&token)?;
         if claims.exp <= unix_now() {
             bail!("the token has expired");
         }
@@ -2304,6 +2301,7 @@ mod tests {
             tls: false,
             token: TokenSource::Fixed(mint_token(b"secret", &claims)),
             given: Arc::default(),
+            session: Arc::default(),
         };
         let (stats, closing) = (Arc::new(Stats::default()), Arc::new(AtomicBool::new(false)));
         let link = Link::connect(target, stats.clone(), closing.clone(), false).unwrap();
