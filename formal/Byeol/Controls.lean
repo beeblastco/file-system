@@ -19,6 +19,9 @@ import Byeol.Access
 import Byeol.StoreAck
 import Byeol.Exclusive
 import Byeol.Identity
+import Byeol.Replace
+import Byeol.Turns
+import Byeol.Listing
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -806,7 +809,7 @@ theorem EX_join_ignoring_the_holder_lets_a_second_writer_in :
 /-- Without the audience check, an ID token the issuer made for another service gets in. -/
 theorem ID_no_audience_check_lets_another_services_token_in :
     let p := [Identity.Principal.oidc 1 2 3 4 true]
-    let token := Identity.Credential.oidc 1 [9] 3 4 100
+    let token := Identity.Credential.oidc 1 [9] 3 4 (some 10) 100
     Identity.admit { anyAudience := true } p 7 10 token = some true ∧
       Identity.admit {} p 7 10 token = none := by
   decide
@@ -814,7 +817,7 @@ theorem ID_no_audience_check_lets_another_services_token_in :
 /-- Matching a role by name alone lets a role of that name in another account in. -/
 theorem ID_role_by_name_lets_another_account_in :
     let p := [Identity.Principal.aws 1 .role 5 true]
-    let request := Identity.Credential.aws 7 10 (some (.session 2 5))
+    let request := Identity.Credential.aws 7 10 true (some (.session 2 5))
     Identity.admit { anyAccount := true } p 7 10 request = some true ∧
       Identity.admit {} p 7 10 request = none := by
   decide
@@ -823,9 +826,107 @@ theorem ID_role_by_name_lets_another_account_in :
 same role. -/
 theorem ID_no_disk_binding_opens_a_disk_not_named :
     let p := [Identity.Principal.aws 1 .role 5 true]
-    let request := Identity.Credential.aws 7 10 (some (.session 1 5))
+    let request := Identity.Credential.aws 7 10 true (some (.session 1 5))
     Identity.admit { anyDisk := true } p 8 10 request = some true ∧
       Identity.admit {} p 8 10 request = none := by
+  decide
+
+/-- Without the header check a request that slips others in beside the signed ones goes on to STS. -/
+theorem ID_any_headers_sends_a_changed_request_on :
+    let p := [Identity.Principal.aws 1 .role 5 true]
+    let request := Identity.Credential.aws 7 10 false (some (.session 1 5))
+    Identity.admit { anyHeaders := true } p 7 10 request = some true ∧
+      Identity.admit {} p 7 10 request = none := by
+  decide
+
+/-! ### Tokens from the future -/
+
+/-- Admission before the check of `iat`: a token dated ahead outlives a revocation of all that
+was issued up to now. The code refuses it. -/
+theorem T_was_future_token_outlives_a_revocation :
+    let ahead : Token.Claims := { aud := .mount, exp := 5000, iat := 4000, write := true }
+    (decide (ahead.exp < 100) || Token.revoked ahead.iat 101) = false ∧
+      Token.admit true ahead 100 101 = 13 := by
+  decide
+
+/-! ### An exclude check that looked only for directories with entries -/
+
+/-- `/other/k1` is a file, and `chat/k1/` belongs to another disk. -/
+def exT2 : Table :=
+  match abaT0.applyOps
+    [.create 1 (nm "other") 2 .dir 493 none, .create 2 (nm "k1") 3 .file 420 none] 1 with
+  | .ok t => t
+  | .error _ => abaT0
+
+/-- Renaming `/other` to `/chat` would put that file at the prefix: the op names neither, so
+only what is at the prefix afterwards shows it, which is no directory. -/
+theorem P_rename_above_brings_a_file_to_the_prefix :
+    let op := Op.rename 1 (nm "other") 1 (nm "chat")
+    Plain.intoPrefix exT2 [nm "chat", nm "k1"] op = false ∧
+      (exT2.applyOps [op] 2).toOption.bind (fun t => (t.resolve [nm "chat", nm "k1"]).toOption) = some 3 ∧
+      Plain.checkNamespace exT2 [op] [[nm "chat", nm "k1"]] = .error Errno.EACCES := by
+  decide
+
+/-! ### Editors that check before they rename -/
+
+/-- `/new` (inode 3) is an edit of `/f` (inode 2) as it was at seq 1; at seq 2 the API wrote `/f`. -/
+def edited : Table × Table :=
+  let before := match abaT0.applyOps
+    [.create 1 (nm "f") 2 .file 420 none, .create 1 (nm "new") 3 .file 420 none] 1 with
+    | .ok t => t
+    | .error _ => abaT0
+  (before, match before.applyOps [.write 2 0 [7]] 2 with | .ok t => t | .error _ => before)
+
+/-- The errno of a refused replace, 0 for one that goes ahead. -/
+def refusal : Except Nat (List Op) → Nat
+  | .ok _ => 0
+  | .error e => e
+
+/-- A plain rename, after a check that was made before the API's write, puts the edit over that
+write; the replace, whose check is in the commit, is refused, and goes ahead on the old table. -/
+theorem R_was_rename_after_the_check_loses_a_write :
+    (edited.2.applyOps [.rename 1 (nm "new") 1 (nm "f")] 3).toOption.bind
+        (fun t => (t.resolve [nm "f"]).toOption) = some 3 ∧
+      refusal (Replace.ops edited.2 1 (nm "new") 1 (nm "f") 2 1) = Errno.ECANCELED ∧
+      refusal (Replace.ops edited.1 1 (nm "new") 1 (nm "f") 2 1) = 0 := by
+  decide
+
+/-! ### One lock for all disks -/
+
+/-- The turns as they were: every call wants the same lock, whatever its disk. -/
+def oneLock (wanted : List Turns.Turn) : List Turns.Turn :=
+  wanted.map fun t => { t with disk := 0, alone := true }
+
+/-- While call 1 lists the bucket of disk 7, a PUT of disk 8 waited with one lock for all; with a
+turn per disk it goes ahead, and a second call on disk 7 still waits. -/
+theorem U_was_one_lock_holds_up_every_disk :
+    let listing : List Turns.Turn := [⟨1, 7, true⟩]
+    let put : List Turns.Turn := [⟨2, 8, false⟩]
+    Turns.step (oneLock listing) (.take (oneLock put)) = oneLock listing ∧
+      Turns.step listing (.take put) = put ++ listing ∧
+      Turns.step listing (.take [⟨3, 7, false⟩]) = listing := by
+  decide
+
+/-! ### Taking a listing in twice -/
+
+/-- A create that lists again after a server stopped halfway through the commits takes keys in
+twice; the code refuses that disk. -/
+theorem G_listing_over_a_partial_one_takes_keys_twice :
+    let bucket := [nm "a", nm "b"]
+    let half := (Listing.create [] bucket Listing.new (.stopsAfter 1)).1
+    ((Listing.create [] bucket half .goesThrough true).1.taken = [nm "a", nm "a", nm "b"]) ∧
+      (Listing.create [] bucket half .goesThrough) = (half, false) := by
+  decide
+
+/-! ### Locks without caps -/
+
+/-- Unlocking the middle of a range leaves two locks for one: without the cap a mount grows its
+locks that way for good. With it, the unlock is refused once the mount holds all it may. -/
+theorem L_splits_grow_past_a_cap :
+    let held : Locks.State := ⟨[lk 1 0 0 9 true], [], []⟩
+    (Locks.setLock held (lk 1 0 4 5 true) true 0).held.length = 2 ∧
+      (Locks.request 1 10 false held (lk 1 0 4 5 true) true 0).held = held.held ∧
+      (Locks.request 1 10 false held (lk 1 0 0 9 true) true 0).held = [] := by
   decide
 
 end Byeol.Controls

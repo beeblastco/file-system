@@ -5,8 +5,10 @@ identity one of them names gets in without a Byeol token, writable when a matchi
 says so.
 
 OIDC: the token's issuer and subject equal the principal's, its audiences hold the
-principal's, it has not expired, and one of the principal's keys signed it. AWS: the request
-names the disk it is presented for in a signed header, it was signed within the clock skew, STS
+principal's, it says when it was issued and that is not in the future, it has not expired, and
+one of the principal's keys signed it. AWS: the request has no header but those the server knows,
+names the disk it is presented for and its time in signed headers, it was signed within the clock
+skew, STS
 accepted the signature and answered the caller, and the caller is the principal: the same ARN,
 or for a role any session of it in the same account.
 
@@ -18,6 +20,7 @@ the true signer of a request it accepts.
 namespace Byeol.Identity
 
 def SKEW : Nat := 300
+def AHEAD : Nat := 60
 
 inductive Kind where
   | role
@@ -36,10 +39,12 @@ inductive Caller where
   deriving Repr, DecidableEq
 
 inductive Credential where
-  | oidc (issuer : Nat) (audiences : List Nat) (subject signedBy exp : Nat)
-  /-- `named` is the disk in the signed header; `caller` is what STS answered, none when it
-  refused the signature. -/
-  | aws (named : Nat) (signedAt : Nat) (caller : Option Caller)
+  | oidc (issuer : Nat) (audiences : List Nat) (subject signedBy : Nat) (issued : Option Nat)
+    (exp : Nat)
+  /-- `named` is the disk in the signed header; `plain` that it has only known headers, each
+  once, its time among the signed ones; `caller` is what STS answered, none when it refused the
+  signature. -/
+  | aws (named : Nat) (signedAt : Nat) (plain : Bool) (caller : Option Caller)
   deriving Repr, DecidableEq
 
 structure Config where
@@ -49,6 +54,8 @@ structure Config where
   anyAccount : Bool := false
   /-- Fault: the disk the request names is not checked. -/
   anyDisk : Bool := false
+  /-- Fault: a request with other headers or an unsigned time is sent on to STS. -/
+  anyHeaders : Bool := false
 
 def callerMatches (c : Config) (account : Nat) (kind : Kind) (name : Nat) : Caller → Bool
   | .user a n => kind == .user && a == account && n == name
@@ -56,10 +63,10 @@ def callerMatches (c : Config) (account : Nat) (kind : Kind) (name : Nat) : Call
 
 /-- Whether principal `p` names the credential presented for `disk` at `now`. -/
 def trusts (c : Config) (disk now : Nat) : Principal → Credential → Bool
-  | .oidc iss aud sub key _, .oidc i auds s signedBy exp =>
-    iss == i && (c.anyAudience || auds.contains aud) && sub == s && key == signedBy && now < exp
-  | .aws account kind name _, .aws named signedAt caller =>
-    (c.anyDisk || named == disk) && signedAt ≤ now + SKEW && now ≤ signedAt + SKEW &&
+  | .oidc iss aud sub key _, .oidc i auds s signedBy issued exp =>
+    issued.any (· ≤ now + AHEAD) && iss == i && (c.anyAudience || auds.contains aud) && sub == s && key == signedBy && now < exp
+  | .aws account kind name _, .aws named signedAt plain caller =>
+    (c.anyHeaders || plain) && (c.anyDisk || named == disk) && signedAt ≤ now + SKEW && now ≤ signedAt + SKEW &&
       match caller with
       | some who => callerMatches c account kind name who
       | none => false
@@ -104,12 +111,23 @@ theorem nobody_trusted (disk now : Nat) (cred : Credential) : admit {} [] disk n
 
 /-- A signed AWS request opens only the disk it names. -/
 theorem aws_opens_named_disk_only (principals : List Principal) (disk named at_ now : Nat)
-    (caller : Option Caller) (hd : named ≠ disk) :
-    admit {} principals disk now (.aws named at_ caller) = none := by
-  have : principals.filter (fun p => trusts {} disk now p (.aws named at_ caller)) = [] := by
+    (plain : Bool) (caller : Option Caller) (hd : named ≠ disk) :
+    admit {} principals disk now (.aws named at_ plain caller) = none := by
+  have : principals.filter (fun p => trusts {} disk now p (.aws named at_ plain caller)) = [] := by
     rw [List.filter_eq_nil_iff]
     intro p _
     cases p <;> simp [trusts, hd]
+  simp [admit, this]
+
+/-- An ID token without its issue time, which no revocation could reach, gets in nowhere. -/
+theorem undated_never_admitted (principals : List Principal)
+    (disk now issuer subject key exp : Nat) (audiences : List Nat) :
+    admit {} principals disk now (.oidc issuer audiences subject key none exp) = none := by
+  have : principals.filter
+      (fun p => trusts {} disk now p (.oidc issuer audiences subject key none exp)) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro p _
+    cases p <;> simp [trusts]
   simp [admit, this]
 
 /-- A role's session in another account never matches it. -/

@@ -44,10 +44,11 @@ def intoPrefix (t : Table) (pre : Prefix) (op : Op) : Bool :=
     inside || (at_ && !emptyDir)
   | _, _, _ => false
 
-/-- The prefix directory moved and now holds entries (plain.rs:254). -/
+/-- What is at the prefix moved there and is a directory with entries, or no directory at all, as
+a rename of a directory above it can bring (`Placed::follow`). -/
 def filled (t : Table) (pre : Prefix) (before : Option Ino) : Bool :=
   match t.resolve pre with
-  | .ok d => some d != before && (match t.dir d with | .ok es => !es.isEmpty | .error _ => false)
+  | .ok d => some d != before && (match t.dir d with | .ok es => !es.isEmpty | .error _ => true)
   | .error _ => false
 
 /-- The ops one at a time on a trial table. With `stopOk` (the code before F3) an op the trial

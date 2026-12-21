@@ -77,6 +77,34 @@ impl Trace {
         self.push(json!({ "op": "bye", "conn": conn }), Value::Null);
     }
 
+    /// Renames `name` over `new_name`, both in the root, while that has the version `read` showed.
+    fn replace(&mut self, conn: &str, id: u64, name: &str, new_name: &str, read: &Value) -> Value {
+        let version = read["version"].as_str().unwrap();
+        let (ino, ctime_ns) = version.split_once('-').unwrap();
+        let step = json!({ "op": "replace", "conn": conn, "id": id, "version": version,
+            "parent": 1, "name": name, "new_parent": 1, "new_name": new_name });
+        let answer = match self.request(
+            conn,
+            &Request::Replace {
+                id: id,
+                seen: 0,
+                parent: 1,
+                name: name.as_bytes().to_vec(),
+                new_parent: 1,
+                new_name: new_name.as_bytes().to_vec(),
+                ino: ino.parse().unwrap(),
+                ctime_ns: ctime_ns.parse().unwrap(),
+            },
+        ) {
+            Some(Response::Committed { seq, .. }) => json!({ "seq": seq }),
+            Some(Response::Error { code, .. }) => json!({ "error": code }),
+            other => json!({ "other": format!("{other:?}") }),
+        };
+        self.push(step, answer.clone());
+
+        answer
+    }
+
     fn commit(&mut self, conn: &str, id: u64, durable: bool, ops: Vec<Op>) -> Value {
         let step = json!({ "op": "commit", "conn": conn, "id": id, "durable": durable, "ops": ops_json(&ops) });
         let answer = match self.request(
@@ -713,6 +741,12 @@ fn replay_tokens() {
         &claims("tok", now + 600, now, true),
         false,
     );
+    trace.hello(
+        &server,
+        "from-the-future",
+        &claims("tok", now + 700, now + 120, true),
+        true,
+    );
     let mut files = claims("tok", now + 600, now, true);
     files.aud = Audience::Files;
     trace.hello(&server, "files-aud", &files, true);
@@ -729,6 +763,39 @@ fn replay_tokens() {
     trace.tree("live");
     trace.wait(6);
     trace.tree("live");
+    trace.save();
+}
+
+/// An edit put in place by `Request::Replace`: with the version of the file as it is, with the
+/// version from before an API write, of a file deleted and made again, and by a read-only mount.
+#[test]
+fn replay_replace() {
+    let server = Harness::start(&[]);
+    let mut trace = Trace::new("replace");
+    create_disk(&mut trace, &server, "ed", None);
+    let now = unix_now();
+    write_file(&mut trace, &server, "ed", "/f", "one", None);
+    let first = read(&mut trace, &server, "ed", "/f");
+    trace.hello(&server, "m1", &claims("ed", now + 600, now, true), true);
+    trace.hello(&server, "ro", &claims("ed", now + 600, now, false), true);
+    trace.commit("m1", 1, false, vec![file_op(1, "new")]);
+    trace.replace("ro", 1, "new", "f", &first);
+    trace.replace("m1", 2, "new", "f", &first);
+    let second = read(&mut trace, &server, "ed", "/f");
+    trace.commit("m1", 3, false, vec![file_op(1, "late")]);
+    trace.bye("m1");
+    write_file(&mut trace, &server, "ed", "/f", "api", None);
+    trace.hello(&server, "m2", &claims("ed", now + 600, now, true), true);
+    trace.replace("m2", 1, "late", "f", &second);
+    trace.replace("m2", 2, "late", "gone", &second);
+    trace.bye("m2");
+    let third = read(&mut trace, &server, "ed", "/f");
+    delete_file(&mut trace, &server, "ed", "/f");
+    write_file(&mut trace, &server, "ed", "/f", "api", None);
+    trace.hello(&server, "m3", &claims("ed", now + 600, now, true), true);
+    trace.replace("m3", 1, "late", "f", &third);
+    trace.bye("m3");
+    read(&mut trace, &server, "ed", "/f");
     trace.save();
 }
 
@@ -958,6 +1025,12 @@ fn replay_labels_and_exclude_changes() {
     write_file(&mut trace, &server, "ex", "/deep/x/y/z", "no", None);
     write_file(&mut trace, &server, "ex", "/chat/a/x", "yes", None);
     write_file(&mut trace, &server, "ex", "/deep/x/other", "yes", None);
+    change_exclude(&mut trace, &server, "ex", &["far/off/"], &[]);
+    write_file(&mut trace, &server, "ex", "/other/off", "a file", None);
+    write_file(&mut trace, &server, "ex", "/fine/on", "a file", None);
+    rename(&mut trace, &server, "ex", "/other", "/far");
+    rename(&mut trace, &server, "ex", "/fine", "/far");
+    list(&mut trace, &server, "ex", "/");
     let now = unix_now();
     trace.hello(&server, "m1", &claims("ex", now + 600, now, true), true);
     trace.commit("m1", 1, false, vec![dir_op(1, "top")]);

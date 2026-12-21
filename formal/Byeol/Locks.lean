@@ -7,6 +7,9 @@ and `grace` after it left otherwise; a mount that comes back in time keeps them.
 waits (F_SETLKW, in the mount's `setlk`) asks again until it is granted, or is cancelled when
 its process gets a signal; a cancelled waiter asks no more.
 
+`request` is what the server does with a mount's call before that: a read-only mount takes no
+write lock, and a lock that would leave the mount or the disk with more than the caps is refused.
+
 Not modelled: the data a lock makes the mount ship and pull, flock's whole-file locks (the code
 takes them as locks on every byte), the pid reported to F_GETLK.
 -/
@@ -81,6 +84,21 @@ def step (s : State) : Input → State
   | .cancel w => { s with waiting := s.waiting.filter (·.1 != w) }
 
 def run (s : State) (inputs : List Input) : State := inputs.foldl step s
+
+/-- How many locks a mount holds. -/
+def countOf (s : State) (client : Nat) : Nat := (s.held.filter (·.client == client)).length
+
+/-- A mount's call to set or drop `l`: `maxClient` and `maxDisk` cap the locks held after it,
+unless it leaves no more than there were. -/
+def request (maxClient maxDisk : Nat) (readOnly : Bool) (s : State) (l : Lock) (unlock : Bool)
+    (now : Nat) : State :=
+  if readOnly && l.write && !unlock then s
+  else
+    let before := expire s now
+    let after := setLock s l unlock now
+    if before.held.length < after.held.length &&
+        (decide (maxClient < countOf after l.client) || decide (maxDisk < after.held.length))
+    then before else after
 
 /-- No two locks held conflict. -/
 def Exclusive (s : State) : Prop := ∀ a ∈ s.held, ∀ b ∈ s.held, conflicts a b = false
@@ -200,6 +218,44 @@ theorem run_exclusive (s : State) (inputs : List Input) (h : Exclusive s) :
   induction inputs generalizing s with
   | nil => exact h
   | cons i rest ih => exact ih (step s i) (step_exclusive s i h)
+
+/-- The caps and the read-only rule leave the locks held exclusive. -/
+theorem request_exclusive (maxClient maxDisk : Nat) (readOnly : Bool) (s : State) (l : Lock)
+    (unlock : Bool) (now : Nat) (h : Exclusive s) :
+    Exclusive (request maxClient maxDisk readOnly s l unlock now) := by
+  unfold request
+  split
+  · exact h
+  · simp only
+    split
+    · exact fun a ha b hb => h a (expire_sub s now a ha) b (expire_sub s now b hb)
+    · exact setLock_exclusive s l unlock now h
+
+/-- A disk never holds more locks than its cap, and a call that adds one leaves its mount within
+the mount's. -/
+theorem request_capped (maxClient maxDisk : Nat) (readOnly : Bool) (s : State) (l : Lock)
+    (unlock : Bool) (now : Nat) (h : s.held.length ≤ maxDisk) :
+    let after := request maxClient maxDisk readOnly s l unlock now
+    after.held.length ≤ maxDisk ∧
+      (s.held.length < after.held.length → countOf after l.client ≤ maxClient) := by
+  have he : (expire s now).held.length ≤ s.held.length := List.length_filter_le _ _
+  unfold request
+  simp only
+  split
+  · exact ⟨h, fun e => absurd e (Nat.lt_irrefl _)⟩
+  · split
+    · exact ⟨by omega, fun e => by omega⟩
+    · rename_i hc
+      simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, not_and, not_or,
+        Nat.not_lt] at hc
+      by_cases grows : (expire s now).held.length < (setLock s l unlock now).held.length
+      · exact ⟨(hc grows).2, fun _ => (hc grows).1⟩
+      · exact ⟨by omega, fun e => by omega⟩
+
+/-- A read-only mount's call for a write lock changes nothing. -/
+theorem read_only_takes_no_write_lock (maxClient maxDisk : Nat) (s : State) (l : Lock) (now : Nat)
+    (hw : l.write = true) : request maxClient maxDisk true s l false now = s := by
+  simp [request, hw]
 
 /-- The locks of a mount that left without a goodbye at `t` hold nothing from `t + grace` on. -/
 theorem departed_locks_go (s : State) (c t now : Nat) (hl : (c, t) ∈ s.left)

@@ -32,7 +32,8 @@ if ! "$bin" "${traces[@]}"; then failed=1; fi
 echo "== injected faults (each must disagree)"
 out=$(mktemp)
 faults=(revocation-le no-exclude-check no-restore-stamp no-if-version store-only-recovery
-  old-exclude-check ctime-only-version two-record-restore labels-ignored accessed-stamps)
+  old-exclude-check ctime-only-version two-record-restore labels-ignored accessed-stamps
+  no-replace-check)
 for fault in "${faults[@]}"; do
   if "$bin" --fault "$fault" "${traces[@]}" > "$out"; then
     echo "NOT CAUGHT $fault"; failed=1

@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Byeol.Admin
 import Byeol.Snapshot
 import Byeol.Token
+import Byeol.Replace
 
 /-!
 `lake exe byeol-replay [--fault <name>]... <trace.jsonl>...` runs the model over steps the real
@@ -26,6 +27,8 @@ structure Faults where
   noRestoreStamp : Bool := false
   noIfVersion : Bool := false
   storeOnlyRecovery : Bool := false
+  /-- `Request::Replace` renames without the check. -/
+  noReplaceCheck : Bool := false
   twoRecordRestore : Bool := false
   labelsIgnored : Bool := false
   accessedStamps : Bool := false
@@ -446,6 +449,26 @@ def run1 (step answer : Json) : M Unit := do
         if (step.getObjValAs? Bool "durable").toOption.getD false then
           let some d ← getDisk c.disk | return
           setDisk c.disk { d with acked := seq }
+  | "replace" =>
+    let conn := str step "conn"
+    let some c := st.conns.lookup conn | problem s!"no connection {conn}"; return
+    if !c.write then expect "error" Errno.EROFS (nat answer "error"); return
+    let some d ← getDisk c.disk | return
+    let some (ino, ns) := parseVersion (str step "version") | problem "no version"; return
+    let (parent, newParent) := (nat step "parent", nat step "new_parent")
+    let (name, newName) := (names (str step "name"), names (str step "new_name"))
+    let seq := (d.times.find? (·.2 == ns)).map (·.1)
+    let made := if st.faults.noReplaceCheck then .ok [.rename parent name newParent newName]
+      else Replace.ops d.table parent name newParent newName ino (seq.getD 0)
+    match made with
+    | .error e => expect "error" e (nat answer "error")
+    | .ok ops =>
+      match ← commitOps c.disk ops (fromMount := true) with
+      | .error e => expect "error" e (nat answer "error")
+      | .ok (seq, _) =>
+        expect "seq" seq (nat answer "seq")
+        let some d ← getDisk c.disk | return
+        setDisk c.disk { d with acked := seq }
   | "tree" =>
     let conn := str step "conn"
     let some c := st.conns.lookup conn | problem s!"no connection {conn}"; return
@@ -481,6 +504,7 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "no-restore-stamp" => some { f with noRestoreStamp := true }
       | "no-if-version" => some { f with noIfVersion := true }
       | "store-only-recovery" => some { f with storeOnlyRecovery := true }
+      | "no-replace-check" => some { f with noReplaceCheck := true }
       | _ => none
     match f with
     | some f => parseFaults rest f

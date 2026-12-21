@@ -1,4 +1,4 @@
-AUDIT PASSED: 3945 declarations, 1757 theorems, standard axioms only
+AUDIT PASSED: 4155 declarations, 1854 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -101,19 +101,31 @@ first.snd = Byeol.Errno.EIO ∧
                 (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) false)).snd =
             0
 
+Byeol.Controls.G_listing_over_a_partial_one_takes_keys_twice
+  have bucket := [Byeol.Controls.nm "a", Byeol.Controls.nm "b"];
+have half := (Byeol.Listing.create [] bucket Byeol.Listing.new (Byeol.Listing.Try.stopsAfter 1)).fst;
+(Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough true).fst.taken =
+    [Byeol.Controls.nm "a", Byeol.Controls.nm "a", Byeol.Controls.nm "b"] ∧
+  Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough = (half, false)
+
+Byeol.Controls.ID_any_headers_sends_a_changed_request_on
+  have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
+have request := Byeol.Identity.Credential.aws 7 10 false (some (Byeol.Identity.Caller.session 1 5));
+Byeol.Identity.admit { anyHeaders := true } p 7 10 request = some true ∧ Byeol.Identity.admit { } p 7 10 request = none
+
 Byeol.Controls.ID_no_audience_check_lets_another_services_token_in
   have p := [Byeol.Identity.Principal.oidc 1 2 3 4 true];
-have token := Byeol.Identity.Credential.oidc 1 [9] 3 4 100;
+have token := Byeol.Identity.Credential.oidc 1 [9] 3 4 (some 10) 100;
 Byeol.Identity.admit { anyAudience := true } p 7 10 token = some true ∧ Byeol.Identity.admit { } p 7 10 token = none
 
 Byeol.Controls.ID_no_disk_binding_opens_a_disk_not_named
   have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
-have request := Byeol.Identity.Credential.aws 7 10 (some (Byeol.Identity.Caller.session 1 5));
+have request := Byeol.Identity.Credential.aws 7 10 true (some (Byeol.Identity.Caller.session 1 5));
 Byeol.Identity.admit { anyDisk := true } p 8 10 request = some true ∧ Byeol.Identity.admit { } p 8 10 request = none
 
 Byeol.Controls.ID_role_by_name_lets_another_account_in
   have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
-have request := Byeol.Identity.Credential.aws 7 10 (some (Byeol.Identity.Caller.session 2 5));
+have request := Byeol.Identity.Credential.aws 7 10 true (some (Byeol.Identity.Caller.session 2 5));
 Byeol.Identity.admit { anyAccount := true } p 7 10 request = some true ∧ Byeol.Identity.admit { } p 7 10 request = none
 
 Byeol.Controls.IM_copy_without_etag_passes_verify
@@ -366,6 +378,12 @@ Byeol.Controls.L_locks_of_a_dead_mount_kept_block_for_good
     [Byeol.Controls.lk 1 0 0 0 true] ∧
   (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs).held = [Byeol.Controls.lk 2 0 0 0 true]
 
+Byeol.Controls.L_splits_grow_past_a_cap
+  have held := { held := [Byeol.Controls.lk 1 0 0 9 true], left := [], waiting := [] };
+(Byeol.Locks.setLock held (Byeol.Controls.lk 1 0 4 5 true) true 0).held.length = 2 ∧
+  (Byeol.Locks.request 1 10 false held (Byeol.Controls.lk 1 0 4 5 true) true 0).held = held.held ∧
+    (Byeol.Locks.request 1 10 false held (Byeol.Controls.lk 1 0 0 9 true) true 0).held = []
+
 Byeol.Controls.MP_complete_early_shows_a_part
   have k :=
   Byeol.Plain.urun { early := true } { object := [1], inflight := none }
@@ -384,6 +402,27 @@ Byeol.Controls.N2_was_live_holder_keeps_lease
     delegs := __src.delegs, recalled := true, guarded := __src.guarded, flushes := __src.flushes,
     otherAt := __src.otherAt, recallDeadline := some (0, Byeol.Lease.GRACE) };
 (Byeol.Controls.expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false
+
+Byeol.Controls.P_rename_above_brings_a_file_to_the_prefix
+  have op := Byeol.Op.rename 1 (Byeol.Controls.nm "other") 1 (Byeol.Controls.nm "chat");
+Byeol.Plain.intoPrefix Byeol.Controls.exT2 [Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"] op = false ∧
+  ((Byeol.Controls.exT2.applyOps [op] 2).toOption.bind fun t =>
+        (t.resolve [Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"]).toOption) =
+      some 3 ∧
+    Byeol.Plain.checkNamespace Byeol.Controls.exT2 [op] [[Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"]] =
+      Except.error Byeol.Errno.EACCES
+
+Byeol.Controls.R_was_rename_after_the_check_loses_a_write
+  ((Byeol.Controls.edited.snd.applyOps [Byeol.Op.rename 1 (Byeol.Controls.nm "new") 1 (Byeol.Controls.nm "f")]
+            3).toOption.bind
+      fun t => (t.resolve [Byeol.Controls.nm "f"]).toOption) =
+    some 3 ∧
+  Byeol.Controls.refusal
+        (Byeol.Replace.ops Byeol.Controls.edited.snd 1 (Byeol.Controls.nm "new") 1 (Byeol.Controls.nm "f") 2 1) =
+      Byeol.Errno.ECANCELED ∧
+    Byeol.Controls.refusal
+        (Byeol.Replace.ops Byeol.Controls.edited.fst 1 (Byeol.Controls.nm "new") 1 (Byeol.Controls.nm "f") 2 1) =
+      0
 
 Byeol.Controls.SA_local_ack_loses_with_the_data_dir
   have inputs := [Byeol.StoreAck.Input.open 0, Byeol.StoreAck.Input.commit 0 7, Byeol.StoreAck.Input.lose 0];
@@ -406,6 +445,18 @@ Byeol.Controls.SA_unconditional_put_overwrites_an_acked_record
     Byeol.StoreAck.Input.put 0];
 (Byeol.StoreAck.run { blind := true } Byeol.StoreAck.init inputs).acked = [(0, 2)] ∧
   (Byeol.StoreAck.run { blind := true } Byeol.StoreAck.init inputs).log = [1]
+
+Byeol.Controls.T_was_future_token_outlives_a_revocation
+  have ahead := { aud := Byeol.Token.Aud.mount, exp := 5000, iat := 4000, write := true };
+(decide (ahead.exp < 100) || Byeol.Token.revoked ahead.iat 101) = false ∧ Byeol.Token.admit true ahead 100 101 = 13
+
+Byeol.Controls.U_was_one_lock_holds_up_every_disk
+  have listing := [{ call := 1, disk := 7, alone := true }];
+have put := [{ call := 2, disk := 8, alone := false }];
+Byeol.Turns.step (Byeol.Controls.oneLock listing) (Byeol.Turns.Input.take (Byeol.Controls.oneLock put)) =
+    Byeol.Controls.oneLock listing ∧
+  Byeol.Turns.step listing (Byeol.Turns.Input.take put) = put ++ listing ∧
+    Byeol.Turns.step listing (Byeol.Turns.Input.take [{ call := 3, disk := 7, alone := false }]) = listing
 
 Byeol.Controls.X_create_without_the_check_lets_the_second_win
   have both := [[Byeol.Xattr.Op.set 1 5 true false], [Byeol.Xattr.Op.set 1 6 true false]];
@@ -474,6 +525,15 @@ Byeol.Theorems.branch_never_affects_source
         | Byeol.Snap.FleetInput.on k i => k ≠ src
         | Byeol.Snap.FleetInput.branch src_1 dst fromSnap => dst ≠ src) →
     (Byeol.Snap.fleetRun f inputs).disks src = f.disks src
+
+Byeol.Theorems.calls_on_one_disk_take_turns
+  ∀ (inputs : List Byeol.Turns.Input),
+  (∀ (i : Byeol.Turns.Input), i ∈ inputs → Byeol.Turns.OneCall i) → Byeol.Turns.Apart (Byeol.Turns.run [] inputs)
+
+Byeol.Theorems.calls_on_other_disks_never_wait
+  ∀ (held wanted : List Byeol.Turns.Turn),
+  (∀ (a : Byeol.Turns.Turn), a ∈ wanted → ∀ (b : Byeol.Turns.Turn), b ∈ held → a.disk ≠ b.disk) →
+    Byeol.Turns.step held (Byeol.Turns.Input.take wanted) = wanted ++ held
 
 Byeol.Theorems.cancelled_waiter_never_granted
   ∀ (s : Byeol.Locks.State) (w now : Nat) (inputs : List Byeol.Locks.Input),
@@ -570,17 +630,22 @@ Byeol.Theorems.identity_admits_only_trusted
             ∃ q, q ∈ principals ∧ Byeol.Identity.trusts { } disk now q cred = true ∧ Byeol.Identity.write q = true)
 
 Byeol.Theorems.identity_bound_to_its_disk
-  ∀ (principals : List Byeol.Identity.Principal) (disk named at_ now : Nat) (caller : Option Byeol.Identity.Caller)
-  (cred : Byeol.Identity.Credential),
+  ∀ (principals : List Byeol.Identity.Principal) (disk named at_ now : Nat) (plain : Bool)
+  (caller : Option Byeol.Identity.Caller) (cred : Byeol.Identity.Credential),
   named ≠ disk →
     Byeol.Identity.admit { } [] disk now cred = none ∧
-      Byeol.Identity.admit { } principals disk now (Byeol.Identity.Credential.aws named at_ caller) = none
+      Byeol.Identity.admit { } principals disk now (Byeol.Identity.Credential.aws named at_ plain caller) = none
 
 Byeol.Theorems.identity_trusted_gets_in
   ∀ (principals : List Byeol.Identity.Principal) (disk now : Nat) (cred : Byeol.Identity.Credential)
   (p : Byeol.Identity.Principal),
   p ∈ principals →
     Byeol.Identity.trusts { } disk now p cred = true → (Byeol.Identity.admit { } principals disk now cred).isSome = true
+
+Byeol.Theorems.identity_undated_refused
+  ∀ (principals : List Byeol.Identity.Principal) (disk now issuer subject key exp : Nat) (audiences : List Nat),
+  Byeol.Identity.admit { } principals disk now (Byeol.Identity.Credential.oidc issuer audiences subject key none exp) =
+    none
 
 Byeol.Theorems.if_version_ctime_only_refuses_change_to_same_inode
   ∀ {a b : Byeol.Head},
@@ -624,6 +689,13 @@ Byeol.Theorems.import_delete_only_when_verified
     ∀ (f : Byeol.Import.File),
       f ∈ List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files → f.copy = some f.orig
 
+Byeol.Theorems.import_failed_listing_can_be_retried
+  ∀ (exclude bucket : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try)),
+  (∀ (t : List Byeol.Plain.Key × Byeol.Listing.Try), t ∈ tries → t.snd = Byeol.Listing.Try.failsToList) →
+    (Byeol.Listing.create exclude bucket (Byeol.Listing.creates exclude Byeol.Listing.new tries)
+          Byeol.Listing.Try.goesThrough).snd =
+      true
+
 Byeol.Theorems.import_read_never_mixes
   ∀ (orig : List Nat) (inputs : List Byeol.Import.Input),
   (∀ (c : List Nat), ¬Byeol.Import.Input.damage c ∈ inputs) →
@@ -631,6 +703,14 @@ Byeol.Theorems.import_read_never_mixes
       Byeol.Import.read { } (Byeol.Import.run { } (Byeol.Import.init orig) inputs) places = some r →
         List.map some r =
           List.map (fun p => Byeol.Import.visible (Byeol.Import.run { } (Byeol.Import.init orig) inputs) p.fst) places
+
+Byeol.Theorems.import_takes_one_whole_listing
+  ∀ (exclude : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try)),
+  (Byeol.Listing.creates exclude Byeol.Listing.new tries).listed = true →
+    ∃ bucket,
+      (Byeol.Listing.creates exclude Byeol.Listing.new tries).taken = Byeol.Listing.wanted exclude bucket ∧
+        ∀ (key : Byeol.Plain.Key),
+          key ∈ (Byeol.Listing.creates exclude Byeol.Listing.new tries).taken → Byeol.Plain.hidden exclude key = false
 
 Byeol.Theorems.lazy_equals_eager_after_pull
   ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)) (h : Nat)
@@ -675,6 +755,17 @@ Byeol.Theorems.localize_writes_only_unchanged_file
     a.table.CtimeLe a.seq →
       ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
         a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n'.sansAtime = n.sansAtime
+
+Byeol.Theorems.locks_stay_capped_and_exclusive
+  ∀ (maxClient maxDisk : Nat) (readOnly : Bool) (s : Byeol.Locks.State) (l : Byeol.Locks.Lock) (unlock : Bool)
+  (now : Nat),
+  Byeol.Locks.Exclusive s →
+    s.held.length ≤ maxDisk →
+      have after := Byeol.Locks.request maxClient maxDisk readOnly s l unlock now;
+      Byeol.Locks.Exclusive after ∧
+        after.held.length ≤ maxDisk ∧
+          (s.held.length < after.held.length → Byeol.Locks.countOf after l.client ≤ maxClient) ∧
+            (l.write = true → Byeol.Locks.request maxClient maxDisk true s l false now = s)
 
 Byeol.Theorems.one_use_token_mounts_one_client
   ∀ (s0 : Byeol.Access.Server) (inputs : List Byeol.Access.Input) (sub a b : String),
@@ -779,6 +870,18 @@ Byeol.Theorems.recovery_reachable_without_crash
     (∀ (i : Byeol.Wal.Input), i ∈ plain → ∃ r, i = Byeol.Wal.Input.commit r false) ∧
       (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty plain).log =
         (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs) keep).log
+
+Byeol.Theorems.replace_never_loses_a_write
+  ∀ {a b : Byeol.Head},
+  Byeol.Reach a b →
+    a.table.CtimeLe a.seq →
+      ∀ {parent newParent ino ctime : Nat} {name newName : Byeol.Name} {n : Byeol.Inode} {made : List Byeol.Op},
+        a.table.get ino = some n →
+          n.ctime = ctime →
+            Byeol.Replace.ops b.table parent name newParent newName ino ctime = Except.ok made →
+              made = [Byeol.Op.rename parent name newParent newName] ∧
+                (∃ es, b.table.dir newParent = Except.ok es ∧ Byeol.lookup es newName = some ino) ∧
+                  Option.map Byeol.Inode.sansAtime (b.table.get ino) = some n.sansAtime
 
 Byeol.Theorems.restore_all_or_nothing
   ∀ (d : Byeol.Snap.Disk) (n : Byeol.Name) (saveAs : Option Byeol.Name),
@@ -886,11 +989,13 @@ Byeol.Theorems.store_ack_two_servers_never_both_commit
 
 Byeol.Theorems.token_admission_complete
   ∀ {c : Byeol.Token.Claims} {now before : Nat},
-  c.aud = Byeol.Token.Aud.mount → now ≤ c.exp → before ≤ c.iat → Byeol.Token.admit true c now before = 0
+  c.aud = Byeol.Token.Aud.mount →
+    now ≤ c.exp → before ≤ c.iat → c.iat ≤ now + Byeol.Token.AHEAD → Byeol.Token.admit true c now before = 0
 
 Byeol.Theorems.token_admission_sound
   ∀ {sigOk : Bool} {c : Byeol.Token.Claims} {now before : Nat},
-  Byeol.Token.admit sigOk c now before = 0 → sigOk = true ∧ c.aud = Byeol.Token.Aud.mount ∧ now ≤ c.exp ∧ before ≤ c.iat
+  Byeol.Token.admit sigOk c now before = 0 →
+    sigOk = true ∧ c.aud = Byeol.Token.Aud.mount ∧ now ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + Byeol.Token.AHEAD
 
 Byeol.Theorems.token_kid_names_a_held_secret
   ∀ (current : Nat) (previous : Option Nat) (kid k : Nat),

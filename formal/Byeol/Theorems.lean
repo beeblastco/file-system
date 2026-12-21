@@ -207,16 +207,17 @@ theorem restore_save_as_existing_refused (d : Snap.Disk) (n m : Name) (fail : Bo
 
 /-! ## Tokens (`Token.lean`) -/
 
-/-- Only a signed, unexpired, unrevoked mount token gets in. -/
+/-- Only a signed, unexpired, unrevoked mount token gets in, dated at most 60 s ahead. -/
 theorem token_admission_sound {sigOk : Bool} {c : Token.Claims} {now before : Nat}
     (h : Token.admit sigOk c now before = 0) :
-    sigOk = true ∧ c.aud = .mount ∧ now ≤ c.exp ∧ before ≤ c.iat :=
+    sigOk = true ∧ c.aud = .mount ∧ now ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + Token.AHEAD :=
   Token.admitted_valid h
 
 /-- Every such token gets in (the control `K3` shows `<=` breaks this). -/
 theorem token_admission_complete {c : Token.Claims} {now before : Nat} (aud : c.aud = .mount)
-    (fresh : now ≤ c.exp) (after : before ≤ c.iat) : Token.admit true c now before = 0 :=
-  Token.valid_admitted aud fresh after
+    (fresh : now ≤ c.exp) (after : before ≤ c.iat) (soon : c.iat ≤ now + Token.AHEAD) :
+    Token.admit true c now before = 0 :=
+  Token.valid_admitted aud fresh after soon
 
 /-- A live connection answers nothing at or after `exp + 5`, nothing `5` after a revocation of its
 token reached it, and commits nothing with a read-only token. -/
@@ -642,11 +643,12 @@ theorem identity_admits_only_trusted (principals : List Identity.Principal) (dis
 /-- A disk that trusts nobody, the default, lets no identity in; a signed AWS request opens
 only the disk it names. -/
 theorem identity_bound_to_its_disk (principals : List Identity.Principal) (disk named at_ now : Nat)
-    (caller : Option Identity.Caller) (cred : Identity.Credential) (hd : named ≠ disk) :
+    (plain : Bool) (caller : Option Identity.Caller) (cred : Identity.Credential)
+    (hd : named ≠ disk) :
     Identity.admit {} [] disk now cred = none ∧
-      Identity.admit {} principals disk now (.aws named at_ caller) = none :=
+      Identity.admit {} principals disk now (.aws named at_ plain caller) = none :=
   ⟨Identity.nobody_trusted disk now cred,
-    Identity.aws_opens_named_disk_only principals disk named at_ now caller hd⟩
+    Identity.aws_opens_named_disk_only principals disk named at_ now plain caller hd⟩
 
 /-- And every identity a principal of the disk names gets in. -/
 theorem identity_trusted_gets_in (principals : List Identity.Principal) (disk now : Nat)
@@ -654,5 +656,74 @@ theorem identity_trusted_gets_in (principals : List Identity.Principal) (disk no
     (ht : Identity.trusts {} disk now p cred = true) :
     (Identity.admit {} principals disk now cred).isSome = true :=
   Identity.admit_complete principals disk now cred p hp ht
+
+/-- An ID token that does not say when it was issued gets in nowhere: no revocation by issue time
+could end it. -/
+theorem identity_undated_refused (principals : List Identity.Principal)
+    (disk now issuer subject key exp : Nat) (audiences : List Nat) :
+    Identity.admit {} principals disk now (.oidc issuer audiences subject key none exp) = none :=
+  Identity.undated_never_admitted principals disk now issuer subject key exp audiences
+
+/-! ## Edits that replace a file (`Replace.lean`) -/
+
+/-- `byeol replace` never loses another writer's change: when it goes ahead, the file it replaces
+is the one the editor asked the version of, unchanged since but for its atime, whatever other
+mounts, the API and deletes committed in between. `Controls.R_was_rename_after_the_check_*` is
+the edit before it. -/
+theorem replace_never_loses_a_write {a b : Head} (r : Reach a b)
+    (inv : Table.CtimeLe a.table a.seq) {parent newParent ino ctime : Nat} {name newName : Name}
+    {n : Inode} {made : List Op} (read : a.table.get ino = some n) (version : n.ctime = ctime)
+    (h : Replace.ops b.table parent name newParent newName ino ctime = .ok made) :
+    made = [.rename parent name newParent newName] ∧
+      (∃ es, b.table.dir newParent = .ok es ∧ lookup es newName = some ino) ∧
+      (b.table.get ino).map Inode.sansAtime = some n.sansAtime :=
+  Replace.replaces_what_was_read r inv read version h
+
+/-! ## Turns on disks (`Turns.lean`) -/
+
+/-- A call that makes, changes or deletes a disk waits for calls on that disk only, however long
+those hold their turn for a bucket or the store. -/
+theorem calls_on_other_disks_never_wait (held wanted : List Turns.Turn)
+    (h : ∀ a ∈ wanted, ∀ b ∈ held, a.disk ≠ b.disk) :
+    Turns.step held (.take wanted) = wanted ++ held :=
+  Turns.other_disks_never_wait held wanted h
+
+/-- And no disk is made, trashed or purged while another call has it. -/
+theorem calls_on_one_disk_take_turns (inputs : List Turns.Input)
+    (one : ∀ i ∈ inputs, Turns.OneCall i) : Turns.Apart (Turns.run [] inputs) :=
+  Turns.run_apart inputs one [] (fun a ha => by cases ha)
+
+/-! ## The listing of an import (`Listing.lean`) -/
+
+/-- However many creates failed before, a disk said to be made holds what one listing of the
+bucket had, once, and nothing below an excluded prefix. -/
+theorem import_takes_one_whole_listing (exclude : List Plain.Key)
+    (tries : List (List Plain.Key × Listing.Try))
+    (h : (Listing.creates exclude Listing.new tries).listed = true) :
+    ∃ bucket, (Listing.creates exclude Listing.new tries).taken = Listing.wanted exclude bucket ∧
+      ∀ key ∈ (Listing.creates exclude Listing.new tries).taken, Plain.hidden exclude key = false :=
+  Listing.listed_is_whole exclude tries h
+
+/-- A create whose listings failed so far can be asked again. -/
+theorem import_failed_listing_can_be_retried (exclude bucket : List Plain.Key)
+    (tries : List (List Plain.Key × Listing.Try)) (h : ∀ t ∈ tries, t.2 = .failsToList) :
+    (Listing.create exclude bucket (Listing.creates exclude Listing.new tries) .goesThrough).2 = true :=
+  Listing.retry_goes_through exclude bucket tries h
+
+/-! ## What a mount may ask of the locks (`Locks.lean`) -/
+
+/-- The caps hold and leave the locks exclusive; a read-only mount's call for a write lock
+changes nothing. -/
+theorem locks_stay_capped_and_exclusive (maxClient maxDisk : Nat) (readOnly : Bool)
+    (s : Locks.State) (l : Locks.Lock) (unlock : Bool) (now : Nat) (h : Locks.Exclusive s)
+    (small : s.held.length ≤ maxDisk) :
+    let after := Locks.request maxClient maxDisk readOnly s l unlock now
+    Locks.Exclusive after ∧ after.held.length ≤ maxDisk ∧
+      (s.held.length < after.held.length → Locks.countOf after l.client ≤ maxClient) ∧
+      (l.write = true → Locks.request maxClient maxDisk true s l false now = s) :=
+  ⟨Locks.request_exclusive maxClient maxDisk readOnly s l unlock now h,
+    (Locks.request_capped maxClient maxDisk readOnly s l unlock now small).1,
+    (Locks.request_capped maxClient maxDisk readOnly s l unlock now small).2,
+    Locks.read_only_takes_no_write_lock maxClient maxDisk s l now⟩
 
 end Byeol.Theorems

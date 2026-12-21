@@ -2,7 +2,8 @@
 Mount tokens and the life of one connection (`src/proto.rs` `verify_token`, `src/server/conn.rs`
 `admit`, `greet`, `talk`, `token_deadline`, `revoked`). Time is in seconds.
 
-A token is admitted when its signature checks, it has not expired (`exp < now` refuses), its
+A token is admitted when its signature checks, it has not expired (`exp < now` refuses), it was
+not issued more than `AHEAD` seconds from now, which would let it outlive a revocation, its
 audience is `mount`, and the disk has not revoked it (`iat < before` refuses). A live connection
 answers requests until `exp + 5`, or `5` after a revocation that covers its token reached it.
 Signatures are assumed unforgeable: a forged token is the input `sigOk := false`.
@@ -14,6 +15,7 @@ keeps one clock for both, so a wall clock that jumps is not modelled (README, A6
 namespace Byeol.Token
 
 def GRACE : Nat := 5
+def AHEAD : Nat := 60
 
 inductive Aud where
   | mount
@@ -34,7 +36,7 @@ def revoked (iat before : Nat) (orEqual : Bool := false) : Bool :=
 
 /-- `admit` at hello: 0 when the connection gets in, else the errno it is refused with. -/
 def admit (sigOk : Bool) (c : Claims) (now before : Nat) (orEqual : Bool := false) : Nat :=
-  if !sigOk || decide (c.exp < now) || c.aud != .mount then 13
+  if !sigOk || decide (c.exp < now) || decide (now + AHEAD < c.iat) || c.aud != .mount then 13
   else if revoked c.iat before orEqual then 13
   else 0
 
@@ -154,10 +156,11 @@ theorem inv_run {s : Conn} (h : Inv s) (inputs : List Input) : Inv (run s inputs
   | nil => exact h
   | cons i rest ih => exact ih (inv_step h i)
 
-/-- A connection gets in only with a mount token that is signed, unexpired and not revoked. -/
+/-- A connection gets in only with a mount token that is signed, unexpired, not from the future
+and not revoked. -/
 theorem admitted_valid {sigOk : Bool} {c : Claims} {now before : Nat}
     (h : admit sigOk c now before = 0) :
-    sigOk = true ∧ c.aud = .mount ∧ now ≤ c.exp ∧ before ≤ c.iat := by
+    sigOk = true ∧ c.aud = .mount ∧ now ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + AHEAD := by
   unfold admit at h
   split at h
   · cases h
@@ -168,14 +171,21 @@ theorem admitted_valid {sigOk : Bool} {c : Claims} {now before : Nat}
       simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, bne_iff_ne, ne_eq,
         not_or, Decidable.not_not, Bool.not_eq_false] at h1
       simp only [revoked, Bool.false_eq_true, ite_false, decide_eq_true_eq, Nat.not_lt] at h2
-      obtain ⟨⟨a, b⟩, c⟩ := h1
-      exact ⟨a, c, by omega, h2⟩
+      obtain ⟨⟨⟨a, b⟩, f⟩, c⟩ := h1
+      exact ⟨a, c, by omega, h2, by omega⟩
+
+/-- A revocation at `now` ends every token issued so far: one that still gets in after a cut at
+`now + AHEAD + 1` was issued after the cut was made. -/
+theorem cut_ends_all_issued {sigOk : Bool} {c : Claims} {cutAt now before : Nat}
+    (cut : cutAt + AHEAD < before) (h : admit sigOk c now before = 0) : cutAt < now := by
+  obtain ⟨_, _, _, after, soon⟩ := admitted_valid h
+  omega
 
 /-- A signed mount token that has not expired and was issued at or after the cut gets in. -/
 theorem valid_admitted {c : Claims} {now before : Nat} (aud : c.aud = .mount) (fresh : now ≤ c.exp)
-    (after : before ≤ c.iat) : admit true c now before = 0 := by
+    (after : before ≤ c.iat) (soon : c.iat ≤ now + AHEAD) : admit true c now before = 0 := by
   unfold admit revoked
-  simp [aud, Nat.not_lt.2 fresh, Nat.not_lt.2 after]
+  simp [aud, Nat.not_lt.2 fresh, Nat.not_lt.2 after, Nat.not_lt.2 soon]
 
 /-- Every request a connection answers comes before `exp + 5`, and before `5` after a
 revocation of its token reached it; it commits only with a write token. -/
