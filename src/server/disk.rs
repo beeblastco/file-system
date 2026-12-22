@@ -933,16 +933,23 @@ impl Disk {
         Ok(())
     }
 
-    /// True when a branch still reads this disk's segments.
-    pub async fn has_children(&self) -> Result<bool, Refusal> {
-        if self.pending_pins().is_some() {
-            return Ok(true);
-        }
-        let children = store::list(self.store.as_ref(), &store::children(&self.id))
+    /// The branches that still read this disk's segments, sorted.
+    pub async fn children(&self) -> Result<Vec<String>, Refusal> {
+        let mut children: BTreeSet<String> = {
+            let pins = self.shared.pending_pins.lock();
+            let pins = pins.unwrap_or_else(PoisonError::into_inner);
+            let pending = pins.get(&self.id).into_iter();
+            pending.flat_map(|pins| pins.keys().cloned()).collect()
+        };
+        let markers = store::list(self.store.as_ref(), &store::children(&self.id))
             .await
             .map_err(storage)?;
+        let marked = markers
+            .iter()
+            .filter_map(|marker| marker.location.filename());
+        children.extend(marked.map(str::to_string));
 
-        Ok(!children.is_empty())
+        Ok(children.into_iter().collect())
     }
 
     /// The table and seq right now. Cheap: the table shares structure with the live one.

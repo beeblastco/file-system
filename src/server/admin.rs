@@ -798,11 +798,16 @@ pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
         if super::fault("pause-delete") {
             tokio::time::sleep(FAULT_PAUSE).await;
         }
-        if disk.has_children().await? {
-            return Err(refuse(
-                StatusCode::CONFLICT,
-                "a branch still reads this disk's data",
-            ));
+        let branches = disk.children().await?;
+        if !branches.is_empty() {
+            let named = branches.join(", ");
+            return Err(ApiError {
+                status: StatusCode::CONFLICT,
+                body: json!({
+                    "error": format!("a branch still reads this disk's data: {named}"),
+                    "branches": branches,
+                }),
+            });
         }
         if disk.plain.is_some() {
             disk.flush().await?;
