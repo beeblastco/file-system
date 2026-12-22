@@ -153,6 +153,13 @@ theorem recalled_holder_loses_at_deadline {s : Lease.Leases} {h r d now : Nat}
     (s.expire now).writes h conn = false :=
   Lease.Leases.overdue_holder_loses hw hd late conn
 
+/-- A writer that owes a flush for `OWED_LIMIT` and ships nothing loses its place, though its
+heartbeat runs. `Controls.K_heartbeat_holds_edits_up` is the expiry without this. -/
+theorem owing_writer_is_out {s : Lease.Leases} {w : Lease.Writer} {t now : Nat}
+    (hw : w ∈ s.writers) (owes : w.owes = some t) (late : t + Lease.OWED_LIMIT ≤ now)
+    (conn : Nat) : (s.expire now).writes w.client conn = false :=
+  Lease.Leases.owing_writer_loses hw owes late conn
+
 /-- Over any run, a holder recalled at `r` commits nothing from `r + SHIP_LIMIT` on, however
 much it ships. -/
 theorem recalled_holder_bounded (parent : Nat → Option Nat) (inputs : List Lease.Input)

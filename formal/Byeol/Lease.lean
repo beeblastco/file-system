@@ -17,6 +17,8 @@ def GRACE : Nat := 5000
 def REGRANT_AFTER : Nat := 10000
 /-- How long after a recall a holder that keeps shipping may keep the whole lease (lease.rs). -/
 def SHIP_LIMIT : Nat := 40000
+/-- How long a writer may owe a flush without shipping anything (lease.rs). -/
+def OWED_LIMIT : Nat := 120000
 
 structure Writer where
   client : Nat
@@ -25,6 +27,8 @@ structure Writer where
   seen : Nat
   asked : Nat
   flushed : Nat
+  /-- When it was asked for the flush it owes, or last shipped something since. -/
+  owes : Option Nat := none
   deriving Repr, DecidableEq
 
 structure Deleg where
@@ -87,10 +91,15 @@ def overdue (s : Leases) (now : Nat) : Leases :=
   | some h, some (_, d) => if d ≤ now then s.remove h now else s
   | _, _ => s
 
-/-- `expire`: an overdue holder, then writers whose connection has been gone for the grace. -/
+/-- True for a writer whose connection has been gone for the grace, or that has owed a flush for
+`OWED_LIMIT`, heard from or not. -/
+def isOut (w : Writer) (now : Nat) : Bool :=
+  (!w.connected && decide (w.seen + GRACE ≤ now)) || w.owes.any (fun t => decide (t + OWED_LIMIT ≤ now))
+
+/-- `expire`: an overdue holder, then the writers that are out. -/
 def expire (s : Leases) (now : Nat) : Leases :=
   let s := s.overdue now
-  s.removeAll ((s.writers.filter (fun w => !w.connected && w.seen + GRACE ≤ now)).map (·.client)) now
+  s.removeAll ((s.writers.filter (isOut · now)).map (·.client)) now
 
 def writes (s : Leases) (c conn : Nat) : Bool :=
   s.writers.any (fun w => w.client == c && w.connected && w.conn == conn)
@@ -133,8 +142,15 @@ def recall (s : Leases) (now : Nat) : Leases × Option Nat :=
       if now < m.limitOf w then ({ m with recalled := true }, some (m.limitOf w))
       else ({ m.remove h now with otherAt := some now }, none)
 
-/-- `shipped`: a recalled holder that commits gets `GRACE` more, up to `SHIP_LIMIT`. -/
+/-- A writer that ships something has `OWED_LIMIT` again for the flush it owes. -/
+def renewed (s : Leases) (c now : Nat) : Leases :=
+  { s with writers := s.writers.map (fun w =>
+      if w.client == c then { w with owes := w.owes.map (fun _ => now) } else w) }
+
+/-- `shipped`: `renewed`, and a recalled holder that commits gets `GRACE` more, up to
+`SHIP_LIMIT`. -/
 def shipped (s : Leases) (c now : Nat) : Leases :=
+  let s := s.renewed c now
   match s.whole, s.recallDeadline with
   | some h, some (r, d) =>
     if h = c then { s with recallDeadline := some (r, max d (min (now + GRACE) (r + SHIP_LIMIT))) } else s
@@ -201,11 +217,11 @@ def conflicts (s : Leases) (client : Option Nat) (parent : Nat → Option Nat) (
 with the flushes it owes, and gets its delegations back, a shared lease, or the whole one. -/
 def admit (s : Leases) (c conn : Nat) (resume : Resume) (now : Nat) : Leases × Join :=
   let others := s.writers.any (·.client != c)
-  let (asked, flushed) := match s.find c with
-    | some w => (w.asked, w.flushed)
-    | none => (0, 0)
+  let (asked, flushed, owes) := match s.find c with
+    | some w => (w.asked, w.flushed, w.owes)
+    | none => (0, 0, none)
   let w : Writer := { client := c, conn := conn, connected := true, seen := now,
-                      asked := asked, flushed := flushed }
+                      asked := asked, flushed := flushed, owes := owes }
   let s := { s with writers := w :: s.writers.filter (·.client != c) }
   match resume with
   | .delegations dirs => ({ s.grant c dirs with otherAt := some now }, .lease .shared)
@@ -253,14 +269,19 @@ def poll (s : Leases) (c conn now : Nat) : Leases × Lease × Bool :=
       ({ s with whole := some c, delegs := [] }, .whole, false)
     else (s, .shared, false)
 
-def askFlush (s : Leases) : Leases × Nat :=
+/-- The time a flush may take counts from the first one still owed. -/
+def askFlush (s : Leases) (now : Nat) : Leases × Nat :=
   ({ s with flushes := s.flushes + 1,
-            writers := s.writers.map (fun w => { w with asked := s.flushes + 1 }) },
+            writers := s.writers.map (fun w =>
+              { w with asked := s.flushes + 1, owes := some (w.owes.getD now) }) },
    s.flushes + 1)
 
-def answerFlush (s : Leases) (c conn f : Nat) : Leases :=
+/-- An answer to an older flush than the latest is progress; one to the latest ends the debt. -/
+def answerFlush (s : Leases) (c conn f now : Nat) : Leases :=
   { s with writers := s.writers.map (fun w =>
-      if w.client == c && w.conn == conn then { w with flushed := max w.flushed (min f w.asked) }
+      if w.client == c && w.conn == conn && decide (w.flushed < min f w.asked) then
+        { w with flushed := min f w.asked,
+                 owes := if min f w.asked < w.asked then some now else none }
       else w) }
 
 /-- `unflushed`: none once every writer asked for flush `f` answered it or lost its place. -/
@@ -284,8 +305,8 @@ inductive Input where
   | release (c conn : Nat) (dirs : List Nat)
   | conflicts (client : Option Nat) (dirs subtrees : List Nat) (now : Nat)
   | grant (c : Nat) (dirs : List Nat)
-  | askFlush
-  | answerFlush (c conn f : Nat)
+  | askFlush (now : Nat)
+  | answerFlush (c conn f now : Nat)
   | unflushed (f now : Nat)
   | guard (on : Bool)
   /-- A commit of `c` went in (`Disk::apply`), or bytes of a large commit frame arrived. -/
@@ -306,8 +327,8 @@ def step (parent : Nat → Option Nat) (s : Leases) : Input → Leases
   | .release c conn dirs => s.release c conn dirs
   | .conflicts cl dirs subs now => (s.conflicts cl parent 64 dirs subs now).1
   | .grant c dirs => s.grant c dirs
-  | .askFlush => s.askFlush.1
-  | .answerFlush c conn f => s.answerFlush c conn f
+  | .askFlush now => (s.askFlush now).1
+  | .answerFlush c conn f now => s.answerFlush c conn f now
   | .unflushed f now => (s.unflushed f now).1
   | .guard on => { s with guarded := on }
   | .shipped c now => s.shipped c now

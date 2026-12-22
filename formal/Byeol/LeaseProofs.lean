@@ -176,12 +176,16 @@ theorem inv_recallDelegs {s : Leases} (inv : Inv s) (wanted : List Nat) (now : N
   unfold recallDelegs
   exact inv_delegs (inv_removeAll (inv_expire inv now) _ _) _
 
-theorem inv_askFlush {s : Leases} (inv : Inv s) : Inv s.askFlush.1 := by
-  have := inv_writers_map inv (fun w => { w with asked := s.flushes + 1 }) (fun _ => rfl)
+theorem inv_askFlush {s : Leases} (inv : Inv s) (now : Nat) : Inv (s.askFlush now).1 := by
+  have := inv_writers_map inv
+    (fun w => { w with asked := s.flushes + 1, owes := some (w.owes.getD now) }) (fun _ => rfl)
   exact fun h hh => this h hh
 
-theorem inv_answerFlush {s : Leases} (inv : Inv s) (c conn f : Nat) :
-    Inv (s.answerFlush c conn f) :=
+theorem inv_renewed {s : Leases} (inv : Inv s) (c now : Nat) : Inv (s.renewed c now) :=
+  inv_writers_map inv _ (fun w => by split <;> rfl)
+
+theorem inv_answerFlush {s : Leases} (inv : Inv s) (c conn f now : Nat) :
+    Inv (s.answerFlush c conn f now) :=
   inv_writers_map inv _ (fun w => by split <;> rfl)
 
 theorem inv_unflushed {s : Leases} (inv : Inv s) (f now : Nat) : Inv (s.unflushed f now).1 :=
@@ -332,12 +336,14 @@ theorem inv_step (parent : Nat → Option Nat) {s : Leases} (inv : Inv s) (i : I
   | release c conn dirs => exact inv_release inv c conn dirs
   | conflicts cl dirs subs now => exact inv_recallDelegs inv _ _
   | grant c dirs => exact inv_grant inv c dirs
-  | askFlush => exact inv_askFlush inv
-  | answerFlush c conn f => exact inv_answerFlush inv c conn f
+  | askFlush now => exact inv_askFlush inv now
+  | answerFlush c conn f now => exact inv_answerFlush inv c conn f now
   | unflushed f now => exact inv_unflushed inv f now
   | guard on => exact fun h hh => inv h hh
   | shipped c now =>
+    have inv := inv_renewed inv c now
     simp only [step]; unfold Leases.shipped
+    simp only
     split
     · split
       · exact inv_congr inv rfl rfl
@@ -489,6 +495,36 @@ theorem overdue_holder_loses {s : Leases} {h r d now : Nat} (hw : s.whole = some
     unfold overdue; simp [hw, hd, late]
   rw [this]
   exact remove_writes h conn now
+
+/-- A writer that has owed a flush for `OWED_LIMIT` commits nothing more, heard from or not, so
+no edit and no checkpoint waits for it any longer. -/
+theorem owing_writer_loses {s : Leases} {w : Writer} {t now : Nat} (hw : w ∈ s.writers)
+    (owes : w.owes = some t) (late : t + OWED_LIMIT ≤ now) (conn : Nat) :
+    (s.expire now).writes w.client conn = false := by
+  apply writes_false_of_absent
+  intro x hx hc
+  unfold expire at hx
+  rw [removeAll_writers] at hx
+  have hx := List.mem_filter.1 hx
+  by_cases stays : w ∈ (s.overdue now).writers
+  · have : w.client ∈ (((s.overdue now).writers.filter (isOut · now)).map (·.client)) :=
+      List.mem_map_of_mem (List.mem_filter.2 ⟨stays, by simp [isOut, owes, late]⟩)
+    have no := hx.2
+    simp only [hc] at no
+    simp_all
+  · have kept := hx.1
+    unfold overdue at stays kept
+    split at stays
+    · rename_i h _ _ _ _
+      split at stays
+      · rw [remove_writers] at stays
+        have same : w.client = h := by
+          by_cases e : w.client = h
+          · exact e
+          · exact absurd (List.mem_filter.2 ⟨hw, by simp [e]⟩) stays
+        simp_all [remove_writers]
+      · exact stays hw
+    · exact stays hw
 
 /-- When a recall answers that nobody holds the whole lease any more, the holder it found can
 no longer commit. -/

@@ -1690,7 +1690,7 @@ impl Disk {
             self.lease_kick.notify_waiters();
         }
         if flushed > 0 {
-            state.leases.flushed(client_id, connection, flushed);
+            state.leases.flushed(client_id, connection, flushed, now);
             self.lease_kick.notify_waiters();
         }
         let flush = state.leases.flush_due(client_id, connection);
@@ -2760,11 +2760,11 @@ impl Disk {
 
     /// Makes every writable mount commit what it holds before a snapshot: asks each to flush
     /// through its pull and waits for its answer. A mount silent for the grace is passed over
-    /// and loses its place. After `JOIN_TIMEOUT` the caller is refused, so a snapshot never
+    /// and loses its place, as one does that owes the flush for `lease::OWED_LIMIT`. After `JOIN_TIMEOUT` the caller is refused, so a snapshot never
     /// leaves out what a live mount kept back.
     async fn flush_mounts(&self) -> Result<(), Refusal> {
         let give_up = Instant::now() + JOIN_TIMEOUT;
-        let flush = self.lock().leases.ask_flush();
+        let flush = self.lock().leases.ask_flush(Instant::now());
         self.watchers.send_replace(());
         loop {
             let changed = self.lease_kick.notified();

@@ -255,6 +255,17 @@ theorem N2_was_live_holder_keeps_lease :
     (expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false := by
   decide
 
+/-- A mount whose heartbeat runs (seen at 200 s) and that never answers the flush it was asked for
+at 0: an expiry that looks at silence alone keeps it, and every edit waits for it. -/
+theorem K_heartbeat_holds_edits_up :
+    let s : Lease.Leases := { Lease.empty with
+      writers := [{ client := 1, conn := 1, connected := true, seen := 200000, asked := 1, flushed := 0,
+                    owes := some 0 }] }
+    (expireWithoutDeadline s 200000).writes 1 1 = true ∧ (s.expire 200000).writes 1 1 = false ∧
+      (s.expire 119999).writes 1 1 = true ∧
+      ((s.shipped 1 100000).expire 200000).writes 1 1 = true := by
+  decide
+
 /-! ### K4: a lease table that lets a second writer in without recalling the holder -/
 
 def joinNoRecall (s : Lease.Leases) (c conn now : Nat) : Lease.Leases :=

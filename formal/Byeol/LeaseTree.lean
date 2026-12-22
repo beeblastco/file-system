@@ -163,17 +163,18 @@ theorem sub_step (parent : Nat → Option Nat) (s : Leases) (i : Input)
     · exact sub_refl _
   | conflicts cl dirs subs now => exact Leases.sub_conflicts _ _ _ _ _ _ _
   | grant c dirs => exact ok.elim
-  | askFlush => exact sub_same _ _ rfl
-  | answerFlush c conn f => exact sub_same _ _ rfl
+  | askFlush now => exact sub_same _ _ rfl
+  | answerFlush c conn f now => exact sub_same _ _ rfl
   | unflushed f now =>
     simp only [step]; unfold Leases.unflushed; simp only
     exact sub_trans (Leases.sub_expire s now) (Leases.sub_removeAll _ _ _)
   | guard on => exact sub_same _ _ rfl
   | shipped c now =>
     simp only [step]; unfold Leases.shipped
+    simp only
     split
     · split <;> exact sub_same _ _ rfl
-    · exact sub_refl _
+    · exact sub_same _ _ rfl
   | tick now => exact Leases.sub_expire s now
   | evict c now => simp only [step]; split
                    · exact Leases.sub_remove s c now
@@ -484,6 +485,7 @@ theorem dl_recall {s : Leases} (h : DlOk s.recallDeadline) (now : Nat) :
 theorem dl_shipped {s : Leases} (h : DlOk s.recallDeadline) (c now : Nat) :
     DlOk (s.shipped c now).recallDeadline := by
   unfold shipped
+  simp only
   split
   · rename_i hh r d hw hd
     split
@@ -552,8 +554,8 @@ theorem dl_step (parent : Nat → Option Nat) {s : Leases} (h : DlOk s.recallDea
     simp only [step, conflicts, recallDelegs]
     exact dl_removeAll (dl_expire h now) _ _
   | grant c dirs => exact h
-  | askFlush => exact h
-  | answerFlush c conn f => exact h
+  | askFlush now => exact h
+  | answerFlush c conn f now => exact h
   | unflushed f now =>
     simp only [step, unflushed]
     exact dl_removeAll (dl_expire h now) _ _

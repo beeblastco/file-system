@@ -26,6 +26,11 @@ pub const REGRANT_AFTER: Duration = Duration::from_secs(10);
 /// Below the 45 s a new writer waits in `Disk::join`, so the newcomer gets in.
 pub const SHIP_LIMIT: Duration = Duration::from_secs(40);
 
+/// How long a writer may owe a flush it was asked for without shipping anything, though it is
+/// connected and heard from. Then it loses its place, as a silent one does: what it still holds is
+/// refused and it is told. It bounds how long one stuck mount refuses every edit and checkpoint.
+pub const OWED_LIMIT: Duration = Duration::from_secs(120);
+
 /// What a commit of a shared writer hands out, from `LeaseTable::grants`. `made` holds the
 /// positions, among its `Create` ops with `ino` 0, of the directories it now changes alone.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -113,7 +118,8 @@ struct Delegation {
 /// `seen` is when it last sent anything, or when its connection dropped. `asked` is the
 /// latest flush asked of it and `flushed` the latest it answered; both survive a reconnect.
 /// `pooled` while inode numbers it has not run out of are set aside for it. `held` are the files
-/// of other writers' holds that its last pull was told.
+/// of other writers' holds that its last pull was told. `owes_since` is when it was asked for the
+/// flush it owes, or last shipped something since; it survives a reconnect too.
 #[derive(Debug)]
 struct Writer {
     asked: u64,
@@ -121,17 +127,28 @@ struct Writer {
     connection: u64,
     flushed: u64,
     held: Vec<Ino>,
+    owes_since: Option<Instant>,
     pooled: bool,
     seen: Instant,
+}
+
+impl Writer {
+    /// Asks for flush `flush`. The time it may take counts from the first one it still owes.
+    fn ask(&mut self, flush: u64, now: Instant) {
+        self.asked = self.asked.max(flush);
+        if self.asked > self.flushed {
+            self.owes_since.get_or_insert(now);
+        }
+    }
 }
 
 impl LeaseTable {
     /// Asks every writer to commit what it holds. Returns the number of the flush, for
     /// `unflushed`.
-    pub fn ask_flush(&mut self) -> u64 {
+    pub fn ask_flush(&mut self, now: Instant) -> u64 {
         self.flushes += 1;
         for writer in self.writers.values_mut() {
-            writer.asked = self.flushes;
+            writer.ask(self.flushes, now);
         }
 
         self.flushes
@@ -390,17 +407,15 @@ impl LeaseTable {
             return Join::Wait(until);
         }
         let others = others(&self.writers);
-        let (asked, flushed, pooled) =
-            self.writers.get(client_id).map_or((0, 0, false), |writer| {
-                (writer.asked, writer.flushed, writer.pooled)
-            });
+        let before = self.writers.get(client_id);
         let writer = Writer {
-            asked: asked,
+            asked: before.map_or(0, |writer| writer.asked),
             connected: true,
             connection: connection,
-            flushed: flushed,
+            flushed: before.map_or(0, |writer| writer.flushed),
             held: Vec::new(),
-            pooled: pooled,
+            owes_since: before.and_then(|writer| writer.owes_since),
+            pooled: before.is_some_and(|writer| writer.pooled),
             seen: now,
         };
         self.writers.insert(client_id.to_string(), writer);
@@ -430,7 +445,8 @@ impl LeaseTable {
     /// is asked to commit what it holds and to answer no write to the file from then on. Ask
     /// again until it is `Done`, then commit while `settled`, then `unhold`. A hold that ran out
     /// starts over, with less to commit. Unlike `unflushed` it takes no silent writer's place:
-    /// an edit is not worth what that one still holds.
+    /// an edit is not worth what that one still holds. One that owes a flush for `OWED_LIMIT` loses
+    /// it all the same (`expire`).
     pub fn hold(&mut self, ino: Ino, holder: Option<&str>, now: Instant) -> Settling {
         self.expire(now);
         self.holds.retain(|hold| now < hold.until);
@@ -532,13 +548,17 @@ impl LeaseTable {
     }
 
     /// Notes that this connection committed everything it held when flush `flush` was asked.
-    pub fn flushed(&mut self, client_id: &str, connection: u64, flush: u64) {
+    pub fn flushed(&mut self, client_id: &str, connection: u64, flush: u64, now: Instant) {
         if let Some(writer) = self
             .writers
             .get_mut(client_id)
             .filter(|writer| writer.connection == connection)
         {
-            writer.flushed = writer.flushed.max(flush.min(writer.asked));
+            let flush = flush.min(writer.asked);
+            if flush > writer.flushed {
+                writer.flushed = flush;
+                writer.owes_since = (flush < writer.asked).then_some(now);
+            }
         }
     }
 
@@ -708,9 +728,13 @@ impl LeaseTable {
         }
     }
 
-    /// Notes that `client` committed: a recalled holder that is shipping what it kept back gets
-    /// `GRACE` more, up to `SHIP_LIMIT` after the recall.
+    /// Notes that `client` committed or is sending a commit: one that owes a flush gets
+    /// `OWED_LIMIT` more, and a recalled holder that is shipping what it kept back `GRACE` more, up
+    /// to `SHIP_LIMIT` after the recall.
     pub fn shipped(&mut self, client: &str, now: Instant) {
+        if let Some(writer) = self.writers.get_mut(client) {
+            writer.owes_since = writer.owes_since.map(|_| now);
+        }
         if self.whole.as_deref() != Some(client) {
             return;
         }
@@ -720,8 +744,8 @@ impl LeaseTable {
         }
     }
 
-    /// Takes out writers gone for the grace and a recalled holder past its deadline. The
-    /// commit path calls it, so such a holder's commits are refused at once.
+    /// Takes out writers gone for the grace or owing a flush for too long, and a recalled holder
+    /// past its deadline. The commit path calls it, so their commits are refused at once.
     pub fn tick(&mut self, now: Instant) {
         self.expire(now);
     }
@@ -820,7 +844,7 @@ impl LeaseTable {
                 return Settling::Silent;
             }
             asked |= writer.asked < flush;
-            writer.asked = writer.asked.max(flush);
+            writer.ask(flush, now);
             settling = Settling::Waiting {
                 flush: flush,
                 asked: asked,
@@ -830,8 +854,8 @@ impl LeaseTable {
         settling
     }
 
-    /// Drops writers whose connection has been gone for the grace, and a recalled holder of
-    /// the whole lease past its deadline.
+    /// Drops writers whose connection has been gone for the grace, or that have owed a flush for
+    /// `OWED_LIMIT`, and a recalled holder of the whole lease past its deadline.
     fn expire(&mut self, now: Instant) {
         if let (Some(holder), Some((_, deadline))) = (self.whole.clone(), self.recall_deadline)
             && now >= deadline
@@ -841,8 +865,13 @@ impl LeaseTable {
         let gone: Vec<(String, Instant)> = self
             .writers
             .iter()
-            .filter(|(_, writer)| !writer.connected && now >= writer.seen + GRACE)
-            .map(|(client_id, writer)| (client_id.clone(), writer.seen + GRACE))
+            .filter_map(|(client_id, writer)| {
+                let left = (!writer.connected).then_some(writer.seen + GRACE);
+                let owed = writer.owes_since.map(|since| since + OWED_LIMIT);
+                let at = left.into_iter().chain(owed).min()?;
+
+                (now >= at).then(|| (client_id.clone(), at))
+            })
             .collect();
         for (client_id, at) in gone {
             self.remove(&client_id, at);
@@ -1159,7 +1188,7 @@ mod tests {
             leases.join("b", 2, Resume::Nothing, false, WriteMode::Auto, start),
             Join::Lease(Lease::Shared)
         );
-        let flush = leases.ask_flush();
+        let flush = leases.ask_flush(start);
         assert!(leases.wanted("a") && leases.wanted("b"));
         assert_eq!(leases.flush_due("a", 1), Some(flush));
         assert_eq!(leases.flush_due("a", 9), None);
@@ -1174,7 +1203,7 @@ mod tests {
         assert_eq!(leases.flush_due("c", 3), None);
         assert_eq!(leases.unflushed(flush, start + SECOND), Some(start + GRACE));
 
-        leases.flushed("a", 1, flush);
+        leases.flushed("a", 1, flush, start);
         leases.leave("b", 2, false, start + SECOND);
         leases.join(
             "b",
@@ -1189,14 +1218,14 @@ mod tests {
             leases.unflushed(flush, start + 2 * SECOND),
             Some(start + 2 * SECOND + GRACE)
         );
-        leases.flushed("b", 4, flush);
+        leases.flushed("b", 4, flush, start);
         assert_eq!(leases.unflushed(flush, start + 2 * SECOND), None);
         assert!(!leases.wanted("a") && !leases.wanted("b") && !leases.wanted("c"));
 
-        let next = leases.ask_flush();
+        let next = leases.ask_flush(start);
         leases.touch("a", 1, start + 3 * SECOND);
-        leases.flushed("a", 1, next);
-        leases.flushed("c", 3, next);
+        leases.flushed("a", 1, next, start);
+        leases.flushed("c", 3, next, start);
         assert_eq!(
             leases.unflushed(next, start + 3 * SECOND),
             Some(start + 2 * SECOND + GRACE)
@@ -1204,6 +1233,52 @@ mod tests {
         assert_eq!(leases.unflushed(next, start + 2 * SECOND + GRACE), None);
         assert!(!leases.writes("b", 4));
         assert_eq!(leases.writers(), 2);
+    }
+
+    /// A writer whose heartbeat runs and that never answers a flush holds edits up for
+    /// `OWED_LIMIT`, counted from when it was asked, whatever is asked meanwhile and whether it
+    /// reconnects; then it loses its place. One that goes on shipping keeps it.
+    #[test]
+    fn a_writer_that_owes_a_flush_loses_its_place() {
+        let start = Instant::now();
+        let (mut leases, _) = shared_by_two(start);
+        let slow = Resume::Nothing;
+        leases.join("slow", 3, slow, false, WriteMode::Auto, start);
+        let mut asked = 0;
+        for second in 0..200 {
+            let now = start + second * SECOND;
+            for (client, connection) in [("a", 1), ("slow", 3)] {
+                leases.touch(client, connection, now);
+            }
+            leases.touch("b", 2, now);
+            if second == 60 {
+                leases.leave("b", 2, false, now);
+                leases.join("b", 2, Resume::Nothing, false, WriteMode::Auto, now);
+            }
+            if second % 50 == 0 {
+                leases.shipped("slow", now);
+            }
+            if second < 10 || second % 20 == 0 {
+                let settling = leases.hold(9, Some("a"), now);
+                asked += usize::from(matches!(settling, Settling::Waiting { asked: true, .. }));
+                assert!(!leases.settled(9, Some("a"), now), "at {second} s");
+            }
+            leases.tick(now);
+            assert_eq!(leases.writes("b", 2), now < start + OWED_LIMIT, "{second}");
+            assert!(leases.writes("slow", 3), "it ships, at {second} s");
+        }
+        assert!(asked > 1, "a hold that ran out asked again");
+
+        let now = start + 200 * SECOND;
+        leases.hold(9, Some("a"), now);
+        let due = leases.flush_due("slow", 3).unwrap();
+        leases.flushed("slow", 3, due, now);
+        assert_eq!(leases.hold(9, Some("a"), now), Settling::Done);
+        assert!(leases.edited_without(9, "b"), "b is told what it lost");
+        assert!(leases.writes("a", 1), "the editor owes itself nothing");
+        leases.touch("slow", 3, now + 2 * OWED_LIMIT);
+        leases.tick(now + 2 * OWED_LIMIT);
+        assert!(leases.writes("slow", 3), "nothing is owed any more");
     }
 
     /// An edit goes ahead once every other writer committed what it held and holds back its
@@ -1240,7 +1315,7 @@ mod tests {
         assert!(leases.wanted("b") && !leases.wanted("a"));
         assert_eq!(leases.held("b", 2, start), [9]);
         assert!(leases.held("a", 1, start).is_empty());
-        leases.flushed("b", 2, 1);
+        leases.flushed("b", 2, 1, start);
         assert_eq!(leases.hold(9, Some("a"), start), Settling::Done);
         assert!(leases.settled(9, Some("a"), start));
         assert!(!leases.settled(8, Some("a"), start));
@@ -1253,7 +1328,7 @@ mod tests {
             "a newcomer was not asked"
         );
         assert_eq!(leases.hold(9, Some("a"), start), waiting(1, true));
-        leases.flushed("c", 3, 1);
+        leases.flushed("c", 3, 1, start);
         assert_eq!(leases.hold(9, Some("a"), start), Settling::Done);
         leases.unhold(9, Some("a"), true);
         assert!(leases.wanted("b"), "b still holds its writes back");
@@ -1271,7 +1346,7 @@ mod tests {
             leases.settle_others(0, "b", later + GRACE),
             waiting(3, true)
         );
-        leases.flushed("a", 1, 3);
+        leases.flushed("a", 1, 3, start);
         assert_eq!(leases.settle_others(3, "b", later + GRACE), Settling::Done);
     }
 
