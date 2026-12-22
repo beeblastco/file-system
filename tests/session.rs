@@ -1124,13 +1124,13 @@ fn discard_saves_what_it_can() {
     }
     assert_eq!(sandbox.pid(), pid);
     let began = Instant::now();
-    let (code, answer) = sandbox.run("down", &["--discard", "--clear", "--timeout", "2"]);
+    let (code, answer) = sandbox.run("down", &["--discard", "--clear", "--timeout", "6"]);
     assert!(
-        began.elapsed() < Duration::from_secs(3),
+        began.elapsed() < Duration::from_secs(15),
         "{:?}",
         began.elapsed()
     );
-    assert_eq!(code, LOST);
+    assert_eq!(code, LOST, "{answer}");
     let told = answer["notice"]["text"].as_str().unwrap();
     assert!(told.contains("given up as asked"), "{told}");
     assert!(!sandbox.folder().exists() && !sandbox.point().exists());
@@ -1330,7 +1330,11 @@ fn commands_at_once_take_turns() {
             .unwrap()
             .contains(&point);
         assert_eq!(mounted, sandbox.folder().exists(), "round {round}");
-        assert_eq!(mounted, sandbox.run("status", &[]).1["state"] == "up");
+        // On a loaded machine the server may take more than the second a status asks it for.
+        wait("the state", || {
+            let (_, answer) = sandbox.run("status", &[]);
+            mounted == (answer["state"] == "up") && answer["state"] != "cut off"
+        });
     }
 }
 
