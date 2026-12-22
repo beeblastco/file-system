@@ -7,18 +7,18 @@
 //! log without another copy.
 
 use super::admin::components;
-use super::budget::Room;
+use super::budget::{Pool, Room};
 use super::disk::{
     ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation, unsettled,
 };
 use super::locks::Held;
 use super::table::{Body, Inode, LogOp, Refusal};
-use super::{Server, is_disk_id};
+use super::{Limits, Server, is_disk_id};
 use crate::identity::Credential;
 use crate::proto::{
-    Audience, Changed, Claims, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, Node,
-    Op, ROOT_INO, Response, Usage, WriteMode, data_header, is_sub, parse_version, unix_now,
-    verify_token,
+    Audience, Changed, Claims, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES,
+    MAX_READ_BYTES, Node, Op, ROOT_INO, Response, Usage, WriteMode, data_header, is_sub,
+    parse_version, unix_now, verify_token,
 };
 use crate::server::identity;
 use crate::server::table::Table;
@@ -31,13 +31,16 @@ use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::block_in_place;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// How `Incoming::Commit` starts: its variant, then id, seen and the number of ops.
+const COMMIT: u32 = 3;
+const COMMIT_START: usize = 28;
 const HELLO_BYTES: usize = 64 << 10;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Entries in one page of a listing: a name is at most 255 bytes, so a page stays a few MiB.
@@ -45,15 +48,21 @@ const LIST_PAGE: usize = 10_000;
 const MAX_CLIENT_ID_BYTES: usize = 128;
 /// Inodes one `Nodes` request may ask for.
 const MAX_NODES: usize = 50_000;
-const MAX_READ_BYTES: u32 = MAX_COMMIT_BYTES as u32;
-/// The largest frame a client may send after Hello: a full commit and room for its ops. The
-/// client keeps every commit below `MAX_COMMIT_BYTES` (client/shared.rs).
+/// The largest frame a client may send after Hello, and the most one may take once decoded
+/// (`decoded_bytes`): a full commit and room for its ops. The client keeps a commit to about
+/// 16 MiB of data and 20,000 ops (client/shared.rs), which take 46 MiB at most.
 pub(super) const MAX_REQUEST_BYTES: usize = MAX_COMMIT_BYTES + (1 << 20);
 /// A frame at least this large is a commit on its way: while its bytes arrive, a recalled
 /// holder of the whole lease counts as shipping. Pulls and reads are far smaller.
 const SHIPPING_FRAME_BYTES: usize = 64 << 10;
 /// How long after its token expires or is revoked a connection may still send requests.
 pub const TOKEN_GRACE: Duration = Duration::from_secs(5);
+/// What a node or an entry takes in an answer, about, in memory and as it is sent.
+const NODE_BYTES: usize = 256;
+/// What an op of a commit takes once decoded, on top of its bytes on the wire.
+const OP_BYTES: usize = 512;
+/// How long a client may take none of what it is sent before its connection ends.
+const STUCK_AFTER: Duration = Duration::from_secs(30);
 /// How often a mount whose frame waits for room is noted as alive.
 const STALL_POLL: Duration = Duration::from_secs(1);
 /// How long a frame the client did not ask for may take to send: a `Notify`, or the last frame
@@ -315,10 +324,38 @@ impl Session {
         self.root.is_none_or(|root| table.inside(ino, root))
     }
 
-    /// Waits for room for a frame of `length` bytes. The mount cannot say anything meanwhile, so
-    /// `alive` is called and no deadline of its writer runs.
-    async fn room(&self, server: &Server, length: usize, alive: impl Fn()) -> Option<Room> {
-        let taking = server.budget.mounts.take(&self.disk.id, length);
+    /// About what the answer to `request` takes until it is sent. Nothing for those that are small
+    /// and for a pull, which carries what the server and the mount wait for each other with.
+    fn answer_bytes(&self, request: &Incoming<'_>) -> usize {
+        let table = || self.disk.head().0;
+        let entries = |table: &Table, dir: Ino| {
+            let entries = table.dir(self.inbound(dir));
+            entries.map_or(0, |entries| entries.len())
+        };
+        let nodes = match request {
+            Incoming::Read { ino, offset, len } => {
+                let size = table().attr(self.inbound(*ino)).map(|attr| attr.size);
+                let left = size.map_or(u64::MAX, |size| size.saturating_sub(*offset));
+                return left.min((*len).into()) as usize;
+            }
+            Incoming::Tree => table().inodes.len(),
+            Incoming::List { dir, .. } => entries(&table(), *dir).min(LIST_PAGE),
+            Incoming::Nodes { inos } => {
+                let table = table();
+                let listed = inos.iter().filter(|(_, listed)| *listed);
+                let listed: usize = listed.map(|(dir, _)| entries(&table, *dir)).sum();
+                inos.len() + listed.min(ANSWER_ENTRIES)
+            }
+            _ => 0,
+        };
+
+        nodes * NODE_BYTES
+    }
+
+    /// Waits for room in `pool` for `bytes`. The mount cannot say anything meanwhile, so `alive` is
+    /// called and no deadline of its writer runs.
+    async fn room(&self, pool: &Pool, bytes: usize, alive: impl Fn()) -> Option<Room> {
+        let taking = pool.take(&self.disk.id, bytes);
         tokio::pin!(taking);
         loop {
             tokio::select! {
@@ -373,6 +410,7 @@ pub async fn serve(
         let (server, tls) = (server.clone(), tls.clone());
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
+            cut_stuck(&stream, &server.limits);
             match tls {
                 Some(acceptor) => {
                     if let Ok(Ok(stream)) =
@@ -455,6 +493,30 @@ impl Drop for Admission {
         self.greeted();
         self.server.connections.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Has the kernel end a connection whose peer takes nothing of what it is sent for `STUCK_AFTER`, or
+/// for `--idle-secs` when that is less, so no answer is held for a client that stopped reading.
+pub(super) fn cut_stuck(stream: &TcpStream, limits: &Limits) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let millis = limits.idle.min(STUCK_AFTER).as_millis() as libc::c_uint;
+        let (name, size) = (libc::TCP_USER_TIMEOUT, size_of_val(&millis));
+        // SAFETY: the kernel reads `size` bytes of `millis`, for a socket `stream` keeps open.
+        unsafe {
+            let value = (&raw const millis).cast();
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                name,
+                value,
+                size as u32,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (stream, limits);
 }
 
 /// Checks the token and client id of a new connection from `peer` and finds the disk it names.
@@ -925,6 +987,17 @@ fn decode<'a>(frame: &'a [u8]) -> io::Result<Incoming<'a>> {
     bincode::deserialize(frame).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+/// What a frame of `length` bytes takes once decoded, from its first `COMMIT_START` bytes: the
+/// number of its ops says it for a commit, and anything else is lists of numbers.
+fn decoded_bytes(length: usize, start: &[u8]) -> usize {
+    match bincode::deserialize::<(u32, u64, u64, u64)>(start) {
+        Ok((COMMIT, _, _, ops)) => (ops as usize)
+            .saturating_mul(OP_BYTES)
+            .saturating_add(length),
+        _ => 2 * length,
+    }
+}
+
 /// The files `ops` write data to that `edited` says another writer replaced meanwhile.
 fn edited_away(ops: &[IncomingOp<'_>], edited: impl Fn(Ino) -> bool) -> Vec<Ino> {
     let written = ops.iter().filter_map(|op| match op {
@@ -1368,16 +1441,15 @@ fn log_ops<'a>(
     (ops, data)
 }
 
-/// Reads the `length` bytes of a frame into `frame`. `alive` is called whenever bytes arrive, so
-/// a slow large frame is not silence.
+/// Reads on until `frame` holds its first `length` bytes. `alive` is called whenever bytes arrive,
+/// so a slow large frame is not silence.
 async fn read_frame(
     stream: &mut (impl AsyncRead + Unpin),
     length: usize,
     frame: &mut Vec<u8>,
     alive: impl Fn(),
 ) -> io::Result<()> {
-    frame.clear();
-    frame.reserve_exact(length);
+    frame.reserve_exact(length.saturating_sub(frame.len()));
     while frame.len() < length {
         let left = (length - frame.len()) as u64;
         if (&mut *stream).take(left).read_buf(frame).await? == 0 {
@@ -1495,7 +1567,14 @@ async fn talk(
                     return Ok::<_, io::Error>(None);
                 };
                 hear();
-                let room = session.room(server, length, hear).await;
+                frame.clear();
+                read_frame(&mut stream, length.min(COMMIT_START), &mut frame, hear).await?;
+                let decoded = decoded_bytes(length, &frame);
+                if decoded > MAX_REQUEST_BYTES {
+                    let why = "it takes too much memory once decoded";
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+                }
+                let room = session.room(&server.budget.mounts, decoded, hear).await;
                 let alive = || {
                     hear();
                     session.touch(length >= SHIPPING_FRAME_BYTES)
@@ -1535,7 +1614,7 @@ async fn talk(
             Some(room) => Ok(Some((decode(&frame)?, room))),
             None => Ok(None),
         });
-        let response = match read {
+        let (response, _sending) = match read {
             Ok(Some((Incoming::Bye, _))) => {
                 session.clean = true;
                 break;
@@ -1547,6 +1626,17 @@ async fn talk(
                 io.bytes_in
                     .fetch_add(frame.len() as u64 + 4, Ordering::Relaxed);
                 let commit = matches!(request, Incoming::Commit { .. } | Incoming::Replace { .. });
+                let asked = Instant::now();
+                let sends = session.answer_bytes(&request);
+                let sending = session.room(&server.budget.answers, sends, || {});
+                let sending = tokio::time::timeout_at(ends_at, sending).await;
+                let ended = asked.elapsed() > TOKEN_GRACE
+                    && (revoked(&revocations, &session.claims)
+                        || shut_out(&access, &session.claims, peer));
+                let Some(sending) = sending.ok().filter(|_| !ended) else {
+                    expire(&mut stream).await;
+                    break;
+                };
                 let response = answer(&session, request).await.unwrap_or_else(refused);
                 if commit && matches!(response, Response::Committed { .. }) {
                     io.commits.fetch_add(1, Ordering::Relaxed);
@@ -1555,12 +1645,12 @@ async fn talk(
                 if room.is_some() {
                     frame = Vec::new();
                 }
-                response
+                (response, sending)
             }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 let _ = write_frame(
                     &mut stream,
-                    &refused(Refusal::new(libc::EPROTO, "bad frame")),
+                    &refused(Refusal::new(libc::EPROTO, &format!("bad frame: {error}"))),
                 )
                 .await;
                 break;
@@ -1835,6 +1925,22 @@ mod tests {
         }
 
         ops
+    }
+
+    #[test]
+    fn a_commit_says_how_many_ops_it_has_at_its_start() {
+        let ops = every_op();
+        let count = ops.len();
+        let commit = Request::Commit {
+            id: 1,
+            seen: 2,
+            ops: ops,
+            durable: false,
+        };
+        let frame = bincode::serialize(&commit).unwrap();
+        let decoded = decoded_bytes(frame.len(), &frame[..COMMIT_START]);
+        assert_eq!(decoded, frame.len() + count * OP_BYTES);
+        assert!(size_of::<IncomingOp>() + size_of::<LogOp>() <= OP_BYTES);
     }
 
     #[test]

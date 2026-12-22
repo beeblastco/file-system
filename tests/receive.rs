@@ -1,11 +1,14 @@
-//! The memory requests may take while they arrive (`--max-receive-bytes`): one disk's flood of
+//! The memory requests may take while they arrive (`--max-receive-bytes`) and answers until they
+//! are sent (`--max-send-bytes`): one disk's flood of
 //! large requests stays under it and leaves room for the other disks, whoever waits for room is
 //! not taken for dead, and an edit that waits for a mount leaves that mount room to answer.
 
 mod common;
 
-use byeol::proto::{Kind, MAX_COMMIT_BYTES, ROOT_INO, Request, Response, read_frame, write_frame};
-use common::{ADMIN_SECRET, Harness, write};
+use byeol::proto::{
+    Kind, MAX_COMMIT_BYTES, Op, ROOT_INO, Request, Response, read_frame, write_frame,
+};
+use common::{ADMIN_SECRET, Harness, create, write};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +17,8 @@ use std::time::{Duration, Instant};
 /// The least the server takes: a disk's mounts then have room for one frame of the largest size,
 /// and so have its uploads.
 const LEAST: &str = "272629760";
+/// The least `--max-send-bytes`.
+const LEAST_SENT: &str = "67108864";
 const MIB: usize = 1 << 20;
 
 /// A frame that commits `len` bytes to inode `ino`.
@@ -166,9 +171,8 @@ fn a_mount_that_waits_for_room_is_not_taken_for_dead() {
     let file = held.commit_create(ROOT_INO, "f", Kind::File);
     let hog = std::thread::scope(|scope| {
         let mut hog = reader(&server, "d", "hog");
-        let full = byeol::proto::MAX_COMMIT_BYTES + MIB;
-        hog.write_all(&(full as u32).to_le_bytes()).unwrap();
-        hog.write_all(&vec![0u8; full / 2]).unwrap();
+        let full = MAX_COMMIT_BYTES + MIB / 2;
+        hog.write_all(&frame(file, full)[..full / 2]).unwrap();
         wait_metric(&server, "byeol_receiving_bytes", full as u64);
         let server = &server;
         let joined = scope.spawn(move || {
@@ -231,23 +235,41 @@ fn an_upload_without_room_is_told_to_come_back() {
     );
 }
 
-/// An upload with `if_version` holds its body while it waits for a mount to send what it holds,
-/// and the mount needs room for that: both go through.
+/// An upload with `if_version` holds its body while it waits for a mount to send what it holds.
+/// The mount needs room for that, and first for an answer that waits behind readers that are
+/// stuck: all of it goes through.
 #[test]
 fn an_edit_that_waits_for_a_mount_leaves_it_room() {
-    let server = Harness::start(&["--max-receive-bytes", LEAST]);
+    let least = ["--max-receive-bytes", LEAST, "--max-send-bytes", LEAST_SENT];
+    let server = Harness::start(&[&least[..], &["--idle-secs", "5"]].concat());
     make(&server, "d");
+    let large = vec![7u8; 64 * MIB];
+    let made = server.http("PUT", "/v1/disks/d/file?path=/large", Some(&large), &[]);
+    assert_eq!(made.0, 200);
+    let download = format!(
+        "GET /v1/disks/d/file?path=/large HTTP/1.1\r\nhost: byeol\r\n\
+         authorization: Bearer {ADMIN_SECRET}\r\n\r\n"
+    );
     let made = server.http("PUT", "/v1/disks/d/file?path=/edited", Some(b"old"), &[]);
     let made: serde_json::Value = serde_json::from_slice(&made.1).unwrap();
     let version = made["version"].as_str().unwrap();
     let mut mount = server.connect(&server.token("d", true), "m").unwrap();
     let file = mount.commit_create(ROOT_INO, "held", Kind::File);
+    let nodes = mount.tree();
+    let large = nodes.iter().find(|node| node.attr.size == 64 * MIB as u64);
+    let large = large.unwrap().attr.ino;
+    let _stuck = std::array::from_fn::<_, 20, _>(|_| {
+        let mut stuck = TcpStream::connect(server.admin_address()).unwrap();
+        stuck.write_all(download.as_bytes()).unwrap();
+        stuck
+    });
+    wait_metric(&server, "byeol_sending_bytes", 32 * MIB as u64);
     std::thread::scope(|scope| {
         let path = format!("/v1/disks/d/file?path=/edited&if_version={version}");
         let server = &server;
         let edit = scope.spawn(move || put(server, &path, MAX_COMMIT_BYTES));
         wait_metric(server, "byeol_receiving_bytes", MAX_COMMIT_BYTES as u64);
-        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(mount.read(large, 0, 4 * MIB as u32).len(), 4 * MIB);
         mount.commit(
             vec![write(file, 0, &vec![6u8; MAX_COMMIT_BYTES - MIB])],
             true,
@@ -256,6 +278,159 @@ fn an_edit_that_waits_for_a_mount_leaves_it_room() {
         mount.answer_flush();
         let (status, took, _) = edit.join().unwrap();
         assert_eq!(status, 200);
-        assert!(took < Duration::from_secs(20), "{took:?}");
+        assert!(took < Duration::from_secs(40), "{took:?}");
     });
+}
+
+/// Sends what is not read: `asked` on 80 connections of `open`. Answers how much the server grew
+/// and how long a read of another disk took meanwhile.
+fn slow_readers(
+    server: &Harness,
+    open: impl Fn(usize) -> TcpStream,
+    asked: &[u8],
+) -> (u64, Duration, Vec<TcpStream>) {
+    let before = server.rss_bytes();
+    let stuck: Vec<TcpStream> = (0..80)
+        .map(|n| {
+            let mut stream = open(n);
+            stream.write_all(asked).unwrap();
+            stream
+        })
+        .collect();
+    std::thread::sleep(Duration::from_secs(2));
+    let grown = server.rss_bytes().saturating_sub(before);
+    let started = Instant::now();
+    let other = server.http("GET", "/v1/disks/calm/file?path=/f", None, &[]);
+    assert_eq!((other.0, other.1.len()), (200, 3 * MIB));
+
+    (grown, started.elapsed(), stuck)
+}
+
+/// Mounts that ask for a lot and read nothing hold little of the server's memory, keep no other
+/// disk waiting, and lose their connection, so the next one gets its answer.
+#[test]
+fn mounts_that_do_not_read_their_answers_hold_little() {
+    let server = Harness::start(&["--max-send-bytes", LEAST_SENT, "--idle-secs", "3"]);
+    let read = |ino, offset| Request::Read {
+        ino: ino,
+        offset: offset,
+        len: 4 * MIB as u32,
+    };
+    let ino = stuffed(&server);
+    let mut asked = Vec::new();
+    for n in 0..16 {
+        write_frame(&mut asked, &read(ino, n * 4 * MIB as u64)).unwrap();
+    }
+    let open = |n| reader(&server, "slow", &format!("r{n}"));
+    let (grown, took, stuck) = slow_readers(&server, open, &asked);
+    assert!(grown < 100 * MIB as u64, "{} MiB", grown / MIB as u64);
+    assert!(took < Duration::from_secs(1), "{took:?}");
+
+    let mut good = reader(&server, "slow", "good");
+    good.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write_frame(&mut good, &read(ino, 0)).unwrap();
+    match read_frame(&mut good).expect("no answer behind readers that are stuck") {
+        Response::Data { data } => assert_eq!(data.len(), 4 * MIB),
+        other => panic!("{other:?}"),
+    }
+    let mut large = Vec::new();
+    let too_much = Request::Read {
+        ino: ino,
+        offset: 0,
+        len: 4 * MIB as u32 + 1,
+    };
+    write_frame(&mut large, &too_much).unwrap();
+    good.write_all(&large).unwrap();
+    match read_frame(&mut good).unwrap() {
+        Response::Error { code, .. } => assert_eq!(code, libc::E2BIG),
+        other => panic!("{other:?}"),
+    }
+    drop(stuck);
+}
+
+/// The same over the file API.
+#[test]
+fn downloads_that_are_not_read_hold_little() {
+    let server = Harness::start(&["--max-send-bytes", LEAST_SENT, "--idle-secs", "3"]);
+    stuffed(&server);
+    let asked = format!(
+        "GET /v1/disks/slow/file?path=/f HTTP/1.1\r\nhost: byeol\r\n\
+         authorization: Bearer {ADMIN_SECRET}\r\n\r\n"
+    );
+    let open = |_| TcpStream::connect(server.admin_address()).unwrap();
+    let (grown, took, stuck) = slow_readers(&server, open, asked.as_bytes());
+    assert!(grown < 100 * MIB as u64, "{} MiB", grown / MIB as u64);
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, body) = server.http("GET", "/v1/disks/slow/file?path=/f", None, &[]);
+        if status == 200 {
+            assert_eq!(body, vec![7u8; 64 * MIB]);
+            break;
+        }
+        assert_eq!(status, 503);
+        assert!(Instant::now() < deadline, "stuck readers keep their room");
+    }
+    drop(stuck);
+}
+
+/// Disk `slow` with a file of 64 MiB, whose inode it answers, and disk `calm` with one of 3 MiB.
+fn stuffed(server: &Harness) -> u64 {
+    make(server, "slow");
+    make(server, "calm");
+    let large = vec![7u8; 64 * MIB];
+    let made = server.http("PUT", "/v1/disks/slow/file?path=/f", Some(&large), &[]);
+    assert_eq!(made.0, 200);
+    assert_eq!(put(server, "/v1/disks/calm/file?path=/f", 3 * MIB).0, 200);
+    let listed = server.json("GET", "/v1/disks/slow/files?path=/", None).1;
+
+    listed["files"][0]["ino"].as_u64().unwrap()
+}
+
+/// A commit of tiny operations takes many times its size on the wire once it is decoded: it is
+/// turned away before that. The largest a mount sends is taken.
+#[test]
+fn a_commit_of_tiny_operations_is_charged_what_it_takes() {
+    let server = Harness::start(&["--max-receive-bytes", LEAST]);
+    make(&server, "d");
+    let unlinks = |id, count| Request::Commit {
+        id: id,
+        seen: u64::MAX,
+        ops: vec![
+            Op::Unlink {
+                parent: ROOT_INO,
+                name: Vec::new(),
+            };
+            count
+        ],
+        durable: false,
+    };
+    let mut tiny = Vec::new();
+    write_frame(&mut tiny, &unlinks(1, 800_000)).unwrap();
+    let before = server.peak_bytes();
+    std::thread::scope(|scope| {
+        for n in 0..6 {
+            let (server, tiny) = (&server, &tiny);
+            scope.spawn(move || {
+                let mut stream = reader(server, "d", &format!("r{n}"));
+                let _ = stream.write_all(tiny);
+                let _ = read_frame::<Response>(&mut stream);
+            });
+        }
+    });
+    let grown = server.peak_bytes().saturating_sub(before);
+    assert!(
+        grown < 150 * MIB as u64,
+        "6 commits of {} MiB took {} MiB",
+        tiny.len() / MIB,
+        grown / MIB as u64
+    );
+
+    let mut mount = server.connect(&server.token("d", true), "m").unwrap();
+    let names = (0..20_000).map(|n| {
+        let name = format!("{n:0>255}");
+        create(ROOT_INO, &name, n + 100, Kind::File)
+    });
+    mount.commit(names.collect(), true);
 }

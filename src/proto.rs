@@ -17,6 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// so, and commits the replace only within it.
 pub const HOLD: Duration = Duration::from_secs(5);
 pub const MAX_COMMIT_BYTES: usize = 64 << 20;
+/// The most file data one `Request::Read` may ask for: the server holds that much of an answer.
+pub const MAX_READ_BYTES: u32 = 4 << 20;
 pub const MAX_FRAME_BYTES: usize = 256 << 20;
 pub const ROOT_INO: Ino = 1;
 

@@ -9,7 +9,7 @@
 //! there "ahead" is kept back and shipped later, as under the whole lease.
 
 use crate::client::ranges::Ranges;
-use crate::proto::{Attr, Changed, Ino, Kind, Node, Op, Overwrite, ROOT_INO};
+use crate::proto::{Attr, Changed, Ino, Kind, MAX_READ_BYTES, Node, Op, Overwrite, ROOT_INO};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// An append shipped in one commit holds at most about this much, so it lands in one piece.
 const APPEND_BYTES: u64 = 16 << 20;
 const FETCH_ALIGN: u64 = 128 << 10;
-const FETCH_BYTES: u64 = 4 << 20;
+const FETCH_BYTES: u64 = MAX_READ_BYTES as u64;
 const MAX_NAME_BYTES: usize = 255;
 const MAX_PATH_DEPTH: usize = 1024;
 const NEIGHBOUR_BYTES: u64 = 4 << 20;

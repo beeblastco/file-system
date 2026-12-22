@@ -864,3 +864,35 @@ fn bodies_wait_for_room_and_are_told_to_slow_down() {
     let other = s3.call(&free, "PUT", "/free/f", &[], &[], &vec![1u8; 20 << 20]);
     assert_eq!(other.status, 200, "{}", other.text());
 }
+
+/// Downloads that nobody reads hold little of the server's memory: the pieces of an object have
+/// room in `--max-send-bytes` until they are sent.
+#[test]
+fn downloads_that_are_not_read_hold_little() {
+    use std::io::Write;
+    let s3 = S3::start_with(&["--max-send-bytes", "67108864"]);
+    s3.disk("d1");
+    let key = s3.key("d1", json!({}));
+    let made = s3.call(&key, "PUT", "/d1/f", &[], &[], &vec![7u8; 64 << 20]);
+    assert_eq!(made.status, 200, "{}", made.text());
+    let url = s3.presign(&key, "GET", "/d1/f", 60);
+    let path = &url[url.find("/d1/f").unwrap()..];
+    let ask = format!("GET {path} HTTP/1.1\r\nhost: {}\r\n\r\n", s3.address);
+    let before = s3.server.rss_bytes();
+    let stuck: Vec<std::net::TcpStream> = (0..150)
+        .map(|_| {
+            let mut stream = std::net::TcpStream::connect(&s3.address).unwrap();
+            stream.write_all(ask.as_bytes()).unwrap();
+            stream
+        })
+        .collect();
+    std::thread::sleep(Duration::from_secs(2));
+    let grown = s3.server.rss_bytes().saturating_sub(before) >> 20;
+    let metrics = String::from_utf8(s3.server.http("GET", "/metrics", None, &[]).1).unwrap();
+    assert!(grown < 100, "{grown} MiB");
+    assert!(
+        metrics.contains(&format!("byeol_sending_bytes {}", 32 << 20)),
+        "the pieces that wait to be sent have no room: {metrics}"
+    );
+    drop(stuck);
+}

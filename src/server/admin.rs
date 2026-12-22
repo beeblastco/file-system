@@ -2,7 +2,8 @@
 //! `BYEOL_ADMIN_SECRET` bearer. Paths are resolved through the inode table only.
 
 use super::archive;
-use super::conn::Admission;
+use super::budget;
+use super::conn::{Admission, cut_stuck};
 use super::disk::{self, Change, Committed, Disk, FileView};
 use super::grep;
 use super::import;
@@ -21,10 +22,11 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -386,6 +388,7 @@ impl IntoResponse for ApiError {
 /// Where an archive stream is: the entries left, deepest last, and the file whose bytes are
 /// going out.
 struct Walk {
+    server: Arc<Server>,
     disk: Arc<Disk>,
     table: Table,
     left: Vec<(String, Ino)>,
@@ -396,9 +399,15 @@ struct Walk {
 impl Walk {
     /// The next bytes of the archive: a file's next chunk, else the next entry's header, else
     /// the two zero blocks that end it. None once those went out.
-    async fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+    async fn next(&mut self) -> io::Result<Option<Bytes>> {
         if let Some((view, at)) = self.file.take() {
             let len = (view.size - at).min(STREAM_CHUNK);
+            let room = self
+                .server
+                .budget
+                .answers
+                .take(&self.disk.id, len as usize)
+                .await;
             let mut data = self
                 .disk
                 .read_view(&view, at, len)
@@ -409,7 +418,7 @@ impl Walk {
                 true => self.file = Some((view, at + len)),
                 false => data.resize(data.len() + archive::padding(view.size), 0),
             }
-            return Ok(Some(data));
+            return Ok(Some(budget::held(data, room)));
         }
         while let Some((path, ino)) = self.left.pop() {
             let Some(attr) = self.table.attr(ino) else {
@@ -468,13 +477,13 @@ impl Walk {
                 mtime: attr.mtime_ns.div_euclid(1_000_000_000),
                 target: &target,
             };
-            return Ok(Some(archive::header(&entry)));
+            return Ok(Some(archive::header(&entry).into()));
         }
         if std::mem::replace(&mut self.ended, true) {
             return Ok(None);
         }
 
-        Ok(Some(vec![0u8; 2 * archive::BLOCK]))
+        Ok(Some(vec![0u8; 2 * archive::BLOCK].into()))
     }
 }
 
@@ -538,7 +547,11 @@ pub async fn serve(
     let app = router(server.clone());
     match tls {
         Some(acceptor) => axum::serve(tls_listener(server, listener, acceptor)?, app).await?,
-        None => axum::serve(listener, app).await?,
+        None => {
+            let limits = server.limits;
+            let listener = listener.tap_io(move |stream| cut_stuck(stream, &limits));
+            axum::serve(listener, app).await?
+        }
     }
 
     Ok(())
@@ -637,6 +650,7 @@ async fn archive_disk(
         .map(|name| String::from_utf8_lossy(name).into_owned())
         .collect();
     let walk = Walk {
+        server: server,
         disk: disk,
         table: table,
         left: vec![(path.join("/"), top)],
@@ -646,7 +660,7 @@ async fn archive_disk(
     let blocks = futures_util::stream::try_unfold(walk, |mut walk| async move {
         let next = walk.next().await?;
 
-        Ok::<_, io::Error>(next.map(|bytes| (Bytes::from(bytes), walk)))
+        Ok::<_, io::Error>(next.map(|bytes| (bytes, walk)))
     });
     let mut response = Response::new(Body::from_stream(blocks));
     response
@@ -1351,8 +1365,7 @@ async fn read_file(
     // A HEAD sends none.
     let sent = if method == Method::HEAD { start } else { end };
     disk.reachable(&view, start, sent).map_err(unreachable)?;
-    let first = disk
-        .read_view(&view, start, (sent - start).min(STREAM_CHUNK))
+    let first = piece(&server, &disk, &view, start, sent)
         .await
         .map_err(
             |refusal| match disk.plain.as_ref().map(|plain| plain.credentials()) {
@@ -1360,21 +1373,8 @@ async fn read_file(
                 Some(why) => unreachable(why),
             },
         )?;
-    let next = start + first.len() as u64;
-    let rest =
-        futures_util::stream::try_unfold((disk, view, next), move |(disk, view, at)| async move {
-            if at >= end {
-                return Ok(None);
-            }
-            let len = (end - at).min(STREAM_CHUNK);
-            let data = disk
-                .read_view(&view, at, len)
-                .await
-                .map_err(|refusal| io::Error::other(refusal.message))?;
-
-            Ok::<_, io::Error>(Some((Bytes::from(data), (disk, view, at + len))))
-        });
-    let first = futures_util::stream::iter([Ok(Bytes::from(first))]);
+    let rest = pieces(server, disk, view, start + first.len() as u64, end);
+    let first = futures_util::stream::iter([Ok(first)]);
     let mut response = Response::new(Body::from_stream(first.chain(rest)));
     let headers = response.headers_mut();
     headers.insert(ACCEPT_RANGES, "bytes".parse().map_err(internal)?);
@@ -1395,6 +1395,44 @@ async fn read_file(
     }
 
     Ok(response)
+}
+
+/// The next bytes of `[at, end)` of a file, at most `STREAM_CHUNK`, with room in the server's budget
+/// until they are sent.
+async fn piece(
+    server: &Server,
+    disk: &Disk,
+    view: &FileView,
+    at: u64,
+    end: u64,
+) -> Result<Bytes, Refusal> {
+    let len = end.saturating_sub(at).min(STREAM_CHUNK);
+    let room = server.budget.answers.take(&disk.id, len as usize).await;
+
+    Ok(budget::held(disk.read_view(view, at, len).await?, room))
+}
+
+/// Bytes `[start, end)` of a file as a download sends them.
+pub(super) fn pieces(
+    server: Arc<Server>,
+    disk: Arc<Disk>,
+    view: FileView,
+    start: u64,
+    end: u64,
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    futures_util::stream::try_unfold((disk, view, start), move |(disk, view, at)| {
+        let server = server.clone();
+        async move {
+            if at >= end {
+                return Ok(None);
+            }
+            let sent = piece(&server, &disk, &view, at, end).await;
+            let sent = sent.map_err(|refusal| io::Error::other(refusal.message))?;
+            let next = at + sent.len() as u64;
+
+            Ok(Some((sent, (disk, view, next))))
+        }
+    })
 }
 
 /// Lists a plain disk's bucket now and brings what changed there in, as the next listing would,
@@ -2415,6 +2453,7 @@ fn tls_listener(
             let Some(admission) = Admission::enter(&server, peer.ip(), usize::MAX) else {
                 continue;
             };
+            cut_stuck(&stream, &server.limits);
             let (acceptor, sender) = (acceptor.clone(), sender.clone());
             tokio::spawn(async move {
                 if let Ok(Ok(stream)) =

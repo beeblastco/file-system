@@ -319,7 +319,7 @@ inductive Input where
   | guard (on : Bool)
   /-- A commit of `c` went in (`Disk::apply`), or bytes of a large commit frame arrived. -/
   | shipped (c now : Nat)
-  /-- A commit frame of `c` waits for room in the server's budget (`Session::room`). -/
+  /-- A request of `c`, or the answer to one, waits for room in the server's budget (`Session::room`). -/
   | stalled (c now : Nat)
   /-- The commit path's `tick`: the expiry every commit runs first. -/
   | tick (now : Nat)

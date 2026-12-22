@@ -3,10 +3,10 @@
 //! so mounts see them at once and quotas, exclude prefixes and read-only keys apply.
 
 use super::admin::{
-    ApiError, OwnerQuery, body_length, existing, now_ns, parent_ops, upload_ops, version_of,
+    ApiError, OwnerQuery, body_length, existing, now_ns, parent_ops, pieces, upload_ops, version_of,
 };
 use super::budget::SMALL_BYTES;
-use super::conn::Admission;
+use super::conn::{Admission, cut_stuck};
 use super::disk::{Change, Disk, FileView, KEY_SESSION_PREFIX, Revocation};
 use super::table::{LogOp, Refusal, Table, check_name};
 use super::{Server, is_disk_id, random_id};
@@ -18,7 +18,6 @@ use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use bytes::Bytes;
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use hyper::server::conn::http1;
@@ -80,7 +79,6 @@ const READS: [&str; 9] = [
 /// The directory the endpoint keeps uploads in progress in. It is not listed and keys under it
 /// are neither read nor written over S3.
 const RESERVED: &[u8] = b".byeol";
-const STREAM_CHUNK: u64 = 4 << 20;
 /// What a listing with `encoding-type=url` leaves as it is.
 const URL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -655,21 +653,7 @@ impl S3 for Endpoint {
             ));
         }
         let body = found.view.as_ref().map(|view| {
-            let chunks = futures_util::stream::try_unfold(
-                (disk.clone(), view.clone(), start),
-                move |(disk, view, at)| async move {
-                    if at >= end {
-                        return Ok(None);
-                    }
-                    let len = (end - at).min(STREAM_CHUNK);
-                    let data = disk
-                        .read_view(&view, at, len)
-                        .await
-                        .map_err(|refusal| std::io::Error::other(refusal.message))?;
-
-                    Ok::<_, std::io::Error>(Some((Bytes::from(data), (disk, view, at + len))))
-                },
-            );
+            let chunks = pieces(self.server.clone(), disk.clone(), view.clone(), start, end);
             StreamingBlob::wrap(SyncStream::new(chunks))
         });
 
@@ -1348,6 +1332,7 @@ pub(super) async fn serve(
         let Some(admission) = Admission::enter(&server, peer.ip(), most) else {
             continue;
         };
+        cut_stuck(&stream, &server.limits);
         let (service, tls) = (service.clone(), tls.clone());
         let admission = Mutex::new(admission);
         let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {

@@ -14,8 +14,8 @@ use crate::client::table::{
     slab_path,
 };
 use crate::proto::{
-    Attr, FileLock, HOLD, Ino, Kind, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request,
-    Response, Restored, Usage, read_claims, unix_now,
+    Attr, FileLock, HOLD, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_READ_BYTES, Node, Op, ROOT_INO,
+    Request, Response, Restored, Usage, read_claims, unix_now,
 };
 use anyhow::{Context, anyhow, bail};
 use fuser::ReplyWrite;
@@ -68,7 +68,7 @@ const RECALL_TIMEOUT: Duration = Duration::from_secs(45);
 const READER_PULL_INTERVAL: Duration = Duration::from_secs(5);
 const SHIP_INTERVAL: Duration = Duration::from_secs(1);
 /// How much one read of `prefetch` asks for.
-const PREFETCH_BYTES: u32 = 4 << 20;
+const PREFETCH_BYTES: u32 = MAX_READ_BYTES;
 const TICK: Duration = Duration::from_millis(200);
 const TOLD_TIMEOUT: Duration = Duration::from_secs(2);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(2);
