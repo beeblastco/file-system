@@ -847,15 +847,9 @@ fn status_shows_lost_lease_and_read_only() {
             .is_some()
     );
     mount.signal(libc::SIGCONT);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        let status = ask("status", &root);
-        if status["lost"] == true {
-            break status;
-        }
-        assert!(std::time::Instant::now() < deadline, "{status}");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = ask("status", &root);
+    assert_eq!(status["lost"], true, "the first answer: {status}");
+    assert_eq!(status["checked"], true);
     assert_eq!(status["read_only"], true);
     assert_eq!(status["lease"], "read-only");
     let reason = status["read_only_reason"].as_str().unwrap();
@@ -869,6 +863,45 @@ fn status_shows_lost_lease_and_read_only() {
         (&leases["whole"], &leases["writers"]),
         (&serde_json::Value::Null, &serde_json::json!([])),
         "{leases}"
+    );
+    drop(server);
+    std::thread::sleep(Duration::from_secs(1));
+    let asked = std::time::Instant::now();
+    let status = ask("status", &root);
+    assert_eq!(status["lost"], true, "{status}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "status of a lost mount took {:?} without a server",
+        asked.elapsed()
+    );
+    assert!(!mount.stop().0);
+}
+
+/// `byeol status` answers within about a second while the server does not, and says so.
+#[test]
+fn status_answers_while_the_server_does_not() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let mount = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let root = mount.path();
+    write_synced(&root.join("kept.txt"), b"shipped");
+    assert_eq!(ask("status", &root)["checked"], true);
+    drop(server);
+    fs::write(root.join("waits.txt"), "nobody takes it").unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let asked = std::time::Instant::now();
+    let status = ask("status", &root);
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(
+        (&status["checked"], &status["lost"], &status["lease"]),
+        (&false.into(), &false.into(), &"whole".into()),
+        "{status}"
     );
     assert!(!mount.stop().0);
 }

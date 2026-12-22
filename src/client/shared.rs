@@ -8,7 +8,7 @@
 //! works ahead again: a change there is shipped like one made under the whole lease, and
 //! when another mount wants the directory, `give_up` ships everything and releases it.
 
-use crate::client::link::{Link, Stats};
+use crate::client::link::{Link, Stats, Target};
 use crate::client::table::{
     Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, Xattrs, cache_path, now_ns,
     slab_path,
@@ -49,6 +49,8 @@ const CATCH_UP_PULLS: usize = 3;
 /// writer's sign of life, so this stays well under the server's grace of 5 s.
 const PULL_INTERVAL: Duration = Duration::from_secs(1);
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `byeol status` waits for the server to say how this mount stands with it.
+const CHECK_WAIT: Duration = Duration::from_secs(1);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// An unlock of every byte of a file.
 const UNLOCK_ALL: FileLock = FileLock {
@@ -101,6 +103,9 @@ pub struct Shared {
     /// Locks of released open files that the server may still hold. Every lock call gives
     /// them up first, so a lock asked after a close never meets one the close gave up.
     released: Mutex<Vec<(Ino, u64)>>,
+    /// The checks `byeol status` asked for, and the latest one that a pull answered.
+    checks: AtomicU64,
+    checked: AtomicU64,
     /// Set when the lease was lost while changes had not reached the server.
     lost: AtomicBool,
     max_dirty_bytes: u64,
@@ -113,7 +118,7 @@ pub struct Shared {
     pull_wanted: AtomicBool,
     /// True for a read-only mount and after the lease was lost.
     read_only: AtomicBool,
-    /// Why the mount is read-only, for `byeol status`.
+    /// Why the mount is read-only, for `byeol status`. Held while `read_only` and `lost` change.
     read_only_reason: Mutex<Option<String>>,
     /// The mount's extra connections, which only read file data (`--connections`).
     readers: Vec<Mutex<Link>>,
@@ -122,6 +127,8 @@ pub struct Shared {
     /// Reads waiting for the connection. The shipper lets them go first between commits.
     readers_waiting: AtomicUsize,
     reload_wanted: AtomicBool,
+    /// The seq the link's table stands at, and the link's target, for `byeol status`.
+    shown: (Arc<AtomicU64>, Target),
     ship_wanted: AtomicBool,
     pub stats: Arc<Stats>,
     table: Mutex<Table>,
@@ -210,6 +217,7 @@ impl Shared {
         notices: Sender<Stale>,
     ) -> Shared {
         let works_ahead = !table.is_shared();
+        let shown = link.shown();
 
         Shared {
             backlog: Mutex::new(Backlog {
@@ -231,6 +239,8 @@ impl Shared {
             link: Mutex::new(link),
             locked: Mutex::new(HashMap::new()),
             released: Mutex::new(Vec::new()),
+            checks: AtomicU64::new(0),
+            checked: AtomicU64::new(0),
             lost: AtomicBool::new(false),
             max_dirty_bytes: max_dirty_bytes,
             notices: notices,
@@ -242,6 +252,7 @@ impl Shared {
             reader_turn: AtomicUsize::new(0),
             readers_waiting: AtomicUsize::new(0),
             reload_wanted: AtomicBool::new(false),
+            shown: shown,
             ship_wanted: AtomicBool::new(false),
             stats: stats,
             table: Mutex::new(table),
@@ -755,21 +766,21 @@ impl Shared {
         Ok(xattrs)
     }
 
-    /// What the mount is doing, for `byeol status`.
-    /// The lease, `read_only`, its reason and `lost` change together under the link lock, so
-    /// they are read under it too.
+    /// What the mount is doing, for `byeol status`. A mount that was paused or cut off does not
+    /// know yet that another took its place, so the server is asked first, see `check`. Nothing
+    /// here waits for the link, which a request holds until the server is back.
     pub fn status(&self) -> serde_json::Value {
-        let (lease, seen, read_only, reason, lost, token_refused) = {
-            let link = lock(&self.link);
-            (
-                link.lease(),
-                link.seen(),
-                self.read_only(),
-                lock(&self.read_only_reason).clone(),
-                self.lost(),
-                link.refused_token(),
-            )
+        let checked = self.check();
+        let (read_only, reason, lost) = {
+            let reason = lock(&self.read_only_reason);
+            (self.read_only(), reason.clone(), self.lost())
         };
+        let lease = match (read_only, self.works_ahead()) {
+            (true, _) => Lease::ReadOnly,
+            (false, true) => Lease::Whole,
+            (false, false) => Lease::Shared,
+        };
+        let (seen, target) = &self.shown;
         let (loaded, unshipped, delegations) = {
             let table = self.table();
             (
@@ -786,8 +797,9 @@ impl Shared {
             "read_only": read_only,
             "read_only_reason": reason,
             "lost": lost,
-            "token_refused": token_refused,
-            "seen_seq": seen,
+            "checked": checked,
+            "token_refused": target.refused_token(),
+            "seen_seq": seen.load(Ordering::Relaxed),
             "delegations": delegations,
             "loaded_inodes": loaded,
             "unshipped_bytes": unshipped + self.in_flight_bytes.load(Ordering::Relaxed),
@@ -827,8 +839,9 @@ impl Shared {
             if to_read_only {
                 link.set_lease(Lease::ReadOnly);
                 link.set_delegated(Vec::new());
+                let mut reason = lock(&self.read_only_reason);
                 self.read_only.store(true, Ordering::Relaxed);
-                *lock(&self.read_only_reason) = Some("the token is read-only".to_string());
+                *reason = Some("the token is read-only".to_string());
             }
         }
         self.pull(&mut backlog, false);
@@ -1465,6 +1478,22 @@ impl Shared {
         shipped.is_ok()
     }
 
+    /// Asks the server with a pull whether this mount still has its place, and acts on the answer.
+    /// False when none came within `CHECK_WAIT`. A mount that lost changes never gets it back.
+    fn check(&self) -> bool {
+        let check = self.checks.fetch_add(1, Ordering::SeqCst) + 1;
+        let give_up = Instant::now() + CHECK_WAIT;
+        self.pull_soon();
+        while !self.lost() && self.checked.load(Ordering::SeqCst) < check {
+            if Instant::now() >= give_up {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        true
+    }
+
     /// The server no longer counts this mount as the writer it thinks it is: it was silent for
     /// too long while someone else wanted to write, or the server restarted. What it kept back
     /// was made on a tree that others have changed since, so it is dropped, listed in the log,
@@ -1512,12 +1541,14 @@ impl Shared {
             link.rejoin();
         } else {
             link.set_lease(Lease::ReadOnly);
+            let mut reason = lock(&self.read_only_reason);
             self.read_only.store(true, Ordering::Relaxed);
-            *lock(&self.read_only_reason) = Some(format!(
+            *reason = Some(format!(
                 "the lease was lost while {} changes had not reached the server",
                 lost.len()
             ));
             self.lost.store(true, Ordering::Relaxed);
+            drop(reason);
             eprintln!(
                 "byeol: LEASE LOST: other writers took over this disk while {} changes of this mount had \
                  not reached the server. They are dropped and the mount is now read-only:",
@@ -1559,6 +1590,7 @@ impl Shared {
     /// it recalls delegations, it gives them up. Returns true when it took in a restore this
     /// mount had not seen.
     fn pull(&self, backlog: &mut Backlog, release: bool) -> bool {
+        let check = self.checks.load(Ordering::SeqCst);
         let mut restored = false;
         if self.reload_wanted.swap(false, Ordering::Relaxed) {
             restored = self.reload(backlog);
@@ -1608,8 +1640,10 @@ impl Shared {
         if lost {
             drop(link);
             self.lose_lease(backlog);
+            self.checked.fetch_max(check, Ordering::SeqCst);
             return restored;
         }
+        self.checked.fetch_max(check, Ordering::SeqCst);
         match changes {
             Some(changes) => {
                 let (stale, missing) = self.table().adopt(changes);
@@ -2365,7 +2399,7 @@ fn read_range(file: &File, start: u64, end: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::link::{Target, TokenSource};
+    use crate::client::link::TokenSource;
     use crate::proto::{
         Audience, Claims, Kind, Node, ROOT_INO, mint_token, read_frame, unix_now, write_frame,
     };

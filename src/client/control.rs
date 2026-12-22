@@ -16,6 +16,8 @@ use std::time::Duration;
 /// How long a command waits for the mount's answer: an invalidate may reload a large table.
 /// A prefetch waits as long as it takes.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+/// A status waits for nothing that takes long: a mount that gives none is stuck.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest request line a mount reads: a token is far shorter.
 const MAX_REQUEST_BYTES: u64 = 64 << 10;
 const SPEED_TEST_ROUNDS: usize = 20;
@@ -62,7 +64,11 @@ pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
     let path = socket_path(mountpoint)?;
     let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("no byeol mount answers for {}", mountpoint.display()))?;
-    let waits = (command != "prefetch").then_some(ANSWER_TIMEOUT);
+    let waits = match command {
+        "prefetch" => None,
+        "status" => Some(STATUS_TIMEOUT),
+        _ => Some(ANSWER_TIMEOUT),
+    };
     stream.set_read_timeout(waits)?;
     let ask = Ask {
         command: command.to_string(),
@@ -71,7 +77,8 @@ pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
     };
     stream.write_all(format!("{}\n", serde_json::to_string(&ask)?).as_bytes())?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
+    let read = BufReader::new(stream).read_line(&mut line);
+    read.context("the mount gave no answer")?;
     let answer: serde_json::Value =
         serde_json::from_str(&line).context("the mount gave no answer")?;
     println!("{}", serde_json::to_string_pretty(&answer)?);
@@ -82,8 +89,8 @@ pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Opens the control socket of a mount at `mountpoint` and answers commands on a thread of its
-/// own until the mount ends. Returns the socket's path, None when it could not be made safely:
+/// Opens the control socket of a mount at `mountpoint` and answers each command on a thread of
+/// its own until the mount ends, so a long prefetch keeps no status waiting. Returns the socket's path, None when it could not be made safely:
 /// the mount then works without commands and says why.
 pub fn serve(mountpoint: &Path, shared: Arc<Shared>, mounted: Mounted) -> Option<PathBuf> {
     let opened = socket_path(mountpoint).and_then(|path| {
@@ -102,9 +109,13 @@ pub fn serve(mountpoint: &Path, shared: Arc<Shared>, mounted: Mounted) -> Option
         }
     };
     std::thread::spawn(move || {
+        let mounted = Arc::new(mounted);
         for stream in listener.incoming().flatten() {
-            let answer = answer(&stream, &shared, &mounted);
-            let _ = (&stream).write_all(format!("{answer}\n").as_bytes());
+            let (shared, mounted) = (Arc::clone(&shared), Arc::clone(&mounted));
+            std::thread::spawn(move || {
+                let answer = answer(&stream, &shared, &mounted);
+                let _ = (&stream).write_all(format!("{answer}\n").as_bytes());
+            });
         }
     });
 

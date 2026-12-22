@@ -120,7 +120,7 @@ pub struct Link {
     /// When to look in the token file for a token that replaces `token`. None for a fixed token.
     renew_at: Option<Instant>,
     /// The seq of the disk that the table of this mount stands at.
-    seen: u64,
+    seen: Arc<AtomicU64>,
     stats: Arc<Stats>,
     stream: Option<Box<dyn Stream>>,
     target: Target,
@@ -173,7 +173,7 @@ impl Link {
             reader: reader,
             lease: welcome.lease,
             renew_at: target.renew_at(&token),
-            seen: 0,
+            seen: Arc::default(),
             stats: stats,
             stream: Some(stream),
             target: target,
@@ -184,7 +184,7 @@ impl Link {
 
     /// True while the table stands before a seq that an answer to a commit showed.
     pub fn behind(&self) -> bool {
-        self.seen < self.heard
+        self.seen() < self.heard
     }
 
     /// Tells the server the mount is over and waits up to `BYE_WAIT` for it to close the
@@ -254,9 +254,9 @@ impl Link {
     /// committed in between: the mount then has to pull before its table stands at that seq.
     pub fn follow(&mut self, seq: u64) -> bool {
         self.heard = self.heard.max(seq);
-        let in_step = self.lease == Lease::Whole || seq <= self.seen + 1;
+        let in_step = self.lease == Lease::Whole || seq <= self.seen() + 1;
         if in_step {
-            self.seen = self.seen.max(seq);
+            self.seen.fetch_max(seq, Ordering::Relaxed);
         }
 
         in_step
@@ -265,11 +265,6 @@ impl Link {
     /// Refuses a token for another disk or session than this mount's.
     pub fn check_session(&self, token: &str) -> anyhow::Result<()> {
         self.target.check_session(token)
-    }
-
-    /// Why the token the source holds is not used, None when it is.
-    pub fn refused_token(&self) -> Option<String> {
-        self.target.refused_token()
     }
 
     pub fn delegated(&self) -> &[Ino] {
@@ -300,11 +295,16 @@ impl Link {
 
     /// Notes that the table now stands at `seq`, after a pull or a reload.
     pub fn saw(&mut self, seq: u64) {
-        self.seen = seq;
+        self.seen.store(seq, Ordering::Relaxed);
     }
 
     pub fn seen(&self) -> u64 {
-        self.seen
+        self.seen.load(Ordering::Relaxed)
+    }
+
+    /// What `byeol status` shows of this link, read without waiting for a request on it.
+    pub fn shown(&self) -> (Arc<AtomicU64>, Target) {
+        (Arc::clone(&self.seen), self.target.clone())
     }
 
     /// Notes the delegations this mount holds or has not released yet.
@@ -369,7 +369,7 @@ impl Link {
             })?;
         let mut stream = open(&self.target).map_err(Failure::Retry)?;
         let held = self.lease == Lease::Whole || !self.delegated.is_empty();
-        let resume_at = held.then_some(self.seen);
+        let resume_at = held.then_some(self.seen());
         let welcome = hello(
             &mut stream,
             &self.target,
