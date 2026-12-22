@@ -1326,6 +1326,9 @@ fn no_inode() -> Attr {
 pub fn write_back(root: &Path) -> Result<(), Errno> {
     let dir =
         std::fs::File::open(root).map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?;
+    if crate::server::fault("hang-syncfs") {
+        std::thread::sleep(Duration::from_secs(12));
+    }
     match unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&dir)) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()

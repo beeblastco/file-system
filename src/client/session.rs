@@ -412,6 +412,9 @@ impl Session {
             match (unmount(&self.point, false), force) {
                 (Ok(()), _) => {}
                 (Err(_), true) => self.quit()?,
+                // It may be the mount itself, in a sync that is not over yet.
+                (Err(_), false)
+                    if users(&self.point).is_empty() && rest(self.deadline, &mut self.nap) => {}
                 (Err(error), false) => {
                     let why = format!("in use: {error:#}");
                     return Err(Stop(Outcome::InUse, "up", why));
@@ -804,9 +807,17 @@ fn mounts() -> anyhow::Result<HashMap<String, bool>> {
 /// mount, as far as this user may look. Without this process.
 fn users(point: &Path) -> Vec<User> {
     let me = std::process::id() as i32;
+    let same = |file: std::io::Result<std::fs::Metadata>| {
+        Some((file.as_ref().ok()?.dev(), file.ok()?.ino()))
+    };
+    let alive = beside(point).ok().map(|(_, folder)| folder.join(ALIVE));
+    let alive = alive.and_then(|alive| same(alive.metadata()));
+    // The mount has its lock as its stdin, and opens its own mount point to have the kernel sync.
+    let mount =
+        |pid: i32| alive.is_some() && same(std::fs::metadata(format!("/proc/{pid}/fd/0"))) == alive;
 
     processes()
-        .filter(|pid| *pid != me && uses(*pid, point))
+        .filter(|pid| *pid != me && uses(*pid, point) && !mount(*pid))
         .map(|pid| User {
             pid: pid,
             command: std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -844,7 +855,7 @@ fn uses(pid: i32, point: &Path) -> bool {
 }
 
 /// Stops who uses the mount: SIGTERM, and SIGKILL half-way to `deadline`. Never the processes
-/// this one runs under. The mount itself uses nothing in it.
+/// this one runs under, nor the mount, which `users` leaves out.
 fn end_users(point: &Path, deadline: Instant) {
     let kill_at = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
     let spared = ancestors();

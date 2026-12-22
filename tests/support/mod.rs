@@ -215,16 +215,24 @@ impl Server {
                 .arg("--tls-key")
                 .arg(&key);
         }
-        let server = Server {
+        let mut server = Server {
             admin: admin,
             cert: tls.then_some(cert),
             child: command.spawn().unwrap(),
             _dir: dir,
             mounts: mounts,
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while server.api("PUT", "/v1/disks/main?mode=511", None).is_none() {
-            assert!(Instant::now() < deadline, "the server did not come up");
+            // Another test's connection may have taken a port since it was picked.
+            if let Some(ended) = server.child.try_wait().unwrap() {
+                eprintln!("the server ended ({ended}) before it answered, starting another");
+                return Server::start(tls);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server runs and does not answer"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
 

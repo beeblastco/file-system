@@ -1373,6 +1373,7 @@ impl Shared {
                     start,
                     end,
                     append,
+                    ..
                 } => {
                     if *append && !ops.is_empty() && bytes + (end - start) as usize > COMMIT_BYTES {
                         break;
@@ -1435,6 +1436,7 @@ impl Shared {
         let mut table = self.table();
         for item in backlog.items.drain(..done) {
             if let Item::Data {
+                id,
                 ino,
                 start,
                 end,
@@ -1443,17 +1445,17 @@ impl Shared {
             } = item
             {
                 confirmed += end - start;
-                table.sent(ino, start, end);
+                table.sent(ino, id, end);
                 if append {
                     appended.push((ino, start));
                 }
             }
         }
-        if let Some(Item::Data { ino, start, .. }) = backlog.items.front_mut()
+        if let Some(Item::Data { id, ino, start, .. }) = backlog.items.front_mut()
             && partial > *start
         {
             confirmed += partial - *start;
-            table.sent(*ino, *start, partial);
+            table.sent(*ino, *id, partial);
             *start = partial;
         }
         drop(table);
@@ -1477,12 +1479,16 @@ impl Shared {
             if let (
                 false,
                 Item::Data {
-                    ino, start, end, ..
+                    id,
+                    ino,
+                    start,
+                    end,
+                    ..
                 },
             ) = (keep, item)
             {
                 dropped += end - start;
-                table.sent(*ino, *start, *end);
+                table.sent(*ino, *id, *end);
             }
 
             keep
@@ -1668,11 +1674,8 @@ impl Shared {
                 .collect();
             table.disown(&made);
             for item in &backlog.items {
-                if let Item::Data {
-                    ino, start, end, ..
-                } = item
-                {
-                    table.sent(*ino, *start, *end);
+                if let Item::Data { id, ino, end, .. } = item {
+                    table.sent(*ino, *id, *end);
                 }
             }
 

@@ -55,7 +55,9 @@ pub enum Item {
     /// Bytes `start..end` of file `ino`, read when the commit is built: from the slab when
     /// `slab` says where byte 0 of the file sits in it, else from the cache file of `ino`.
     /// With `append` they go to the end of the file as the server has it, in one commit.
+    /// `id` tells it from any other, for `Table::sent`.
     Data {
+        id: u64,
         ino: Ino,
         slab: Option<u64>,
         start: u64,
@@ -185,6 +187,8 @@ pub struct Table {
     /// Dirty bytes that `take` has not handed to the shipper yet.
     unshipped_bytes: u64,
     read_ahead: u64,
+    /// The id of the latest item `take` handed over.
+    last_item: u64,
     /// Counts reads, so the cache can tell which file was used last.
     tick: u64,
 }
@@ -212,9 +216,9 @@ struct FileState {
     /// A directory that names the file, to find the files likely read next. 0 when unknown.
     home: Ino,
     present: Ranges,
-    /// What `take` handed over and the server has not confirmed, one range per item, oldest
-    /// first. The shipper reads these bytes from the cache when it builds the commit.
-    sending: Vec<(u64, u64)>,
+    /// What `take` handed over and the server has not confirmed: the id and the range of each
+    /// item. The shipper reads these bytes from the cache when it builds the commit.
+    sending: Vec<(u64, u64, u64)>,
     /// Where the whole file sits in the slab, while it was written once and never changed.
     slab_at: Option<u64>,
     /// The smallest size since the last `take`, when the file was cut.
@@ -234,7 +238,7 @@ impl FileState {
     /// in the cache as they were written.
     fn unsent(&self) -> Ranges {
         let mut unsent = self.dirty.clone();
-        for (start, end) in &self.sending {
+        for (_, start, end) in &self.sending {
             unsent.insert(*start, *end);
         }
 
@@ -298,6 +302,7 @@ impl Table {
             lost: BTreeMap::new(),
             unshipped_bytes: 0,
             read_ahead: DEFAULT_READ_AHEAD,
+            last_item: 0,
             tick: 0,
         };
         for bucket in 0..256 {
@@ -1365,8 +1370,10 @@ impl Table {
                 }
                 for (start, end) in file.appends.drain(..) {
                     file.dirty.remove(start, end);
-                    file.sending.push((start, end));
+                    self.last_item += 1;
+                    file.sending.push((self.last_item, start, end));
                     items.push(Item::Data {
+                        id: self.last_item,
                         ino: ino,
                         slab: None,
                         start: start,
@@ -1375,8 +1382,10 @@ impl Table {
                     });
                 }
                 for (start, end) in file.dirty.take() {
-                    file.sending.push((start, end));
+                    self.last_item += 1;
+                    file.sending.push((self.last_item, start, end));
                     items.push(Item::Data {
+                        id: self.last_item,
                         ino: ino,
                         slab: file.slab_at,
                         start: start,
@@ -1399,19 +1408,20 @@ impl Table {
         (items, std::mem::take(&mut self.unshipped_bytes))
     }
 
-    /// The server has bytes `start..end` of an item `take` handed over, or the item was dropped:
-    /// from now on the server says what they are. A part of an item is its front.
-    pub fn sent(&mut self, ino: Ino, start: u64, end: u64) {
+    /// The server has the bytes of item `id` of file `ino` up to `end`, or the item was dropped:
+    /// from now on the server says what they are.
+    pub fn sent(&mut self, ino: Ino, id: u64, end: u64) {
         let Ok(file) = self.file(ino) else {
             return;
         };
-        let Some(index) = file.sending.iter().position(|item| item.0 == start) else {
-            return;
-        };
-        match file.sending[index].1 > end {
-            true => file.sending[index].0 = end,
-            false => drop(file.sending.remove(index)),
-        }
+        file.sending.retain_mut(|item| {
+            let kept = item.0 != id || item.2 > end;
+            if item.0 == id {
+                item.1 = item.1.max(end);
+            }
+
+            kept
+        });
     }
 
     /// Lists a directory with the entries the server sent: name and node of each, as one seq
@@ -2073,8 +2083,8 @@ impl Table {
             }
             file.appends.clear();
             file.sending.retain_mut(|item| {
-                item.1 = item.1.min(size);
-                item.0 < item.1
+                item.2 = item.2.min(size);
+                item.1 < item.2
             });
             let dropped = file.dirty.truncate(size);
             self.unshipped_bytes -= dropped;
@@ -2273,7 +2283,7 @@ mod tests {
         let mine = table.create(ROOT_INO, b"mine", &file(), None).unwrap().attr;
         table.write(mine.ino, 0, &[1u8; 100]).unwrap();
         table.take();
-        table.sent(mine.ino, 0, 100);
+        table.sent(mine.ino, 1, 100);
         table.set_shared(true);
         table.write(mine.ino, 40, &[2u8; 20]).unwrap();
 
@@ -2491,7 +2501,7 @@ mod tests {
         let attr = table.create(ROOT_INO, b"same", &file(), None).unwrap().attr;
         table.write(attr.ino, 0, &[1u8; 64]).unwrap();
         table.take();
-        table.sent(attr.ino, 0, 64);
+        table.sent(attr.ino, 1, 64);
         table.set_shared(true);
         let now = table.attr(attr.ino).unwrap();
         let theirs = Changed {
@@ -2544,6 +2554,50 @@ mod tests {
         std::fs::remove_dir_all(&table.cache_dir).unwrap();
     }
 
+    /// A file cut and written again while what it held before is still on its way: that being
+    /// confirmed says nothing about the new bytes, which start at the same place.
+    #[test]
+    fn a_confirmed_item_does_not_release_a_later_one_at_the_same_place() {
+        for append in [false, true] {
+            let mut table = table(&format!("again-{append}"));
+            table.set_shared(true);
+            let made = table.create(ROOT_INO, b"log", &file(), Some(5));
+            let ino = made.unwrap().attr.ino;
+            let write = |table: &mut Table, byte: u8| match append {
+                true => table.append(ino, &[byte; 32]).unwrap(),
+                false => table.write(ino, 0, &[byte; 32]).unwrap(),
+            };
+            let data = |items: Vec<Item>| {
+                let mut items = items.into_iter();
+                items
+                    .find(|item| matches!(item, Item::Data { .. }))
+                    .unwrap()
+            };
+            write(&mut table, 1);
+            let old = data(table.take().0);
+            let cut = Change {
+                size: Some(0),
+                ..Change::default()
+            };
+            table.set_attr(ino, &cut, true).unwrap();
+            write(&mut table, 2);
+            let new = data(table.take().0);
+            let sent = |table: &mut Table, item: &Item| match item {
+                Item::Data { id, end, .. } => table.sent(ino, *id, *end),
+                Item::Meta(_) => panic!("no data"),
+            };
+            sent(&mut table, &old);
+            table.forget_cached();
+            table.fill(ino, 0, 32, &[3u8; 32]).unwrap();
+            let kept = table.read_local(ino, 0, 32).unwrap();
+            assert_eq!(kept, Some(vec![2u8; 32]), "append: {append}");
+            sent(&mut table, &new);
+            table.forget_cached();
+            assert_eq!(table.read_local(ino, 0, 32).unwrap(), None);
+            std::fs::remove_dir_all(&table.cache_dir).unwrap();
+        }
+    }
+
     /// Bytes `take` handed over stay in the cache as this mount wrote them until the server has
     /// them, whatever another mount wrote there, a fill brings or the cache drops.
     #[test]
@@ -2555,7 +2609,7 @@ mod tests {
             let ino = made.unwrap().attr.ino;
             table.write(ino, 0, &[1u8; 64]).unwrap();
             table.take();
-            table.sent(ino, 0, 64);
+            table.sent(ino, 1, 64);
             match append {
                 true => table.append(ino, &[2u8; 32]).unwrap(),
                 false => table.write(ino, 64, &[2u8; 32]).unwrap(),
@@ -2601,7 +2655,7 @@ mod tests {
             assert_eq!(table.attr(ino).unwrap().size, 104);
             kept(&mut table);
 
-            table.sent(ino, 64, 96);
+            table.sent(ino, 2, 96);
             table.forget_cached();
             assert_eq!(table.read_local(ino, 64, 32).unwrap(), None);
             std::fs::remove_dir_all(&table.cache_dir).unwrap();
@@ -2730,6 +2784,7 @@ mod tests {
         let (items, bytes) = table.take();
         assert_eq!(bytes, 5);
         assert!(items.contains(&Item::Data {
+            id: 1,
             ino: new.ino,
             slab: Some(3),
             start: 0,

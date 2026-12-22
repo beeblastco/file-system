@@ -823,6 +823,38 @@ fn a_revoked_mount_that_holds_nothing_is_replaced() {
     assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
 }
 
+/// A mount that is itself at work in its mount point is no user of it: `--stop-users` leaves it
+/// alone while it cannot save. As root only: another user cannot see what the mount has open.
+#[test]
+fn stop_users_spares_the_mount_itself() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    let mut up = sandbox.command("up", "one", &["--timeout", "20"]);
+    assert!(
+        up.env("BYEOL_FAULT", "hang-syncfs")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fs::read_dir(sandbox.point()).unwrap().count(), 0);
+    let mount = sandbox.pid();
+    sandbox.proxy.cut();
+    fs::write(sandbox.point().join("held.txt"), "held").unwrap();
+    // The mount now has its own mount point open, in a sync that does not end.
+    assert_eq!(sandbox.run("flush", &["--timeout", "0.5"]).0, RETRY);
+    let (code, answer) = sandbox.run("down", &["--stop-users", "0.5", "--timeout", "1"]);
+    assert_eq!((code, sandbox.pid()), (RETRY, mount), "{answer}");
+    let (code, answer) = sandbox.run("down", &["--timeout", "1"]);
+    assert_eq!((code, sandbox.pid()), (RETRY, mount), "{answer}");
+    sandbox.proxy.join();
+    let (code, answer) = sandbox.run("down", &["--timeout", "25"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+    assert!(sandbox.on_server("held.txt"));
+}
+
 /// `--discard` gives up nothing that can still be saved, also of a mount in use, and nothing but
 /// it ends a frozen mount.
 #[test]
