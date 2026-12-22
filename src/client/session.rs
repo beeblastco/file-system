@@ -700,8 +700,8 @@ impl Session {
         std::fs::rename(&part, self.folder.join(name))
     }
 
-    /// Removes the mount point and the folder of a mount that is down. The lock's file goes last:
-    /// who waits for it finds it gone and starts over.
+    /// Removes the mount point and the folder of a mount that is down, the lock's file last: who
+    /// waits for it finds the folder gone and starts over.
     fn clear(self) -> anyhow::Result<()> {
         gone(std::fs::remove_dir(&self.point)).with_context(|| {
             format!(
@@ -717,9 +717,12 @@ impl Session {
                 false => {}
             }
         }
-        std::fs::remove_file(self.folder.join(LOCK))?;
+        // Out of the way first: whoever opens the lock meanwhile would keep the folder there.
+        let gone = self.folder.with_extension("byeol-gone");
+        let _ = std::fs::remove_dir_all(&gone);
+        std::fs::rename(&self.folder, &gone)?;
 
-        std::fs::remove_dir(&self.folder).context("someone mounts here again")
+        Ok(std::fs::remove_dir_all(&gone)?)
     }
 }
 
