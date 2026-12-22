@@ -23,6 +23,7 @@ import Byeol.Identity
 import Byeol.Replace
 import Byeol.Hold
 import Byeol.Turns
+import Byeol.Session
 import Byeol.Listing
 
 /-!
@@ -1002,6 +1003,23 @@ theorem L_splits_grow_past_a_cap :
     (Locks.setLock held (lk 1 0 4 5 true) true 0).held.length = 2 ∧
       (Locks.request 1 10 false held (lk 1 0 4 5 true) true 0).held = held.held ∧
       (Locks.request 1 10 false held (lk 1 0 0 9 true) true 0).held = [] := by
+  decide
+
+/-! ### A mount that keeps no mark -/
+
+/-- As the shell scripts had it: a write leaves no trace outside the mount. -/
+def markless (s : Session.State) : Session.Input → Session.State
+  | .write => { s with held := s.held || s.alive }
+  | i => Session.step s i
+
+/-- Killed with a change held back it answers `saved`. With the mark it does not, and once a
+command found it dead there is a notice. -/
+theorem M_without_a_mark_a_kill_looks_saved :
+    let inputs : List Session.Input := [.start, .write, .die, .settle]
+    let without := inputs.foldl markless {}
+    (Session.saved without = true ∧ without.gone = true) ∧
+      Session.saved (Session.run {} inputs) = false ∧
+      (Session.run {} inputs).notice = true := by
   decide
 
 end Byeol.Controls

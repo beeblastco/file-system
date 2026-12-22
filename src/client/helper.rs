@@ -261,7 +261,7 @@ fn mounted(mountpoint: &Path, source: &str) -> bool {
 }
 
 /// `text` as mountinfo writes it: space, tab, newline and backslash as octal escapes.
-fn octal(text: &str) -> String {
+pub fn octal(text: &str) -> String {
     text.replace('\\', "\\134")
         .replace(' ', "\\040")
         .replace('\t', "\\011")

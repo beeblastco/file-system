@@ -1,0 +1,821 @@
+//! `byeol session`: every state a sandbox's mount can be in times every command, against the
+//! real server through a proxy that can be cut, and the races between commands. The table in
+//! `every_state_times_every_command` is the one in docs/session.md.
+//! Needs /dev/fuse, curl, and fusermount3 when not run as root.
+
+mod support;
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use support::Server;
+
+const DONE: i32 = 0;
+const LOST: i32 = 3;
+const IN_USE: i32 = 4;
+const RETRY: i32 = 5;
+const NEEDS_ROOT: i32 = 6;
+const FAILED: i32 = 7;
+fn far() -> u64 {
+    byeol::proto::unix_now() + 3600
+}
+
+/// Forwards TCP to the server until it is cut, and again once it is joined.
+struct Proxy {
+    address: String,
+    cut: Arc<AtomicBool>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+/// One sandbox: a mount point in a directory of its own.
+struct Sandbox<'a> {
+    dir: tempfile::TempDir,
+    proxy: Proxy,
+    server: &'a Server,
+    user: Option<Child>,
+}
+
+impl Proxy {
+    fn start(upstream: String) -> Proxy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = Proxy {
+            address: listener.local_addr().unwrap().to_string(),
+            cut: Arc::default(),
+            streams: Arc::default(),
+        };
+        let (cut, streams) = (Arc::clone(&proxy.cut), Arc::clone(&proxy.streams));
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let mut open = streams.lock().unwrap();
+                if cut.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let server = TcpStream::connect(&upstream).unwrap();
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+                    });
+                }
+                open.extend([client, server]);
+            }
+        });
+
+        proxy
+    }
+
+    fn cut(&self) {
+        let mut open = self.streams.lock().unwrap();
+        self.cut.store(true, Ordering::SeqCst);
+        for stream in open.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn join(&self) {
+        self.cut.store(false, Ordering::SeqCst);
+    }
+}
+
+impl<'a> Sandbox<'a> {
+    fn new(server: &'a Server) -> Sandbox<'a> {
+        Sandbox {
+            dir: tempfile::tempdir().unwrap(),
+            proxy: Proxy::start(server.mounts.clone()),
+            server: server,
+            user: None,
+        }
+    }
+
+    fn point(&self) -> PathBuf {
+        self.dir.path().join("work space")
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.dir.path().join(".work space.byeol")
+    }
+
+    /// Runs a session command on the mount point: its exit code and its JSON.
+    fn run(&self, command: &str, extra: &[&str]) -> (i32, Value) {
+        self.run_as(command, "one", extra)
+    }
+
+    fn run_as(&self, command: &str, sub: &str, extra: &[&str]) -> (i32, Value) {
+        let output = self.command(command, sub, extra).output().unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+
+        (
+            output.status.code().unwrap(),
+            serde_json::from_str(&printed).unwrap_or_else(|_| panic!("{output:?}")),
+        )
+    }
+
+    fn command(&self, command: &str, sub: &str, extra: &[&str]) -> Command {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        run.args(["session", command, "--json", "--timeout", "2.5"]);
+        if command == "up" {
+            run.args(["--server", &self.proxy.address]);
+            run.env("BYEOL_TOKEN", self.server.token_for(sub, far()));
+        }
+        run.args(extra).arg(self.point());
+
+        run
+    }
+
+    fn up(&self) {
+        let (code, answer) = self.run("up", &["--timeout", "20"]);
+        assert_eq!(code, DONE, "{answer}");
+        assert_eq!(answer["state"], "up");
+        // Listed, the root takes new files while the server is away.
+        assert!(fs::read_dir(self.point()).unwrap().count() < 1000);
+    }
+
+    /// The mount process: the one that holds the lock on `alive`, which nothing but a test asks.
+    fn pid(&self) -> i32 {
+        let folder = self.folder();
+        let found = fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+            let line = fs::read(entry.path().join("cmdline")).ok()?;
+            let line = String::from_utf8_lossy(&line).into_owned();
+            let ours = line.contains("\0mount\0") && line.contains(folder.to_str()?);
+
+            ours.then_some(pid)
+        });
+
+        found.unwrap_or(0)
+    }
+
+    fn signal(&self, signal: i32) {
+        let pid = self.pid();
+        assert!(pid > 0, "no mount runs");
+        unsafe { libc::kill(pid, signal) };
+    }
+
+    fn kill(&self) {
+        let pid = self.pid();
+        self.signal(libc::SIGKILL);
+        wait("the mount to die", || {
+            fs::read(format!("/proc/{pid}/cmdline")).map_or(true, |line| line.is_empty())
+        });
+    }
+
+    fn unmount_lazily(&self) {
+        assert!(detach(&self.point()));
+    }
+
+    fn on_server(&self, name: &str) -> bool {
+        self.server.read(&format!("/{name}")).is_some()
+    }
+
+    fn mark(&self) -> bool {
+        fs::read(self.folder().join("mark")).unwrap() == b"1"
+    }
+}
+
+impl Drop for Sandbox<'_> {
+    fn drop(&mut self) {
+        if let Some(mut user) = self.user.take() {
+            let _ = (user.kill(), user.wait());
+        }
+        if self.folder().exists() && self.pid() > 0 {
+            self.signal(libc::SIGKILL);
+        }
+        detach(&self.point());
+    }
+}
+
+/// Also where there is no fusermount3, as root.
+fn detach(point: &Path) -> bool {
+    [["fusermount3", "-uz"], ["umount", "-l"]]
+        .iter()
+        .any(|[program, flag]| {
+            let run = Command::new(program)
+                .arg(flag)
+                .arg(point)
+                .stderr(Stdio::null())
+                .status();
+
+            run.is_ok_and(|status| status.success())
+        })
+}
+
+fn wait(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(Instant::now() < deadline, "waited in vain for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn no_fuse() -> bool {
+    !Path::new("/dev/fuse").exists()
+}
+
+/// Brings a sandbox into `state`, with the file `name` written last. A state that ends in
+/// `unsent` holds that file back from the server, every other one has it saved.
+fn bring<'a>(state: &str, server: &'a Server, name: &str) -> Sandbox<'a> {
+    let mut sandbox = Sandbox::new(server);
+    if state == "never mounted" {
+        return sandbox;
+    }
+    sandbox.up();
+    let file = sandbox.point().join(name);
+    let (how, held) = match state.strip_suffix(", unsent") {
+        Some(how) => (how, true),
+        None => (state, false),
+    };
+    if held {
+        sandbox.proxy.cut();
+    }
+    fs::write(&file, name).unwrap();
+    if !held && how != "just wrote" {
+        assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
+        assert!(!sandbox.mark(), "a flush leaves no mark");
+    }
+    match how {
+        "cut off" => sandbox.proxy.cut(),
+        "killed" => sandbox.kill(),
+        "restarted" => {
+            sandbox.kill();
+            sandbox.unmount_lazily();
+        }
+        "frozen" => sandbox.signal(libc::SIGSTOP),
+        "busy" => {
+            let mut user = Command::new("sleep");
+            user.arg("600").current_dir(sandbox.point());
+            sandbox.user = Some(user.spawn().unwrap());
+        }
+        "unmounted by hand" => sandbox.unmount_lazily(),
+        "lost its place" => {
+            sandbox.signal(libc::SIGSTOP);
+            sandbox.proxy.join();
+            let clients = server.api("GET", "/v1/disks/main/clients", None).unwrap();
+            let clients: Value = serde_json::from_slice(&clients).unwrap();
+            for client in clients["clients"].as_array().unwrap() {
+                let release = serde_json::json!({ "client": client["client"] });
+                server.post_json("/v1/disks/main/leases/release", &release);
+            }
+            // Another writer moves the disk on, so the mount cannot come back as it was.
+            assert!(server.put("/other.txt", b"by another writer"));
+            sandbox.signal(libc::SIGCONT);
+        }
+        _ => {}
+    }
+
+    sandbox
+}
+
+/// The table. Exit code and state for `status`, `flush`, `up` and `down`, each on a mount
+/// brought into the state anew. `notice` is whether a loss is told.
+#[test]
+fn every_state_times_every_command() {
+    if no_fuse() {
+        return;
+    }
+    let commands = ["status", "flush", "up", "down"];
+    type Cell = (i32, &'static str);
+    let table: [(&str, [Cell; 4], bool); 15] = [
+        (
+            "never mounted",
+            [(DONE, "down"), (DONE, "down"), (DONE, "up"), (DONE, "down")],
+            false,
+        ),
+        (
+            "idle",
+            [(DONE, "up"), (DONE, "up"), (DONE, "up"), (DONE, "down")],
+            false,
+        ),
+        (
+            "just wrote",
+            [(DONE, "up"), (DONE, "up"), (DONE, "up"), (DONE, "down")],
+            false,
+        ),
+        (
+            "busy",
+            [(DONE, "up"), (DONE, "up"), (DONE, "up"), (IN_USE, "up")],
+            false,
+        ),
+        (
+            "cut off",
+            [
+                (RETRY, "cut off"),
+                (DONE, "up"),
+                (RETRY, "cut off"),
+                (DONE, "down"),
+            ],
+            false,
+        ),
+        (
+            "cut off, unsent",
+            [
+                (RETRY, "cut off"),
+                (RETRY, "silent"),
+                (RETRY, "cut off"),
+                (RETRY, "silent"),
+            ],
+            false,
+        ),
+        (
+            "lost its place, unsent",
+            [(LOST, "lost"), (LOST, "dead"), (DONE, "up"), (LOST, "down")],
+            true,
+        ),
+        (
+            "killed",
+            [(DONE, "dead"), (DONE, "dead"), (DONE, "up"), (DONE, "down")],
+            false,
+        ),
+        (
+            "killed, unsent",
+            [(LOST, "dead"), (LOST, "dead"), (DONE, "up"), (LOST, "down")],
+            true,
+        ),
+        (
+            "restarted",
+            [(DONE, "down"), (DONE, "down"), (DONE, "up"), (DONE, "down")],
+            false,
+        ),
+        (
+            "restarted, unsent",
+            [(LOST, "down"), (LOST, "down"), (DONE, "up"), (LOST, "down")],
+            true,
+        ),
+        (
+            "frozen",
+            [
+                (RETRY, "silent"),
+                (RETRY, "silent"),
+                (RETRY, "silent"),
+                (RETRY, "silent"),
+            ],
+            false,
+        ),
+        (
+            "frozen, unsent",
+            [
+                (RETRY, "silent"),
+                (RETRY, "silent"),
+                (RETRY, "silent"),
+                (RETRY, "silent"),
+            ],
+            false,
+        ),
+        (
+            "unmounted by hand",
+            [(DONE, "down"), (DONE, "down"), (DONE, "up"), (DONE, "down")],
+            false,
+        ),
+        (
+            "unmounted by hand, unsent",
+            [
+                (RETRY, "sending"),
+                (RETRY, "sending"),
+                (RETRY, "sending"),
+                (RETRY, "sending"),
+            ],
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (row, (state, cells, notice)) in table.into_iter().enumerate() {
+        for (command, (code, after)) in commands.into_iter().zip(cells) {
+            let server = Server::start(false);
+            let name = format!("{row}-{command}.txt");
+            let sandbox = bring(state, &server, &name);
+            if state == "unmounted by hand" {
+                wait("the mount to end", || sandbox.pid() == 0);
+            }
+            let dead = state.starts_with("killed") || state.starts_with("restarted");
+            // The server gives a killed writer 5 s to come back before the next one gets in.
+            let patience = match dead && command == "up" {
+                true => "20",
+                false => "2.5",
+            };
+            if dead {
+                sandbox.proxy.join();
+            }
+            let began = Instant::now();
+            let (got, answer) = sandbox.run(command, &["--timeout", patience]);
+            let took = began.elapsed().as_millis();
+            println!(
+                "{state} | {command} | {got} {} | {took} ms",
+                answer["state"]
+            );
+            let told = !answer["notice"].is_null();
+            // The mark left by a write that is on its way says so; nobody is told it is saved.
+            let honest =
+                !(answer["saved"] == true && (sandbox.folder().exists() && sandbox.mark()));
+            if (got, answer["state"].as_str()) != (code, Some(after))
+                || (told != notice && answer["state"] != "lost")
+                || !honest
+            {
+                wrong.push(format!("{state} | {command}: {got} {answer}"));
+            }
+            let there = state == "never mounted" || sandbox.on_server(&name);
+            let claimed = answer["saved"] == true || ["flush", "down"].contains(&command);
+            if got == DONE && claimed && !there && !told {
+                wrong.push(format!(
+                    "{state} | {command}: said nothing of {name}, which is gone"
+                ));
+            }
+            // What a command could not save it left alone: it is saved once that is possible.
+            if got == RETRY {
+                sandbox.proxy.join();
+                if state.starts_with("frozen") {
+                    sandbox.signal(libc::SIGCONT);
+                }
+                let (code, answer) = sandbox.run("down", &["--timeout", "20"]);
+                if code != DONE || answer["saved"] != true || !sandbox.on_server(&name) {
+                    wrong.push(format!("{state} | {command}, then down: {code} {answer}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A mount of another sandbox (a copied disk or a fork) is replaced once it saved what it held,
+/// and left alone while it cannot.
+#[test]
+fn a_mount_of_another_session_saves_first() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    sandbox.up();
+    let first = sandbox.pid();
+    sandbox.proxy.cut();
+    fs::write(sandbox.point().join("held.txt"), "held").unwrap();
+    let (code, answer) = sandbox.run_as("up", "two", &[]);
+    assert_eq!((code, sandbox.pid()), (RETRY, first), "{answer}");
+    sandbox.proxy.join();
+    let (code, answer) = sandbox.run_as("up", "two", &["--timeout", "20"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+    assert_ne!(sandbox.pid(), first);
+    assert_eq!(fs::read(sandbox.point().join("held.txt")).unwrap(), b"held");
+    // Connected, with changes not sent yet at every replacement.
+    for round in 0..5 {
+        let name = format!("fresh-{round}.txt");
+        fs::write(sandbox.point().join(&name), "x").unwrap();
+        let sub = if round % 2 == 0 { "three" } else { "two" };
+        let (code, answer) = sandbox.run_as("up", sub, &["--timeout", "20"]);
+        assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+        assert!(sandbox.on_server(&name), "{name} is gone");
+    }
+}
+
+/// Beside another writer the mark covers what an open file holds back, and a kill then is a loss.
+#[test]
+fn a_shared_mount_marks_what_an_open_file_holds() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let (sandbox, other) = (Sandbox::new(&server), Sandbox::new(&server));
+    sandbox.up();
+    other.up();
+    let file = fs::File::create(sandbox.point().join("log")).unwrap();
+    wait("a clean start", || !sandbox.mark());
+    sandbox.proxy.cut();
+    std::io::Write::write_all(&mut &file, b"a line nobody sent").unwrap();
+    let marked = sandbox.mark();
+    // Before the asserts: a close would wait for the server.
+    sandbox.kill();
+    drop(file);
+    assert!(marked);
+    let (code, answer) = sandbox.run("flush", &[]);
+    assert_eq!((code, &answer["saved"]), (LOST, &false.into()), "{answer}");
+    assert_eq!(other.run("down", &[]).0, DONE);
+}
+
+/// A loss is told on every `up` until it is acknowledged, a later loss is not acknowledged with
+/// it, and `down --clear` tells it one last time.
+#[test]
+fn a_loss_is_told_until_someone_read_it() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("killed, unsent", &server, "gone.txt");
+    sandbox.proxy.join();
+    let (code, told) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!(
+        (code, &told["saved"], &told["lost"]),
+        (DONE, &false.into(), &true.into())
+    );
+    let (_, again) = sandbox.run("up", &[]);
+    assert_eq!(again["notice"], told["notice"]);
+    let first = told["notice"]["id"].to_string();
+    let file = fs::File::create(sandbox.point().join("gone too.txt")).unwrap();
+    sandbox.proxy.cut();
+    std::io::Write::write_all(&mut &file, b"x").unwrap();
+    sandbox.kill();
+    drop(file);
+    sandbox.proxy.join();
+    assert_eq!(sandbox.run("flush", &[]).0, LOST);
+    let (_, second) = sandbox.run("up", &["--timeout", "20", "--ack", &first]);
+    let second = &second["notice"]["id"];
+    assert!(second.as_u64() > told["notice"]["id"].as_u64());
+    let (code, last) = sandbox.run("down", &["--clear"]);
+    assert_eq!((code, &last["notice"]["id"]), (LOST, second));
+    assert!(!sandbox.folder().exists() && !sandbox.point().exists());
+    assert_eq!(sandbox.run("down", &["--clear"]).0, DONE);
+    let (_, fresh) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!(
+        (&fresh["notice"], &fresh["saved"]),
+        (&Value::Null, &true.into())
+    );
+}
+
+/// `down --clear` leaves nothing of the token, also for a mount that is long gone, and refuses
+/// while files lie in the bare mount point.
+#[test]
+fn clear_leaves_nothing_behind_or_refuses() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("restarted", &server, "kept.txt");
+    let root = sandbox.dir.path().to_str().unwrap();
+    let all = |extra: &[&str]| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        run.args(["session", "down", "--json", "--timeout", "5", "--clear"]);
+        let output = run.args(extra).args(["--all", root]).output().unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+
+        (output.status.code().unwrap(), answer)
+    };
+    fs::write(sandbox.point().join("bare.txt"), "written to nothing").unwrap();
+    let (code, answer) = all(&[]);
+    assert_eq!(code, FAILED, "{answer}");
+    assert!(sandbox.folder().exists() && sandbox.point().join("bare.txt").exists());
+    fs::remove_file(sandbox.point().join("bare.txt")).unwrap();
+    // One mount in use keeps the others' folders too: the caller tries again as a whole.
+    let deep = sandbox.dir.path().join("deep/er");
+    let mut up = sandbox.command("up", "one", &["--timeout", "20"]);
+    let args: Vec<_> = up.get_args().map(|arg| arg.to_owned()).collect();
+    let token = server.token_for("one", far());
+    up = Command::new(env!("CARGO_BIN_EXE_byeol"));
+    up.args(&args[..args.len() - 1]).arg(&deep);
+    assert!(
+        up.env("BYEOL_TOKEN", token)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut user = Command::new("sleep")
+        .arg("600")
+        .current_dir(&deep)
+        .spawn()
+        .unwrap();
+    let (code, answer) = all(&[]);
+    assert_eq!(
+        (code, answer["mounts"].as_array().unwrap().len()),
+        (IN_USE, 2)
+    );
+    assert!(sandbox.folder().exists());
+    let used = &answer["mounts"].as_array().unwrap()[1]["in_use"][0];
+    let other = &answer["mounts"].as_array().unwrap()[0]["in_use"][0];
+    let named = [used, other].map(|user| user["pid"].as_u64());
+    assert!(named.contains(&Some(u64::from(user.id()))), "{answer}");
+    let (code, answer) = all(&["--stop-users", "2"]);
+    assert_eq!(code, DONE, "{answer}");
+    user.wait().unwrap();
+    assert!(!deep.exists() && !sandbox.folder().exists());
+    let left: Vec<_> = fs::read_dir(sandbox.dir.path().join("deep"))
+        .unwrap()
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A process that ignores SIGTERM and one that keeps the mount busy are stopped, and what they
+/// wrote until then is saved.
+#[test]
+fn stop_users_ends_a_stubborn_writer_and_saves_what_it_wrote() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    sandbox.up();
+    let script = "trap '' TERM; i=0; while :; do i=$((i+1)); echo $i >> lines; echo $i > $0; done";
+    let count = sandbox.dir.path().join("count");
+    let mut writer = Command::new("bash")
+        .args(["-c", script])
+        .arg(&count)
+        .current_dir(sandbox.point())
+        .spawn()
+        .unwrap();
+    wait("the writer", || count.exists());
+    let (code, answer) = sandbox.run("down", &["--stop-users", "0.6", "--timeout", "20"]);
+    writer.wait().unwrap();
+    assert_eq!((code, &answer["saved"]), (DONE, &true.into()), "{answer}");
+    let saved = server.read("/lines").unwrap();
+    let saved = saved.iter().filter(|byte| **byte == b'\n').count();
+    let counted = fs::read_to_string(&count).unwrap();
+    let counted: usize = counted.trim().parse().unwrap_or(0);
+    assert!(saved >= counted, "{saved} lines saved, {counted} written");
+}
+
+/// Many `up` at once make one mount, and against `down --clear` every one ends with a mount or
+/// an answer that says try again: never a mount without a folder.
+#[test]
+fn commands_at_once_take_turns() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| sandbox.up());
+        }
+    });
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let point = sandbox.point().to_str().unwrap().replace(' ', "\\040");
+    assert_eq!(mounts.matches(&format!(" {point} ")).count(), 1);
+    for round in 0..15 {
+        std::thread::scope(|scope| {
+            let ups = [0, 1].map(|_| scope.spawn(|| sandbox.run("up", &["--timeout", "20"])));
+            let (code, answer) = sandbox.run("down", &["--clear", "--timeout", "20"]);
+            assert!([DONE, FAILED].contains(&code), "round {round}: {answer}");
+            assert!(answer["notice"].is_null(), "{answer}");
+            for up in ups {
+                let (code, answer) = up.join().unwrap();
+                assert_eq!(code, DONE, "round {round}: {answer}");
+                assert!(answer["notice"].is_null(), "{answer}");
+            }
+        });
+        let mounted = fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .contains(&point);
+        assert_eq!(mounted, sandbox.folder().exists(), "round {round}");
+        assert_eq!(mounted, sandbox.run("status", &[]).1["state"] == "up");
+    }
+}
+
+/// Another TMPDIR, no XDG_RUNTIME_DIR and a path too long for a socket change nothing.
+#[test]
+fn the_socket_is_found_from_anywhere() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    let deep = sandbox.dir.path().join("a".repeat(120)).join("ws");
+    let run = |command: &str, tmp: &str| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        run.args(["session", command, "--json", "--timeout", "10"]);
+        if command == "up" {
+            run.args(["--server", &server.mounts]);
+            run.env("BYEOL_TOKEN", server.token_for("one", far()));
+        }
+        let output = run
+            .arg(&deep)
+            .env("TMPDIR", tmp)
+            .env_remove("XDG_RUNTIME_DIR")
+            .output();
+        let output = output.unwrap();
+
+        (
+            output.status.code().unwrap(),
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        )
+    };
+    assert_eq!(run("up", "/tmp").0, DONE);
+    let plain = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .arg("status")
+        .arg(&deep)
+        .env("TMPDIR", "/nowhere")
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "{plain:?}");
+    assert_eq!(run("status", "/nowhere").1["state"], "up");
+    assert_eq!(run("down", "/var/tmp").0, DONE);
+}
+
+/// The caller hears which folders it has to make with root's rights.
+#[test]
+fn what_the_caller_must_do_is_said() {
+    if no_fuse() || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let server = Server::start(false);
+    let up = |point: &str| {
+        Command::new(env!("CARGO_BIN_EXE_byeol"))
+            .args(["session", "up", "--json", "--server", &server.mounts, point])
+            .env("BYEOL_TOKEN", server.token_for("one", far()))
+            .output()
+            .unwrap()
+    };
+    let refused = up("/byeol-nowhere/ws");
+    let answer: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(refused.status.code(), Some(NEEDS_ROOT), "{answer}");
+    assert_eq!(
+        answer["needs_root"],
+        serde_json::json!(["/byeol-nowhere/ws", "/byeol-nowhere"])
+    );
+}
+
+/// `exec` runs a command in the workspace or not at all, and `down` sees it as a user of the
+/// mount wherever it went.
+#[test]
+fn exec_never_runs_on_the_bare_folder() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    fs::create_dir(sandbox.point()).unwrap();
+    let exec = |script: &str| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        run.args(["session", "exec"]).arg(sandbox.point());
+        run.args(["--", "sh", "-c", script]);
+        run.env("BYEOL_TOKEN", "secret");
+
+        run
+    };
+    assert_eq!(exec("echo x > file").status().unwrap().code(), Some(125));
+    sandbox.up();
+    let ran = exec("echo \"$BYEOL_TOKEN\" > file; exit 41").status();
+    assert_eq!(ran.unwrap().code(), Some(41));
+    assert_eq!(fs::read(sandbox.point().join("file")).unwrap(), b"\n");
+    let mut away = exec("cd /; sleep 600").process_group(0).spawn().unwrap();
+    let pid = away.id();
+    wait("the command", || {
+        fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == Path::new("/"))
+    });
+    let (code, answer) = sandbox.run("down", &[]);
+    assert_eq!(code, IN_USE, "{answer}");
+    assert_eq!(sandbox.run("down", &["--stop-users", "2"]).0, DONE);
+    away.wait().unwrap();
+    assert_eq!(exec("echo x > file").status().unwrap().code(), Some(125));
+    assert_eq!(fs::read_dir(sandbox.point()).unwrap().count(), 0);
+}
+
+/// Every SIGTERM asks again, and a mount in use gets away from its mount point, serves who
+/// still uses it and saves what they write.
+#[test]
+fn sigterm_while_busy_keeps_the_mount_working_until_it_is_free() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    sandbox.up();
+    let file = fs::File::create(sandbox.point().join("open.txt")).unwrap();
+    sandbox.signal(libc::SIGTERM);
+    wait("the detach", || !sandbox.point().join("open.txt").exists());
+    sandbox.signal(libc::SIGTERM);
+    assert_eq!(sandbox.run("up", &[]).0, RETRY);
+    std::io::Write::write_all(&mut &file, b"after the signal").unwrap();
+    drop(file);
+    let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+    let read = fs::read(sandbox.point().join("open.txt")).unwrap();
+    assert_eq!(read, b"after the signal");
+}
+
+/// How long `up` takes on a healthy mount and how often a busy one writes its mark. Printed, and
+/// held to bounds a loaded machine keeps.
+#[test]
+fn up_on_a_healthy_mount_is_fast() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    sandbox.up();
+    let mut times: Vec<Duration> = (0..50)
+        .map(|_| {
+            let began = Instant::now();
+            sandbox.up();
+
+            began.elapsed()
+        })
+        .collect();
+    times.sort();
+    println!(
+        "up on a healthy mount: p50 {:?} p95 {:?}",
+        times[25], times[47]
+    );
+    assert!(times[25] < Duration::from_millis(100));
+    let mut kinds = BTreeMap::new();
+    for _ in 0..200 {
+        fs::write(sandbox.point().join("often.txt"), "x").unwrap();
+        *kinds.entry(sandbox.mark()).or_insert(0) += 1;
+    }
+    println!("mark after each of 200 writes: {kinds:?}");
+    assert_eq!(kinds.keys().collect::<Vec<_>>(), [&true]);
+    wait("the mark to go", || !sandbox.mark());
+}

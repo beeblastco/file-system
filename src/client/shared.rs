@@ -9,6 +9,7 @@
 //! when another mount wants the directory, `give_up` ships everything and releases it.
 
 use crate::client::link::{Link, Stats, Target};
+use crate::client::record::Record;
 use crate::client::table::{
     Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, Xattrs, cache_path, now_ns,
     slab_path,
@@ -21,6 +22,7 @@ use anyhow::{Context, anyhow, bail};
 use fuser::ReplyWrite;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
+use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,6 +39,8 @@ const COMMIT_BYTES: usize = 16 << 20;
 const COMMIT_OPS: usize = 20_000;
 /// How many lost changes a mount that lost its lease lists one by one.
 const LOST_LINES: usize = 200;
+/// How many of them `byeol session` tells.
+const TOLD_LINES: usize = 20;
 const META_BYTES: usize = 96;
 /// Inodes asked for in one `Nodes` request; the server takes up to 50,000.
 const NODES_PER_REQUEST: usize = 20_000;
@@ -126,6 +130,8 @@ pub struct Shared {
     reader_turn: AtomicUsize,
     /// Reads waiting for the connection. The shipper lets them go first between commits.
     readers_waiting: AtomicUsize,
+    /// What this mount writes down for `byeol session`, see `keep_record`.
+    record: OnceLock<Record>,
     reload_wanted: AtomicBool,
     /// The seq the link's table stands at, and the link's target, for `byeol status`.
     shown: (Arc<AtomicU64>, Target),
@@ -171,6 +177,22 @@ struct Backlog {
     releasing: Vec<Ino>,
 }
 
+impl Backlog {
+    /// True while it holds more than access times, which nobody misses.
+    fn has_unshipped(&self) -> bool {
+        let built = self.built.iter().flat_map(|built| &built.ops);
+        let queued = self.items.iter().map(|item| match item {
+            Item::Meta(op) => Some(op),
+            Item::Data { .. } => None,
+        });
+
+        built
+            .map(Some)
+            .chain(queued)
+            .any(|op| !matches!(op, Some(Op::Accessed { .. })))
+    }
+}
+
 /// One commit and what it covers: `done` whole items and the next data item up to `partial`.
 struct Built {
     done: usize,
@@ -196,6 +218,37 @@ enum Listing {
     /// The server answered from before the table's seq, or after a restore the table has not
     /// taken in: pull first.
     Behind,
+}
+
+/// The table while it is locked. A change made under it is on the record before anyone is
+/// answered: letting go of a table with changes in it sets the mark.
+pub struct Held<'a> {
+    record: Option<&'a Record>,
+    table: MutexGuard<'a, Table>,
+}
+
+impl Deref for Held<'_> {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.table
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Table {
+        &mut self.table
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(record) = self.record
+            && self.table.has_unshipped()
+        {
+            record.hold();
+        }
+    }
 }
 
 /// What is left when the last ship fails.
@@ -251,6 +304,7 @@ impl Shared {
             readers: readers.into_iter().map(Mutex::new).collect(),
             reader_turn: AtomicUsize::new(0),
             readers_waiting: AtomicUsize::new(0),
+            record: OnceLock::new(),
             reload_wanted: AtomicBool::new(false),
             shown: shown,
             ship_wanted: AtomicBool::new(false),
@@ -333,13 +387,7 @@ impl Shared {
     /// Answers a write now, or later when too much is waiting to be shipped or when `file`, None
     /// for a write of the kernel's own cache, is held for another writer's edit. Holding the
     /// answer back is what slows the writer down.
-    pub fn finish_write(
-        &self,
-        table: MutexGuard<Table>,
-        file: Option<Ino>,
-        reply: ReplyWrite,
-        written: u32,
-    ) {
+    pub fn finish_write(&self, table: Held, file: Option<Ino>, reply: ReplyWrite, written: u32) {
         let waiting = table.unshipped_bytes() + self.in_flight_bytes.load(Ordering::Relaxed);
         let held = file.filter(|ino| self.holds(*ino));
         if waiting > self.max_dirty_bytes || held.is_some() {
@@ -359,6 +407,51 @@ impl Shared {
                 self.ship_soon();
             }
             reply.written(written);
+        }
+    }
+
+    /// Sends what this mount still holds and returns once nothing is left. Until the caller drops
+    /// what it gets nothing can change, so it may end the process. Fails when `wanted` says no.
+    pub fn finish(&self, wanted: impl Fn() -> bool) -> anyhow::Result<impl Sized + '_> {
+        let mut backlog = lock(&self.backlog);
+        loop {
+            if !wanted() {
+                bail!("nobody waits for this any more");
+            }
+            let table = lock(&self.table);
+            if !backlog.has_unshipped() && !table.has_unshipped() {
+                if let Some(record) = self.record.get() {
+                    record.settle();
+                }
+                return Ok((backlog, table));
+            }
+            drop(table);
+            self.ship_all(&mut backlog, false)?;
+        }
+    }
+
+    /// Has this mount write down in `record` when it holds changes and what it lost.
+    pub fn keep_record(&self, record: Record) {
+        let _ = self.record.set(record);
+    }
+
+    /// What a mount that ends without unmounting leaves tidy: its lease and its cache.
+    pub fn leave(&self) {
+        if let Ok(mut link) = self.link.try_lock() {
+            link.bye();
+        }
+        let _ = std::fs::remove_dir_all(&self.cache_dir);
+    }
+
+    /// Clears the mark when the server has everything.
+    pub fn note_sent(&self) {
+        let backlog = lock(&self.backlog);
+        let table = lock(&self.table);
+        if let Some(record) = self.record.get()
+            && !backlog.has_unshipped()
+            && !table.has_unshipped()
+        {
+            record.settle();
         }
     }
 
@@ -1099,6 +1192,9 @@ impl Shared {
             if !lock(&self.held).is_empty() {
                 self.release_parked();
             }
+            if self.record.get().is_some_and(Record::due) {
+                self.note_sent();
+            }
             nap = match self.behind.load(Ordering::Relaxed) {
                 true => CATCH_UP_GAP.saturating_sub(pulled.elapsed()),
                 false => TICK,
@@ -1178,8 +1274,11 @@ impl Shared {
         self.kick();
     }
 
-    pub fn table(&self) -> MutexGuard<'_, Table> {
-        lock(&self.table)
+    pub fn table(&self) -> Held<'_> {
+        Held {
+            record: self.record.get(),
+            table: lock(&self.table),
+        }
     }
 
     /// Removes a name. `dir` tells `rmdir` from `unlink`.
@@ -1580,6 +1679,13 @@ impl Shared {
                 "the lease was lost while {} changes had not reached the server",
                 lost.len()
             ));
+            if let Some(record) = self.record.get() {
+                record.lost(&format!(
+                    "the workspace was cut off and another writer took over; {} changes were not saved:\n{}",
+                    lost.len(),
+                    lost[..lost.len().min(TOLD_LINES)].join("\n")
+                ));
+            }
             self.lost.store(true, Ordering::Relaxed);
             drop(reason);
             eprintln!(
@@ -1740,11 +1846,15 @@ impl Shared {
     fn edited_away(&self, lost: &[Ino]) {
         let mut table = self.table();
         for ino in lost {
-            eprintln!(
-                "byeol: lost: {}: another writer replaced it while this mount was away, what was \
-                 written before that is dropped",
+            let what = format!(
+                "{}: another writer replaced it while this mount was away, what was written before \
+                 that is dropped",
                 table.path(*ino)
             );
+            eprintln!("byeol: lost: {what}");
+            if let Some(record) = self.record.get() {
+                record.lost(&what);
+            }
         }
         table.note_dropped(lost.iter().copied());
     }

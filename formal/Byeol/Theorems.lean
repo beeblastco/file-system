@@ -786,4 +786,13 @@ theorem locks_stay_capped_and_exclusive (maxClient maxDisk : Nat) (readOnly : Bo
     (Locks.request_capped maxClient maxDisk readOnly s l unlock now small).2,
     Locks.read_only_takes_no_write_lock maxClient maxDisk s l now⟩
 
+/-! ## What `byeol session` says (`Session.lean`) -/
+
+/-- Whatever happens to mounts and in whatever order commands come: when an answer says `saved`,
+no mount holds a change the server lacks, and no answered write is gone that nobody read about. -/
+theorem session_saved_is_true (inputs : List Session.Input)
+    (said : Session.saved (Session.run {} inputs) = true) :
+    (Session.run {} inputs).held = false ∧ (Session.run {} inputs).gone = false :=
+  Session.saved_is_true _ (Session.run_honest inputs {} (by simp [Session.Honest])) said
+
 end Byeol.Theorems

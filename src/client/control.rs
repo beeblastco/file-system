@@ -2,12 +2,16 @@
 //! `speed-test` and `prefetch`. A mount answers on a Unix socket only its own user can reach, one JSON
 //! line in and one out, found from the mountpoint's path.
 
+use crate::client::fs::write_back;
+use crate::client::record::{beside, private_dir};
 use crate::client::shared::Shared;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +24,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest request line a mount reads: a token is far shorter.
 const MAX_REQUEST_BYTES: u64 = 64 << 10;
+/// The socket's name in the folder of a mount that `byeol session` started.
+pub const SOCKET: &str = "sock";
 const SPEED_TEST_ROUNDS: usize = 20;
 const USAGE: &str = "usage: byeol status|delegations|invalidate|speed-test <mountpoint>\n\
                      or: byeol update-token <mountpoint> < token\n\
@@ -29,7 +35,10 @@ const USAGE: &str = "usage: byeol status|delegations|invalidate|speed-test <moun
 pub struct Mounted {
     pub client_id: String,
     pub disk: String,
+    pub mountpoint: PathBuf,
     pub server: String,
+    /// The folder of `byeol session`, which then holds the socket.
+    pub state_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -61,26 +70,23 @@ pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
         }
         _ => None,
     };
-    let path = socket_path(mountpoint)?;
-    let mut stream = UnixStream::connect(&path)
-        .with_context(|| format!("no byeol mount answers for {}", mountpoint.display()))?;
     let waits = match command {
         "prefetch" => None,
         "status" => Some(STATUS_TIMEOUT),
         _ => Some(ANSWER_TIMEOUT),
     };
-    stream.set_read_timeout(waits)?;
     let ask = Ask {
         command: command.to_string(),
         path: on_disk,
         token: token,
     };
-    stream.write_all(format!("{}\n", serde_json::to_string(&ask)?).as_bytes())?;
-    let mut line = String::new();
-    let read = BufReader::new(stream).read_line(&mut line);
-    read.context("the mount gave no answer")?;
-    let answer: serde_json::Value =
-        serde_json::from_str(&line).context("the mount gave no answer")?;
+    let session = beside(mountpoint).ok().map(|(_, folder)| folder);
+    let answer = match session.filter(|folder| folder.join(SOCKET).exists()) {
+        Some(folder) => dial(&File::open(folder)?, &ask, waits),
+        None => send(UnixStream::connect(socket_path(mountpoint)?)?, &ask, waits),
+    };
+    let answer =
+        answer.with_context(|| format!("no byeol mount answers for {}", mountpoint.display()))?;
     println!("{}", serde_json::to_string_pretty(&answer)?);
     if let Some(error) = answer.get("error").and_then(serde_json::Value::as_str) {
         bail!("{error}");
@@ -89,18 +95,67 @@ pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Opens the control socket of a mount at `mountpoint` and answers each command on a thread of
+/// Asks the mount whose session folder is `folder` and waits `wait` at most, also for one that is
+/// stopped. An answer with `error` is an answer.
+pub fn ask(folder: &Path, command: &str, wait: Duration) -> anyhow::Result<serde_json::Value> {
+    let folder = File::open(folder)?;
+    let ask = Ask {
+        command: command.to_string(),
+        path: None,
+        token: None,
+    };
+    let (answered, answer) = std::sync::mpsc::channel();
+    // On a thread: a connect to a stopped mount blocks once its queue is full.
+    std::thread::spawn(move || answered.send(dial(&folder, &ask, Some(wait))));
+
+    answer
+        .recv_timeout(wait)
+        .context("the mount gave no answer")?
+}
+
+fn dial(folder: &File, ask: &Ask, wait: Option<Duration>) -> anyhow::Result<serde_json::Value> {
+    send(UnixStream::connect(in_folder(folder))?, ask, wait)
+}
+
+fn send(
+    mut stream: UnixStream,
+    ask: &Ask,
+    wait: Option<Duration>,
+) -> anyhow::Result<serde_json::Value> {
+    stream.set_read_timeout(wait)?;
+    stream.write_all(format!("{}\n", serde_json::to_string(ask)?).as_bytes())?;
+    let mut line = String::new();
+    let read = BufReader::new(stream).read_line(&mut line);
+    read.context("the mount gave no answer")?;
+
+    serde_json::from_str(&line).context("the mount gave no answer")
+}
+
+/// The socket in `folder` by a path that is short however deep the folder is: a socket's path
+/// has at most 107 bytes.
+fn in_folder(folder: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}/{SOCKET}", folder.as_raw_fd()))
+}
+
+/// Opens the control socket of the mount and answers each command on a thread of
 /// its own until the mount ends, so a long prefetch keeps no status waiting. Returns the socket's path, None when it could not be made safely:
 /// the mount then works without commands and says why.
-pub fn serve(mountpoint: &Path, shared: Arc<Shared>, mounted: Mounted) -> Option<PathBuf> {
-    let opened = socket_path(mountpoint).and_then(|path| {
+pub fn serve(shared: Arc<Shared>, mounted: Mounted) -> Option<PathBuf> {
+    let open = || {
+        let folder = mounted.state_dir.as_ref().map(File::open).transpose()?;
+        let path = match &mounted.state_dir {
+            Some(folder) => folder.join(SOCKET),
+            None => socket_path(&mounted.mountpoint)?,
+        };
+        let bound = folder.as_ref().map_or(path.clone(), in_folder);
         let _ = std::fs::remove_file(&path);
         let listener =
-            UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
+            UnixListener::bind(bound).with_context(|| format!("binding {}", path.display()))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
 
-        Ok((path, listener))
-    });
+        anyhow::Ok((path, listener))
+    };
+    let opened = open();
     let (path, listener) = match opened {
         Ok(opened) => opened,
         Err(error) => {
@@ -168,40 +223,56 @@ fn answer(stream: &UnixStream, shared: &Shared, mounted: &Mounted) -> serde_json
         ("update-token", Some(token)) => shared
             .update_token(token)
             .map(|()| serde_json::json!({ "updated": true, "read_only": shared.read_only() })),
+        // Everything written before this is on the server when it answers `saved`.
+        ("flush", _) => {
+            let written = write_back(&mounted.mountpoint)
+                .map_err(|code| std::io::Error::from_raw_os_error(code).into());
+            let saved = written.and_then(|()| shared.ship(true));
+            shared.note_sent();
+            match (shared.lost(), saved) {
+                (true, _) => Ok(serde_json::json!({ "saved": false, "lost": true })),
+                (false, saved) => saved.map(|()| serde_json::json!({ "saved": true })),
+            }
+        }
+        // Ends the mount, users or not, and only while it holds nothing the server lacks.
+        ("quit", _) => {
+            if !shared.lost() {
+                let _ = write_back(&mounted.mountpoint);
+            }
+            match shared.finish(|| still_asking(stream)) {
+                Ok(_nothing_changes) => {
+                    shared.leave();
+                    let _ = (&*stream).write_all(b"{\"quit\":true}\n");
+                    std::process::exit(0);
+                }
+                Err(error) => Err(error),
+            }
+        }
         (command, _) => Err(anyhow::anyhow!("unknown command {command}")),
     };
 
     done.unwrap_or_else(|error| serde_json::json!({ "error": format!("{error:#}") }))
 }
 
-/// Where the mount at `mountpoint` listens: a socket named after the mountpoint's absolute
-/// path in a directory of this user's that nobody else may enter. The mountpoint itself is not
-/// looked at, so a hung mount does not hang the command.
+/// False once the asker hung up: it gave up waiting, and may use the mount again.
+fn still_asking(stream: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+    let read = unsafe { libc::recv(stream.as_raw_fd(), (&raw mut byte).cast(), 1, flags) };
+
+    read != 0
+}
+
+/// Where a mount without a session listens: a socket named after the mountpoint's absolute path
+/// in a directory of this user's that nobody else may enter.
 fn socket_path(mountpoint: &Path) -> anyhow::Result<PathBuf> {
-    let name = mountpoint
-        .file_name()
-        .context("the mountpoint has no name")?;
-    let parent = match mountpoint.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let absolute = std::fs::canonicalize(parent)
-        .with_context(|| format!("finding {}", parent.display()))?
-        .join(name);
+    let (absolute, _) = beside(mountpoint)?;
     let uid = unsafe { libc::geteuid() };
     let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(runtime) => PathBuf::from(runtime).join("byeol"),
         None => std::env::temp_dir().join(format!("byeol-{uid}")),
     };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .with_context(|| format!("making {}", dir.display()))?;
-    let meta = std::fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        bail!("{} is not a private directory of this user", dir.display());
-    }
+    private_dir(&dir)?;
     let digest = Sha256::digest(absolute.as_os_str().as_encoded_bytes());
     let name: String = digest[..8]
         .iter()

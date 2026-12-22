@@ -45,7 +45,9 @@ mod fs;
 pub mod helper;
 mod link;
 mod ranges;
+mod record;
 pub mod replace;
+pub mod session;
 mod shared;
 mod table;
 
@@ -55,6 +57,7 @@ use fs::{Banner, ByeolFs, OpStats};
 use fuser::{MountOption, Notifier, Session};
 pub use link::TokenSource;
 use link::{Link, Stats, Target};
+use record::Record;
 use shared::Shared;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -94,6 +97,8 @@ struct Options {
     read_ahead: u64,
     read_only: bool,
     server: String,
+    /// The folder of `byeol session` for this mount point.
+    state_dir: Option<PathBuf>,
     tls: bool,
     token_file: Option<PathBuf>,
     /// Extended attributes and POSIX ACLs. Off by default: with them the kernel asks the
@@ -203,6 +208,10 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         notices,
     ));
 
+    if let Some(folder) = &options.state_dir {
+        shared.keep_record(Record::open(folder)?);
+    }
+
     let banner = Banner {
         disk: disk.clone(),
         lease: shared::lease_name(lease),
@@ -235,11 +244,15 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
                 .with_context(|| format!("mounting on {}", options.mountpoint.display()));
         }
     };
-    let mut unmounter = session.unmount_callable();
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    let mountpoint = std::fs::canonicalize(&options.mountpoint)?;
     std::thread::spawn(move || {
-        if signals.forever().next().is_some() {
-            let _ = unmounter.unmount();
+        // Once detached the mount point may be someone else's: never unmount there again.
+        for _ in signals.forever() {
+            match session::unmount(&mountpoint, true) {
+                Ok(()) => break,
+                Err(error) => eprintln!("byeol: could not unmount, signal again: {error:#}"),
+            }
         }
     });
     let background = Arc::clone(&shared);
@@ -249,9 +262,11 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let control = control::Mounted {
         client_id: client_id.clone(),
         disk: disk,
+        mountpoint: options.mountpoint.clone(),
         server: options.server.clone(),
+        state_dir: options.state_dir.clone(),
     };
-    let socket = control::serve(&options.mountpoint, Arc::clone(&shared), control);
+    let socket = control::serve(Arc::clone(&shared), control);
     let (watcher, watch_closing) = (Arc::clone(&shared), Arc::clone(&closing));
     std::thread::spawn(move || {
         link::watch(&watch_target, &watch_closing, |head_seq, wanted| {
@@ -268,6 +283,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     shared.kick();
     let _ = worker.join();
     let shipped = shared.ship(true);
+    shared.note_sent();
     shared.bye();
     let _ = std::fs::remove_dir_all(&cache_dir);
     if options.op_stats {
@@ -336,6 +352,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut read_ahead = DEFAULT_READ_AHEAD;
     let mut read_only = false;
     let mut server = None;
+    let mut state_dir = None;
     let mut tls = false;
     let mut token_file = None;
     let mut xattrs = false;
@@ -366,6 +383,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
             "--read-ahead" => read_ahead = value()?.parse().context("bad --read-ahead")?,
             "--read-only" => read_only = true,
             "--server" => server = Some(value()?.clone()),
+            "--state-dir" => state_dir = Some(PathBuf::from(value()?)),
             "--tls" => tls = true,
             "--token-file" => token_file = Some(PathBuf::from(value()?)),
             "--xattrs" => xattrs = true,
@@ -430,6 +448,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
         read_ahead: read_ahead,
         read_only: read_only,
         server: server.context(USAGE)?,
+        state_dir: state_dir,
         tls: tls,
         token_file: token_file,
         xattrs: xattrs,

@@ -1528,6 +1528,11 @@ impl Table {
         self.dirty.contains(&ino)
     }
 
+    /// True when the next `take` hands over more than access times.
+    pub fn has_unshipped(&self) -> bool {
+        !self.dirty.is_empty() || !self.pending.is_empty()
+    }
+
     pub fn unshipped_bytes(&self) -> u64 {
         self.unshipped_bytes
     }
