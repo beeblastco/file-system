@@ -840,6 +840,7 @@ fn hostile_clients_are_refused() {
         client.request(&Request::Hello {
             token: String::new(),
             client_id: String::new(),
+            identity: None,
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
@@ -899,6 +900,7 @@ fn hostile_clients_are_refused() {
         &Request::Hello {
             token: server.token("two", false),
             client_id: "mount-c".to_string(),
+            identity: None,
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
@@ -2954,6 +2956,7 @@ fn a_reader_connection_only_reads() {
     let reader = Request::Reader {
         token: token,
         client_id: "m".to_string(),
+        identity: None,
     };
     write_frame(&mut raw, &reader).unwrap();
     assert!(matches!(
@@ -3559,6 +3562,7 @@ fn old_client_is_refused_with_upgrade_message() {
         let request = Request::Hello {
             token: server.token("main", true),
             client_id: "versioned".to_string(),
+            identity: None,
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
@@ -3593,6 +3597,7 @@ fn deprecated_client_is_warned() {
         let request = Request::Hello {
             token: server.token("main", true),
             client_id: format!("client-{}", version.replace('.', "-")),
+            identity: None,
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,

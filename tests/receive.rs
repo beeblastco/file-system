@@ -41,6 +41,7 @@ fn reader(server: &Harness, disk: &str, client_id: &str) -> TcpStream {
     let hello = Request::Hello {
         token: server.token(disk, false),
         client_id: client_id.to_string(),
+        identity: None,
         resume_at: None,
         delegated: Vec::new(),
         mode: byeol::proto::WriteMode::Auto,

@@ -185,6 +185,7 @@ fn hello(
     let hello = byeol::proto::Request::Hello {
         token: token.to_string(),
         client_id: client_id.to_string(),
+        identity: None,
         resume_at: None,
         delegated: Vec::new(),
         mode: byeol::proto::WriteMode::Auto,

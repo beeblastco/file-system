@@ -803,6 +803,7 @@ async fn run(
         min_free: config.min_free,
         free: Mutex::new(None),
         imports: Mutex::new(HashMap::new()),
+        purged: Mutex::default(),
     });
     let listed = shared
         .store

@@ -260,9 +260,7 @@ fn bring<'a>(state: &str, server: &'a Server, name: &str) -> Sandbox<'a> {
             assert!(server.post_json(path, &revoke).is_some());
             sandbox.proxy.join();
         }
-        // As core does on the next command, the disk is made again, empty.
         "disk purged" => {
-            // Refused until the writer that was cut off lost its place.
             wait("the purge", || {
                 let purge = "/v1/disks/main?purge=1";
                 server.api("DELETE", purge, None).is_some()
@@ -271,7 +269,14 @@ fn bring<'a>(state: &str, server: &'a Server, name: &str) -> Sandbox<'a> {
             wait("the mount to hear it", || {
                 sandbox.run("status", &[]).1["state"] == "lost"
             });
-            assert!(server.api("PUT", "/v1/disks/main?mode=511", None).is_some());
+        }
+        "disk made again" => {
+            sandbox.proxy.cut();
+            make_again(server);
+            sandbox.proxy.join();
+            wait("the mount to end", || {
+                sandbox.run("status", &[]).1["state"] == "dead"
+            });
         }
         "lost its place" => {
             sandbox.signal(libc::SIGSTOP);
@@ -301,7 +306,7 @@ fn every_state_times_every_command() {
     }
     let commands = ["status", "flush", "up", "down", "discard"];
     type Cell = (i32, &'static str);
-    let table: [(&str, [Cell; 5], bool); 17] = [
+    let table: [(&str, [Cell; 5], bool); 19] = [
         (
             "never mounted",
             [
@@ -394,6 +399,28 @@ fn every_state_times_every_command() {
             "disk purged, unsent",
             [
                 (LOST, "lost"),
+                (LOST, "dead"),
+                (DONE, "up"),
+                (LOST, "down"),
+                (LOST, "down"),
+            ],
+            true,
+        ),
+        (
+            "disk made again",
+            [
+                (DONE, "dead"),
+                (DONE, "dead"),
+                (DONE, "up"),
+                (DONE, "down"),
+                (DONE, "down"),
+            ],
+            false,
+        ),
+        (
+            "disk made again, unsent",
+            [
+                (LOST, "dead"),
                 (LOST, "dead"),
                 (DONE, "up"),
                 (LOST, "down"),
@@ -497,7 +524,10 @@ fn every_state_times_every_command() {
             let name = format!("{row}-{command}.txt");
             let sandbox = bring(state, &server, &name);
             if state == "unmounted by hand" {
-                wait("the mount to end", || sandbox.pid() == 0);
+                // Its lock is let go a moment after its command line is gone from /proc.
+                wait("the mount to end", || {
+                    sandbox.run("status", &[]).1["state"] != "sending"
+                });
             }
             let dead = state.starts_with("killed") || state.starts_with("restarted");
             // The server gives a killed writer 5 s to come back before the next one gets in.
@@ -507,6 +537,10 @@ fn every_state_times_every_command() {
             };
             if dead {
                 sandbox.proxy.join();
+            }
+            if state.starts_with("disk purged") && command == "up" {
+                let make = "/v1/disks/main?mode=511";
+                assert!(server.api("PUT", make, None).is_some());
             }
             let began = Instant::now();
             let (got, answer) = match command {
@@ -533,7 +567,12 @@ fn every_state_times_every_command() {
             {
                 wrong.push(format!("{state} | {command}: {got} {answer}"));
             }
-            let there = state == "never mounted" || sandbox.on_server(&name);
+            let gone = state == "never mounted" || state.starts_with("disk made again");
+            let there = gone || sandbox.on_server(&name);
+            let kept = ["idle", "just wrote", "busy"].contains(&state);
+            if answer["fresh"] != (command == "up" && got == DONE && !kept) {
+                wrong.push(format!("{state} | {command}: fresh is wrong in {answer}"));
+            }
             let claimed =
                 answer["saved"] == true || ["flush", "down", "discard"].contains(&command);
             if got == DONE && claimed && !there && !told {
@@ -642,61 +681,113 @@ fn what_may_come_back_is_not_given_up() {
     drop(file);
 }
 
-/// A disk purged and made again under a mount that was away is another disk: what the mount
-/// holds is not written into files that happen to have the same numbers there.
-#[test]
-fn a_disk_made_again_is_another_disk_to_a_lone_writer() {
-    made_again(false);
+/// Has `server` purge the disk and make it again, with a file of its own.
+fn make_again(server: &Server) {
+    // Refused until a writer that was cut off lost its place.
+    wait("the purge", || {
+        let purge = "/v1/disks/main?purge=1";
+        server.api("DELETE", purge, None).is_some()
+    });
+    let make = "/v1/disks/main?mode=511";
+    assert!(server.api("PUT", make, None).is_some());
+    for name in ["/a", "/b", "/c"] {
+        assert!(server.put(name, b"new"));
+    }
 }
 
-/// Open: a disk has no identity but its id, so a mount beside others cannot tell.
+/// A mount beside others that comes back to a disk made again writes nothing of what it held
+/// into a file that has the same number there. It ends, tells the loss, and `up` starts afresh.
 #[test]
-#[ignore = "known bug: the old bytes land in a file of the new disk"]
 fn a_disk_made_again_is_another_disk_to_a_shared_mount() {
-    made_again(true);
-}
-
-fn made_again(shared: bool) {
     if no_fuse() {
         return;
     }
-    {
-        let server = Server::start(false);
-        let (sandbox, other) = (Sandbox::new(&server), Sandbox::new(&server));
-        sandbox.up();
-        if shared {
-            other.up();
-        }
-        // Another process, as whatever this one starts would close its copy of the file and
-        // wait for the server in that.
-        let mut writer = Command::new("sh")
-            .args(["-c", "exec 3>\"$0\"; read go; printf old >&3; sleep 600"])
-            .arg(sandbox.point().join("old.txt"))
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        wait("the file", || sandbox.point().join("old.txt").exists());
-        assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
-        sandbox.proxy.cut();
-        other.proxy.cut();
-        std::io::Write::write_all(writer.stdin.as_mut().unwrap(), b"go\n").unwrap();
-        wait("the write", || sandbox.mark());
-        wait("the purge", || {
-            let purge = "/v1/disks/main?purge=1";
-            server.api("DELETE", purge, None).is_some()
-        });
-        assert!(server.api("PUT", "/v1/disks/main?mode=511", None).is_some());
-        for name in ["/a", "/b", "/c"] {
-            assert!(server.put(name, b"new"));
-        }
-        sandbox.proxy.join();
-        let (code, answer) = sandbox.run("flush", &["--timeout", "8"]);
-        let found = ["/a", "/b", "/c"].map(|name| server.read(name).unwrap());
-        sandbox.run("down", &["--discard", "--timeout", "2"]);
-        let _ = (writer.kill(), writer.wait());
-        assert_eq!(found, [b"new"; 3], "shared: {shared}");
-        assert_eq!(code, LOST, "shared: {shared}, {answer}");
+    let server = Server::start(false);
+    let (sandbox, other) = (Sandbox::new(&server), Sandbox::new(&server));
+    sandbox.up();
+    other.up();
+    // Another process, as whatever this one starts would close its copy of the file and wait for
+    // the server in that.
+    let mut writer = Command::new("sh")
+        .args(["-c", "exec 3>\"$0\"; read go; printf old >&3; sleep 600"])
+        .arg(sandbox.point().join("old.txt"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait("the file", || sandbox.point().join("old.txt").exists());
+    assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
+    sandbox.proxy.cut();
+    other.proxy.cut();
+    std::io::Write::write_all(writer.stdin.as_mut().unwrap(), b"go\n").unwrap();
+    wait("the write", || sandbox.mark());
+    make_again(&server);
+    sandbox.proxy.join();
+    let (code, answer) = sandbox.run("flush", &["--timeout", "8"]);
+    let found = ["/a", "/b", "/c"].map(|name| server.read(name).unwrap());
+    sandbox.run("down", &["--discard", "--timeout", "2"]);
+    let _ = (writer.kill(), writer.wait());
+    assert_eq!(found, [b"new"; 3]);
+    assert_eq!(code, LOST, "{answer}");
+    let told = answer["notice"]["text"].as_str().unwrap();
+    assert!(
+        told.contains("made again") && told.contains("/old.txt"),
+        "{told}"
+    );
+    let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!((code, &answer["fresh"]), (DONE, &true.into()), "{answer}");
+    assert_eq!(fs::read(sandbox.point().join("a")).unwrap(), b"new");
+}
+
+/// A mount that holds nothing shows nothing of the old disk either, whether it wrote alone, only
+/// reads, or reads over more connections. A version it gave out before is refused after.
+#[test]
+fn an_idle_mount_of_a_disk_made_again_ends() {
+    if no_fuse() {
+        return;
     }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    sandbox.up();
+    fs::write(sandbox.point().join("a"), "old").unwrap();
+    assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
+    let byeol = |args: &[&str]| {
+        let run = Command::new(env!("CARGO_BIN_EXE_byeol"))
+            .args(args)
+            .output();
+        run.unwrap()
+    };
+    let file = sandbox.point().join("a");
+    let file = file.to_str().unwrap();
+    let version = String::from_utf8(byeol(&["file-version", file]).stdout).unwrap();
+    let readers = [&[][..], &["--connections", "3"]]
+        .map(|extra| support::Mount::start(&server.mounts, &server.read_token(), extra).unwrap());
+    for reader in &readers {
+        assert_eq!(fs::read(reader.path().join("a")).unwrap(), b"old");
+    }
+    sandbox.proxy.cut();
+    make_again(&server);
+    sandbox.proxy.join();
+    wait("the readers to end", || {
+        readers
+            .iter()
+            .all(|reader| fs::read(reader.path().join("a")).is_err())
+    });
+    let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+    assert_eq!(answer["fresh"], true);
+    let mut names: Vec<_> = fs::read_dir(sandbox.point())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a", "b", "c"]);
+    assert_eq!(fs::read(file).unwrap(), b"new");
+    let next = sandbox.point().join("next");
+    fs::write(&next, "stale edit").unwrap();
+    let next = next.to_str().unwrap();
+    let edit = byeol(&["replace", "--if-version", version.trim(), next, file]);
+    assert!(!edit.status.success(), "{edit:?}");
+    assert_eq!(fs::read(file).unwrap(), b"new");
 }
 
 /// A revoked session that holds nothing loses nothing: its mount goes, and the next one starts.

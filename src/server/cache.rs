@@ -13,10 +13,12 @@ use tokio::sync::watch;
 type Key = (String, u64, bool);
 
 /// How far the download of a segment has got. `ended` is set when it stops, complete or not.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Fill {
     pub done: u64,
     pub ended: bool,
+    /// Where it is written until it is complete.
+    pub part: PathBuf,
 }
 
 /// Size-capped, least-recently-used registry of the cached segment files.
@@ -43,13 +45,19 @@ struct Inner {
 impl SegCache {
     /// Marks a segment as being downloaded and returns the handle its progress is reported
     /// on. None when a download is already running.
+    /// The download goes to the `part` it names, which no other one writes to.
     pub fn begin_fill(&self, disk: &str, obj: u64) -> Option<watch::Sender<Fill>> {
         let mut inner = self.lock();
         let key = (disk.to_string(), obj, false);
         if inner.filling.contains_key(&key) {
             return None;
         }
-        let (sender, receiver) = watch::channel(Fill::default());
+        inner.tick += 1;
+        let part = format!("{}.part", inner.tick);
+        let (sender, receiver) = watch::channel(Fill {
+            part: self.seg_path(disk, obj).with_extension(part),
+            ..Fill::default()
+        });
         inner.filling.insert(key, receiver);
 
         Some(sender)
@@ -78,10 +86,37 @@ impl SegCache {
         for key in keys {
             inner.forget(&key);
         }
+        inner.filling.retain(|key, _| key.0 != disk);
     }
 
-    pub fn end_fill(&self, disk: &str, obj: u64) {
-        self.lock().filling.remove(&(disk.to_string(), obj, false));
+    /// Ends the download `fill`, and with `size` keeps its file as the segment. Not when the
+    /// disk was deleted meanwhile: the segment of that number is another disk's then.
+    pub fn end_fill(
+        &self,
+        disk: &str,
+        obj: u64,
+        fill: &watch::Sender<Fill>,
+        size: Option<u64>,
+    ) -> io::Result<()> {
+        let key = (disk.to_string(), obj, false);
+        let part = fill.borrow().part.clone();
+        let mut inner = self.lock();
+        let ours = inner
+            .filling
+            .get(&key)
+            .is_some_and(|filling| filling.same_channel(&fill.subscribe()));
+        if ours {
+            inner.filling.remove(&key);
+        }
+        let Some(size) = size.filter(|_| ours) else {
+            let _ = std::fs::remove_file(part);
+            return Ok(());
+        };
+        std::fs::rename(part, self.seg_path(disk, obj))?;
+        drop(inner);
+        self.insert(disk, obj, size);
+
+        Ok(())
     }
 
     /// The progress of a running download of a segment, if there is one.
@@ -138,11 +173,6 @@ impl SegCache {
         }
 
         Ok(cache)
-    }
-
-    /// Where a segment is written while it downloads.
-    pub fn part_path(&self, disk: &str, obj: u64) -> PathBuf {
-        self.seg_path(disk, obj).with_extension("part")
     }
 
     /// Drops one cached segment and its file.
@@ -250,5 +280,24 @@ mod tests {
 
         let reopened = SegCache::open(dir.path(), 25).unwrap();
         assert_eq!(reopened.lock().total, 20);
+    }
+
+    /// A download that ends after its disk was deleted is thrown away: a disk made since under
+    /// the same id has another segment of that number.
+    #[test]
+    fn a_download_of_a_deleted_disk_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SegCache::open(dir.path(), 100).unwrap();
+        std::fs::create_dir_all(cache.disk_dir("d").join("seg")).unwrap();
+        let old = cache.begin_fill("d", 1).unwrap();
+        std::fs::write(&old.borrow().part, "old").unwrap();
+        cache.drop_disk("d");
+        let new = cache.begin_fill("d", 1).unwrap();
+        std::fs::write(&new.borrow().part, "new").unwrap();
+        cache.end_fill("d", 1, &old, Some(3)).unwrap();
+        assert!(!cache.seg_path("d", 1).exists());
+        assert!(cache.fill("d", 1).is_some(), "the new download goes on");
+        cache.end_fill("d", 1, &new, Some(3)).unwrap();
+        assert_eq!(std::fs::read(cache.seg_path("d", 1)).unwrap(), b"new");
     }
 }

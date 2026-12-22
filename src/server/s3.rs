@@ -288,6 +288,12 @@ impl S3Access for Endpoint {
         };
         let write = !READS.contains(&cx.s3_op().name());
         let revocation = match self.server.disk(&key.disk).await.map_err(refused)? {
+            Some(disk) if key.iat < disk.birth.tokens_from => {
+                return Err(s3_error!(
+                    AccessDenied,
+                    "the key is from before this disk was made"
+                ));
+            }
             Some(disk) => disk.revocations().borrow().clone(),
             None => return Err(s3_error!(AccessDenied, "the key's disk is gone")),
         };

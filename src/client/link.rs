@@ -3,8 +3,8 @@
 
 use crate::identity;
 use crate::proto::{
-    DISK_GONE, Ino, Lease, REVOKED_FOR_GOOD, Request, Response, VERSION, WriteMode, read_claims,
-    read_frame, read_frame_and, read_response, unix_now, write_frame,
+    DISK_GONE, DISK_REPLACED, Ino, Lease, REVOKED_FOR_GOOD, Request, Response, VERSION, WriteMode,
+    read_claims, read_frame, read_frame_and, read_response, unix_now, write_frame,
 };
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
@@ -70,8 +70,9 @@ pub struct Session {
     token: Option<String>,
     /// Why the token the source holds now is not used, for the log and `byeol status`.
     refused: Option<String>,
-    /// Set while the server says that this session may never write to this disk again.
-    ended: Option<String>,
+    /// Set while the server says that this session may never write to this disk again, or, with
+    /// true, that the disk is another one now.
+    ended: Option<(String, bool)>,
 }
 
 /// The server's no to a `Hello`.
@@ -112,6 +113,7 @@ pub enum TokenSource {
 /// What the server said in a `Welcome`.
 pub struct Welcome {
     pub disk: String,
+    pub identity: String,
     /// The highest commit id the server applied for this mount.
     pub last_commit: u64,
     pub lease: Lease,
@@ -181,7 +183,16 @@ impl Link {
     ) -> anyhow::Result<Link> {
         let token = target.read_token()?;
         let mut stream = open(&target)?;
-        let welcome = hello(&mut stream, &target, &token, None, &[], reader, target.mode)?;
+        let welcome = hello(
+            &mut stream,
+            &target,
+            &token,
+            None,
+            None,
+            &[],
+            reader,
+            target.mode,
+        )?;
 
         Ok(Link {
             closing: closing,
@@ -392,6 +403,7 @@ impl Link {
             &mut stream,
             &self.target,
             &token,
+            Some(&self.welcome.identity),
             resume_at,
             &self.delegated,
             self.reader,
@@ -495,7 +507,17 @@ impl Target {
     pub fn ended(&self) -> Option<String> {
         let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
 
-        session.ended.clone()
+        session.ended.as_ref().map(|(why, _)| why.clone())
+    }
+
+    /// True when the disk of this id is not the one this mount had.
+    pub fn replaced(&self) -> bool {
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+
+        session
+            .ended
+            .as_ref()
+            .is_some_and(|(_, replaced)| *replaced)
     }
 
     /// Notes what the server made of a `Hello`. A connection that broke says nothing new.
@@ -504,8 +526,10 @@ impl Target {
         let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         session.ended = match refused {
             Some(None) => return,
-            Some(Some(refused)) if [DISK_GONE, REVOKED_FOR_GOOD].contains(&refused.code) => {
-                Some(refused.message.clone())
+            Some(Some(refused))
+                if [DISK_GONE, DISK_REPLACED, REVOKED_FOR_GOOD].contains(&refused.code) =>
+            {
+                Some((refused.message.clone(), refused.code == DISK_REPLACED))
             }
             _ => None,
         };
@@ -701,6 +725,7 @@ fn hello(
     stream: &mut Box<dyn Stream>,
     target: &Target,
     token: &str,
+    identity: Option<&str>,
     resume_at: Option<u64>,
     delegated: &[Ino],
     reader: bool,
@@ -710,10 +735,12 @@ fn hello(
         true => Request::Reader {
             token: token.to_string(),
             client_id: target.client_id.clone(),
+            identity: identity.map(str::to_string),
         },
         false => Request::Hello {
             token: token.to_string(),
             client_id: target.client_id.clone(),
+            identity: identity.map(str::to_string),
             resume_at: resume_at,
             delegated: delegated.to_vec(),
             mode: mode,
@@ -727,12 +754,14 @@ fn hello(
     match answer {
         Response::Welcome {
             disk,
+            identity,
             lease,
             next_ino,
             last_commit,
             ..
         } => Ok(Welcome {
             disk: disk,
+            identity: identity,
             last_commit: last_commit,
             lease: lease,
             next_ino: next_ino,

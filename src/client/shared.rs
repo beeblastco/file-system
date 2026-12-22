@@ -435,6 +435,22 @@ impl Shared {
         let _ = self.record.set(record);
     }
 
+    /// Ends the mount of a disk that was deleted and made again: whatever it still showed or sent
+    /// would be of another disk. What it held is written down as lost before.
+    fn end(&self, backlog: &mut Backlog) {
+        let table = lock(&self.table);
+        if backlog.has_unshipped() || (table.has_unshipped() && !self.read_only()) {
+            // Written since the look before: the next pull comes back here.
+            return self.pull_soon();
+        }
+        if let Some(record) = self.record.get() {
+            record.settle();
+        }
+        eprintln!("byeol: the disk was deleted and made again, this mount of the old one ends");
+        self.leave();
+        std::process::exit(1);
+    }
+
     /// What a mount that ends without unmounting leaves tidy: its lease and its cache.
     pub fn leave(&self) {
         if let Ok(mut link) = self.link.try_lock() {
@@ -1776,6 +1792,9 @@ impl Shared {
             if holds && !self.read_only() && self.shown.1.ended().is_some() {
                 self.lose_lease(backlog);
             }
+            if self.shown.1.replaced() {
+                self.end(backlog);
+            }
             return restored;
         };
         let lost = !self.read_only()
@@ -2549,6 +2568,7 @@ mod tests {
             while let Ok(request) = read_frame::<Request>(&mut stream) {
                 let response = match request {
                     Request::Hello { .. } => Response::Welcome {
+                        identity: "one".to_string(),
                         disk: "d".to_string(),
                         lease: Lease::Whole,
                         next_ino: 2,

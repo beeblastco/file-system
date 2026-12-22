@@ -192,6 +192,9 @@ pub enum Request {
     Hello {
         token: String,
         client_id: String,
+        /// What `Welcome` said when the mount started, None then. Refused with `DISK_REPLACED`
+        /// when the disk of this id is another one now.
+        identity: Option<String>,
         resume_at: Option<u64>,
         delegated: Vec<Ino>,
         mode: WriteMode,
@@ -261,6 +264,7 @@ pub enum Request {
     Reader {
         token: String,
         client_id: String,
+        identity: Option<String>,
     },
     /// The extended attributes of an inode, answered with `Xattrs`.
     Xattrs {
@@ -312,8 +316,10 @@ pub struct FileLock {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Response {
     /// `last_commit` is the highest commit id the server applied for this `client_id`, 0 for none.
+    /// `identity` tells the disk from every other that has or had its id.
     Welcome {
         disk: String,
+        identity: String,
         lease: Lease,
         next_ino: Ino,
         head_seq: u64,
@@ -473,6 +479,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// store, nor in the trash, or its session is revoked.
 pub const DISK_GONE: i32 = libc::EIDRM;
 pub const REVOKED_FOR_GOOD: i32 = libc::EKEYREVOKED;
+/// The answer to a mount that comes back to a disk that was deleted and made again: the disk
+/// of this id is not the one it had.
+pub const DISK_REPLACED: i32 = libc::EREMCHG;
 
 /// The longest session id a token may carry.
 pub const MAX_SUB_BYTES: usize = 128;

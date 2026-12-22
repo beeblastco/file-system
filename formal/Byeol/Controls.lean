@@ -24,6 +24,7 @@ import Byeol.Replace
 import Byeol.Hold
 import Byeol.Turns
 import Byeol.Session
+import Byeol.Birth
 import Byeol.Listing
 
 /-!
@@ -1020,6 +1021,20 @@ theorem M_without_a_mark_a_kill_looks_saved :
     (Session.saved without = true ∧ without.gone = true) ∧
       Session.saved (Session.run {} inputs) = false ∧
       (Session.run {} inputs).notice = true := by
+  decide
+
+/-! ### A disk known by its id alone -/
+
+/-- Any mount that comes back is let in while there is a disk. -/
+def byId (s : Birth.State) : Birth.Input → Birth.State
+  | .comeBack identity => if s.disk.isSome then { s with took := identity :: s.took } else s
+  | i => Birth.step s i
+
+/-- The new disk takes the old one's write. With identities it does not. -/
+theorem N_by_id_alone_old_writes_land_on_the_new_disk :
+    let inputs : List Birth.Input := [.create, .purge, .create, .comeBack 0]
+    (inputs.foldl byId {}).took = [0] ∧ (inputs.foldl byId {}).disk = some 1 ∧
+      (Birth.run {} inputs).took = [] := by
   decide
 
 end Byeol.Controls

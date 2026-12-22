@@ -165,6 +165,7 @@ impl Trace {
             &Request::Hello {
                 token: token,
                 client_id: conn.to_string(),
+                identity: None,
                 resume_at: None,
                 delegated: Vec::new(),
                 mode: byeol::proto::WriteMode::Auto,

@@ -148,6 +148,7 @@ fn mount_and_admin_over_tls() {
         &Request::Hello {
             token: token.clone(),
             client_id: "tls-mount".to_string(),
+            identity: None,
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
@@ -232,6 +233,7 @@ fn mount_and_admin_over_tls() {
         &Request::Hello {
             token: token,
             client_id: "plain".to_string(),
+            identity: None,
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,

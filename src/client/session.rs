@@ -79,6 +79,8 @@ struct Options {
 struct Answer {
     mount: PathBuf,
     state: &'static str,
+    /// This `up` made the mount.
+    fresh: bool,
     /// Nothing is unsent now and no loss is unread.
     saved: bool,
     lost: bool,
@@ -111,6 +113,7 @@ struct Stop(Outcome, &'static str, String);
 struct Session {
     point: PathBuf,
     folder: PathBuf,
+    fresh: bool,
     deadline: Instant,
     nap: Duration,
     _lock: File,
@@ -237,6 +240,7 @@ fn on_mount(command: &str, options: &Options, given: &Path) -> (Option<Session>,
             _ => session.status(),
         });
     let mut answer = answer(&session.point, Some(&session.folder), done);
+    answer.fresh = session.fresh;
     if command != "up" && answer.outcome == Outcome::Done && answer.lost {
         answer.outcome = Outcome::Lost;
     }
@@ -291,6 +295,7 @@ impl Session {
                 return Ok(Session {
                     point: point.to_path_buf(),
                     folder: folder.to_path_buf(),
+                    fresh: false,
                     deadline: deadline,
                     nap: FIRST_NAP,
                     _lock: lock,
@@ -363,6 +368,7 @@ impl Session {
         self.write(MADE_FOR, made_for.as_bytes())?;
         self.write(TOKEN, token.trim().as_bytes())?;
         self.start(vacant, server, options.tls)?;
+        self.fresh = true;
 
         Ok("up")
     }
@@ -708,6 +714,7 @@ fn answer(point: &Path, folder: Option<&Path>, done: Result<&'static str, Stop>)
     Answer {
         mount: point.to_path_buf(),
         state: state,
+        fresh: false,
         saved: clean && !lost && outcome != Outcome::Failed,
         lost: lost,
         notice: unread.last().map(|(id, _)| Notice {

@@ -23,6 +23,7 @@ fn hello_resuming(
     let hello = Request::Hello {
         token: token.to_string(),
         client_id: client_id.to_string(),
+        identity: None,
         resume_at: Some(resume_at),
         delegated: delegated,
         mode: byeol::proto::WriteMode::Auto,

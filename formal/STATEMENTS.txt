@@ -1,4 +1,4 @@
-AUDIT PASSED: 4737 declarations, 2142 theorems, standard axioms only
+AUDIT PASSED: 4816 declarations, 2168 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -468,6 +468,12 @@ Byeol.Controls.N2_was_live_holder_keeps_lease
     otherAt := __src.otherAt, recallDeadline := some (0, Byeol.Lease.GRACE) };
 (Byeol.Controls.expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false
 
+Byeol.Controls.N_by_id_alone_old_writes_land_on_the_new_disk
+  have inputs :=
+  [Byeol.Birth.Input.create, Byeol.Birth.Input.purge, Byeol.Birth.Input.create, Byeol.Birth.Input.comeBack 0];
+(List.foldl Byeol.Controls.byId { } inputs).took = [0] ∧
+  (List.foldl Byeol.Controls.byId { } inputs).disk = some 1 ∧ (Byeol.Birth.run { } inputs).took = []
+
 Byeol.Controls.P_rename_above_brings_a_file_to_the_prefix
   have op := Byeol.Op.rename 1 (Byeol.Controls.nm "other") 1 (Byeol.Controls.nm "chat");
 Byeol.Plain.intoPrefix Byeol.Controls.exT2 [Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"] op = false ∧
@@ -542,6 +548,10 @@ Byeol.Controls.aba_ok2
 Byeol.Controls.aba_ok3
   Byeol.Controls.abaT2.applyOps [Byeol.Op.rename 1 (Byeol.Controls.nm "e") 1 (Byeol.Controls.nm "d")] 3 =
   Except.ok Byeol.Controls.abaT3
+
+Byeol.Theorems.a_disk_takes_only_its_own_writes
+  ∀ (inputs : List Byeol.Birth.Input) (w : Nat),
+  w ∈ (Byeol.Birth.run { } inputs).took → (Byeol.Birth.run { } inputs).disk = some w
 
 Byeol.Theorems.acked_fsync_survives_crash
   ∀ (inputs : List Byeol.Wal.Input) (keep : Nat),

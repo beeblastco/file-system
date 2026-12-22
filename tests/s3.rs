@@ -942,3 +942,32 @@ fn downloads_that_are_not_read_hold_little() {
     );
     drop(stuck);
 }
+
+/// On a disk made again under the same id, the old disk's access key, ETag and multipart upload
+/// are worth nothing.
+#[test]
+fn what_s3_gave_for_a_deleted_disk_is_void() {
+    let s3 = S3::start();
+    s3.disk("d1");
+    let old_key = s3.key("d1", json!({}));
+    let old = s3.put(&old_key, "/d1/a", b"old");
+    let old_etag = old.header("etag").unwrap().to_string();
+    let uploads = [("uploads", "")];
+    let started = s3.call(&old_key, "POST", "/d1/big", &uploads, &[], b"");
+    let upload = tags(&started.text(), "UploadId").remove(0);
+    let purge = || s3.server.json("DELETE", "/v1/disks/d1?purge=1", None).0;
+    // The key is of an earlier second than the purge.
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(purge(), 204);
+    s3.disk("d1");
+    assert_eq!(s3.call(&old_key, "GET", "/d1/a", &[], &[], b"").status, 403);
+    let key = s3.key("d1", json!({}));
+    assert_eq!(s3.put(&key, "/d1/a", b"new").status, 200);
+    let stale = [("if-match", old_etag.as_str())];
+    let edit = s3.call(&key, "PUT", "/d1/a", &[], &stale, b"stale edit");
+    assert_eq!(edit.status, 412, "{}", edit.text());
+    let part = [("partNumber", "1"), ("uploadId", upload.as_str())];
+    let part = s3.call(&key, "PUT", "/d1/big", &part, &[], b"part");
+    assert_eq!(part.status, 404, "{}", part.text());
+    assert_eq!(s3.call(&key, "GET", "/d1/a", &[], &[], b"").body, b"new");
+}

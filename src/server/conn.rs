@@ -16,9 +16,9 @@ use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Limits, Server, is_disk_id};
 use crate::identity::Credential;
 use crate::proto::{
-    Audience, Changed, Claims, DISK_GONE, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES,
-    MAX_FRAME_BYTES, MAX_READ_BYTES, Node, Op, REVOKED_FOR_GOOD, ROOT_INO, Response, Usage,
-    WriteMode, data_header, is_sub, parse_version, unix_now, verify_token,
+    Audience, Changed, Claims, DISK_GONE, DISK_REPLACED, FileLock, Ino, Kind, Lease,
+    MAX_COMMIT_BYTES, MAX_FRAME_BYTES, MAX_READ_BYTES, Node, Op, REVOKED_FOR_GOOD, ROOT_INO,
+    Response, Usage, WriteMode, data_header, is_sub, parse_version, unix_now, verify_token,
 };
 use crate::server::identity;
 use crate::server::table::Table;
@@ -79,6 +79,7 @@ enum Incoming<'a> {
     Hello {
         token: String,
         client_id: String,
+        identity: Option<String>,
         resume_at: Option<u64>,
         delegated: Vec<Ino>,
         mode: WriteMode,
@@ -122,6 +123,7 @@ enum Incoming<'a> {
     Reader {
         token: String,
         client_id: String,
+        identity: Option<String>,
     },
     Xattrs {
         ino: Ino,
@@ -522,14 +524,29 @@ pub(super) fn cut_stuck(stream: &TcpStream, limits: &Limits) {
 /// Checks the token and client id of a new connection from `peer` and finds the disk it names.
 /// Only a mount token issued after the disk's latest revocation, that lives no longer than
 /// `--max-token-life`, from an address the disk allows, gets in; a one-use token only for the
-/// mount that used it first. On an immutable disk the token is read-only.
+/// mount that used it first. On an immutable disk the token is read-only. `identity` is the disk
+/// a mount that comes back had.
 async fn admit(
     server: &Server,
     token: &str,
     client_id: &str,
     peer: IpAddr,
+    identity: Option<&str>,
 ) -> Result<(Arc<Disk>, Claims), Refusal> {
     let (disk, mut claims) = verify(server, token, client_id).await?;
+    if identity.is_some_and(|identity| identity != disk.birth.identity) {
+        return Err(Refusal::new(
+            DISK_REPLACED,
+            "the disk was deleted and made again: this is another disk",
+        ));
+    }
+    // A workload identity is not for one disk, so it may be older than the disk.
+    if crate::identity::parse(token).is_none() && claims.iat < disk.birth.tokens_from {
+        return Err(Refusal::new(
+            libc::EACCES,
+            "the mount token is from before this disk was made",
+        ));
+    }
     if revoked(&disk.revocations(), &claims) {
         let ended = claims.sub.as_ref();
         let ended = ended.is_some_and(|sub| disk.revocations().borrow().subs.contains(sub));
@@ -1041,20 +1058,25 @@ async fn greet(
     peer: IpAddr,
 ) -> Result<Session, Refusal> {
     check_version(server, version)?;
-    let (token, client_id, resume_at, delegated, mode) = match hello {
+    let (token, client_id, identity, resume_at, delegated, mode) = match hello {
         Incoming::Hello {
             token,
             client_id,
+            identity,
             resume_at,
             delegated,
             mode,
-        } => (token, client_id, resume_at, delegated, mode),
-        Incoming::Reader { token, client_id } => {
-            return greet_reader(server, &token, &client_id, peer).await;
+        } => (token, client_id, identity, resume_at, delegated, mode),
+        Incoming::Reader {
+            token,
+            client_id,
+            identity,
+        } => {
+            return greet_reader(server, &token, &client_id, peer, identity.as_deref()).await;
         }
         _ => return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello")),
     };
-    let (disk, mut claims) = admit(server, &token, &client_id, peer).await?;
+    let (disk, mut claims) = admit(server, &token, &client_id, peer, identity.as_deref()).await?;
     claims.write &= mode != WriteMode::ReadOnly;
     let root = confined_root(&disk, &claims)?;
     let delegated: Vec<Ino> = delegated.iter().map(|ino| inbound(root, *ino)).collect();
@@ -1114,8 +1136,9 @@ async fn greet_reader(
     token: &str,
     client_id: &str,
     peer: IpAddr,
+    identity: Option<&str>,
 ) -> Result<Session, Refusal> {
-    let (disk, claims) = admit(server, token, client_id, peer).await?;
+    let (disk, claims) = admit(server, token, client_id, peer, identity).await?;
     let root = confined_root(&disk, &claims)?;
     let slot = disk
         .connect(server.limits.max_disk_connections, None)
@@ -1553,6 +1576,7 @@ async fn talk(
     let (table, head_seq) = session.disk.head();
     let welcome = Response::Welcome {
         disk: session.disk.id.clone(),
+        identity: session.disk.birth.identity.clone(),
         lease: session.lease,
         next_ino: table.next_ino,
         head_seq: head_seq,
@@ -1658,6 +1682,11 @@ async fn talk(
                 if commit && matches!(response, Response::Committed { .. }) {
                     io.commits.fetch_add(1, Ordering::Relaxed);
                 }
+                // What it says may be of a disk made since under the same id.
+                if session.disk.deleted() {
+                    expire(&mut stream).await;
+                    break;
+                }
                 session.touch(false);
                 if room.is_some() {
                     frame = Vec::new();
@@ -1733,7 +1762,7 @@ async fn watch(
     mut admission: Admission,
 ) {
     let peer = admission.peer;
-    let admitted = admit(server, token, client_id, peer).await;
+    let admitted = admit(server, token, client_id, peer, None).await;
     admission.greeted();
     let slot = admitted.and_then(|(disk, claims)| {
         let slot = disk
@@ -2026,6 +2055,7 @@ mod tests {
         let hello = bincode::serialize(&Request::Hello {
             token: "t".to_string(),
             client_id: "c".to_string(),
+            identity: Some("i".to_string()),
             resume_at: Some(9),
             delegated: vec![3, 4],
             mode: WriteMode::Auto,
@@ -2033,8 +2063,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             decode(&hello).unwrap(),
-            Incoming::Hello { token, client_id, resume_at: Some(9), delegated, mode: WriteMode::Auto }
-                if token == "t" && client_id == "c" && delegated == [3, 4]
+            Incoming::Hello { token, client_id, identity: Some(identity), resume_at: Some(9), delegated, mode: WriteMode::Auto }
+                if token == "t" && client_id == "c" && identity == "i" && delegated == [3, 4]
         ));
         let pull = bincode::serialize(&Request::Pull {
             since: 7,
@@ -2117,11 +2147,12 @@ mod tests {
         let reader = bincode::serialize(&Request::Reader {
             token: "t".to_string(),
             client_id: "c".to_string(),
+            identity: Some("i".to_string()),
         })
         .unwrap();
         assert!(matches!(
             decode(&reader).unwrap(),
-            Incoming::Reader { token, client_id } if token == "t" && client_id == "c"
+            Incoming::Reader { token, client_id, identity: Some(identity) } if token == "t" && client_id == "c" && identity == "i"
         ));
         let lock = FileLock {
             start: 1,
@@ -2170,6 +2201,7 @@ mod tests {
             Request::Hello {
                 token: String::new(),
                 client_id: String::new(),
+                identity: Some("i".to_string()),
                 resume_at: None,
                 delegated: Vec::new(),
                 mode: WriteMode::Auto,

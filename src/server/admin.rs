@@ -978,6 +978,7 @@ pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
         import.halt().await;
     }
     disk.destroy().await?;
+    server.shared.note_purged(id);
     server.forget(id);
 
     Ok(())

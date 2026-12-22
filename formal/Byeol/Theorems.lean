@@ -795,4 +795,12 @@ theorem session_saved_is_true (inputs : List Session.Input)
     (Session.run {} inputs).held = false ∧ (Session.run {} inputs).gone = false :=
   Session.saved_is_true _ (Session.run_honest inputs {} (by simp [Session.Honest])) said
 
+/-! ## A disk made again under the same id (`Birth.lean`) -/
+
+/-- Whatever is made, purged and made again under one id, and whichever mounts come back when: a
+disk takes only writes made for it, never one held for an earlier disk of its id. -/
+theorem a_disk_takes_only_its_own_writes (inputs : List Birth.Input) :
+    ∀ w ∈ (Birth.run {} inputs).took, (Birth.run {} inputs).disk = some w :=
+  (Birth.run_own inputs {} ⟨by simp, by simp⟩).2
+
 end Byeol.Theorems

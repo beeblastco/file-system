@@ -50,6 +50,8 @@ use tokio::sync::{Notify, watch};
 use tokio::task::block_in_place;
 
 /// Bucket bytes of a plain disk are fetched in ranges of at most this size, several at once.
+/// How far the clock that stamps tokens may be behind this server's when a disk is made.
+const BIRTH_SLACK_SECS: u64 = 60;
 const BUCKET_RANGE_BYTES: u64 = 1 << 20;
 const CHECKPOINT_SEGMENTS: u32 = 64;
 const CHECKPOINTS_KEPT: usize = 2;
@@ -155,6 +157,7 @@ pub struct Disk {
     revoking: tokio::sync::Mutex<()>,
     /// Immutability, the address allowlist and the one-use sessions used. Kept in the store.
     access: watch::Sender<Arc<Access>>,
+    pub birth: Birth,
     shared: Arc<Shared>,
     state: Mutex<State>,
     store: Arc<dyn ObjectStore>,
@@ -310,9 +313,31 @@ pub struct Shared {
     /// The free space of `data_dir` and when it was read.
     pub free: Mutex<Option<(Instant, u64)>>,
     pub imports: super::import::Registry,
+    /// When each disk purged in the last `BIRTH_SLACK_SECS` went, in Unix seconds.
+    pub purged: Mutex<HashMap<String, u64>>,
 }
 
 impl Shared {
+    /// What a disk made now under `id` starts with. The clock that stamps tokens may be behind
+    /// this one, so tokens of the last minute pass, unless a disk of this id was purged since.
+    fn birth(&self, id: &str) -> Result<Birth, Refusal> {
+        let purged = self.purged.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = unix_now().saturating_sub(BIRTH_SLACK_SECS);
+
+        Ok(Birth {
+            identity: super::random_id().map_err(storage)?,
+            tokens_from: purged.get(id).copied().unwrap_or(before),
+        })
+    }
+
+    /// Notes that disk `id` was purged now, for `birth`.
+    pub fn note_purged(&self, id: &str) {
+        let now = unix_now();
+        let mut purged = self.purged.lock().unwrap_or_else(PoisonError::into_inner);
+        purged.retain(|_, at| at.saturating_add(BIRTH_SLACK_SECS) > now);
+        purged.insert(id.to_string(), now);
+    }
+
     /// How long after its revocation a session stays listed: until every token issued for it
     /// before then has expired, one stamped ahead by as much as admission takes too, and the grace
     /// of its last connection has run out.
@@ -385,6 +410,8 @@ pub struct Measured {
 #[derive(Serialize)]
 pub struct Status {
     pub id: String,
+    #[serde(flatten)]
+    pub birth: Birth,
     pub head_seq: u64,
     pub uploaded_seq: u64,
     pub in_store: bool,
@@ -433,6 +460,8 @@ pub struct Status {
 /// head has it. `more` while commits after `to` wait for the next call.
 #[derive(Serialize)]
 pub struct ChangeFeed {
+    /// Another one than the caller had means another disk: walk it again.
+    pub identity: String,
     pub since: u64,
     pub to: u64,
     pub head_seq: u64,
@@ -499,12 +528,20 @@ struct Maintenance {
 }
 
 /// Which server instance may write the disk. A newer epoch in the store fences this one.
-/// `origin` is drawn when the disk is created and tells it from another disk of the same id.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct OwnerRecord {
     instance: String,
     epoch: u64,
-    origin: String,
+    birth: Birth,
+}
+
+/// What a disk gets when it is made and keeps for its life.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Birth {
+    /// Drawn at random: tells the disk from every other that has or had its id.
+    pub identity: String,
+    /// Tokens and keys issued before this, in Unix seconds, were for an earlier disk of this id.
+    pub tokens_from: u64,
 }
 
 /// The state of a disk after some record: what recovery rebuilds and a checkpoint stores.
@@ -534,7 +571,7 @@ struct Sealed {
 /// `seed` file of the disk's local directory until the uploader has published it.
 #[derive(Clone, Deserialize, Serialize)]
 struct Seed {
-    origin: String,
+    birth: Birth,
     seq: u64,
     table: Table,
 }
@@ -726,7 +763,7 @@ impl Disk {
         };
         block_in_place(|| self.wait_durable(seq.min(self.head().1))).map_err(storage)?;
         let seed = Seed {
-            origin: super::random_id().map_err(storage)?,
+            birth: self.shared.birth(new_id)?,
             seq: seq,
             table: table.branch(new_id),
         };
@@ -888,7 +925,11 @@ impl Disk {
             state.head.table.disks.iter().take(own).cloned().collect()
         };
         self.flush_kick.notify_one();
+        // Whoever writes to the store under one of these is done, or finds the disk closed: a
+        // disk made again under this id has its objects at the same names.
+        let _maintenance = self.maintenance.lock().await;
         let _gate = self.upload_gate.lock().await;
+        let _changing = self.revoking.lock().await;
         let store = &self.store;
         let checkpoints = store::ckpts(&self.id);
         let mut objects = store::list(store.as_ref(), &store::disk_root(&self.id))
@@ -1034,11 +1075,10 @@ impl Disk {
     pub async fn keep_usage(&self) {
         let now = self.measure();
         let kept = *self.measured.lock().unwrap_or_else(PoisonError::into_inner);
-        let ours = {
-            let state = self.lock();
-            !state.closed && state.fenced.is_none()
+        let Ok(_changing) = self.changing().await else {
+            return;
         };
-        if kept == Some(now) || !ours {
+        if kept == Some(now) || self.lock().fenced.is_some() {
             return;
         }
         let Ok(bytes) = serde_json::to_vec(&now) else {
@@ -1205,6 +1245,7 @@ impl Disk {
         }
 
         Ok(ChangeFeed {
+            identity: self.birth.identity.clone(),
             since: since,
             to: feed.to,
             head_seq: state.head.seq,
@@ -1513,18 +1554,23 @@ impl Disk {
         )?;
         let import = import.map(Arc::new);
         let owner = OnceLock::new();
+        let birth;
         let mut gc_horizon = 0;
         let mut recovered = match (&seed, from_store) {
-            (Some(seed), _) => Recovered {
-                head: Point {
-                    seq: seed.seq,
-                    table: seed.table.clone(),
-                    writers: Writers::default(),
-                },
-                lifecycle: VecDeque::new(),
-                snapshots: BTreeMap::new(),
-            },
+            (Some(seed), _) => {
+                birth = seed.birth.clone();
+                Recovered {
+                    head: Point {
+                        seq: seed.seq,
+                        table: seed.table.clone(),
+                        writers: Writers::default(),
+                    },
+                    lifecycle: VecDeque::new(),
+                    snapshots: BTreeMap::new(),
+                }
+            }
             (None, Some((claimed, horizon, recovered))) => {
+                birth = claimed.birth.clone();
                 let _ = owner.set(claimed);
                 gc_horizon = horizon;
                 recovered
@@ -1610,6 +1656,7 @@ impl Disk {
             )),
             revoking: tokio::sync::Mutex::new(()),
             access: watch::Sender::new(Arc::new(access)),
+            birth: birth,
             shared: shared.clone(),
             sync: Mutex::new(SyncState {
                 failed: false,
@@ -1818,6 +1865,10 @@ impl Disk {
         while let Some((piece, fetched)) = fetches.next().await {
             data[slot(&piece)].copy_from_slice(&fetched?);
         }
+        // The segments of a disk made again under this id have the same names.
+        if self.deleted() {
+            return Err(Refusal::new(libc::EIO, "the disk was deleted"));
+        }
 
         Ok(data)
     }
@@ -1946,7 +1997,7 @@ impl Disk {
         before: Option<u64>,
         sub: Option<&str>,
     ) -> Result<Revocation, Refusal> {
-        let _revoking = self.revoking.lock().await;
+        let _revoking = self.changing().await?;
         if let Some(refusal) = &self.lock().fenced {
             return Err(refusal.clone());
         }
@@ -1971,6 +2022,15 @@ impl Disk {
         Ok(next)
     }
 
+    /// The lock for writing one of the disk's records to the store. ENOENT once it is deleted.
+    async fn changing(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Refusal> {
+        let changing = self.revoking.lock().await;
+        match self.deleted() {
+            true => Err(Refusal::new(libc::ENOENT, "no such disk")),
+            false => Ok(changing),
+        }
+    }
+
     /// The most the disk may hold.
     pub fn limits(&self) -> DiskLimits {
         *self.limits.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1979,7 +2039,7 @@ impl Disk {
     /// Sets the most the disk may hold, durably in its store, from the next commit on. Limits
     /// already in force are not written again.
     pub async fn set_limits(&self, limits: DiskLimits) -> Result<(), Refusal> {
-        let _changing = self.revoking.lock().await;
+        let _changing = self.changing().await?;
         if self.limits() == limits {
             return Ok(());
         }
@@ -2004,7 +2064,7 @@ impl Disk {
     /// Names the disk `label`, durably in its store, from now on and after restarts. The label
     /// it has already is not written again.
     pub async fn set_label(&self, label: &str) -> Result<(), Refusal> {
-        let _changing = self.revoking.lock().await;
+        let _changing = self.changing().await?;
         if self.label().as_deref() == Some(label) {
             return Ok(());
         }
@@ -2341,6 +2401,7 @@ impl Disk {
             let uploaded_seq = *self.uploaded.borrow();
             let status = Status {
                 id: self.id.clone(),
+                birth: self.birth.clone(),
                 head_seq: state.head.seq,
                 uploaded_seq: uploaded_seq,
                 in_store: state.unpublished.is_none()
@@ -2376,6 +2437,11 @@ impl Disk {
         status.plain = self.plain.as_ref().map(|plain| plain.status(&table));
 
         status
+    }
+
+    /// True once the disk was deleted. A disk of the same id made since is another one.
+    pub fn deleted(&self) -> bool {
+        self.lock().closed
     }
 
     /// True once the disk was deleted or another server took it over.
@@ -2676,7 +2742,7 @@ impl Disk {
         &self,
         change: impl FnOnce(&mut Access) -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        let _changing = self.revoking.lock().await;
+        let _changing = self.changing().await?;
         let current = self.access.borrow().clone();
         let mut next = (*current).clone();
         let now = unix_now();
@@ -2779,7 +2845,7 @@ impl Disk {
                 .await;
             let paths = [
                 cache.seg_path(disk, extent.obj),
-                cache.part_path(disk, extent.obj),
+                progress.borrow().part.clone(),
                 cache.seg_path(disk, extent.obj),
             ];
             let read = |path: &PathBuf| {
@@ -2917,7 +2983,7 @@ impl Disk {
                 .await?;
         }
         let first = store.get(&store::owner(&self.id)).await;
-        let claimed = claim(&self.shared, store, &self.id, Some(&seed.origin), first).await?;
+        let claimed = claim(&self.shared, store, &self.id, Some(&seed.birth), first).await?;
         let Some(owner) = claimed else {
             return Ok(Some(false));
         };
@@ -3638,7 +3704,7 @@ impl FileView {
 /// reaches the store in the background. False when the disk already exists locally.
 pub fn create(shared: &Shared, id: &str, root: Owner) -> Result<bool, Refusal> {
     let seed = Seed {
-        origin: super::random_id().map_err(storage)?,
+        birth: shared.birth(id)?,
         seq: 0,
         table: Table::fresh(id, root, now_ns()),
     };
@@ -3680,45 +3746,47 @@ pub fn storage(error: impl Display) -> Refusal {
 
 /// Takes ownership of a disk in the store: a conditional put that raises the epoch, so the
 /// previous owner sees it moved and stops uploading. `first` is the owner object as it was
-/// just read. With `origin`, the disk is one this server created: the owner object is made
-/// when it is missing, and None is returned when it belongs to a disk of another origin.
+/// just read. With `birth`, the disk is one this server created: the owner object is made
+/// when it is missing, and None is returned when it belongs to another disk of this id.
 async fn claim(
     shared: &Shared,
     store: &dyn ObjectStore,
     id: &str,
-    origin: Option<&str>,
+    birth: Option<&Birth>,
     first: object_store::Result<GetResult>,
 ) -> anyhow::Result<Option<OwnerRecord>> {
     let path = store::owner(id);
     let mut found = first;
     for _ in 0..5 {
-        let (epoch, mode, kept_origin) = match found {
+        let (epoch, mode, kept_birth) = match found {
             Ok(found) => {
                 let version = UpdateVersion {
                     e_tag: found.meta.e_tag.clone(),
                     version: found.meta.version.clone(),
                 };
                 let previous: OwnerRecord = serde_json::from_slice(&found.bytes().await?)?;
-                if origin.is_some_and(|origin| origin != previous.origin) {
+                if birth.is_some_and(|birth| *birth != previous.birth) {
                     return Ok(None);
                 }
-                (
-                    previous.epoch + 1,
-                    PutMode::Update(version),
-                    previous.origin,
-                )
+                (previous.epoch + 1, PutMode::Update(version), previous.birth)
             }
             Err(object_store::Error::NotFound { .. }) => (
                 1,
                 PutMode::Create,
-                origin.map_or_else(super::random_id, |origin| Ok(origin.to_string()))?,
+                // Without one it is what a purge that stopped short left, opened to be purged.
+                match birth {
+                    Some(birth) => birth.clone(),
+                    None => shared
+                        .birth(id)
+                        .map_err(|refusal| anyhow::anyhow!(refusal.message))?,
+                },
             ),
             Err(error) => return Err(error.into()),
         };
         let owner = OwnerRecord {
             instance: shared.instance.clone(),
             epoch: epoch,
-            origin: kept_origin,
+            birth: kept_birth,
         };
         let body = serde_json::to_vec(&owner)?;
         match store
@@ -3775,31 +3843,26 @@ fn fill_cache(shared: &Arc<Shared>, store: &Arc<dyn ObjectStore>, disk: &str, ob
     };
     let (shared, store, disk) = (shared.clone(), store.clone(), disk.to_string());
     tokio::spawn(async move {
-        let fetched: anyhow::Result<()> = async {
-            let path = shared.cache.seg_path(&disk, obj);
-            let partial = shared.cache.part_path(&disk, obj);
-            std::fs::create_dir_all(path.parent().context("segment path has no parent")?)?;
+        let fetched: anyhow::Result<u64> = async {
+            let partial = progress.borrow().part.clone();
+            std::fs::create_dir_all(partial.parent().context("segment path has no parent")?)?;
             let mut file = File::create(&partial)?;
             let mut chunks = store.get(&store::seg(&disk, obj)).await?.into_stream();
             let mut done = 0u64;
             while let Some(chunk) = chunks.try_next().await? {
                 block_in_place(|| file.write_all(&chunk))?;
                 done += chunk.len() as u64;
-                progress.send_replace(super::cache::Fill {
-                    done: done,
-                    ended: false,
-                });
+                progress.send_modify(|fill| fill.done = done);
             }
-            std::fs::rename(&partial, &path)?;
-            shared.cache.insert(&disk, obj, done);
 
-            Ok(())
+            Ok(done)
         }
         .await;
-        if let Err(error) = fetched {
+        let size = fetched.as_ref().ok().copied();
+        let kept = shared.cache.end_fill(&disk, obj, &progress, size);
+        if let Err(error) = fetched.and_then(|_| Ok(kept?)) {
             eprintln!("byeol: disk {disk}: caching segment {obj} failed: {error:#}");
         }
-        shared.cache.end_fill(&disk, obj);
         progress.send_modify(|fill| fill.ended = true);
     });
 }
@@ -4130,7 +4193,7 @@ async fn recover_from_store(
     };
     let owner = claim(shared, store, id, None, first)
         .await?
-        .context("owner claim without an origin cannot conflict")?;
+        .context("owner claim without a birth cannot conflict")?;
     let (checkpoint_path, segment_prefix, snapshot_prefix) =
         (store::ckpt(id, newest), store::segs(id), store::snaps(id));
     let (checkpoint, segments, snapshots) = tokio::try_join!(

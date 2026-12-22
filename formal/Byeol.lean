@@ -28,6 +28,7 @@ import Byeol.Replace
 import Byeol.Hold
 import Byeol.Turns
 import Byeol.Session
+import Byeol.Birth
 import Byeol.Listing
 import Byeol.Controls
 import Byeol.Theorems

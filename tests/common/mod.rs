@@ -285,6 +285,7 @@ impl Harness {
             &Request::Hello {
                 token: token.to_string(),
                 client_id: client_id.to_string(),
+                identity: None,
                 resume_at: resume_at,
                 delegated: Vec::new(),
                 mode: byeol::proto::WriteMode::Auto,

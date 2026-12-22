@@ -68,6 +68,8 @@ A notice comes back with every command until `--ack <id>`, which acknowledges th
 | cut off, unsent | 5 cut off | 5 silent | 5 cut off | 5 silent | 3 down |
 | lost its place, unsent | 3 lost | 3 dead | 0 up, notice | 3 down | 3 down |
 | refused by the server for good (session revoked, disk purged), unsent | 3 lost | 3 dead | 0 up, notice | 3 down | 3 down |
+| disk deleted and made again | 0 dead | 0 dead | 0 up | 0 down | 0 down |
+| disk deleted and made again, unsent | 3 dead | 3 dead | 0 up, notice | 3 down | 3 down |
 | killed | 0 dead | 0 dead | 0 up | 0 down | 0 down |
 | killed, unsent | 3 dead | 3 dead | 0 up, notice | 3 down | 3 down |
 | sandbox restarted | 0 down | 0 down | 0 up | 0 down | 0 down |
@@ -87,6 +89,7 @@ The folder `.<name>.byeol` beside the mount point (0700) holds the token, cache,
 - Alive means a lock is held. The mount process has it as its standard input for as long as it lives, so there is no pid to go stale and a restart ends it.
 - The mark says the mount holds changes. It is on disk before a write is answered, and gone once the server has everything: at most about 1.2 s later, or with the next `flush`. A dead mount with a mark becomes a notice. A mount killed within that second is reported although nothing was lost.
 - A mount that loses changes while it lives writes the notice itself, with the files. So does one whose server says for good that it may never save again: its session is revoked, or its disk is purged or was never there. A lost connection, an expired token and a disk in the trash are not that.
+- A disk made again under the id of a purged one is another disk. The mount of the old one hears that when it comes back: it writes down what it held as lost and ends, so nothing of the old disk is shown or sent, and `up` starts a new mount.
 - A mount ends by itself when asked to `quit`, and only with nothing unsent, or once it is unmounted. No command but `down --discard` sends it a signal.
 
 ## Limits
@@ -94,5 +97,4 @@ The folder `.<name>.byeol` beside the mount point (0700) holds the token, cache,
 - A mount that is frozen for good, or cut off from a server that never comes back, stays a 5 until someone passes `down --discard`.
 - A user who is not root needs `fusermount3`, and `down` cannot name a process of another user, only say that there is one.
 - What a program wrote through a shared `mmap` and never synced is with the kernel, not the mount: `flush` and `down` save it, but a kill can lose it without a notice.
-- A disk that was purged and made again under the same id looks like the same disk to a mount that was cut off meanwhile. It can go on showing the old files, and what it wrote beside other mounts can land in another file of the new disk. Give a new disk a new id.
 - A machine that loses power keeps the mark only as far as its disk keeps what was synced.
