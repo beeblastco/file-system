@@ -909,6 +909,164 @@ fn files_in_the_bare_folder_are_moved_aside() {
     assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
 }
 
+/// An `up` that gives up while its mount is starting leaves the work to the next one: that says the
+/// mount is new, moves what lies under it aside, and only the one after finds it as it was.
+#[test]
+fn the_next_up_ends_the_work_of_one_that_timed_out() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("restarted", &server, "saved.txt");
+    fs::write(sandbox.point().join("early.txt"), "early").unwrap();
+    // The server holds the killed mount's place for some seconds.
+    let (code, answer) = sandbox.run("up", &["--timeout", "0.5"]);
+    assert_eq!(
+        (code, &answer["fresh"], &answer["notice"]),
+        (RETRY, &false.into(), &Value::Null),
+        "{answer}"
+    );
+    wait("the mount", || {
+        sandbox.run("status", &[]).1["state"] == "up"
+    });
+    let (code, answer) = sandbox.run("up", &[]);
+    assert_eq!((code, &answer["fresh"]), (DONE, &true.into()), "{answer}");
+    let aside = set_aside(&sandbox);
+    let told = answer["notice"]["text"].as_str().unwrap();
+    assert!(told.contains(aside.to_str().unwrap()), "{told}");
+    assert_eq!(fs::read(aside.join("early.txt")).unwrap(), b"early");
+    assert!(sandbox.point().join("saved.txt").exists());
+    let id = answer["notice"]["id"].to_string();
+    let (code, answer) = sandbox.run("up", &["--ack", &id]);
+    assert_eq!(
+        (code, &answer["fresh"], &answer["notice"]),
+        (DONE, &false.into(), &Value::Null),
+        "{answer}"
+    );
+    assert_eq!(sandbox.run("down", &[]).0, DONE);
+}
+
+/// Files in the bare mount point are writes nobody saved, also for a plain `down`: named, kept
+/// beside it and told once.
+#[test]
+fn down_tells_of_files_in_the_bare_folder() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("restarted", &server, "saved.txt");
+    fs::write(sandbox.point().join("bare.txt"), "bare").unwrap();
+    let (code, answer) = sandbox.run("down", &[]);
+    assert_eq!((code, &answer["lost"]), (LOST, &true.into()), "{answer}");
+    let told = answer["notice"]["text"].as_str().unwrap();
+    let aside = set_aside(&sandbox);
+    assert!(
+        told.contains("bare.txt") && told.contains(aside.to_str().unwrap()),
+        "{told}"
+    );
+    assert_eq!(fs::read(aside.join("bare.txt")).unwrap(), b"bare");
+    let (code, again) = sandbox.run("down", &[]);
+    assert_eq!((code, &again["notice"]), (LOST, &answer["notice"]));
+    let id = answer["notice"]["id"].to_string();
+    let (code, answer) = sandbox.run("down", &["--ack", &id]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+}
+
+/// What a `--clear` left that stopped after it had moved the folder out of the way is found by
+/// `--all` and removed by the next `--clear`.
+#[test]
+fn a_clear_that_stopped_half_way_is_finished() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("restarted", &server, "saved.txt");
+    assert_eq!(sandbox.run("down", &[]).0, DONE);
+    let left = sandbox.dir.path().join(".work space.byeol-gone");
+    fs::rename(sandbox.folder(), &left).unwrap();
+    fs::remove_dir(sandbox.point()).unwrap();
+    let mut all = Command::new(env!("CARGO_BIN_EXE_byeol"));
+    all.args(["session", "status", "--json", "--timeout", "5", "--all"]);
+    let output = all.arg(sandbox.dir.path()).output().unwrap();
+    let found = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(found.contains(sandbox.point().to_str().unwrap()), "{found}");
+    assert_eq!(sandbox.run("down", &["--clear"]).0, DONE);
+    assert!(!left.exists() && !sandbox.folder().exists());
+}
+
+/// `--all` leaves a mount alone that `byeol session` did not start, names it, and counts it only
+/// below the root. A bind mount of one of ours counts nowhere: ours answers for it.
+#[test]
+fn all_leaves_other_mounts_alone() {
+    // See `clear_leaves_nothing_behind`.
+    if no_fuse() || std::env::var_os("BYEOL_TEST_ALONE").is_none() {
+        return;
+    }
+    let server = Server::start(false);
+    let (sandbox, other) = (Sandbox::new(&server), Sandbox::new(&server));
+    sandbox.up();
+    let by_hand = other.dir.path().join("by hand");
+    fs::create_dir(&by_hand).unwrap();
+    let mut mount = Command::new(env!("CARGO_BIN_EXE_byeol"));
+    mount.args(["mount", "--server", &other.proxy.address, "--cache-dir"]);
+    mount.arg(other.dir.path().join("cache")).arg(&by_hand);
+    let token = server.token_for("two", far());
+    let mut mount = mount.env("BYEOL_TOKEN", token).spawn().unwrap();
+    let mounted = |point: &Path| {
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let point = point.to_str().unwrap().replace(' ', "\\040");
+
+        mounts.contains(&format!(" {point} "))
+    };
+    wait("the mount by hand", || mounted(&by_hand));
+    let all = |command: &str, root: &Path| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        run.args(["session", command, "--json", "--timeout", "5", "--all"]);
+        let output = run.arg(root).output().unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let state = |point: &Path| {
+            let mut mounts = answer["mounts"].as_array().unwrap().iter();
+            let named = mounts.find(|mount| mount["mount"] == point.to_str().unwrap());
+
+            named.map(|mount| mount["state"].as_str().unwrap().to_string())
+        };
+        let states = (state(&sandbox.point()), state(&by_hand));
+
+        (output.status.code().unwrap(), states, answer)
+    };
+    let states = |ours: &str| (Some(ours.to_string()), Some("foreign".to_string()));
+    let (inside, outside) = (sandbox.dir.path(), other.dir.path());
+    for command in ["status", "flush"] {
+        let (code, found, answer) = all(command, inside);
+        assert_eq!((code, found), (DONE, states("up")), "{command} {answer}");
+        let (code, found, answer) = all(command, outside);
+        assert_eq!((code, found), (FAILED, states("up")), "{command} {answer}");
+    }
+    let bound = inside.join("bound");
+    fs::create_dir(&bound).unwrap();
+    let mut bind = Command::new("mount");
+    let bind = bind.arg("--bind").arg(sandbox.point()).arg(&bound);
+    let binds = bind.stderr(Stdio::null()).status().unwrap().success();
+    assert_eq!(binds, unsafe { libc::geteuid() } == 0);
+    fs::write(sandbox.point().join("last.txt"), "last").unwrap();
+    // It does not hold ours busy: whoever is in it gets an error once ours has ended.
+    let mut user = Command::new("sleep");
+    let mut user = user.arg("600").current_dir(&bound).spawn().unwrap();
+    let (code, found, answer) = all("down", inside);
+    let _ = (user.kill(), user.wait());
+    assert_eq!((code, found), (DONE, states("down")), "{answer}");
+    assert!(sandbox.on_server("last.txt") && mounted(&by_hand));
+    if binds {
+        let named = answer.to_string().contains(bound.to_str().unwrap());
+        assert!(named && mounted(&bound), "{answer}");
+        let gone = fs::read_dir(&bound).err().and_then(|e| e.raw_os_error());
+        assert_eq!(gone, Some(libc::ENOTCONN));
+        detach(&bound);
+    }
+    assert!(detach(&by_hand));
+    mount.wait().unwrap();
+}
+
 /// `--all` finds a mount outside the root and one below it that is gone, is not stopped by a
 /// folder it may not enter, and needs no root.
 #[test]

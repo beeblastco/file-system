@@ -10,12 +10,12 @@ use crate::client::Unreachable;
 use crate::client::control;
 use crate::client::helper::octal;
 use crate::client::record::{
-    acknowledge, add_loss, beside, clear_mark, losses, private_dir, private_file, unsent,
+    acknowledge, add_loss, beside, clear_mark, losses, private_dir, private_file, set_aside, unsent,
 };
 use crate::proto::read_claims;
 use anyhow::{Context, bail};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{ErrorKind, Write};
@@ -25,9 +25,11 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const ALIVE: &str = "alive";
+/// There from the start of a mount until an `up` has moved aside what it covers and calls it fresh.
+const BEGUN: &str = "begun";
 const CACHE: &str = "cache";
 const LOCK: &str = "lock";
 const LOG: &str = "log";
@@ -36,10 +38,13 @@ const TOKEN: &str = "token";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_NAP: Duration = Duration::from_millis(1);
 const LONGEST_NAP: Duration = Duration::from_millis(50);
-const BY_HAND: &str = "a byeol mount that byeol session did not start is here";
+const BY_HAND: &str =
+    "a byeol mount is here that byeol session did not start or whose folder it cannot reach";
 const CUT_OFF: &str = "the server does not answer the mount";
 const SENDING: &str = "the mount is unmounted and still sending";
 const SILENT: &str = "the mount does not answer";
+/// The state of a mount this command does not know enough of to end or to vouch for.
+const FOREIGN: &str = "foreign";
 /// How far below its root `--all` looks for mount points that are not mounted now.
 const DEEPEST: usize = 8;
 const LOG_LINES: usize = 5;
@@ -107,6 +112,13 @@ struct Notice {
 struct User {
     pid: i32,
     command: String,
+}
+
+/// A byeol mount in mountinfo. `device` is the same wherever it is bind mounted.
+struct Mount {
+    device: String,
+    /// This user's. All are root's.
+    ours: bool,
 }
 
 /// Why a command stopped short.
@@ -200,11 +212,18 @@ pub fn unmount(point: &Path, lazy: bool) -> anyhow::Result<()> {
 fn run(command: &str, options: &Options) -> anyhow::Result<Vec<Answer>> {
     let points = match options.all {
         true => find(&options.path)?,
-        false => vec![options.path.clone()],
+        false => BTreeMap::from([(options.path.clone(), true)]),
     };
     let mut done: Vec<(Option<Session>, Answer)> = points
         .iter()
-        .map(|point| on_mount(command, options, point))
+        .map(|(point, counts)| {
+            let (session, mut answer) = on_mount(command, options, point);
+            if !counts && answer.state == FOREIGN {
+                answer.outcome = Outcome::Done;
+            }
+
+            (session, answer)
+        })
         .collect();
     // Only once every mount is down, so a caller that has to try again finds every notice again.
     if options.clear
@@ -243,8 +262,11 @@ fn on_mount(command: &str, options: &Options, given: &Path) -> (Option<Session>,
             _ => session.status(),
         });
     let done = done.and_then(|state| {
-        if let Some(bare) = File::open(&session.point).ok().filter(|_| options.clear) {
-            session.set_aside(&bare)?;
+        if let Some(bare) = File::open(&session.point)
+            .ok()
+            .filter(|_| command == "down")
+        {
+            set_aside(&bare, &session.point, &session.folder)?;
         }
 
         Ok(state)
@@ -265,11 +287,16 @@ impl Session {
         if let Some(parent) = given.parent().filter(|_| up) {
             std::fs::create_dir_all(parent).map_err(|_| needs_root(given))?;
         }
-        let Ok((point, folder)) = beside(given) else {
-            return Ok(None);
+        let (point, folder) = match beside(given) {
+            Ok(found) => found,
+            Err(_) if mounted(given)? => return Err(foreign()),
+            Err(_) => return Ok(None),
         };
         if !folder.exists() && mounted(&point)? {
-            return Err(anyhow::anyhow!(BY_HAND).into());
+            return Err(foreign());
+        }
+        if options.clear {
+            gone(std::fs::remove_dir_all(cleared(&folder)))?;
         }
         // A folder with files in it where nothing was ever mounted is no business of `--clear`.
         let empty = || std::fs::read_dir(&point).is_ok_and(|mut files| files.next().is_none());
@@ -377,9 +404,12 @@ impl Session {
                 self.quit()?;
             } else if answered {
                 let why = |error| format!("the new token could not be written: {error}");
-                return renewed
-                    .map(|()| "up")
-                    .map_err(|error| Stop(Outcome::Retry, "up", why(error)));
+                renewed.map_err(|error| Stop(Outcome::Retry, "up", why(error)))?;
+                // An `up` before this one gave up on the mount while it was starting.
+                if self.folder.join(BEGUN).exists() {
+                    self.begun()?;
+                }
+                return Ok("up");
             } else {
                 self.wait("cut off", CUT_OFF)?;
             }
@@ -387,8 +417,8 @@ impl Session {
         self.bury()?;
         self.write(MADE_FOR, made_for.as_bytes())?;
         self.write(TOKEN, token.trim().as_bytes())?;
+        self.write(BEGUN, b"")?;
         self.start(vacant, server, options.tls)?;
-        self.fresh = true;
 
         Ok("up")
     }
@@ -564,11 +594,18 @@ impl Session {
     fn ended(&self) -> Result<&'static str, Stop> {
         self.settle()?;
 
-        Ok(if mounted(&self.point)? {
-            "dead"
-        } else {
-            "down"
-        })
+        Ok(if self.left_mounted()? { "dead" } else { "down" })
+    }
+
+    /// Whether the dead mount is still on its mount point. One on it that is not from here is an
+    /// error.
+    fn left_mounted(&self) -> Result<bool, Stop> {
+        let there = mounted(&self.point)?;
+        if there && !self.folder.join(MADE_FOR).exists() {
+            return Err(foreign());
+        }
+
+        Ok(there)
     }
 
     /// Turns the mark a dead mount left into a loss someone has to read.
@@ -585,15 +622,12 @@ impl Session {
     }
 
     /// Clears away what a dead mount left, but for its log and its losses.
-    fn bury(&self) -> anyhow::Result<()> {
+    fn bury(&self) -> Result<(), Stop> {
         self.settle()?;
-        while mounted(&self.point)? {
-            if !self.folder.join(MADE_FOR).exists() {
-                bail!(BY_HAND);
-            }
+        while self.left_mounted()? {
             unmount(&self.point, true)?;
         }
-        for name in [TOKEN, control::SOCKET, MADE_FOR] {
+        for name in [TOKEN, control::SOCKET, MADE_FOR, BEGUN] {
             gone(std::fs::remove_file(self.folder.join(name)))?;
         }
 
@@ -605,7 +639,6 @@ impl Session {
         if made.is_err() || !may(&self.point, libc::W_OK) {
             return Err(needs_root(&self.point));
         }
-        let bare = File::open(&self.point)?;
         let log = File::create(self.folder.join(LOG))?;
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -659,34 +692,21 @@ impl Session {
                     .ask("status")
                     .is_some_and(|status| status["checked"] == true)
             {
-                return Ok(self.set_aside(&bare)?);
+                return self.begun();
             }
             self.wait("starting", "the mount did not come up in time")?;
         }
     }
 
-    /// Moves what lies in the bare mount point, open as `bare` also once something is mounted over
-    /// it, into a folder of its own beside it, and notes where.
-    fn set_aside(&self, bare: &File) -> anyhow::Result<()> {
-        let under = PathBuf::from(format!("/proc/self/fd/{}", bare.as_raw_fd()));
-        let mut files = std::fs::read_dir(&under)?.peekable();
-        if files.peek().is_none() {
-            return Ok(());
+    /// Ends the work on a new mount: what it covers goes aside, and this `up` made it.
+    fn begun(&mut self) -> Result<(), Stop> {
+        let silent = || Stop(Outcome::Retry, "silent", SILENT.to_string());
+        let answer = self.ask("uncover").ok_or_else(silent)?;
+        if let Some(why) = answer["error"].as_str() {
+            return Err(Stop(Outcome::Failed, "up", why.to_string()));
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
-        let mut aside = self.point.clone().into_os_string();
-        aside.push(format!(".aside-{now}"));
-        let aside = PathBuf::from(aside);
-        std::fs::create_dir(&aside).context("making a folder for the files in the way")?;
-        let what = format!(
-            "files were written here while the workspace was not mounted, so they are not in it: they are in {}",
-            aside.display()
-        );
-        add_loss(&self.folder, &what)?;
-        for file in files {
-            let name = file?.file_name();
-            std::fs::rename(under.join(&name), aside.join(&name))?;
-        }
+        gone(std::fs::remove_file(self.folder.join(BEGUN)))?;
+        self.fresh = true;
 
         Ok(())
     }
@@ -718,11 +738,11 @@ impl Session {
             }
         }
         // Out of the way first: whoever opens the lock meanwhile would keep the folder there.
-        let gone = self.folder.with_extension("byeol-gone");
-        let _ = std::fs::remove_dir_all(&gone);
-        std::fs::rename(&self.folder, &gone)?;
+        let cleared = cleared(&self.folder);
+        let _ = std::fs::remove_dir_all(&cleared);
+        std::fs::rename(&self.folder, &cleared)?;
 
-        Ok(std::fs::remove_dir_all(&gone)?)
+        Ok(gone(std::fs::remove_dir_all(&cleared))?)
     }
 }
 
@@ -796,6 +816,15 @@ fn answer(point: &Path, folder: Option<&Path>, done: Result<&'static str, Stop>)
     }
 }
 
+/// Where `--clear` moves a state folder before it removes it.
+fn cleared(folder: &Path) -> PathBuf {
+    folder.with_extension("byeol-gone")
+}
+
+fn foreign() -> Stop {
+    Stop(Outcome::Failed, FOREIGN, BY_HAND.to_string())
+}
+
 fn needs_root(point: &Path) -> Stop {
     let parent = point.parent().unwrap_or(point).display();
     let why = format!(
@@ -809,15 +838,31 @@ fn needs_root(point: &Path) -> Stop {
 /// Every byeol mount of this user, wherever it is, and every mount point down to `DEEPEST` below
 /// `root` with a folder of ours. Mounts are not entered: one may hang. A directory that cannot be
 /// listed is passed over when this user may not enter it either: then no mount of this user is in
-/// it. Otherwise it is an error.
-fn find(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+/// it. Otherwise it is an error. With each comes whether it counts when it proves `FOREIGN`: not
+/// outside `root`, nor when it is another place of a mount from here, which answers for both.
+fn find(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, bool>> {
     let mounts = mounts()?;
-    let ours = mounts.iter().filter(|(_, mount)| **mount == Some(true));
-    let mut found: BTreeSet<PathBuf> = ours.map(|(path, _)| unescape(path)).collect();
-    let mut left = match std::fs::canonicalize(root) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-        root => vec![(root?, 0)],
+    let root = match std::fs::canonicalize(root) {
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        root => Some(root?),
     };
+    let ours = mounts.iter().filter_map(|(path, mount)| {
+        let mount = mount.as_ref().filter(|mount| mount.ours)?;
+
+        Some((unescape(path), &mount.device))
+    });
+    let ours: Vec<(PathBuf, &String)> = ours.collect();
+    let known: HashSet<&String> = ours
+        .iter()
+        .filter(|(path, _)| beside(path).is_ok_and(|(_, folder)| folder.join(MADE_FOR).exists()))
+        .map(|(_, device)| *device)
+        .collect();
+    let within = |path: &Path| root.as_ref().is_some_and(|root| path.starts_with(root));
+    let mut found: BTreeMap<PathBuf, bool> = ours
+        .iter()
+        .map(|(path, device)| (path.clone(), within(path) && !known.contains(device)))
+        .collect();
+    let mut left: Vec<(PathBuf, usize)> = root.iter().map(|root| (root.clone(), 0)).collect();
     while let Some((dir, depth)) = left.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -833,9 +878,12 @@ fn find(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
             }
             let name = entry.file_name();
             let ours = name.as_bytes().strip_prefix(b".");
+            // Also what a `--clear` left that stopped half-way.
+            let ours = ours.map(|name| name.strip_suffix(b"-gone").unwrap_or(name));
             match ours.and_then(|name| name.strip_suffix(b".byeol")) {
                 Some(name) if !name.is_empty() => {
-                    found.insert(dir.join(OsStr::from_bytes(name)));
+                    let point = dir.join(OsStr::from_bytes(name));
+                    found.entry(point).or_insert(true);
                 }
                 _ if depth < DEEPEST => left.push((path, depth + 1)),
                 _ => {}
@@ -843,7 +891,7 @@ fn find(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         }
     }
 
-    Ok(found.into_iter().collect())
+    Ok(found)
 }
 
 /// True when a byeol mount, dead or alive, is on `point`. Does not touch it.
@@ -855,9 +903,8 @@ fn mounted(point: &Path) -> anyhow::Result<bool> {
         .is_some_and(Option::is_some))
 }
 
-/// Every mount point as mountinfo writes it, and for a byeol mount, on top, whether it is this
-/// user's. All are root's.
-fn mounts() -> anyhow::Result<HashMap<String, Option<bool>>> {
+/// Every mount point as mountinfo writes it, and the byeol mount on top of it.
+fn mounts() -> anyhow::Result<HashMap<String, Option<Mount>>> {
     let uid = unsafe { libc::geteuid() };
     let owner = format!("user_id={uid}");
     let info = std::fs::read("/proc/self/mountinfo").context("reading the mounts")?;
@@ -869,9 +916,13 @@ fn mounts() -> anyhow::Result<HashMap<String, Option<bool>>> {
             // Plain `fuse` when root mounted it without fusermount3.
             let byeol = after.starts_with("fuse.byeol ") || after.starts_with("fuse byeol ");
 
-            let ours = uid == 0 || after.split([' ', ',']).any(|option| option == owner);
+            let mut before = before.split(' ').skip(2);
+            let mount = Mount {
+                device: before.next()?.to_string(),
+                ours: uid == 0 || after.split([' ', ',']).any(|option| option == owner),
+            };
 
-            Some((before.split(' ').nth(4)?.to_string(), byeol.then_some(ours)))
+            Some((before.nth(1)?.to_string(), byeol.then_some(mount)))
         })
         .collect())
 }

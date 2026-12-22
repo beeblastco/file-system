@@ -3,7 +3,7 @@
 //! line in and one out, found from the mountpoint's path.
 
 use crate::client::fs::write_back;
-use crate::client::record::{beside, private_dir};
+use crate::client::record::{beside, private_dir, set_aside};
 use crate::client::shared::Shared;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,8 @@ const USAGE: &str = "usage: byeol status|delegations|invalidate|speed-test <moun
 
 /// What a mount says about itself next to what `Shared::status` reports.
 pub struct Mounted {
+    /// The folder the mount covers, opened before. Only for a mount of `byeol session`.
+    pub bare: Option<File>,
     pub client_id: String,
     pub disk: String,
     pub mountpoint: PathBuf,
@@ -236,6 +238,14 @@ fn answer(stream: &UnixStream, shared: &Shared, mounted: &Mounted) -> serde_json
                 false => saved.map(|()| serde_json::json!({ "saved": true })),
             }
         }
+        // What lies under the mount goes beside it: only this process still reaches it.
+        ("uncover", _) => mounted
+            .bare
+            .as_ref()
+            .zip(mounted.state_dir.as_ref())
+            .context("not a mount of byeol session")
+            .and_then(|(bare, folder)| set_aside(bare, &mounted.mountpoint, folder))
+            .map(|()| serde_json::json!({ "uncovered": true })),
         // Ends the mount, users or not, and only while it holds nothing the server lacks.
         ("quit", _) if shared.lost() => quit(stream, shared),
         ("quit", _) => {

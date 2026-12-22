@@ -3,8 +3,10 @@
 //! not confirmed (`mark`), and what it lost (`lost-<id>`), until someone has read that.
 
 use anyhow::{Context, bail};
+use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +17,8 @@ const MARK: &str = "mark";
 const LOST: &str = "lost-";
 const CLEAN: &[u8] = b"0";
 const UNSENT: &[u8] = b"1";
+/// How many files a notice names.
+const NAMED: usize = 20;
 /// A mark stays at least this long, so a busy mount writes it about once a second.
 const MARK_AGE: Duration = Duration::from_secs(1);
 
@@ -136,6 +140,37 @@ pub fn losses(dir: &Path) -> anyhow::Result<Vec<(u64, String)>> {
     found.sort();
 
     Ok(found)
+}
+
+/// Moves what lies in the bare mount point `point`, open as `bare` also while something is mounted
+/// over it, into a folder of its own beside it, and notes in `folder` what and where.
+pub fn set_aside(bare: &File, point: &Path, folder: &Path) -> anyhow::Result<()> {
+    let under = PathBuf::from(format!("/proc/self/fd/{}", bare.as_raw_fd()));
+    let files = std::fs::read_dir(&under)?.map(|file| Ok(file?.file_name()));
+    let files = files.collect::<std::io::Result<Vec<OsString>>>()?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut names = format!("{:?}", &files[..files.len().min(NAMED)]);
+    if files.len() > NAMED {
+        names += &format!(" and {} more", files.len() - NAMED);
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
+    let mut aside = point.as_os_str().to_owned();
+    aside.push(format!(".aside-{now}"));
+    let aside = PathBuf::from(aside);
+    std::fs::create_dir(&aside).context("making a folder for the files in the way")?;
+    let what = format!(
+        "files were written here while the workspace was not mounted, so they are not in it: they are in {}: {names}",
+        aside.display()
+    );
+    add_loss(folder, &what)?;
+    for name in files {
+        std::fs::rename(under.join(&name), aside.join(&name))
+            .with_context(|| format!("moving {name:?} out of {}", point.display()))?;
+    }
+
+    Ok(())
 }
 
 /// Whether the last mount held, or may have held, changes the server never confirmed.

@@ -62,6 +62,7 @@ use shared::Shared;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -232,6 +233,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         options.mountpoint.clone(),
     );
     let mountpoint = std::fs::canonicalize(&options.mountpoint)?;
+    let bare = options.state_dir.as_ref().map(|_| File::open(&mountpoint));
     let mut session = match Session::new(
         filesystem,
         &options.mountpoint,
@@ -260,6 +262,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     std::thread::spawn(move || tell_kernel(&notifier, stale));
     let worker = std::thread::spawn(move || background.run());
     let control = control::Mounted {
+        bare: bare.transpose()?,
         client_id: client_id.clone(),
         disk: disk,
         mountpoint: options.mountpoint.clone(),
