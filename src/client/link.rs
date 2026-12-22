@@ -3,8 +3,8 @@
 
 use crate::identity;
 use crate::proto::{
-    Ino, Lease, Request, Response, VERSION, WriteMode, read_claims, read_frame, read_frame_and,
-    read_response, unix_now, write_frame,
+    DISK_GONE, Ino, Lease, REVOKED_FOR_GOOD, Request, Response, VERSION, WriteMode, read_claims,
+    read_frame, read_frame_and, read_response, unix_now, write_frame,
 };
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
@@ -70,7 +70,25 @@ pub struct Session {
     token: Option<String>,
     /// Why the token the source holds now is not used, for the log and `byeol status`.
     refused: Option<String>,
+    /// Set while the server says that this session may never write to this disk again.
+    ended: Option<String>,
 }
+
+/// The server's no to a `Hello`.
+#[derive(Debug)]
+struct Refused {
+    code: i32,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Refused { code, message } = self;
+        write!(f, "the server refused the mount: {message} (errno {code})")
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// Where the token comes from. A file is read again on every connect, so whoever writes it can
 /// replace an expiring token without a remount.
@@ -382,8 +400,12 @@ impl Link {
                 (_, WriteMode::Force) => WriteMode::Exclusive,
                 (_, mode) => mode,
             },
-        )
-        .map_err(Failure::Retry)?;
+        );
+        self.target.heard(welcome.as_ref().err());
+        let welcome = welcome.map_err(|error| match self.target.ended() {
+            Some(_) => Failure::Stop(error),
+            None => Failure::Retry(error),
+        })?;
         if welcome.disk != self.welcome.disk {
             return Err(Failure::Stop(anyhow!(
                 "the server now offers disk {}, this mount had {}",
@@ -467,6 +489,26 @@ impl Target {
         let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
 
         session.refused.clone()
+    }
+
+    /// Why this session may never write to this disk again, while the server says so.
+    pub fn ended(&self) -> Option<String> {
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+
+        session.ended.clone()
+    }
+
+    /// Notes what the server made of a `Hello`. A connection that broke says nothing new.
+    fn heard(&self, error: Option<&anyhow::Error>) {
+        let refused = error.map(|error| error.downcast_ref::<Refused>());
+        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        session.ended = match refused {
+            Some(None) => return,
+            Some(Some(refused)) if [DISK_GONE, REVOKED_FOR_GOOD].contains(&refused.code) => {
+                Some(refused.message.clone())
+            }
+            _ => None,
+        };
     }
 
     /// The token to say `Hello` with. One for another disk or session than the mount's is not
@@ -584,7 +626,8 @@ pub fn revoke_self(target: &Target) -> anyhow::Result<Option<String>> {
     match exchange(&mut stream, &[request])?.pop() {
         Some(Response::Revoked { sub }) => Ok(Some(sub)),
         Some(Response::Error {
-            code: libc::ENOENT, ..
+            code: libc::ENOENT | DISK_GONE,
+            ..
         }) => Ok(None),
         Some(Response::Error { code, message }) => bail!("refused: {message} (errno {code})"),
         _ => bail!("the server answered RevokeSelf with something else"),
@@ -695,9 +738,7 @@ fn hello(
             next_ino: next_ino,
             warning: warning,
         }),
-        Response::Error { code, message } => {
-            bail!("the server refused the mount: {message} (errno {code})")
-        }
+        Response::Error { code, message } => bail!(Refused { code, message }),
         _ => bail!("the server answered Hello with something else"),
     }
 }

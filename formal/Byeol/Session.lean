@@ -24,12 +24,15 @@ inductive Input where
   | noteSent
   /-- SIGKILL, a restart, a lost machine. -/
   | die
+  /-- Another writer took over, or the server says it may never write again. -/
   | losePlace
   /-- The mount ends itself when asked. -/
   | quit
   /-- Any command that finds the mount dead. -/
   | settle
   | acknowledge
+  /-- `down --discard` on a mount that did not save in time. -/
+  | discard
   deriving Repr
 
 def step (s : State) : Input → State
@@ -44,6 +47,11 @@ def step (s : State) : Input → State
   | .settle => if !s.alive && s.mark then { s with mark := false, notice := true } else s
   /- Only what was told: a loss still behind the mark of a dead mount stays. -/
   | .acknowledge => { s with notice := false, gone := s.gone && !s.alive && s.mark }
+
+  | .discard =>
+    if s.alive then
+      { alive := false, held := false, mark := false, notice := true, gone := s.gone || s.held }
+    else s
 
 def run (s : State) (inputs : List Input) : State := inputs.foldl step s
 

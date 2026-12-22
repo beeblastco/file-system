@@ -891,6 +891,7 @@ impl Shared {
             "read_only_reason": reason,
             "lost": lost,
             "checked": checked,
+            "ended": target.ended(),
             "token_refused": target.refused_token(),
             "seen_seq": seen.load(Ordering::Relaxed),
             "delegations": delegations,
@@ -1666,6 +1667,8 @@ impl Shared {
         backlog.durable = true;
         backlog.releasing.clear();
         self.in_flight_bytes.store(0, Ordering::Relaxed);
+        let ended = self.shown.1.ended();
+        let why = ended.unwrap_or_else(|| "another writer took over".to_string());
         let mut link = lock(&self.link);
         link.set_delegated(Vec::new());
         if lost.is_empty() {
@@ -1681,7 +1684,7 @@ impl Shared {
             ));
             if let Some(record) = self.record.get() {
                 record.lost(&format!(
-                    "the workspace was cut off and another writer took over; {} changes were not saved:\n{}",
+                    "the workspace was cut off ({why}) and {} changes were not saved:\n{}",
                     lost.len(),
                     lost[..lost.len().min(TOLD_LINES)].join("\n")
                 ));
@@ -1689,7 +1692,7 @@ impl Shared {
             self.lost.store(true, Ordering::Relaxed);
             drop(reason);
             eprintln!(
-                "byeol: LEASE LOST: other writers took over this disk while {} changes of this mount had \
+                "byeol: LEASE LOST: {why} while {} changes of this mount had \
                  not reached the server. They are dropped and the mount is now read-only:",
                 lost.len()
             );
@@ -1769,6 +1772,10 @@ impl Shared {
         else {
             drop(link);
             backlog.releasing.extend(released);
+            let holds = backlog.has_unshipped() || self.table().has_unshipped();
+            if holds && !self.read_only() && self.shown.1.ended().is_some() {
+                self.lose_lease(backlog);
+            }
             return restored;
         };
         let lost = !self.read_only()

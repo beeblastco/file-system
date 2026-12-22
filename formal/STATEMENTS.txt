@@ -1,4 +1,4 @@
-AUDIT PASSED: 4622 declarations, 2096 theorems, standard axioms only
+AUDIT PASSED: 4737 declarations, 2142 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -452,6 +452,13 @@ Byeol.Controls.MP_parts_in_place_crash_leaves_a_part
   (Byeol.Plain.urun { inPlace := true } { object := [1], inflight := none }
       [Byeol.Plain.UInput.begin [2, 3], Byeol.Plain.UInput.part 1, Byeol.Plain.UInput.crash]).object =
   [2]
+
+Byeol.Controls.M_without_a_mark_a_kill_looks_saved
+  have inputs :=
+  [Byeol.Session.Input.start, Byeol.Session.Input.write, Byeol.Session.Input.die, Byeol.Session.Input.settle];
+have without := List.foldl Byeol.Controls.markless { } inputs;
+(Byeol.Session.saved without = true ∧ without.gone = true) ∧
+  Byeol.Session.saved (Byeol.Session.run { } inputs) = false ∧ (Byeol.Session.run { } inputs).notice = true
 
 Byeol.Controls.N2_was_live_holder_keeps_lease
   have s :=
@@ -1046,6 +1053,11 @@ Byeol.Theorems.session_revocation_kept_apart
   sub ≠ some s →
     Byeol.Security.refuses (Byeol.Security.revoke r none (some s)) iat sub = true →
       Byeol.Security.refuses r iat sub = true
+
+Byeol.Theorems.session_saved_is_true
+  ∀ (inputs : List Byeol.Session.Input),
+  Byeol.Session.saved (Byeol.Session.run { } inputs) = true →
+    (Byeol.Session.run { } inputs).held = false ∧ (Byeol.Session.run { } inputs).gone = false
 
 Byeol.Theorems.snapshot_waits_for_writers
   ∀ {s : Byeol.Lease.Leases} {f now : Nat},

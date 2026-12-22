@@ -254,6 +254,25 @@ fn bring<'a>(state: &str, server: &'a Server, name: &str) -> Sandbox<'a> {
             sandbox.user = Some(user.spawn().unwrap());
         }
         "unmounted by hand" => sandbox.unmount_lazily(),
+        "revoked" => {
+            let revoke = serde_json::json!({ "sub": "one" });
+            let path = "/v1/disks/main/revoke";
+            assert!(server.post_json(path, &revoke).is_some());
+            sandbox.proxy.join();
+        }
+        // As core does on the next command, the disk is made again, empty.
+        "disk purged" => {
+            // Refused until the writer that was cut off lost its place.
+            wait("the purge", || {
+                let purge = "/v1/disks/main?purge=1";
+                server.api("DELETE", purge, None).is_some()
+            });
+            sandbox.proxy.join();
+            wait("the mount to hear it", || {
+                sandbox.run("status", &[]).1["state"] == "lost"
+            });
+            assert!(server.api("PUT", "/v1/disks/main?mode=511", None).is_some());
+        }
         "lost its place" => {
             sandbox.signal(libc::SIGSTOP);
             sandbox.proxy.join();
@@ -280,27 +299,51 @@ fn every_state_times_every_command() {
     if no_fuse() {
         return;
     }
-    let commands = ["status", "flush", "up", "down"];
+    let commands = ["status", "flush", "up", "down", "discard"];
     type Cell = (i32, &'static str);
-    let table: [(&str, [Cell; 4], bool); 15] = [
+    let table: [(&str, [Cell; 5], bool); 17] = [
         (
             "never mounted",
-            [(DONE, "down"), (DONE, "down"), (DONE, "up"), (DONE, "down")],
+            [
+                (DONE, "down"),
+                (DONE, "down"),
+                (DONE, "up"),
+                (DONE, "down"),
+                (DONE, "down"),
+            ],
             false,
         ),
         (
             "idle",
-            [(DONE, "up"), (DONE, "up"), (DONE, "up"), (DONE, "down")],
+            [
+                (DONE, "up"),
+                (DONE, "up"),
+                (DONE, "up"),
+                (DONE, "down"),
+                (DONE, "down"),
+            ],
             false,
         ),
         (
             "just wrote",
-            [(DONE, "up"), (DONE, "up"), (DONE, "up"), (DONE, "down")],
+            [
+                (DONE, "up"),
+                (DONE, "up"),
+                (DONE, "up"),
+                (DONE, "down"),
+                (DONE, "down"),
+            ],
             false,
         ),
         (
             "busy",
-            [(DONE, "up"), (DONE, "up"), (DONE, "up"), (IN_USE, "up")],
+            [
+                (DONE, "up"),
+                (DONE, "up"),
+                (DONE, "up"),
+                (IN_USE, "up"),
+                (DONE, "down"),
+            ],
             false,
         ),
         (
@@ -309,6 +352,7 @@ fn every_state_times_every_command() {
                 (RETRY, "cut off"),
                 (DONE, "up"),
                 (RETRY, "cut off"),
+                (DONE, "down"),
                 (DONE, "down"),
             ],
             false,
@@ -320,32 +364,85 @@ fn every_state_times_every_command() {
                 (RETRY, "silent"),
                 (RETRY, "cut off"),
                 (RETRY, "silent"),
+                (LOST, "down"),
             ],
             false,
         ),
         (
             "lost its place, unsent",
-            [(LOST, "lost"), (LOST, "dead"), (DONE, "up"), (LOST, "down")],
+            [
+                (LOST, "lost"),
+                (LOST, "dead"),
+                (DONE, "up"),
+                (LOST, "down"),
+                (LOST, "down"),
+            ],
+            true,
+        ),
+        (
+            "revoked, unsent",
+            [
+                (LOST, "lost"),
+                (LOST, "dead"),
+                (DONE, "up"),
+                (LOST, "down"),
+                (LOST, "down"),
+            ],
+            true,
+        ),
+        (
+            "disk purged, unsent",
+            [
+                (LOST, "lost"),
+                (LOST, "dead"),
+                (DONE, "up"),
+                (LOST, "down"),
+                (LOST, "down"),
+            ],
             true,
         ),
         (
             "killed",
-            [(DONE, "dead"), (DONE, "dead"), (DONE, "up"), (DONE, "down")],
+            [
+                (DONE, "dead"),
+                (DONE, "dead"),
+                (DONE, "up"),
+                (DONE, "down"),
+                (DONE, "down"),
+            ],
             false,
         ),
         (
             "killed, unsent",
-            [(LOST, "dead"), (LOST, "dead"), (DONE, "up"), (LOST, "down")],
+            [
+                (LOST, "dead"),
+                (LOST, "dead"),
+                (DONE, "up"),
+                (LOST, "down"),
+                (LOST, "down"),
+            ],
             true,
         ),
         (
             "restarted",
-            [(DONE, "down"), (DONE, "down"), (DONE, "up"), (DONE, "down")],
+            [
+                (DONE, "down"),
+                (DONE, "down"),
+                (DONE, "up"),
+                (DONE, "down"),
+                (DONE, "down"),
+            ],
             false,
         ),
         (
             "restarted, unsent",
-            [(LOST, "down"), (LOST, "down"), (DONE, "up"), (LOST, "down")],
+            [
+                (LOST, "down"),
+                (LOST, "down"),
+                (DONE, "up"),
+                (LOST, "down"),
+                (LOST, "down"),
+            ],
             true,
         ),
         (
@@ -355,6 +452,7 @@ fn every_state_times_every_command() {
                 (RETRY, "silent"),
                 (RETRY, "silent"),
                 (RETRY, "silent"),
+                (LOST, "down"),
             ],
             false,
         ),
@@ -365,12 +463,19 @@ fn every_state_times_every_command() {
                 (RETRY, "silent"),
                 (RETRY, "silent"),
                 (RETRY, "silent"),
+                (LOST, "down"),
             ],
             false,
         ),
         (
             "unmounted by hand",
-            [(DONE, "down"), (DONE, "down"), (DONE, "up"), (DONE, "down")],
+            [
+                (DONE, "down"),
+                (DONE, "down"),
+                (DONE, "up"),
+                (DONE, "down"),
+                (DONE, "down"),
+            ],
             false,
         ),
         (
@@ -380,6 +485,7 @@ fn every_state_times_every_command() {
                 (RETRY, "sending"),
                 (RETRY, "sending"),
                 (RETRY, "sending"),
+                (LOST, "down"),
             ],
             false,
         ),
@@ -403,7 +509,14 @@ fn every_state_times_every_command() {
                 sandbox.proxy.join();
             }
             let began = Instant::now();
-            let (got, answer) = sandbox.run(command, &["--timeout", patience]);
+            let (got, answer) = match command {
+                "discard" => sandbox.run("down", &["--discard", "--timeout", "4"]),
+                // The session that was ended is not the one that comes next.
+                "up" if state.starts_with("revoked") => {
+                    sandbox.run_as("up", "next", &["--timeout", "20"])
+                }
+                _ => sandbox.run(command, &["--timeout", patience]),
+            };
             let took = began.elapsed().as_millis();
             println!(
                 "{state} | {command} | {got} {} | {took} ms",
@@ -414,13 +527,15 @@ fn every_state_times_every_command() {
             let honest =
                 !(answer["saved"] == true && (sandbox.folder().exists() && sandbox.mark()));
             if (got, answer["state"].as_str()) != (code, Some(after))
-                || (told != notice && answer["state"] != "lost")
+                || (told != (notice || (command == "discard" && code == LOST))
+                    && answer["state"] != "lost")
                 || !honest
             {
                 wrong.push(format!("{state} | {command}: {got} {answer}"));
             }
             let there = state == "never mounted" || sandbox.on_server(&name);
-            let claimed = answer["saved"] == true || ["flush", "down"].contains(&command);
+            let claimed =
+                answer["saved"] == true || ["flush", "down", "discard"].contains(&command);
             if got == DONE && claimed && !there && !told {
                 wrong.push(format!(
                     "{state} | {command}: said nothing of {name}, which is gone"
@@ -471,6 +586,183 @@ fn a_mount_of_another_session_saves_first() {
         assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
         assert!(sandbox.on_server(&name), "{name} is gone");
     }
+}
+
+/// What the server may take back is waited for: a disk in the trash, all tokens so far revoked,
+/// an expired token. Each time the mount saves once it may.
+#[test]
+fn what_may_come_back_is_not_given_up() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    sandbox.up();
+    let hold = |name: &str| {
+        let file = fs::File::create(sandbox.point().join(name)).unwrap();
+        assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
+        sandbox.proxy.cut();
+        std::io::Write::write_all(&mut &file, b"held").unwrap();
+
+        file
+    };
+    let saved = |name: &str| server.read(&format!("/{name}")).unwrap() == b"held";
+
+    let file = hold("trashed.txt");
+    assert!(server.api("DELETE", "/v1/disks/main", None).is_some());
+    sandbox.proxy.join();
+    let (code, answer) = sandbox.run("down", &["--timeout", "4", "--stop-users", "0"]);
+    assert_eq!((code, answer["lost"] == true), (RETRY, false), "{answer}");
+    assert!(
+        server
+            .api("POST", "/v1/disks/main/undelete", None)
+            .is_some()
+    );
+    // The delete refuses every token until now, for one of the next second there is a way back.
+    std::thread::sleep(Duration::from_millis(1100));
+    let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+    assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
+    assert!(saved("trashed.txt"));
+    drop(file);
+
+    let file = hold("expired.txt");
+    fs::write(
+        sandbox.folder().join("token"),
+        server.token_for("one", byeol::proto::unix_now() - 1),
+    )
+    .unwrap();
+    sandbox.proxy.join();
+    let (code, answer) = sandbox.run("flush", &["--timeout", "4"]);
+    assert_eq!((code, answer["lost"] == true), (RETRY, false), "{answer}");
+    let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+    assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
+    assert!(saved("expired.txt"));
+    drop(file);
+}
+
+/// A disk purged and made again under a mount that was away is another disk: what the mount
+/// holds is not written into files that happen to have the same numbers there.
+#[test]
+fn a_disk_made_again_is_another_disk_to_a_lone_writer() {
+    made_again(false);
+}
+
+/// Open: a disk has no identity but its id, so a mount beside others cannot tell.
+#[test]
+#[ignore = "known bug: the old bytes land in a file of the new disk"]
+fn a_disk_made_again_is_another_disk_to_a_shared_mount() {
+    made_again(true);
+}
+
+fn made_again(shared: bool) {
+    if no_fuse() {
+        return;
+    }
+    {
+        let server = Server::start(false);
+        let (sandbox, other) = (Sandbox::new(&server), Sandbox::new(&server));
+        sandbox.up();
+        if shared {
+            other.up();
+        }
+        // Another process, as whatever this one starts would close its copy of the file and
+        // wait for the server in that.
+        let mut writer = Command::new("sh")
+            .args(["-c", "exec 3>\"$0\"; read go; printf old >&3; sleep 600"])
+            .arg(sandbox.point().join("old.txt"))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait("the file", || sandbox.point().join("old.txt").exists());
+        assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
+        sandbox.proxy.cut();
+        other.proxy.cut();
+        std::io::Write::write_all(writer.stdin.as_mut().unwrap(), b"go\n").unwrap();
+        wait("the write", || sandbox.mark());
+        wait("the purge", || {
+            let purge = "/v1/disks/main?purge=1";
+            server.api("DELETE", purge, None).is_some()
+        });
+        assert!(server.api("PUT", "/v1/disks/main?mode=511", None).is_some());
+        for name in ["/a", "/b", "/c"] {
+            assert!(server.put(name, b"new"));
+        }
+        sandbox.proxy.join();
+        let (code, answer) = sandbox.run("flush", &["--timeout", "8"]);
+        let found = ["/a", "/b", "/c"].map(|name| server.read(name).unwrap());
+        sandbox.run("down", &["--discard", "--timeout", "2"]);
+        let _ = (writer.kill(), writer.wait());
+        assert_eq!(found, [b"new"; 3], "shared: {shared}");
+        assert_eq!(code, LOST, "shared: {shared}, {answer}");
+    }
+}
+
+/// A revoked session that holds nothing loses nothing: its mount goes, and the next one starts.
+#[test]
+fn a_revoked_mount_that_holds_nothing_is_replaced() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("idle", &server, "kept.txt");
+    let revoke = serde_json::json!({ "sub": "one" });
+    assert!(server.post_json("/v1/disks/main/revoke", &revoke).is_some());
+    wait("the server to end it", || {
+        sandbox.run("status", &[]).0 != DONE
+    });
+    let (code, answer) = sandbox.run("status", &[]);
+    assert_eq!(
+        (code, &answer["state"], &answer["lost"]),
+        (RETRY, &"cut off".into(), &false.into())
+    );
+    assert_eq!(sandbox.run("flush", &[]).0, DONE);
+    let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!(
+        (code, &answer["notice"]),
+        (FAILED, &Value::Null),
+        "{answer}"
+    );
+    assert!(
+        answer["error"].as_str().unwrap().contains("revoked"),
+        "{answer}"
+    );
+    let (code, answer) = sandbox.run_as("up", "next", &["--timeout", "20"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+}
+
+/// `--discard` gives up nothing that can still be saved, also of a mount in use, and nothing but
+/// it ends a frozen mount.
+#[test]
+fn discard_saves_what_it_can() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("busy", &server, "busy.txt");
+    fs::write(sandbox.point().join("last.txt"), "x").unwrap();
+    let (code, answer) = sandbox.run("down", &["--discard", "--timeout", "20"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+    assert!(sandbox.on_server("last.txt"));
+
+    let sandbox = bring("frozen, unsent", &server, "never.txt");
+    let pid = sandbox.pid();
+    for command in ["up", "flush", "down"] {
+        assert_eq!(sandbox.run(command, &["--timeout", "0.5"]).0, RETRY);
+    }
+    assert_eq!(sandbox.pid(), pid);
+    let began = Instant::now();
+    let (code, answer) = sandbox.run("down", &["--discard", "--clear", "--timeout", "2"]);
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(code, LOST);
+    let told = answer["notice"]["text"].as_str().unwrap();
+    assert!(told.contains("given up as asked"), "{told}");
+    assert!(!sandbox.folder().exists() && !sandbox.point().exists());
 }
 
 /// Beside another writer the mark covers what an open file holds back, and a kill then is a loss.

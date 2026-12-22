@@ -469,6 +469,11 @@ pub struct Claims {
 /// where a server that does not look for it ignores it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Answers to a `Hello` with a good token that no later one changes: its disk is not in the
+/// store, nor in the trash, or its session is revoked.
+pub const DISK_GONE: i32 = libc::EIDRM;
+pub const REVOKED_FOR_GOOD: i32 = libc::EKEYREVOKED;
+
 /// The longest session id a token may carry.
 pub const MAX_SUB_BYTES: usize = 128;
 

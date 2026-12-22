@@ -16,9 +16,9 @@ use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Limits, Server, is_disk_id};
 use crate::identity::Credential;
 use crate::proto::{
-    Audience, Changed, Claims, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES,
-    MAX_READ_BYTES, Node, Op, ROOT_INO, Response, Usage, WriteMode, data_header, is_sub,
-    parse_version, unix_now, verify_token,
+    Audience, Changed, Claims, DISK_GONE, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES,
+    MAX_FRAME_BYTES, MAX_READ_BYTES, Node, Op, REVOKED_FOR_GOOD, ROOT_INO, Response, Usage,
+    WriteMode, data_header, is_sub, parse_version, unix_now, verify_token,
 };
 use crate::server::identity;
 use crate::server::table::Table;
@@ -531,7 +531,15 @@ async fn admit(
 ) -> Result<(Arc<Disk>, Claims), Refusal> {
     let (disk, mut claims) = verify(server, token, client_id).await?;
     if revoked(&disk.revocations(), &claims) {
-        return Err(Refusal::new(libc::EACCES, "mount token was revoked"));
+        let ended = claims.sub.as_ref();
+        let ended = ended.is_some_and(|sub| disk.revocations().borrow().subs.contains(sub));
+        // A session stays revoked; a revocation of the disk's tokens so far ends with a new one.
+        let code = if ended {
+            REVOKED_FOR_GOOD
+        } else {
+            libc::EACCES
+        };
+        return Err(Refusal::new(code, "mount token was revoked"));
     }
     let access = disk.access().borrow().clone();
     if !access.admits(peer, claims.anywhere) {
@@ -610,10 +618,12 @@ async fn verify(
             "bad disk id, client id or session",
         ));
     }
-    let disk = server
-        .disk(&claims.disk)
-        .await?
-        .ok_or_else(|| Refusal::new(libc::ENOENT, "no such disk"))?;
+    let Some(disk) = server.disk(&claims.disk).await? else {
+        // Looked for once more, as an undelete may have come between the two looks.
+        let gone = !server.trashed(&claims.disk) && server.open_disk(&claims.disk).await?.is_none();
+        let code = if gone { DISK_GONE } else { libc::ENOENT };
+        return Err(Refusal::new(code, "no such disk"));
+    };
 
     Ok((disk, claims))
 }

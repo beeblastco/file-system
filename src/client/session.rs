@@ -44,7 +44,7 @@ const LOG_LINES: usize = 5;
 const NOT_RUN: u8 = 125;
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol session up --server <host:port> [--tls] <mountpoint>\n\
                      or: byeol session flush|status <mountpoint> | --all <root>\n\
-                     or: byeol session down [--stop-users <seconds>] [--clear] <mountpoint> | --all <root>\n\
+                     or: byeol session down [--stop-users <seconds>] [--discard] [--clear] <mountpoint> | --all <root>\n\
                      or: byeol session exec <mountpoint> -- <command>...\n\
                      options: --ack <notice id>, --timeout <seconds>, --json, --token-file <path> instead of BYEOL_TOKEN";
 
@@ -64,6 +64,7 @@ struct Options {
     ack: Option<u64>,
     all: bool,
     clear: bool,
+    discard: bool,
     json: bool,
     path: PathBuf,
     server: Option<String>,
@@ -231,7 +232,8 @@ fn on_mount(command: &str, options: &Options, given: &Path) -> (Option<Session>,
         .and_then(|()| match command {
             "up" => session.up(options),
             "flush" => session.flush(),
-            "down" => session.down(options.stop_users),
+            "down" if options.discard => session.discard(options),
+            "down" => session.down(options.stop_users, false),
             _ => session.status(),
         });
     let mut answer = answer(&session.point, Some(&session.folder), done);
@@ -348,7 +350,8 @@ impl Session {
             // A server that took a commit since the last look counts this mount as a writer.
             let answered = status["checked"] == true || shipped.is_some_and(|last| sent > last);
             shipped = Some(sent);
-            if status["lost"] == true || !same {
+            // One the server never takes back holds nothing any more, or loses it on the next pull.
+            if status["lost"] == true || !same || !status["ended"].is_null() {
                 self.quit()?;
             } else if answered {
                 return Ok("up");
@@ -377,7 +380,9 @@ impl Session {
         }
     }
 
-    fn down(&mut self, stop_users: Option<Duration>) -> Result<&'static str, Stop> {
+    /// With `force` it ends a mount in use as well.
+    fn down(&mut self, stop_users: Option<Duration>, force: bool) -> Result<&'static str, Stop> {
+        let force = force || stop_users.is_some();
         if let Some(patience) = stop_users {
             end_users(&self.point, Instant::now() + patience);
         }
@@ -390,9 +395,7 @@ impl Session {
                 self.wait("sending", SENDING)?;
                 continue;
             }
-            if stop_users.is_none()
-                && let Some(user) = users(&self.point).first()
-            {
+            if !force && let Some(user) = users(&self.point).first() {
                 let why = format!("in use by {} (pid {})", user.command, user.pid);
                 return Err(Stop(Outcome::InUse, "up", why));
             }
@@ -400,15 +403,55 @@ impl Session {
                 continue;
             }
             // The kernel refuses while anyone uses the mount, also whom this user cannot see.
-            match (unmount(&self.point, false), stop_users) {
+            match (unmount(&self.point, false), force) {
                 (Ok(()), _) => {}
-                (Err(_), Some(_)) => self.quit()?,
-                (Err(error), None) => {
+                (Err(_), true) => self.quit()?,
+                (Err(error), false) => {
                     let why = format!("in use: {error:#}");
                     return Err(Stop(Outcome::InUse, "up", why));
                 }
             }
         }
+    }
+
+    /// `down` for half the time, then without asking the mount: it is killed, and what it held is
+    /// given up and written down. Nothing but `--discard` comes here.
+    fn discard(&mut self, options: &Options) -> Result<&'static str, Stop> {
+        self.deadline = Instant::now() + options.timeout / 2;
+        match self.down(options.stop_users, true) {
+            Err(Stop(Outcome::Retry, ..)) => {}
+            ended => return ended,
+        }
+        self.deadline += options.timeout / 2;
+        while self.vacant()?.is_none() {
+            for pid in self.processes() {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            self.wait("silent", "the mount was killed and is not gone yet")?;
+        }
+        add_loss(
+            &self.folder,
+            "the mount could not save and was given up as asked: what was written since it last saved may be lost",
+        )?;
+        clear_mark(&self.folder)?;
+        self.bury()?;
+
+        Ok("down")
+    }
+
+    /// The mount's process: this user's, started with this folder.
+    fn processes(&self) -> Vec<i32> {
+        let mut started_with = b"\0--state-dir\0".to_vec();
+        started_with.extend(self.folder.as_os_str().as_bytes());
+        started_with.push(0);
+
+        processes()
+            .filter(|pid| {
+                let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                args.windows(started_with.len())
+                    .any(|part| part == started_with)
+            })
+            .collect()
     }
 
     /// Says how the mount stands and changes nothing but the note of a loss it finds.
@@ -495,7 +538,7 @@ impl Session {
         if unsent(&self.folder) {
             add_loss(
                 &self.folder,
-                "the mount was killed while it held changes that were not saved: what was written just before that may be lost",
+                "the mount ended while it held changes that were not saved: what was written just before that may be lost",
             )?;
             clear_mark(&self.folder)?;
         }
@@ -753,11 +796,10 @@ fn mounts() -> anyhow::Result<HashMap<String, bool>> {
 /// The processes with their working directory, root, program, an open file or a mapping in the
 /// mount, as far as this user may look. Without this process.
 fn users(point: &Path) -> Vec<User> {
-    let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    let pids = pids.filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok());
     let me = std::process::id() as i32;
 
-    pids.filter(|pid| *pid != me && uses(*pid, point))
+    processes()
+        .filter(|pid| *pid != me && uses(*pid, point))
         .map(|pid| User {
             pid: pid,
             command: std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -766,6 +808,12 @@ fn users(point: &Path) -> Vec<User> {
                 .to_string(),
         })
         .collect()
+}
+
+fn processes() -> impl Iterator<Item = i32> {
+    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+
+    entries.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 }
 
 fn uses(pid: i32, point: &Path) -> bool {
@@ -862,6 +910,7 @@ fn parse(args: &[String]) -> anyhow::Result<(String, Options)> {
         ack: None,
         all: false,
         clear: false,
+        discard: false,
         json: false,
         path: PathBuf::new(),
         server: None,
@@ -893,6 +942,7 @@ fn parse(args: &[String]) -> anyhow::Result<(String, Options)> {
             ("up", "--token-file") => options.token_file = Some(PathBuf::from(value()?)),
             ("down" | "flush" | "status", "--all") => options.all = true,
             ("down", "--clear") => options.clear = true,
+            ("down", "--discard") => options.discard = true,
             ("down", "--stop-users") => options.stop_users = Some(seconds(value()?)?),
             (_, flag) if flag.starts_with('-') => bail!("unknown option {flag}\n{USAGE}"),
             _ => paths.push(PathBuf::from(arg)),

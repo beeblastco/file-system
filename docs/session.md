@@ -42,7 +42,7 @@ With `--all` the highest code wins.
   "state": "up",
   "saved": false,
   "lost": true,
-  "notice": { "id": 1797932929466874, "text": "the mount was killed while it held changes ..." },
+  "notice": { "id": 1797932929466874, "text": "the mount ended while it held changes ..." },
   "in_use": [{ "pid": 41, "command": "node" }],
   "needs_root": [],
   "error": null
@@ -57,22 +57,25 @@ A notice comes back with every command until `--ack <id>`, which acknowledges th
 
 `tests/session.rs` brings a real mount into each state and runs each command on it. "Unsent" means it holds a change the server lacks.
 
-| State | `status` | `flush` | `up` | `down` |
-| ----- | -------- | ------- | ---- | ------ |
-| never mounted | 0 down | 0 down | 0 up | 0 down |
-| idle | 0 up | 0 up | 0 up | 0 down |
-| just wrote | 0 up | 0 up | 0 up | 0 down |
-| in use | 0 up | 0 up | 0 up | 4 up |
-| cut off | 5 cut off | 0 up | 5 cut off | 0 down |
-| cut off, unsent | 5 cut off | 5 silent | 5 cut off | 5 silent |
-| lost its place, unsent | 3 lost | 3 dead | 0 up, notice | 3 down |
-| killed | 0 dead | 0 dead | 0 up | 0 down |
-| killed, unsent | 3 dead | 3 dead | 0 up, notice | 3 down |
-| sandbox restarted | 0 down | 0 down | 0 up | 0 down |
-| sandbox restarted, unsent | 3 down | 3 down | 0 up, notice | 3 down |
-| frozen (SIGSTOP), unsent or not | 5 silent | 5 silent | 5 silent | 5 silent |
-| unmounted by hand | 0 down | 0 down | 0 up | 0 down |
-| unmounted by hand, unsent | 5 sending | 5 sending | 5 sending | 5 sending |
+| State | `status` | `flush` | `up` | `down` | `down --discard` |
+| ----- | -------- | ------- | ---- | ------ | -- |
+| never mounted | 0 down | 0 down | 0 up | 0 down | 0 down |
+| idle | 0 up | 0 up | 0 up | 0 down | 0 down |
+| just wrote | 0 up | 0 up | 0 up | 0 down | 0 down |
+| in use | 0 up | 0 up | 0 up | 4 up | 0 down |
+| cut off | 5 cut off | 0 up | 5 cut off | 0 down | 0 down |
+| cut off, unsent | 5 cut off | 5 silent | 5 cut off | 5 silent | 3 down |
+| lost its place, unsent | 3 lost | 3 dead | 0 up, notice | 3 down | 3 down |
+| refused by the server for good (session revoked, disk purged), unsent | 3 lost | 3 dead | 0 up, notice | 3 down | 3 down |
+| killed | 0 dead | 0 dead | 0 up | 0 down | 0 down |
+| killed, unsent | 3 dead | 3 dead | 0 up, notice | 3 down | 3 down |
+| sandbox restarted | 0 down | 0 down | 0 up | 0 down | 0 down |
+| sandbox restarted, unsent | 3 down | 3 down | 0 up, notice | 3 down | 3 down |
+| frozen (SIGSTOP), unsent or not | 5 silent | 5 silent | 5 silent | 5 silent | 3 down |
+| unmounted by hand | 0 down | 0 down | 0 up | 0 down | 0 down |
+| unmounted by hand, unsent | 5 sending | 5 sending | 5 sending | 5 sending | 3 down |
+
+Refused for good with nothing unsent, a mount is `5 cut off` in `status`, saves nothing and tells no loss; `up` starts a new one, and says what the server says when that fails (7). A mount unmounted by hand that cannot reach its server gives up by itself after 15 s, which is then a loss.
 
 After every 5 the test lets the mount go on, runs `down` and finds the change on the server. An `up` after a kill takes about 5 s: the server keeps a killed writer's place that long.
 
@@ -89,4 +92,6 @@ The folder `.<name>.byeol` beside the mount point (0700) holds the token, cache,
 
 - A mount that is frozen for good, or cut off from a server that never comes back, stays a 5 until someone passes `down --discard`.
 - A user who is not root needs `fusermount3`, and `down` cannot name a process of another user, only say that there is one.
+- What a program wrote through a shared `mmap` and never synced is with the kernel, not the mount: `flush` and `down` save it, but a kill can lose it without a notice.
+- A disk that was purged and made again under the same id looks like the same disk to a mount that wrote beside others and was cut off meanwhile: what it held can land in another file there. Give a new disk a new id.
 - A machine that loses power keeps the mark only as far as its disk keeps what was synced.
