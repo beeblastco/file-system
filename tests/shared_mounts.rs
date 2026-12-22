@@ -2202,6 +2202,31 @@ except Interrupted:
         .unwrap()
 }
 
+/// 200 times: locks `path` on one descriptor, writes, closes it and takes the lock on another at
+/// once. In a process of its own, as a child another test starts here would hold a copy of the
+/// closed descriptor, and so its lock, until it runs its program.
+fn ofd_close_rounds(path: &Path) -> std::process::Output {
+    let code = r#"
+import fcntl, os, struct, sys
+def lock(fd, kind): fcntl.fcntl(fd, fcntl.F_OFD_SETLK, struct.pack("hhqqi4x", kind, 0, 0, 10, 0))
+one = os.open(sys.argv[1], os.O_RDWR)
+for turn in range(200):
+    closing = os.open(sys.argv[1], os.O_RDWR)
+    lock(closing, fcntl.F_WRLCK)
+    os.pwrite(closing, b"written under the lock", 0)
+    os.close(closing)
+    try: lock(one, fcntl.F_WRLCK)
+    except BlockingIOError: sys.exit(f"round {turn}: the lock of a closed descriptor is in the way")
+    lock(one, fcntl.F_UNLCK)
+"#;
+
+    Command::new("python3")
+        .args(["-I", "-c", code])
+        .arg(path)
+        .output()
+        .unwrap()
+}
+
 /// Waits up to `limit` for `child` to exit and answers how long it took, None when it did not.
 fn exited_within(child: &mut std::process::Child, limit: Duration) -> Option<Duration> {
     let started = Instant::now();
@@ -2289,19 +2314,8 @@ fn ofd_locks_wait_and_a_killed_waiter_ends() {
     assert_eq!(lock_in_the_way(&fresh, 0, 10).0, libc::F_UNLCK);
 
     drop(two);
-    for round in 0..200 {
-        let closing = open(&first);
-        set_lock(&closing, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
-        closing.write_all_at(b"written under the lock", 0).unwrap();
-        drop(closing);
-        let after = set_lock(&one, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK);
-        assert_eq!(
-            after,
-            Ok(()),
-            "round {round}: the lock of a closed descriptor is in the way"
-        );
-        set_lock(&one, libc::F_UNLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
-    }
+    let rounds = ofd_close_rounds(&path);
+    assert!(rounds.status.success(), "{rounds:?}");
     let closing = open(&first);
     set_lock(&closing, libc::F_WRLCK, 0, 10, libc::F_OFD_SETLK).unwrap();
     drop(closing);
