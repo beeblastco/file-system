@@ -2483,7 +2483,10 @@ fn delete_keeps_new_writers_out_until_it_stops() {
         deleted,
         (
             409,
-            json!({ "error": "a branch still reads this disk's data" })
+            json!({
+                "error": "a branch still reads this disk's data: kid",
+                "branches": ["kid"],
+            })
         )
     );
     let writer = server
@@ -4041,6 +4044,64 @@ fn iam_hello_matches_principal() {
         server.json("PUT", "/v1/disks/a/principals", Some(bad)).0,
         400
     );
+}
+
+/// An identity is claimed by whoever connects, so one for a disk this server does not know never
+/// makes it ask the store.
+#[test]
+fn an_identity_for_an_unknown_disk_asks_nothing_of_the_store() {
+    let s3 = FakeS3::start();
+    let env = s3.env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let server = Harness::start_at("s3://bucket/byeol", &[], &env);
+    let before = s3.requests().len();
+    for index in 0..5 {
+        let token = byeol::identity::oidc(&format!("nobody-{index}"), "x");
+        assert_eq!(
+            server.connect(&token, "c").map(|client| client.lease),
+            Err(libc::ENOENT)
+        );
+    }
+    let asked = s3.requests().split_off(before);
+    assert!(asked.is_empty(), "{asked:?}");
+}
+
+/// A disk that trusts no AWS identity refuses one before it asks STS who signed.
+#[test]
+fn a_disk_without_aws_principals_never_asks_sts() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let sts = format!("http://{}", listener.local_addr().unwrap());
+    let server = Harness::start(&["--sts-endpoint", &sts]);
+    assert_eq!(server.json("PUT", "/v1/disks/a", None).0, 201);
+    let keys = byeol::identity::AwsKeys {
+        access_key_id: "AKID".to_string(),
+        secret_access_key: "secret".to_string(),
+        session_token: None,
+    };
+    let token = byeol::identity::aws("a", &keys, "eu-west-1", unix_now()).unwrap();
+    assert_eq!(
+        server.connect(&token, "c").map(|client| client.lease),
+        Err(libc::EACCES)
+    );
+    assert!(listener.accept().is_err(), "the server asked STS");
+}
+
+/// Purging a disk that branches read is refused and names them.
+#[test]
+fn a_purge_names_the_branches_in_its_way() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    for branch in ["b-two", "b-one"] {
+        let body = json!({ "new_disk": branch });
+        let made = server.json("POST", "/v1/disks/main/branches", Some(body));
+        assert!(made.0 < 300, "{made:?}");
+    }
+    let (status, body) = server.json("DELETE", "/v1/disks/main?purge=1", None);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["branches"], json!(["b-one", "b-two"]));
+    let said = body["error"].as_str().unwrap();
+    assert!(said.contains("b-one, b-two"), "{said}");
 }
 
 /// A branch of a 1 GiB disk owns only what it writes: after a 1 MiB overwrite it owns 1 MiB and

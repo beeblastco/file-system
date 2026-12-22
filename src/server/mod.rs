@@ -217,7 +217,17 @@ impl Server {
         self.open_disk(id).await
     }
 
-    /// The disk `id`, opened even when it is in the trash, for purging it.
+    /// `disk` for a caller that has proved nothing yet: a disk this server does not know is none,
+    /// and nothing is opened or asked of the store for it.
+    async fn known_disk(&self, id: &str) -> Result<Option<Arc<Disk>>, Refusal> {
+        match self.knows(id) {
+            true => self.disk(id).await,
+            false => Ok(None),
+        }
+    }
+
+    /// The disk `id`, opened even when it is in the trash, for purging it. An open that finds
+    /// none leaves nothing behind.
     async fn open_disk(&self, id: &str) -> Result<Option<Arc<Disk>>, Refusal> {
         let cell = self
             .disks
@@ -243,11 +253,16 @@ impl Server {
                     .ok_or(None::<anyhow::Error>)
             })
             .await;
+        let opened = opened.cloned();
+        if opened.is_err() {
+            drop_unopened(&self.disks, id, cell);
+        }
         match opened {
             Ok(disk) => {
                 disk.used();
+                self.learn(id);
                 self.note_label(id, disk.label());
-                Ok(Some(disk.clone()))
+                Ok(Some(disk))
             }
             Err(None) => Ok(None),
             Err(Some(error)) => Err(disk::storage(format!("opening disk {id}: {error:#}"))),
@@ -486,6 +501,20 @@ impl Server {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
+    }
+}
+
+/// Takes the entry of `id`, which `cell` is, out of `disks` when nothing was opened into it and
+/// nobody else waits for it.
+fn drop_unopened<T>(
+    disks: &Mutex<HashMap<String, Arc<OnceCell<T>>>>,
+    id: &str,
+    cell: Arc<OnceCell<T>>,
+) {
+    let mut disks = lock(disks);
+    let ours = disks.get(id).is_some_and(|entry| Arc::ptr_eq(entry, &cell));
+    if ours && cell.get().is_none() && Arc::strong_count(&cell) == 2 {
+        disks.remove(id);
     }
 }
 
@@ -924,5 +953,27 @@ fn meta_store(shared: &Shared, id: &str) -> anyhow::Result<Arc<dyn object_store:
     match plain::is_plain(shared, id) {
         true => Ok(plain::local_store(shared, id)?.0),
         false => Ok(shared.store.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An id that names no disk leaves no entry once nobody waits for it; an open disk stays.
+    #[test]
+    fn an_open_that_finds_nothing_leaves_no_entry() {
+        let disks: Mutex<HashMap<String, Arc<OnceCell<u8>>>> = Mutex::default();
+        let enter = || lock(&disks).entry("d".to_string()).or_default().clone();
+        let (first, second) = (enter(), enter());
+        drop_unopened(&disks, "d", first);
+        assert_eq!(lock(&disks).len(), 1, "another opener still waits");
+        drop_unopened(&disks, "d", second);
+        assert!(lock(&disks).is_empty());
+
+        let open = enter();
+        open.set(1).unwrap();
+        drop_unopened(&disks, "d", open);
+        assert_eq!(lock(&disks).len(), 1);
     }
 }

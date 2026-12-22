@@ -550,7 +550,7 @@ async fn verify_identity(
         return Err(Refusal::new(libc::EINVAL, "bad disk id or client id"));
     }
     let disk = server
-        .disk(&disk_id)
+        .known_disk(&disk_id)
         .await?
         .ok_or_else(|| Refusal::new(libc::ENOENT, "no such disk"))?;
     let principals = disk.access().borrow().principals.clone();
