@@ -4,7 +4,7 @@ import Byeol.Table
 Plain disks (`src/server/plain.rs`): the tree mirrored 1:1 to a customer's bucket, `exclude`
 prefixes that belong to another disk, and listings that bring outside edits in.
 
-Three parts:
+Five parts:
 1. `checkNamespace`: `Plain::check_namespace`, which refuses a commit that makes a name at or
    below an excluded prefix, on the numbered ops, refusing what the trial table refuses.
    `checkBefore` is the check before F3 was fixed: on unnumbered ops, stopping at the first op
@@ -12,9 +12,10 @@ Three parts:
    list, which `exclude::tests::trie_hides_what_the_scan_hides` and the replay tie together.
 2. `Mirror`: a round plans with the exclude list it read, then acts; `set_exclude` waits for a
    round in flight (`gated`, the F4 fix). `changeExclude` is `POST /v1/disks/{id}/exclude`.
-3. `takesBucket`: what a listing does with a changed object at the key of a file (plain.rs:881,
-   `upload_outrun` plain.rs:1667).
-4. `Slot`: one key of the bucket while a large file goes up in parts (`upload`): the object
+3. `takesBucket` and `beside`: what a listing does with a changed object at the key of a file
+   (`arrival_ops`, `upload_outrun`).
+4. `Put`: an upload on the condition that the key still holds what the server last saw (`put`).
+5. `Slot`: one key of the bucket while a large file goes up in parts (`upload`): the object
    appears only when every part is in, and a failure or a crash mid-upload leaves the object
    the key had.
 -/
@@ -191,31 +192,50 @@ theorem mirror_respects_exclude (inputs : List MInput) :
 
 /-- A file at a key as a listing sees it. Times are server nanoseconds for `ctime`, and the
 bucket's `last_modified` for `modified`. `intent` is the tag of an upload this server started
-to that key and has not settled (`Table::uploads`). -/
+to that key and has not settled (`Table::uploads`). `stranded`: the file still reads bytes from
+the object that the listed one replaced, so it is not whole any more. -/
 structure Seen where
   dirty : Bool
   ctime : Nat
   localTag : Nat
   modified : Nat
   intent : Option Nat
+  stranded : Bool := false
   deriving Repr, DecidableEq
 
-/-- True when the listing replaces the file with the bucket's object (plain.rs:881, :1667). -/
+/-- The file keeps the name: it changed after the object and is whole (`keep_local`). -/
+def keepsLocal (s : Seen) : Bool := s.dirty && decide (s.ctime > s.modified) && !s.stranded
+
+/-- True when the listing gives the file's name to the bucket's object. -/
 def takesBucket (s : Seen) : Bool :=
   match s.intent with
-  | some t => if s.localTag == t then !(s.dirty && decide (s.ctime > s.modified)) else false
-  | none => !(s.dirty && decide (s.ctime > s.modified))
+  | some t => if s.localTag == t then !keepsLocal s else false
+  | none => !keepsLocal s
 
-/-- An object someone else wrote after the last local write (by the bucket's clock) wins; a
-local write that is newer than the object, or not yet in the bucket, stays. -/
-theorem takes_only_newer (s : Seen) (h : takesBucket s = true) (dirty : s.dirty = true) :
-    s.ctime ≤ s.modified := by
-  unfold takesBucket at h
+/-- True when both changed, so the one that does not get the name is kept beside it. An object
+found where an upload of this server is not settled counts as that upload; the code also compares
+the sizes. -/
+def beside (s : Seen) : Bool := s.dirty && s.intent.isNone
+
+/-- Whether the content of the file, and that of the object, is still somewhere on the disk. -/
+def kept (s : Seen) : Bool × Bool :=
+  if takesBucket s then (beside s, true) else (true, beside s)
+
+theorem conflict_keeps_both (s : Seen) (dirty : s.dirty = true) (foreign : s.intent = none) :
+    kept s = (true, true) := by
+  unfold kept beside
+  split <;> simp [dirty, foreign]
+
+/-- An object someone else wrote after the last local write (by the bucket's clock) takes the
+name; a local write that is newer than the object, or not yet in the bucket, keeps it. -/
+theorem takes_only_newer (s : Seen) (h : takesBucket s = true) (dirty : s.dirty = true)
+    (whole : s.stranded = false) : s.ctime ≤ s.modified := by
+  unfold takesBucket keepsLocal at h
   split at h
   · split at h
-    · simp [dirty] at h; exact h
+    · simp [dirty, whole] at h; exact h
     · cases h
-  · simp [dirty] at h; exact h
+  · simp [dirty, whole] at h; exact h
 
 /-- When this server's own unsettled upload is what the listing finds, and the file changed
 since that upload started, the change wins, whatever the clocks say. -/
@@ -223,6 +243,54 @@ theorem own_upload_never_wins (s : Seen) (t : Nat) (h : s.intent = some t) (chan
     takesBucket s = false := by
   unfold takesBucket
   simp [h, changed]
+
+/-! ### Uploads beside another tool that writes the same key (`put`) -/
+
+/-- One key. `object` is what the bucket holds and `seen` what the server last saw there, by a
+listing or its own upload; versions are numbers, `none` is no object. `lost` are versions of
+others that the server replaced without having seen them. -/
+structure Put where
+  object : Option Nat := none
+  seen : Option Nat := none
+  next : Nat := 0
+  lost : List Nat := []
+  deriving Repr, DecidableEq
+
+inductive PInput where
+  /-- Another tool puts an object at the key. -/
+  | other
+  /-- Another tool deletes it. -/
+  | otherDelete
+  | list
+  | put
+  deriving Repr
+
+/-- `checked` is a put the store takes only while the key holds what the server saw. -/
+def pstep (checked : Bool) (k : Put) : PInput → Put
+  | .other => { k with object := some k.next, next := k.next + 1 }
+  | .otherDelete => { k with object := none }
+  | .list => { k with seen := k.object }
+  | .put =>
+    if checked && k.object != k.seen then k
+    else { object := some k.next, seen := some k.next, next := k.next + 1,
+           lost := if k.object == k.seen then k.lost else k.lost ++ k.object.toList }
+
+def prun (checked : Bool) (inputs : List PInput) : Put := inputs.foldl (pstep checked) {}
+
+theorem put_loses_nothing (inputs : List PInput) : (prun true inputs).lost = [] := by
+  unfold prun
+  suffices ∀ k : Put, k.lost = [] → (inputs.foldl (pstep true) k).lost = [] from this _ rfl
+  induction inputs with
+  | nil => intro k h; exact h
+  | cons i rest ih =>
+    intro k h
+    apply ih
+    cases i <;> simp only [pstep] <;> try exact h
+    split
+    · exact h
+    · rename_i same
+      have : k.object = k.seen := by simpa using same
+      simp [this, h]
 
 /-! ### `POST /v1/disks/{id}/exclude` -/
 

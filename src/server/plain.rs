@@ -42,8 +42,8 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
 use object_store::{
-    Attribute, Attributes, GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutOptions, StaticCredentialProvider, WriteMultipart,
+    Attribute, Attributes, GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
+    PutOptions, StaticCredentialProvider, UpdateVersion, WriteMultipart,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -189,6 +189,28 @@ impl std::fmt::Display for BadConfig {
 
 impl Error for BadConfig {}
 
+/// Why nothing was written to a key: its object is not the one the latest listing or upload saw.
+#[derive(Debug)]
+struct Moved(String);
+
+impl std::fmt::Display for Moved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} changed in the bucket since it was listed", self.0)
+    }
+}
+
+impl Error for Moved {}
+
+/// How a bucket takes a PUT on a condition: `Etag` on the etag a listing gave (S3, R2), `Head` on
+/// what a HEAD just before answers (GCS has generations, Azure quotes etags), `No` not at all or
+/// not known: then that HEAD is the only check.
+#[derive(Clone, Copy, Debug)]
+enum Conditions {
+    Etag,
+    Head,
+    No,
+}
+
 /// A listing that was given up because it went over `ListingCaps`.
 #[derive(Debug)]
 pub enum OverCap {
@@ -272,6 +294,7 @@ enum Arrival {
 #[derive(Clone)]
 pub(super) struct Bucket {
     pub(super) store: Arc<dyn ObjectStore>,
+    conditions: Conditions,
     expires_at: Option<u64>,
     /// Set while the bucket answers 401 or 403 with these keys.
     rejected: Arc<AtomicBool>,
@@ -516,7 +539,7 @@ impl Plain {
         } = listing;
         let mut files = Vec::new();
         for batch in taken.chunks(IMPORT_BATCH) {
-            let (_, skipped) = import_ops(&disk.head().0, batch, now_ns());
+            let skipped = import_ops(&disk.head().0, batch, now_ns()).skipped;
             let left_out: HashSet<&String> = skipped.iter().map(|(key, _)| key).collect();
             for arrival in batch {
                 if let Arrival::Arrived(
@@ -536,7 +559,7 @@ impl Plain {
             not_imported.extend(skipped);
             let id = disk.last_commit(BUCKET_WRITER) + 1;
             disk.commit_shared(Some((BUCKET_WRITER, id)), |table| {
-                let (mut ops, _) = import_ops(table, batch, now_ns());
+                let mut ops = import_ops(table, batch, now_ns()).ops;
                 ops.retain(|op| !op.is_bookkeeping());
 
                 Ok(Change::Ops(ops, Vec::new()))
@@ -695,7 +718,7 @@ impl Plain {
         let (wants, skipped) = desired(table, self.markers(), &prefixes);
         let behind = wants
             .iter()
-            .filter(|(key, want)| !clean(table, key, want))
+            .filter(|(key, want)| behind(table, key, want))
             .count();
         let extra = table
             .objects
@@ -896,21 +919,27 @@ impl Plain {
         *lock(&self.listed_at) = Some(Instant::now());
         let mut not_imported = BTreeMap::new();
         for batch in arrivals.chunks(IMPORT_BATCH) {
-            let (ops, skipped) = import_ops(&disk.head().0, batch, now_ns());
-            not_imported.extend(skipped.iter().cloned());
-            self.log_skipped(&disk.id, skipped, "was not imported");
-            if ops.is_empty() {
+            let imported = import_ops(&disk.head().0, batch, now_ns());
+            not_imported.extend(imported.skipped.iter().cloned());
+            self.log_skipped(&disk.id, imported.skipped, "was not imported");
+            if imported.ops.is_empty() {
                 continue;
             }
             let id = disk.last_commit(BUCKET_WRITER) + 1;
             disk.commit_shared(Some((BUCKET_WRITER, id)), |table| {
                 Ok(Change::Ops(
-                    import_ops(table, batch, now_ns()).0,
+                    import_ops(table, batch, now_ns()).ops,
                     Vec::new(),
                 ))
             })
             .await
             .map_err(refused)?;
+            for (key, aside) in imported.conflicts {
+                eprintln!(
+                    "byeol: disk {}: {key} changed on the disk and in the bucket: the older change is kept as {aside}",
+                    disk.id
+                );
+            }
         }
         *lock(&self.not_imported) = not_imported;
         let settled: Vec<LogOp> = disk
@@ -953,6 +982,8 @@ impl Plain {
             return Ok(Some(listing(*lock(&self.listed_at))));
         }
         let hurry = self.hurry.swap(false, Ordering::SeqCst);
+        // A round that leaves work behind hands its hurry on to the next.
+        let go_on = || self.hurry.fetch_or(hurry, Ordering::SeqCst);
         let (head, _) = disk.head();
         let table = &head;
         let now = now_ns();
@@ -968,6 +999,7 @@ impl Plain {
             for (ino, source) in &plan.keep {
                 keep(disk, bucket, *ino, source).await?;
             }
+            go_on();
             return Ok(None);
         }
         let intents: Vec<LogOp> = plan
@@ -986,7 +1018,7 @@ impl Plain {
         let deletes: Vec<_> = plan
             .deletes
             .iter()
-            .map(|key| delete(disk, bucket, key))
+            .map(|key| delete(disk, bucket, key, table.objects.get(key)))
             .collect();
         let deleted: Vec<anyhow::Result<()>> = futures_util::stream::iter(deletes)
             .buffered(MIRRORS_AT_ONCE)
@@ -1011,10 +1043,18 @@ impl Plain {
         for (key, outcome) in &outcomes {
             if let Err(error) = outcome {
                 bucket.heard(Some(format!("{error:#}")));
+                if error.is::<Moved>() {
+                    // The object there is not from the upload noted for the key.
+                    bookkeep(disk, vec![uploading(key, None)])?;
+                    self.relist.store(true, Ordering::SeqCst);
+                }
                 let error = bucket.scrub(format!("{error:#}"));
                 eprintln!("byeol: disk {}: bucket object {key}: {error}", disk.id);
                 failed += 1;
             }
+        }
+        if !outcomes.is_empty() {
+            go_on();
         }
         if failed > 0 {
             bail!("{failed} bucket changes failed, will retry");
@@ -1033,6 +1073,7 @@ impl Plain {
                 disk.id
             );
             localize(disk, *ino).await?;
+            go_on();
             return Ok(None);
         }
         let listing = listing(listed_at);
@@ -1205,6 +1246,7 @@ pub async fn run(disk: Arc<Disk>) {
         if disk.stopped() {
             return;
         }
+        let mut failed = false;
         let wait = match plain.bucket() {
             Err("missing") if first => MAX_BACKOFF,
             Err(why) => {
@@ -1233,6 +1275,7 @@ pub async fn run(disk: Arc<Disk>) {
                     Err(error) => {
                         let error = bucket.scrub(format!("{error:#}"));
                         eprintln!("byeol: disk {}: bucket mirror: {error}", disk.id);
+                        failed = true;
                         let wait = backoff;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
                         wait
@@ -1245,7 +1288,7 @@ pub async fn run(disk: Arc<Disk>) {
             _ = plain.kick.notified() => true,
             _ = tokio::time::sleep(wait) => false,
         };
-        if kicked && !plain.hurry.load(Ordering::SeqCst) {
+        if kicked && (failed || !plain.hurry.load(Ordering::SeqCst)) {
             tokio::time::sleep(SETTLE).await;
         }
     }
@@ -1258,8 +1301,13 @@ fn arrival_key(arrival: &Arrival) -> &str {
 }
 
 /// Adds to `ops` what brings the tree in line with one arrival, applying each op to `table` as
-/// it goes. A conflict with the tree is an error, and the caller drops what was added. At a key
-/// this server was uploading to when it last stopped, an entry changed since that upload wins:
+/// it goes. A conflict with the tree is an error, and the caller drops what was added.
+///
+/// When the entry at the key changed too since the bucket last had it, the newer of the two takes
+/// the name and the other stays beside it (`conflict_name`), which this answers: neither goes
+/// without a word. An entry that lost bytes with the object it still read from never takes it.
+///
+/// At a key this server was uploading to when it last stopped, an entry changed since that upload wins:
 /// the object is recorded as that upload, which the next round replaces or deletes, and files
 /// that read the object it replaced read the same bytes from it.
 fn arrival_ops(
@@ -1267,14 +1315,15 @@ fn arrival_ops(
     arrival: &Arrival,
     now: i64,
     ops: &mut Vec<LogOp>,
-) -> Result<(), Refusal> {
+) -> Result<Option<String>, Refusal> {
     let (key, found) = match arrival {
-        Arrival::Gone(key) => return gone_ops(table, key, ops),
+        Arrival::Gone(key) => return gone_ops(table, key, ops).map(|()| None),
         Arrival::Arrived(key, found) => (key, found),
     };
     let names = key_names(key.trim_end_matches('/'))?;
     if let Some(ours) = upload_outrun(table, key, &names, found) {
-        return ours.into_iter().try_for_each(|op| emit(table, ops, op));
+        ours.into_iter().try_for_each(|op| emit(table, ops, op))?;
+        return Ok(None);
     }
     let (name, parents) = names
         .split_last()
@@ -1305,7 +1354,7 @@ fn arrival_ops(
                     tag: None,
                 },
             };
-            return emit(table, ops, LogOp::Plain(stored));
+            return emit(table, ops, LogOp::Plain(stored)).map(|()| None);
         }
         Found::File {
             etag, modified_ns, ..
@@ -1320,16 +1369,42 @@ fn arrival_ops(
         etag: etag.clone(),
         tag: target.as_deref().map(symlink_tag),
     };
-    let keep_local = local.is_some_and(|ino| {
-        let changed_ns = table.inodes.get(&ino).map_or(0, |inode| inode.ctime_ns);
-
-        want_of(table, ino).is_some_and(|want| !clean(table, key, &want))
-            && changed_ns > modified_ns
-    });
-    let ino = match (local, local_kind) {
-        (Some(_), Some(Kind::Dir)) => {
-            return Err(Refusal::new(libc::EISDIR, "a directory has that name"));
+    if local_kind == Some(Kind::Dir) {
+        return Err(Refusal::new(libc::EISDIR, "a directory has that name"));
+    }
+    let behind =
+        local.filter(|ino| want_of(table, *ino).is_some_and(|want| !clean(table, key, &want)));
+    let attr = behind.and_then(|ino| table.attr(ino));
+    let changed_ns = attr.as_ref().map_or(0, |attr| attr.ctime_ns);
+    let whole = |ino: Ino| {
+        source_of(table, ino).is_none_or(|source| source.key != *key || source.etag == *etag)
+    };
+    let keep_local = behind.is_some_and(|ino| changed_ns > modified_ns && whole(ino));
+    let both = behind.is_some_and(|ino| !is_upload(table, key, ino, found));
+    let empty = match keep_local {
+        true => matches!(found, Found::File { size: 0, .. }),
+        false => attr.is_some_and(|attr| attr.size == 0),
+    };
+    let lost_ns = if keep_local { modified_ns } else { changed_ns };
+    let beside = match both && !empty {
+        true => Some(conflict_name(table, parent, name, lost_ns)?),
+        false => None,
+    };
+    let (name, local) = match &beside {
+        None => (name, local),
+        Some(aside) if keep_local => (aside, None),
+        Some(aside) => {
+            let rename = Op::Rename {
+                parent: parent,
+                name: name.clone(),
+                new_parent: parent,
+                new_name: aside.clone(),
+            };
+            emit(table, ops, LogOp::Change(rename))?;
+            (name, None)
         }
+    };
+    let ino = match (local, local_kind) {
         (Some(_), _) if keep_local => None,
         (Some(ino), Some(Kind::File)) if kind == Kind::File => {
             let mtime = Op::SetAttr {
@@ -1381,8 +1456,9 @@ fn arrival_ops(
         key: key.clone(),
         object: stored,
     };
+    emit(table, ops, LogOp::Plain(stored))?;
 
-    emit(table, ops, LogOp::Plain(stored))
+    Ok(beside.map(|aside| join(parents, &aside)))
 }
 
 /// The signing key of `keys`, for object_store and for the requests it cannot make.
@@ -1447,9 +1523,14 @@ fn azure_store(
     prefixed(Arc::new(builder.build()?), prefix)
 }
 
+/// True when `key` has to be written to hold `want`, and can be.
+fn behind(table: &Table, key: &str, want: &Want) -> bool {
+    !clean(table, key, want) && !stranded(table, want.ino())
+}
+
 /// Bytes of the files in `wants` that the bucket does not hold as the tree has them.
 fn behind_bytes(table: &Table, wants: &BTreeMap<String, Want>) -> u64 {
-    let behind = wants.iter().filter(|(key, want)| !clean(table, key, want));
+    let behind = wants.iter().filter(|(key, want)| behind(table, key, want));
     let sizes = behind.filter_map(|(_, want)| match (want, table.inodes.get(&want.ino())) {
         (Want::File { .. }, Some(inode)) => match &inode.body {
             Body::File { size, .. } => Some(*size),
@@ -1580,6 +1661,36 @@ fn clean(table: &Table, key: &str, want: &Want) -> bool {
     }
 }
 
+/// A free name in `parent` for what lost `name` to another change: `<name>.conflict-<UTC time of
+/// the change that lost>`, the name cut to fit.
+fn conflict_name(
+    table: &Table,
+    parent: Ino,
+    name: &[u8],
+    changed_ns: i64,
+) -> Result<Vec<u8>, Refusal> {
+    let entries = table.dir(parent)?;
+    let time = chrono::DateTime::from_timestamp_nanos(changed_ns).format("%Y%m%dT%H%M%SZ");
+    let name = String::from_utf8_lossy(name);
+    let named = |try_: usize| {
+        let suffix = match try_ {
+            0 => format!(".conflict-{time}"),
+            _ => format!(".conflict-{time}-{try_}"),
+        };
+        let mut stem = name.to_string();
+        while stem.len() + suffix.len() > table::MAX_NAME_BYTES {
+            stem.pop();
+        }
+
+        (stem + &suffix).into_bytes()
+    };
+    let mut names = (0..).map(named);
+
+    names
+        .find(|name| !entries.contains_key(name))
+        .ok_or_else(|| Refusal::new(libc::EEXIST, "every conflict name is taken"))
+}
+
 /// How a bucket client connects: plain HTTP only to an `http://` endpoint and, unless
 /// `reach.private`, public addresses only.
 fn connector(config: &Config, reach: Reach) -> anyhow::Result<NoRedirects> {
@@ -1590,6 +1701,19 @@ fn connector(config: &Config, reach: Reach) -> anyhow::Result<NoRedirects> {
     Ok(NoRedirects {
         http: takes_http(config),
         private: reach.private,
+    })
+}
+
+/// True for a store known to check `If-Match` and `If-None-Match` on a PUT: AWS and R2. Another
+/// S3-compatible one may refuse or ignore them.
+fn checks_etags(config: &Config) -> bool {
+    config.endpoint.as_deref().is_none_or(|endpoint| {
+        let url = url::Url::parse(endpoint).ok();
+        let host = url.and_then(|url| url.host_str().map(str::to_string));
+
+        host.is_some_and(|host| {
+            host.ends_with(".amazonaws.com") || host.ends_with(".r2.cloudflarestorage.com")
+        })
     })
 }
 
@@ -1672,8 +1796,15 @@ fn connect(
     let (store, signer) =
         built.map_err(|error| anyhow::anyhow!(scrub(&secrets, format!("{error:#}"))))?;
 
+    let conditions = match url.scheme() {
+        "s3" if checks_etags(config) => Conditions::Etag,
+        "gs" | "az" => Conditions::Head,
+        _ => Conditions::No,
+    };
+
     Ok(Bucket {
         store: store,
+        conditions: conditions,
         expires_at: expires_at,
         rejected: Arc::new(AtomicBool::new(false)),
         secrets: Arc::new(Zeroizing::new(secrets)),
@@ -1684,15 +1815,22 @@ fn connect(
 
 /// Puts `source`'s object at `to` with a copy inside the bucket, after checking it is still the
 /// object the file reads. Returns the new object; None when it is too large for one copy.
-async fn copy(bucket: &Bucket, source: &Source, to: &Path) -> anyhow::Result<Option<ObjectMeta>> {
+/// `known` is what the bucket is to hold at `to` until then.
+async fn copy(
+    bucket: &Bucket,
+    source: &Source,
+    to: &Path,
+    known: Option<&Stored>,
+) -> anyhow::Result<Option<ObjectMeta>> {
     let from = object_path(&source.key)?;
     let current = bucket.store.head(&from).await?;
     if !same_etag(&current.e_tag, &source.etag) {
-        bail!("{} changed in the bucket since it was listed", source.key);
+        return Err(Moved(source.key.clone()).into());
     }
     if current.size > MAX_COPY_BYTES {
         return Ok(None);
     }
+    unmoved(bucket, to, known).await?;
     bucket.store.copy(&from, to).await?;
 
     Ok(Some(bucket.store.head(to).await?))
@@ -1721,15 +1859,28 @@ fn create_op(
     })
 }
 
-/// Deletes `key` from the bucket and forgets it.
-async fn delete(disk: &Disk, bucket: &Bucket, key: &str) -> anyhow::Result<()> {
+/// Deletes `key`, where the bucket is to hold `known`, from the bucket and forgets it.
+async fn delete(
+    disk: &Disk,
+    bucket: &Bucket,
+    key: &str,
+    known: Option<&Stored>,
+) -> anyhow::Result<()> {
     match (key.ends_with('/'), &bucket.signer) {
         (true, Some(signer)) => signer.send(Method::DELETE, key).await?,
         (true, None) => bail!("this bucket cannot hold directory objects"),
-        (false, _) => match bucket.store.delete(&object_path(key)?).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(error) => return Err(error.into()),
-        },
+        (false, _) => {
+            let path = object_path(key)?;
+            match bucket.store.head(&path).await {
+                Ok(found) if !is_known(&found, known) => return Err(Moved(key.to_string()).into()),
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+            match bucket.store.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     bookkeep(
@@ -1741,7 +1892,7 @@ async fn delete(disk: &Disk, bucket: &Bucket, key: &str) -> anyhow::Result<()> {
 }
 
 /// What the bucket should hold for `table`, by key. Names that cannot be object keys are left
-/// out and returned with the reason, for the log.
+/// out and returned with the reason, for the log, as files are that lost a part (`stranded`).
 fn desired(
     table: &Table,
     markers: bool,
@@ -1782,6 +1933,10 @@ fn desired(
             match table.inodes.get(ino).map(|inode| &inode.body) {
                 Some(Body::Dir { .. }) => stack.push((*ino, key)),
                 Some(Body::File { .. }) => {
+                    if stranded(table, *ino) {
+                        let why = "another tool replaced the object part of it was in";
+                        skipped.push((key.clone(), why.to_string()));
+                    }
                     let primary = primaries.insert(*ino);
                     wants.insert(
                         key,
@@ -1917,29 +2072,58 @@ fn gone_ops(table: &mut Table, key: &str, ops: &mut Vec<LogOp>) -> Result<(), Re
     Ok(())
 }
 
-/// The ops that bring the tree in line with `arrivals`, built against `table`, and the keys
-/// that conflict with the tree and are left out. Each arrival is all or nothing.
-fn import_ops(
-    table: &Table,
-    arrivals: &[Arrival],
-    now: i64,
-) -> (Vec<LogOp>, Vec<(String, String)>) {
+/// What `import_ops` makes of a listing: the ops, the keys it leaves out with why, and the keys
+/// changed on both sides with the path the change that lost is kept at.
+struct Imported {
+    ops: Vec<LogOp>,
+    skipped: Vec<(String, String)>,
+    conflicts: Vec<(String, String)>,
+}
+
+/// The ops that bring the tree in line with `arrivals`, built against `table`. A key that
+/// conflicts with the tree is left out. Each arrival is all or nothing.
+fn import_ops(table: &Table, arrivals: &[Arrival], now: i64) -> Imported {
     let mut current = table.clone();
     let mut ops = Vec::new();
     let mut skipped = Vec::new();
+    let mut conflicts = Vec::new();
     for arrival in arrivals {
         let mut trial = current.clone();
         let mut added = Vec::new();
         match arrival_ops(&mut trial, arrival, now, &mut added) {
-            Ok(()) => {
+            Ok(aside) => {
                 current = trial;
                 ops.extend(added);
+                conflicts.extend(aside.map(|aside| (arrival_key(arrival).to_string(), aside)));
             }
             Err(refusal) => skipped.push((arrival_key(arrival).to_string(), refusal.message)),
         }
     }
 
-    (ops, skipped)
+    Imported {
+        ops: ops,
+        skipped: skipped,
+        conflicts: conflicts,
+    }
+}
+
+/// True when `found` can be the unsettled upload of file `ino` as it is now.
+fn is_upload(table: &Table, key: &str, ino: Ino, found: &Found) -> bool {
+    let tag = want_of(table, ino).and_then(|want| want_tag(table, &want));
+    let size = match found {
+        Found::File { size, .. } => *size,
+        Found::Symlink { target, .. } => target.len() as u64,
+        Found::Marker => return false,
+    };
+
+    tag.is_some()
+        && table.uploads.get(key).copied() == tag
+        && table.attr(ino).is_some_and(|attr| attr.size == size)
+}
+
+/// True when `found` is the object `known` names, or `known` cannot tell.
+fn is_known(found: &ObjectMeta, known: Option<&Stored>) -> bool {
+    known.is_some_and(|known| known.etag.is_none() || same_etag(&found.e_tag, &known.etag))
 }
 
 fn join(names: &[Vec<u8>], last: &[u8]) -> String {
@@ -2125,7 +2309,7 @@ fn plan(
         next_due: None,
     };
     for (key, want) in wants {
-        if clean(table, key, want) {
+        if !behind(table, key, want) {
             dirty.remove(key);
             continue;
         }
@@ -2343,19 +2527,37 @@ fn skipped_entry((key, reason): (String, String)) -> Skipped {
 /// The files that read bucket bytes, by the key of the object they read them from.
 fn sources(table: &Table) -> HashMap<String, Vec<Ino>> {
     let mut found: HashMap<String, Vec<Ino>> = HashMap::new();
-    for (ino, inode) in &table.inodes {
-        if let Body::File {
-            extents,
-            source: Some(source),
-            ..
-        } = &inode.body
-            && extents.extents().any(|extent| extent.disk == BUCKET)
-        {
+    for ino in table.inodes.keys() {
+        if let Some(source) = source_of(table, *ino) {
             found.entry(source.key.clone()).or_default().push(*ino);
         }
     }
 
     found
+}
+
+/// The object file `ino` still reads bytes from.
+fn source_of(table: &Table, ino: Ino) -> Option<&Source> {
+    match &table.inodes.get(&ino)?.body {
+        Body::File {
+            extents,
+            source: Some(source),
+            ..
+        } if extents.extents().any(|extent| extent.disk == BUCKET) => Some(source),
+        _ => None,
+    }
+}
+
+/// True for a file that reads bytes from an object the bucket no longer holds: it cannot go up.
+fn stranded(table: &Table, ino: Ino) -> bool {
+    source_of(table, ino).is_some_and(|source| replaced(table, source))
+}
+
+/// True when the bucket no longer holds the object `source` names, as the server last saw it.
+pub fn replaced(table: &Table, source: &Source) -> bool {
+    let stored = table.objects.get(&source.key);
+
+    stored.is_none_or(|stored| !same_etag(&stored.etag, &source.etag))
 }
 
 /// The tag a symlink object of this server carries in the table, from its target.
@@ -2368,26 +2570,101 @@ fn symlink_tag(target: &[u8]) -> u64 {
     u64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
 }
 
-/// Puts the whole content of a file, as `view` has it, at `path`. Large files go up in parts of
-/// `part_bytes`, read `PART_BYTES` at a time, with at most `UPLOAD_BUFFER_BYTES` of parts in
-/// flight; the object appears only when the last part is in. A failed upload is aborted, so
-/// its parts do not linger. Returns the new object's etag.
+/// Puts `body` at `path` while the bucket holds `known` there, as closely as its `conditions`
+/// allow. An object there with that very content counts as this put, whose answer was lost.
+/// Returns the new object's etag.
+async fn put(
+    bucket: &Bucket,
+    path: &Path,
+    known: Option<&Stored>,
+    body: Bytes,
+    attributes: Attributes,
+) -> anyhow::Result<Option<String>> {
+    let version = match (bucket.conditions, known) {
+        (Conditions::Etag, None) => None,
+        (Conditions::Etag, Some(known)) => Some(UpdateVersion {
+            e_tag: known.etag.clone(),
+            version: None,
+        }),
+        _ => unmoved(bucket, path, known)
+            .await?
+            .map(|found| UpdateVersion {
+                e_tag: found.e_tag,
+                version: found.version,
+            }),
+    };
+    let mode = match (bucket.conditions, version) {
+        (Conditions::No, _) => PutMode::Overwrite,
+        (_, None) => PutMode::Create,
+        (_, Some(version)) if version.e_tag.is_none() => PutMode::Overwrite,
+        (_, Some(version)) => PutMode::Update(version),
+    };
+    let options = PutOptions {
+        mode: mode,
+        attributes: attributes,
+        ..PutOptions::default()
+    };
+    match bucket
+        .store
+        .put_opts(path, body.clone().into(), options)
+        .await
+    {
+        Ok(put) => return Ok(put.e_tag),
+        Err(
+            object_store::Error::Precondition { .. }
+            | object_store::Error::AlreadyExists { .. }
+            | object_store::Error::NotFound { .. },
+        ) => {}
+        Err(error) => return Err(error.into()),
+    }
+    match bucket.store.get(path).await {
+        Ok(found) if found.meta.size == body.len() as u64 => {
+            let etag = found.meta.e_tag.clone();
+            match found.bytes().await? == body {
+                true => Ok(etag),
+                false => Err(Moved(path.to_string()).into()),
+            }
+        }
+        Ok(_) | Err(object_store::Error::NotFound { .. }) => Err(Moved(path.to_string()).into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The object at `path`, None for none. `Moved` when it is not `known`.
+async fn unmoved(
+    bucket: &Bucket,
+    path: &Path,
+    known: Option<&Stored>,
+) -> anyhow::Result<Option<ObjectMeta>> {
+    match (bucket.store.head(path).await, known) {
+        (Ok(found), Some(_)) if is_known(&found, known) => Ok(Some(found)),
+        (Err(object_store::Error::NotFound { .. }), None) => Ok(None),
+        (Ok(_) | Err(object_store::Error::NotFound { .. }), _) => {
+            Err(Moved(path.to_string()).into())
+        }
+        (Err(error), _) => Err(error.into()),
+    }
+}
+
+/// Puts the whole content of a file, as `view` has it, at `path`, where the bucket is to hold
+/// `known` until then. Large files go up in parts of `part_bytes`, read `PART_BYTES` at a time,
+/// with at most `UPLOAD_BUFFER_BYTES` of parts in flight; the object appears only when the last
+/// part is in, right after a last look at `known`. A failed upload is aborted, so its parts do
+/// not linger. Returns the new object's etag.
 async fn upload(
     disk: &Disk,
     bucket: &Bucket,
     path: &Path,
     view: &FileView,
+    known: Option<&Stored>,
 ) -> anyhow::Result<Option<String>> {
     if view.size <= SINGLE_PUT_BYTES {
         let data = read(disk, view, 0, view.size).await?;
-        return Ok(bucket
-            .store
-            .put(path, Bytes::from(data).into())
-            .await?
-            .e_tag);
+        return put(bucket, path, known, data.into(), Attributes::new()).await;
     }
     let part = part_bytes(view.size);
     let in_flight = (UPLOAD_BUFFER_BYTES / part).max(1) as usize;
+    unmoved(bucket, path, known).await?;
     let parts = bucket.store.put_multipart(path).await?;
     let mut writer = WriteMultipart::new_with_chunk_size(parts, part as usize);
     let mut at = 0;
@@ -2414,6 +2691,15 @@ async fn upload(
             writer.wait_for_capacity(0).await?;
             std::process::abort();
         }
+    }
+
+    if let Err(error) = writer.wait_for_capacity(0).await {
+        let _ = writer.abort().await;
+        return Err(error.into());
+    }
+    if let Err(error) = unmoved(bucket, path, known).await {
+        let _ = writer.abort().await;
+        return Err(error);
     }
 
     Ok(writer.finish().await?.e_tag)
@@ -2526,7 +2812,8 @@ fn whole_object(extents: &ExtentMap, size: u64) -> bool {
     }
 }
 
-/// Puts what the bucket should hold at `key` and records it. A file whose bytes all sit in
+/// Puts what the bucket should hold at `key` and records it, unless another tool changed the
+/// object there (`Moved`). A file whose bytes all sit in
 /// another object of the bucket, as after a rename, is copied there inside the bucket.
 async fn write(
     disk: &Disk,
@@ -2536,6 +2823,7 @@ async fn write(
     want: &Want,
 ) -> anyhow::Result<()> {
     let path = object_path(key)?;
+    let known = table.objects.get(key);
     let crash = super::fault("crash-in-upload");
     if crash || super::fault("pause-upload") {
         tokio::time::sleep(FAULT_PAUSE).await;
@@ -2555,7 +2843,7 @@ async fn write(
                 .as_deref()
                 .filter(|source| whole_object(extents, *size) && source.key != key);
             let copied = match moved {
-                Some(source) => copy(bucket, source, &path).await?,
+                Some(source) => copy(bucket, source, &path, known).await?,
                 None => None,
             };
             let etag = match copied {
@@ -2566,6 +2854,7 @@ async fn write(
                         bucket,
                         &path,
                         &FileView::of(table, *ino).map_err(refused)?,
+                        known,
                     )
                     .await?
                 }
@@ -2598,17 +2887,12 @@ async fn write(
             if bucket.metadata {
                 attributes.insert(Attribute::Metadata(SYMLINK_METADATA.into()), "1".into());
             }
-            let options = PutOptions {
-                attributes: attributes,
-                ..PutOptions::default()
-            };
-            let body = Bytes::from(target.clone());
-            let put = bucket.store.put_opts(&path, body.into(), options).await?;
+            let etag = put(bucket, &path, known, target.clone().into(), attributes).await?;
             vec![
                 LogOp::Plain(PlainOp::Stored {
                     key: key.to_string(),
                     object: Stored {
-                        etag: put.e_tag,
+                        etag: etag,
                         tag: Some(symlink_tag(target)),
                     },
                 }),
@@ -2890,6 +3174,61 @@ mod tests {
         table
     }
 
+
+    /// A bucket in memory that takes conditions as `conditions` says, holding `key` = `body`.
+    async fn memory(conditions: Conditions, key: &str, body: &'static str) -> (Bucket, Stored) {
+        let bucket = Bucket {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            conditions: conditions,
+            expires_at: None,
+            rejected: Arc::new(AtomicBool::new(false)),
+            secrets: Arc::new(Zeroizing::new(Vec::new())),
+            signer: None,
+            metadata: true,
+        };
+        let path = object_path(key).unwrap();
+        let etag = bucket.store.put(&path, body.into()).await.unwrap().e_tag;
+
+        (
+            bucket,
+            Stored {
+                etag: etag,
+                tag: None,
+            },
+        )
+    }
+
+    /// However a store takes conditions, a put replaces only the object the server knows, makes
+    /// one only where there is none, and takes its own content for its own put.
+    #[tokio::test]
+    async fn a_put_replaces_only_the_object_it_knows() {
+        for conditions in [Conditions::Etag, Conditions::Head, Conditions::No] {
+            let (bucket, known) = memory(conditions, "a", "one").await;
+            let path = object_path("a").unwrap();
+            let put_at = async |key: &str, known: Option<&Stored>, body: &'static str| {
+                let path = object_path(key).unwrap();
+                put(&bucket, &path, known, body.into(), Attributes::new()).await
+            };
+            let moved = |outcome: anyhow::Result<Option<String>>| {
+                assert!(outcome.unwrap_err().is::<Moved>(), "{conditions:?}");
+            };
+            moved(put_at("a", None, "two").await);
+            let etag = put_at("a", Some(&known), "two").await.unwrap();
+            assert!(!same_etag(&etag, &known.etag));
+            moved(put_at("a", Some(&known), "six").await);
+            moved(put_at("gone", Some(&known), "two").await);
+            put_at("new", None, "two").await.unwrap();
+            let held = bucket.store.get(&path).await.unwrap().bytes().await;
+            assert_eq!(held.unwrap(), "two", "{conditions:?}");
+        }
+        let (bucket, known) = memory(Conditions::Etag, "a", "one").await;
+        let path = object_path("a").unwrap();
+        for body in ["two", "two"] {
+            let done = put(&bucket, &path, Some(&known), body.into(), Attributes::new());
+            done.await.unwrap();
+        }
+    }
+
     #[test]
     fn a_change_after_an_unsettled_upload_wins_over_its_object() {
         let mut table = uploading_table();
@@ -2904,7 +3243,7 @@ mod tests {
         emit(&mut table, &mut ops, unlink(2, b"b.txt")).unwrap();
         emit(&mut table, &mut ops, unlink(ROOT_INO, b"a")).unwrap();
         let arrival = Arrival::Arrived("a/b.txt".to_string(), found("e1"));
-        let (ops, skipped) = import_ops(&table, &[arrival], 0);
+        let imported = import_ops(&table, &[arrival], 0);
         let ours = LogOp::Plain(PlainOp::Stored {
             key: "a/b.txt".to_string(),
             object: Stored {
@@ -2912,11 +3251,11 @@ mod tests {
                 tag: tag,
             },
         });
-        assert_eq!((ops, skipped), (vec![ours], Vec::new()));
+        assert_eq!((imported.ops, imported.skipped), (vec![ours], Vec::new()));
 
         let unchanged = uploading_table();
         let arrival = Arrival::Arrived("a/b.txt".to_string(), found("e1"));
-        let (ops, _) = import_ops(&unchanged, &[arrival], 0);
+        let ops = import_ops(&unchanged, &[arrival], 0).ops;
         assert!(
             ops.iter()
                 .any(|op| matches!(op, LogOp::Plain(PlainOp::Source { ino: 3, .. }))),

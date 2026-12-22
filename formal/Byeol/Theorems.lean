@@ -269,8 +269,19 @@ theorem plain_exclude_check_sees_every_op {prefixes : List Plain.Prefix} {bs : L
 than the change. With the bucket's clock in step with the server's, the server never trades an
 acknowledged write for older bytes from someone else (assumption A7). -/
 theorem plain_import_keeps_newer_local (s : Plain.Seen) (h : Plain.takesBucket s = true)
-    (dirty : s.dirty = true) : s.ctime ≤ s.modified :=
-  Plain.takes_only_newer s h dirty
+    (dirty : s.dirty = true) (whole : s.stranded = false) : s.ctime ≤ s.modified :=
+  Plain.takes_only_newer s h dirty whole
+
+/-- When the file and its object both changed, whichever takes the name, the other is kept. -/
+theorem plain_conflict_keeps_both (s : Plain.Seen) (dirty : s.dirty = true)
+    (foreign : s.intent = none) : Plain.kept s = (true, true) :=
+  Plain.conflict_keeps_both s dirty foreign
+
+/-- Whatever another tool puts at a key and whenever, no upload of this server replaces an object
+its latest listing or upload did not see, where the store checks the condition with the put. -/
+theorem plain_put_replaces_only_what_it_saw (inputs : List Plain.PInput) :
+    (Plain.prun true inputs).lost = [] :=
+  Plain.put_loses_nothing inputs
 
 /-- This server's own unsettled upload never replaces a change made after it started. -/
 theorem plain_own_upload_never_wins (s : Plain.Seen) (t : Nat) (h : s.intent = some t)

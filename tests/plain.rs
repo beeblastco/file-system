@@ -21,6 +21,8 @@ use support::Mount;
 
 const FAST: [&str; 4] = ["--plain-quiet-secs", "1", "--plain-relist-secs", "2"];
 const SLOW_QUIET: [&str; 4] = ["--plain-quiet-secs", "600", "--plain-relist-secs", "600"];
+/// Uploads soon, and lists the bucket only at create and when something makes it.
+const ONE_LISTING: [&str; 4] = ["--plain-quiet-secs", "1", "--plain-relist-secs", "600"];
 /// FAST for a bucket on this host: an emulator in a container.
 const LOCAL_FAST: [&str; 5] = [
     "--allow-private-endpoints",
@@ -399,6 +401,18 @@ fn fake_gcs() -> Option<Container> {
     assert!(made.is_ok(), "{made:?}");
 
     Some(gcs)
+}
+
+/// The files kept beside `name` because another change took its name, by name.
+fn conflicts(server: &Harness, disk: &str, name: &str) -> Vec<Vec<u8>> {
+    let (status, listed) = server.json("GET", &format!("/v1/disks/{disk}/files?path=/"), None);
+    assert_eq!(status, 200, "{listed}");
+    let names = listed["files"].as_array().unwrap().iter();
+    let names = names.map(|file| file["name"].as_str().unwrap());
+    let kept = names.filter(|found| found.starts_with(&format!("{name}.conflict-")));
+
+    kept.map(|found| read_file(server, disk, &format!("/{found}")).1)
+        .collect()
 }
 
 fn eventually(what: &str, limit: Duration, mut check: impl FnMut() -> bool) -> Duration {
@@ -895,12 +909,105 @@ fn newer_change_wins_between_a_mount_and_the_bucket() {
         bucket.object("other.txt").as_deref(),
         Some(&b"older write in the bucket"[..])
     );
+    // The change that lost each name is kept beside it, on the disk and in the bucket.
+    let kept: [(&str, &[u8]); 2] = [
+        ("shared.txt", b"local edit, not up yet"),
+        ("other.txt", b"older write in the bucket"),
+    ];
+    for (name, body) in kept {
+        assert_eq!(conflicts(&server, "own", name), [body], "{name}");
+    }
     let (status, _) = server.json("DELETE", "/v1/disks/own?purge=1", None);
     assert_eq!(status, 204);
     assert_eq!(
         bucket.object("other.txt").as_deref(),
         Some(&b"newer local edit"[..])
     );
+    for (name, body) in kept {
+        let line = format!("={}", String::from_utf8_lossy(body));
+        let copy = |object: &String| {
+            object.starts_with(&format!("{name}.conflict-")) && object.ends_with(&line)
+        };
+        assert!(bucket.objects().iter().any(copy), "{:?}", bucket.objects());
+    }
+}
+
+/// Another tool changes or makes an object after the listing and before this server's upload to
+/// the key: the upload does not overwrite it, and both changes stay. The `pause-upload` hook holds
+/// the upload for 6 s before its first request.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn an_upload_never_overwrites_a_change_it_has_not_seen() {
+    for listed in [true, false] {
+        let bucket = Bucket::new();
+        if listed {
+            bucket.write("f.txt", b"as listed");
+        }
+        let server = Harness::start_with_env(&ONE_LISTING, &[("BYEOL_FAULT", "pause-upload")]);
+        create_plain(&server, "own", json!({ "store": bucket.url() }));
+        put_file(&server, "own", "/f.txt", b"ours");
+        std::thread::sleep(Duration::from_millis(3500));
+        bucket.write("f.txt", b"theirs, during the upload");
+        eventually("both changes", Duration::from_secs(30), || {
+            conflicts(&server, "own", "f.txt") == [b"ours"] && pending(&server, "own") == 0
+        });
+        let theirs = b"theirs, during the upload";
+        assert_eq!(bucket.object("f.txt").as_deref(), Some(&theirs[..]));
+        assert_eq!(read_file(&server, "own", "/f.txt").1, theirs);
+    }
+}
+
+/// A file deleted on the disk whose object another tool changed since the listing comes back.
+#[test]
+fn a_delete_never_drops_a_change_it_has_not_seen() {
+    let bucket = Bucket::new();
+    bucket.write("f.txt", b"as listed");
+    let server = Harness::start(&ONE_LISTING);
+    create_plain(&server, "own", json!({ "store": bucket.url() }));
+    bucket.write("f.txt", b"still in use elsewhere");
+    let path = "/v1/disks/own/file?path=/f.txt";
+    assert_eq!(server.http("DELETE", path, None, &[]).0, 200);
+    eventually("the file back", Duration::from_secs(15), || {
+        read_file(&server, "own", "/f.txt").1 == b"still in use elsewhere"
+    });
+    assert_eq!(
+        bucket.object("f.txt").as_deref(),
+        Some(&b"still in use elsewhere"[..])
+    );
+}
+
+/// A file that keeps bytes of an object another tool replaced has lost them: it steps aside for
+/// the new object, is listed as not mirrored, and holds nothing else up.
+#[test]
+fn a_file_whose_object_was_replaced_steps_aside() {
+    let bucket = Bucket::new();
+    bucket.write("log.txt", b"imported\n");
+    let server = Harness::start(&["--plain-quiet-secs", "2", "--plain-relist-secs", "1"]);
+    create_plain(&server, "own", json!({ "store": bucket.url() }));
+    bucket.write("log.txt", b"replaced\n");
+    let path = "/v1/disks/own/file?path=/log.txt&append=1";
+    assert_eq!(server.http("POST", path, Some(b"appended\n"), &[]).0, 200);
+    eventually("the new object", Duration::from_secs(15), || {
+        read_file(&server, "own", "/log.txt").1 == b"replaced\n"
+    });
+    put_file(&server, "own", "/other.txt", b"still goes up");
+    eventually("the other file", Duration::from_secs(15), || {
+        bucket.object("other.txt").is_some()
+    });
+    assert_eq!(
+        bucket.object("log.txt").as_deref(),
+        Some(&b"replaced\n"[..])
+    );
+    let (_, status) = server.json("GET", "/v1/disks/own", None);
+    let listed = status["plain"]["not_mirrored"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{status}");
+    let key = listed[0]["key"].as_str().unwrap();
+    assert!(key.starts_with("log.txt.conflict-"), "{status}");
+    // What was appended is still there, past the 9 bytes that went with the object.
+    let path = format!("/v1/disks/own/file?path=/{key}");
+    let tail = server.http("GET", &path, None, &[("range", "bytes=9-")]);
+    assert_eq!(tail, (206, b"appended\n".to_vec()));
+    assert_eq!(server.http("GET", &path, None, &[]).0, 500);
 }
 
 #[test]

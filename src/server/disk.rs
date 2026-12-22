@@ -2941,6 +2941,9 @@ impl Disk {
     ) -> Result<Vec<u8>, Refusal> {
         let fetch = |block: Extent| async move {
             match &self.plain {
+                Some(_) if plain::replaced(&self.head().0, source) => {
+                    Err(Refusal::new(libc::EIO, "storage error"))
+                }
                 Some(plain) => plain.read(&self.id, source, &block).await,
                 None => {
                     let origin = view.disks.front();

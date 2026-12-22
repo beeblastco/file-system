@@ -132,6 +132,12 @@ theorem K_bucket_clock_ahead_loses_local_write :
     Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true := by
   decide
 
+/-- A put without the condition replaces what another tool put at the key since the listing. -/
+theorem K_unconditional_put_loses_an_object :
+    (Plain.prun false [.other, .list, .other, .put]).lost = [1] ∧
+      (Plain.prun true [.other, .list, .other, .put]).object = some 1 := by
+  decide
+
 /-- K2: without upload intents, this server's own upload of older bytes (started before a local
 write at 6, landed at 8, bookkeeping lost in a crash) replaces the newer local write. -/
 def takesBucketNoIntent (s : Plain.Seen) : Bool := !(s.dirty && decide (s.ctime > s.modified))
