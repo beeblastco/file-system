@@ -165,6 +165,8 @@ struct RequestBody {
 struct Staged {
     names: Vec<Vec<u8>>,
     ino: Ino,
+    /// Bytes in it already.
+    written: usize,
 }
 
 /// Bytes an object is written from, in chunks of at most `CHUNK`. `next` also says whether more
@@ -1584,9 +1586,8 @@ async fn place_staged(
     source: &mut impl Source,
     ready: impl Fn(&Table) -> Result<Vec<LogOp>, Refusal>,
     staged: &Staged,
-    written: usize,
 ) -> S3Result<(Ino, String, u64)> {
-    let ino = staged.ino;
+    let (ino, written) = (staged.ino, staged.written);
     let staged = &staged.names[..];
     let still_staged = |table: &Table| match table.resolve(staged) {
         Ok(found) if found == ino => Ok(()),
@@ -1906,18 +1907,9 @@ async fn write_object(
     let staged = Staged {
         names: staged,
         ino: target.load(Ordering::Relaxed),
+        written: first.len(),
     };
-    let placed = place_staged(
-        disk,
-        names,
-        owner,
-        settle,
-        source,
-        ready,
-        &staged,
-        first.len(),
-    )
-    .await;
+    let placed = place_staged(disk, names, owner, settle, source, ready, &staged).await;
     if placed.is_err() {
         let _ = disk
             .commit_shared(None, |table| {
