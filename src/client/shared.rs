@@ -14,8 +14,8 @@ use crate::client::table::{
     slab_path,
 };
 use crate::proto::{
-    Attr, FileLock, Ino, Kind, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request, Response,
-    Restored, Usage, read_claims, unix_now,
+    Attr, FileLock, HOLD, Ino, Kind, Lease, MAX_COMMIT_BYTES, Node, Op, ROOT_INO, Request,
+    Response, Restored, Usage, read_claims, unix_now,
 };
 use anyhow::{Context, anyhow, bail};
 use fuser::ReplyWrite;
@@ -25,7 +25,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Chunks one read-ahead exchange brings, so reads that miss meanwhile wait for little.
@@ -89,6 +89,11 @@ pub struct Shared {
     closing: Arc<AtomicBool>,
     /// Dirty bytes taken from the table that the server has not confirmed yet.
     in_flight_bytes: AtomicU64,
+    /// Files another writer is replacing on a condition, each until when at the latest: writes
+    /// to them are answered once that is over (`Response::Pulled`). Changed under the table.
+    held: Mutex<HashMap<Ino, Instant>>,
+    /// Set with the kernel's writeback cache, see `write_back_first`.
+    kernel: OnceLock<KernelCache>,
     link: Mutex<Link>,
     /// The files and lock owners this mount may hold a lock for on the server, to give those
     /// up when the owner closes the file, and the open file each owner last locked through.
@@ -102,8 +107,9 @@ pub struct Shared {
     /// What the kernel must forget. A thread of its own tells the kernel, because the kernel
     /// may make that wait for a request this mount has to answer first.
     notices: Sender<Stale>,
-    /// Write replies held back while too much is waiting to be shipped.
-    parked: Mutex<Vec<(ReplyWrite, u32)>>,
+    /// Write replies held back while too much is waiting to be shipped, or while the file is
+    /// `held`.
+    parked: Mutex<Vec<Parked>>,
     pull_wanted: AtomicBool,
     /// True for a read-only mount and after the lease was lost.
     read_only: AtomicBool,
@@ -123,6 +129,21 @@ pub struct Shared {
     woken: Mutex<bool>,
     /// True under the whole lease. Mirrors the table for callers that do not hold it.
     works_ahead: AtomicBool,
+}
+
+/// The kernel's writeback cache, which has to be written to the mount before a flush the server
+/// asks for: `asked` is the latest flush that `sync` was told of, `synced` the latest it did.
+struct KernelCache {
+    asked: AtomicU64,
+    sync: Sender<u64>,
+    synced: AtomicU64,
+}
+
+/// A write whose answer waits. `held` names its file when that is why.
+struct Parked {
+    held: Option<Ino>,
+    reply: ReplyWrite,
+    written: u32,
 }
 
 /// Changes taken from the table and not confirmed by the server yet, oldest first.
@@ -205,6 +226,8 @@ impl Shared {
             cache_dir: cache_dir,
             closing: closing,
             in_flight_bytes: AtomicU64::new(0),
+            held: Mutex::new(HashMap::new()),
+            kernel: OnceLock::new(),
             link: Mutex::new(link),
             locked: Mutex::new(HashMap::new()),
             released: Mutex::new(Vec::new()),
@@ -296,15 +319,31 @@ impl Shared {
         made
     }
 
-    /// Answers a write now, or later when too much is waiting to be shipped. Holding the answer
-    /// back is what slows the writer down.
-    pub fn finish_write(&self, table: MutexGuard<Table>, reply: ReplyWrite, written: u32) {
+    /// Answers a write now, or later when too much is waiting to be shipped or when `file`, None
+    /// for a write of the kernel's own cache, is held for another writer's edit. Holding the
+    /// answer back is what slows the writer down.
+    pub fn finish_write(
+        &self,
+        table: MutexGuard<Table>,
+        file: Option<Ino>,
+        reply: ReplyWrite,
+        written: u32,
+    ) {
         let waiting = table.unshipped_bytes() + self.in_flight_bytes.load(Ordering::Relaxed);
-        drop(table);
-        if waiting > self.max_dirty_bytes {
-            lock(&self.parked).push((reply, written));
-            self.ship_soon();
+        let held = file.filter(|ino| self.holds(*ino));
+        if waiting > self.max_dirty_bytes || held.is_some() {
+            let parked = Parked {
+                held: held,
+                reply: reply,
+                written: written,
+            };
+            lock(&self.parked).push(parked);
+            drop(table);
+            if held.is_none() {
+                self.ship_soon();
+            }
         } else {
+            drop(table);
             if waiting > self.max_dirty_bytes / 2 {
                 self.ship_soon();
             }
@@ -945,10 +984,34 @@ impl Shared {
         if !self.read_only() {
             self.ship_all(&mut backlog, false).map_err(|_| libc::EIO)?;
         }
-        let give_up = Instant::now() + READ_TIMEOUT;
+        let mut give_up = Instant::now() + RECALL_TIMEOUT;
+        let mut nap = RECALL_FIRST_NAP;
+        let mut flush = 0;
         loop {
-            let asked = fetch_nodes(&mut lock(&self.link), &[(ino, false)]);
-            let (head_seq, _, nodes) = asked.ok_or(libc::EIO)?;
+            let request = Request::Version {
+                ino: ino,
+                flush: flush,
+            };
+            let deadline = Some(Instant::now() + READ_TIMEOUT);
+            let asked = lock(&self.link).call(&request, deadline);
+            let (head_seq, nodes) = match asked.map_err(|_| libc::EIO)? {
+                Response::Nodes {
+                    head_seq, nodes, ..
+                } => (head_seq, nodes),
+                Response::Flushing { .. } if Instant::now() >= give_up => {
+                    return Err(libc::EAGAIN);
+                }
+                Response::Flushing { flush: next } => {
+                    flush = next;
+                    self.pull(&mut backlog, false);
+                    std::thread::sleep(nap);
+                    nap = (nap * 2).min(RECALL_LONGEST_NAP);
+                    continue;
+                }
+                Response::Error { code, .. } => return Err(code),
+                _ => return Err(libc::EIO),
+            };
+            give_up = give_up.min(Instant::now() + READ_TIMEOUT);
             let Some(node) = nodes.into_iter().flatten().next() else {
                 self.pull(&mut backlog, false);
                 drop(backlog);
@@ -967,6 +1030,33 @@ impl Shared {
                 return Err(libc::EIO);
             }
         }
+    }
+
+    /// Makes flushes for the server wait until `write_back` had the kernel write what it caches
+    /// to this mount. Call once, for a mount with the kernel's writeback cache.
+    pub fn write_back_first(
+        self: &Arc<Self>,
+        write_back: impl Fn() -> Result<(), Errno> + Send + 'static,
+    ) {
+        let (sync, flushes) = std::sync::mpsc::channel();
+        let _ = self.kernel.set(KernelCache {
+            asked: AtomicU64::new(0),
+            sync: sync,
+            synced: AtomicU64::new(0),
+        });
+        let shared = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            for flush in flushes {
+                let _ = write_back();
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                if let Some(kernel) = shared.kernel.get() {
+                    kernel.synced.fetch_max(flush, Ordering::SeqCst);
+                }
+                shared.pull_soon();
+            }
+        });
     }
 
     /// The background loop of every mount: ships about once a second or sooner when asked,
@@ -992,6 +1082,9 @@ impl Shared {
                 self.behind.store(false, Ordering::Relaxed);
                 self.pull(&mut lock(&self.backlog), false);
                 pulled = Instant::now();
+            }
+            if !lock(&self.held).is_empty() {
+                self.release_parked();
             }
             nap = match self.behind.load(Ordering::Relaxed) {
                 true => CATCH_UP_GAP.saturating_sub(pulled.elapsed()),
@@ -1258,7 +1351,11 @@ impl Shared {
                 created,
                 delegated,
                 inos,
+                lost,
             }) => {
+                if !lost.is_empty() {
+                    self.edited_away(&lost);
+                }
                 if !link.follow(seq) {
                     self.pull_soon();
                 }
@@ -1496,6 +1593,7 @@ impl Shared {
             changes,
             flush,
             recalled,
+            held,
         }) = response
         else {
             drop(link);
@@ -1530,11 +1628,13 @@ impl Shared {
                 restored |= self.reload(backlog);
             }
         }
+        self.hold(held);
         if !release {
             self.follow_lease(backlog, lease, recall, next_ino);
         }
         if let Some(flush) = flush.filter(|flush| *flush > backlog.flushed)
             && !self.read_only()
+            && self.kernel_wrote(flush)
             && self.ship_all(backlog, false).is_ok()
         {
             backlog.flushed = flush;
@@ -1553,13 +1653,70 @@ impl Shared {
         self.kick();
     }
 
+    /// Answers the parked writes that nothing holds back any more.
     fn release_parked(&self) {
         let waiting = self.table().unshipped_bytes() + self.in_flight_bytes.load(Ordering::Relaxed);
-        if waiting <= self.max_dirty_bytes {
-            for (reply, written) in lock(&self.parked).drain(..) {
-                reply.written(written);
+        if waiting > self.max_dirty_bytes {
+            return;
+        }
+        let mut parked = lock(&self.parked);
+        for write in std::mem::take(&mut *parked) {
+            match write.held.is_some_and(|ino| self.holds(ino)) {
+                true => parked.push(write),
+                false => write.reply.written(write.written),
             }
         }
+    }
+
+    /// Says which files lost data because another writer replaced them while this mount was
+    /// away. Their fsync and close say EIO.
+    fn edited_away(&self, lost: &[Ino]) {
+        let mut table = self.table();
+        for ino in lost {
+            eprintln!(
+                "byeol: lost: {}: another writer replaced it while this mount was away, what was \
+                 written before that is dropped",
+                table.path(*ino)
+            );
+        }
+        table.note_dropped(lost.iter().copied());
+    }
+
+    /// Takes in which files other writers hold, from a `Pulled`, and answers the writes to the
+    /// others.
+    fn hold(&self, held: Vec<Ino>) {
+        let until = Instant::now() + HOLD;
+        {
+            let _table = self.table();
+            let held = held.into_iter().map(|ino| (ino, until));
+            let before = std::mem::replace(&mut *lock(&self.held), held.collect());
+            if before.is_empty() {
+                return;
+            }
+        }
+        self.release_parked();
+    }
+
+    fn holds(&self, ino: Ino) -> bool {
+        let held = lock(&self.held);
+
+        held.get(&ino).is_some_and(|until| Instant::now() < *until)
+    }
+
+    /// True when the mount has what the kernel cached before the server asked for `flush`. Has
+    /// it written back otherwise, after which this mount pulls again.
+    fn kernel_wrote(&self, flush: u64) -> bool {
+        let Some(kernel) = self.kernel.get() else {
+            return true;
+        };
+        if kernel.synced.load(Ordering::SeqCst) >= flush {
+            return true;
+        }
+        if kernel.asked.fetch_max(flush, Ordering::SeqCst) < flush {
+            let _ = kernel.sync.send(flush);
+        }
+
+        false
     }
 
     /// Loads everything the table holds again, when the server cannot say what changed since
@@ -2236,6 +2393,7 @@ mod tests {
                         next_ino: 2,
                         changes: Some(Vec::new()),
                         flush: None,
+                        held: Vec::new(),
                         recalled: Vec::new(),
                     },
                     Request::Nodes { inos } => Response::Nodes {

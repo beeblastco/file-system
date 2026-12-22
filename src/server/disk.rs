@@ -18,7 +18,7 @@ use super::changes::{Changes, Entry};
 use super::conn::TOKEN_GRACE;
 use super::exclude::Placed;
 use super::extent::{BUCKET, Extent, ExtentMap, Piece};
-use super::lease::{Join, LeaseTable, Resume};
+use super::lease::{Join, LeaseTable, Resume, Settling};
 use super::locks::{Denied, Held, Locks};
 use super::orphans::Orphans;
 use super::plain::{self, Plain};
@@ -79,6 +79,8 @@ const ROLL_BYTES: u64 = 64 << 20;
 /// How far ahead of its records the active log is zeroed. A commit then overwrites zeros: an
 /// fdatasync of it flushes the data alone, where one that grows the file also commits the size.
 const ZERO_AHEAD: u64 = 256 << 10;
+/// How long the server waits for other mounts' answers before a mount asks again.
+const SETTLE_WAIT: Duration = Duration::from_millis(50);
 const SMALL_WRITE: usize = 128 << 10;
 const WAIT_AHEAD_BYTES: u64 = 8 << 20;
 
@@ -798,18 +800,42 @@ impl Disk {
         origin: Option<(&str, u64)>,
         build: impl Fn(&Table) -> Result<Change<'a>, Refusal>,
     ) -> Result<Committed, Refusal> {
+        self.commit_settled(origin, |_| None, build).await
+    }
+
+    /// `commit_shared` for a change that `build` makes on a condition on the file `target` names:
+    /// every mount commits what it held first and holds back its writes to that file until the
+    /// commit, so the condition sees all that was written before it. None for no condition.
+    pub async fn commit_settled<'a>(
+        &self,
+        origin: Option<(&str, u64)>,
+        target: impl Fn(&Table) -> Option<Ino>,
+        build: impl Fn(&Table) -> Result<Change<'a>, Refusal>,
+    ) -> Result<Committed, Refusal> {
         let give_up = Instant::now() + JOIN_TIMEOUT;
+        let mut held: Vec<Ino> = Vec::new();
         loop {
             self.share().await?;
             let changed = self.lease_kick.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let committed = block_in_place(|| {
-                self.commit(true, origin, None, |leases, table| match leases.whole() {
-                    Some(_) => Err(Refusal::new(libc::EAGAIN, "a client holds the whole lease")),
-                    None => build(table),
+            let edited = target(&self.head().0);
+            held.extend(edited.filter(|ino| !held.contains(ino)));
+            let commit = || {
+                self.commit(true, origin, None, |leases, table| {
+                    if leases.whole().is_some() {
+                        return Err(Refusal::new(libc::EAGAIN, "a client holds the whole lease"));
+                    }
+                    if target(table).is_some_and(|ino| !leases.settled(ino, None, Instant::now())) {
+                        return Err(unsettled());
+                    }
+                    build(table)
                 })
-            });
+            };
+            let committed = match edited.map(|ino| self.hold(ino, None)) {
+                Some(Err(refusal)) => Err(refusal),
+                Some(Ok(())) | None => block_in_place(commit),
+            };
             match committed {
                 Err(refusal) if refusal.code == libc::EAGAIN && Instant::now() < give_up => {
                     tokio::select! {
@@ -817,7 +843,12 @@ impl Disk {
                         _ = tokio::time::sleep(RECALL_POLL) => {}
                     }
                 }
-                other => return other,
+                other => {
+                    for ino in held {
+                        self.unhold(ino, None);
+                    }
+                    return other;
+                }
             }
         }
     }
@@ -1357,6 +1388,86 @@ impl Disk {
         (state.head.seq, (wanted || moved).then_some(notice))
     }
 
+    /// Makes every other writer commit what it holds before `holder` (None for the API) edits
+    /// file `ino` on a condition, and hold back its writes to the file until `unhold`. EAGAIN
+    /// until they have: ask again. ETIMEDOUT when one is connected and does not answer. The
+    /// commit itself checks `LeaseTable::settled`.
+    pub fn hold(&self, ino: Ino, holder: Option<&str>) -> Result<(), Refusal> {
+        let settling = self.lock().leases.hold(ino, holder, Instant::now());
+
+        match self.waited(settling) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(unsettled()),
+            Err(refusal) => {
+                self.unhold(ino, holder);
+                Err(refusal)
+            }
+        }
+    }
+
+    /// Asks `settling` until it no longer answers EAGAIN or another flush to wait for, for at
+    /// most `SETTLE_WAIT` and only while nobody waits for `client`: it cannot answer that while
+    /// it waits here, so it then asks again itself.
+    pub async fn settle_soon<T>(
+        &self,
+        client: &str,
+        settling: impl Fn() -> Result<T, Refusal>,
+        waits: impl Fn(&Result<T, Refusal>) -> bool,
+    ) -> Result<T, Refusal> {
+        let give_up = tokio::time::Instant::now() + SETTLE_WAIT;
+        let mut moved = self.watch();
+        loop {
+            let changed = self.lease_kick.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let answer = settling();
+            if !waits(&answer) || self.lock().leases.wanted(client) {
+                return answer;
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = moved.changed() => {}
+                _ = tokio::time::sleep_until(give_up) => return answer,
+            }
+        }
+    }
+
+    /// Lets the other writers write to `ino` again, after an edit that went through or not.
+    pub fn unhold(&self, ino: Ino, holder: Option<&str>) {
+        let mut state = self.lock();
+        let gone = !state.head.table.inodes.contains_key(&ino);
+        state.leases.unhold(ino, holder, gone);
+        drop(state);
+        self.watchers.send_replace(());
+    }
+
+    /// Makes every writer but `asker` commit what it holds. None once they have, else the flush
+    /// to ask again with; 0 asks for a new one. ETIMEDOUT when one is connected and silent.
+    pub fn settle_others(&self, flush: u64, asker: &str) -> Result<Option<u64>, Refusal> {
+        let mut state = self.lock();
+        let settling = state.leases.settle_others(flush, asker, Instant::now());
+        drop(state);
+
+        self.waited(settling)
+    }
+
+    /// Wakes the writers that `settling` asked for a flush only now, and says which it waits for.
+    fn waited(&self, settling: Settling) -> Result<Option<u64>, Refusal> {
+        match settling {
+            Settling::Done => Ok(None),
+            Settling::Silent => Err(Refusal::new(
+                libc::ETIMEDOUT,
+                "another mount of the disk does not answer, try again",
+            )),
+            Settling::Waiting { flush, asked } => {
+                if asked {
+                    self.watchers.send_replace(());
+                }
+                Ok(Some(flush))
+            }
+        }
+    }
+
     /// Opens an existing disk: recovers its state and starts its uploader. A disk with a local
     /// seed opens without asking the store; any other is looked up there and this server takes
     /// its ownership. None when there is no such disk.
@@ -1577,15 +1688,16 @@ impl Disk {
         }
         let flush = state.leases.flush_due(client_id, connection);
         let (lease, recall) = state.leases.poll(client_id, connection, now);
+        let held = state.leases.held(client_id, connection, now);
         let table = &state.head.table;
         let changes = state.changes.since(since, state.head.seq, client_id);
-        let held = state.listed.get(client_id);
+        let listed = state.listed.get(client_id);
         let mut budget = ANSWER_ENTRIES;
         let mut unlimited = usize::MAX;
         let changes = changes.map(|changed| {
             let changed = changed.into_iter().map(|(ino, data)| {
-                let budget = match held {
-                    Some(held) => held.contains(&ino).then_some(&mut budget),
+                let budget = match listed {
+                    Some(listed) => listed.contains(&ino).then_some(&mut budget),
                     None => Some(&mut unlimited),
                 };
 
@@ -1607,6 +1719,7 @@ impl Disk {
             changes: changes,
             flush: flush,
             recalled: state.leases.recalled(client_id),
+            held: held,
         }
     }
 
@@ -4144,6 +4257,14 @@ fn exclusive_refusal() -> Refusal {
         libc::EBUSY,
         "a mount holds this disk exclusively, or another mount writes to it: wait for it to \
          leave, or release it (POST /v1/disks/{id}/leases/release, byeol mount --force)",
+    )
+}
+
+/// What a conditional edit gets while other mounts still commit what they held.
+pub fn unsettled() -> Refusal {
+    Refusal::new(
+        libc::EAGAIN,
+        "another mount is still sending what it wrote, try again",
     )
 }
 

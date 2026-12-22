@@ -207,6 +207,10 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     };
     let ops = Arc::new(OpStats::default());
     let writeback = !read_only && lease == Lease::Whole && !options.no_writeback_cache;
+    if writeback {
+        let root = options.mountpoint.clone();
+        shared.write_back_first(move || fs::write_back(&root));
+    }
     let filesystem = ByeolFs::new(
         Arc::clone(&shared),
         banner,

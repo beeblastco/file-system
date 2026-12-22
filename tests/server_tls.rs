@@ -193,6 +193,7 @@ fn mount_and_admin_over_tls() {
             created: Vec::new(),
             delegated: Vec::new(),
             inos: None,
+            lost: Vec::new(),
         }
     );
     write_frame(

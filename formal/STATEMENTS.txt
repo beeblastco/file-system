@@ -1,4 +1,4 @@
-AUDIT PASSED: 4155 declarations, 1854 theorems, standard axioms only
+AUDIT PASSED: 4418 declarations, 2010 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -107,6 +107,24 @@ have half := (Byeol.Listing.create [] bucket Byeol.Listing.new (Byeol.Listing.Tr
 (Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough true).fst.taken =
     [Byeol.Controls.nm "a", Byeol.Controls.nm "a", Byeol.Controls.nm "b"] ∧
   Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough = (half, false)
+
+Byeol.Controls.H_sending_without_holding_back_loses_a_line
+  have inputs :=
+  [Byeol.Hold.Input.join 1, Byeol.Hold.Input.join 2, Byeol.Hold.Input.ask, Byeol.Hold.Input.flush 2,
+    Byeol.Hold.Input.write 2 7];
+Byeol.Hold.goes (Byeol.Hold.run { } inputs false) 1 0 = true ∧
+  (Byeol.Hold.run { } inputs false).answered = [7] ∧
+    (Byeol.Hold.run { } inputs false).file = [] ∧
+      Byeol.Hold.goes (Byeol.Hold.run { } inputs) 1 0 = true ∧ (Byeol.Hold.run { } inputs).answered = []
+
+Byeol.Controls.H_was_the_version_check_alone_loses_an_unsent_line
+  have s := Byeol.Hold.run { } [Byeol.Hold.Input.join 1, Byeol.Hold.Input.join 2, Byeol.Hold.Input.write 2 7];
+(s.version == 0) = true ∧
+  s.answered = [7] ∧
+    s.file = [] ∧
+      Byeol.Hold.goes s 1 0 = false ∧
+        Byeol.Hold.goes (Byeol.Hold.run s [Byeol.Hold.Input.ask, Byeol.Hold.Input.flush 2]) 1 0 = false ∧
+          (Byeol.Hold.run s [Byeol.Hold.Input.ask, Byeol.Hold.Input.flush 2]).file = [7]
 
 Byeol.Controls.ID_any_headers_sends_a_changed_request_on
   have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
@@ -591,6 +609,13 @@ Byeol.Theorems.delete_cuts_every_issued_token
   ∀ (r : Byeol.Security.Revocation) (now iat : Nat) (sub : Option String),
   iat ≤ now → Byeol.Security.refuses (Byeol.Security.delete r now) iat sub = true
 
+Byeol.Theorems.edit_loses_no_unsent_line
+  ∀ (before after : List Byeol.Hold.Input) (editor : Nat),
+  have read := Byeol.Hold.run { } before;
+  have now := Byeol.Hold.run read after;
+  Byeol.Hold.goes now editor read.version = true →
+    ∀ (l : Nat), l ∈ now.answered → l ∈ read.file ∨ l ∈ now.away ∨ ∃ m, m ∈ now.mounts ∧ m.id = editor ∧ l ∈ m.unsent
+
 Byeol.Theorems.exclude_change_members
   ∀ {cur add remove : List Byeol.Plain.Key} {k : Byeol.Plain.Key},
   k ∈ Byeol.Plain.changeExclude cur add remove ↔ (k ∈ cur ∨ k ∈ add) ∧ ¬k ∈ remove
@@ -619,6 +644,11 @@ Byeol.Theorems.exclusive_mount_writes_alone
 Byeol.Theorems.file_locks_exclude
   ∀ (inputs : List Byeol.Locks.Input),
   Byeol.Locks.Exclusive (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs)
+
+Byeol.Theorems.held_edit_goes_ahead
+  ∀ (s : Byeol.Hold.State) (editor : Nat),
+  (∀ (m : Byeol.Hold.Mount), m ∈ s.mounts → m.settled = true) →
+    s.holding = true → Byeol.Hold.goes s editor s.version = true
 
 Byeol.Theorems.identity_admits_only_trusted
   ∀ (principals : List Byeol.Identity.Principal) (disk now : Nat) (cred : Byeol.Identity.Credential) (w : Bool),

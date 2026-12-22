@@ -1,16 +1,49 @@
 //! Edits through a mount that must not lose another writer's change: `byeol file-version` and
 //! `byeol replace`, against the file API, other mounts and this mount's own unshipped changes.
 
+mod common;
 mod support;
 
+use common::Harness;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use support::{Mount, Server};
 
 /// What `byeol replace` exits with when the file changed since the version.
 const CHANGED: Option<i32> = Some(3);
+
+/// Appends lines to a file it keeps open, from a process of its own: a file this process holds is
+/// closed in every child it starts, and a close makes the mount send what it kept back.
+struct Appender(Child);
+
+impl Appender {
+    fn append(&mut self, line: &str) {
+        writeln!(self.0.stdin.as_mut().unwrap(), "{line}").unwrap();
+        let mut done = vec![0u8; line.len() + 1];
+        let said = self.0.stderr.as_mut().unwrap().read_exact(&mut done);
+        said.unwrap();
+    }
+
+    fn open(file: &Path) -> Appender {
+        // tee writes to its files in order, and duplicates no descriptor, as a shell would.
+        let mut child = Command::new("tee");
+        child.arg("-a").arg(file).arg("/dev/stderr");
+        child.stdin(Stdio::piped()).stdout(Stdio::null());
+        child.stderr(Stdio::piped());
+
+        Appender(child.spawn().unwrap())
+    }
+}
+
+impl Drop for Appender {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
 
 fn byeol(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_byeol"))
@@ -288,4 +321,227 @@ fn replace_says_what_is_wrong() {
     let written = version(&file);
     let seen = version(&reader.path().join("f"));
     assert_eq!(seen, written);
+}
+
+/// Lines another mount appended through a file it keeps open, without fsync, are in the version
+/// the edit reads, or refuse it: a line whose write returned before the edit was put in place is
+/// never dropped with the file that went. The writer looks at the disk after each line: while the
+/// old content is still there, the line came first.
+#[test]
+fn an_edit_keeps_what_another_mount_has_not_sent() {
+    let server = Server::start(false);
+    let start = || Mount::start(&server.mounts, &server.token(), &["--no-writeback-cache"]);
+    let (Some(a), Some(b)) = (start(), start()) else {
+        return;
+    };
+    let mut refused = 0;
+    for round in 0..12 {
+        let (name, api) = (format!("log-{round}"), format!("/log-{round}"));
+        assert!(server.put(&format!("{api}&mode=438"), b"marker-0\n"));
+        let (ours, theirs) = (a.path().join(&name), b.path().join(&name));
+        for path in [&ours, &theirs] {
+            eventually("the log", || path.exists());
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ordering = std::sync::atomic::Ordering::SeqCst;
+        let (output, first) = std::thread::scope(|scope| {
+            let until = Instant::now() + Duration::from_secs(30);
+            let (stop, theirs, api, server) = (&stop, &theirs, &api, &server);
+            let writer = scope.spawn(move || {
+                let mut file = Appender::open(theirs);
+                let mut before = Vec::new();
+                for line in 0.. {
+                    if stop.load(ordering) || Instant::now() >= until {
+                        break;
+                    }
+                    // Quiet around the edit in half of the rounds, so that some go through.
+                    if round % 2 == 0 && line >= 40 {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    file.append(&format!("L{line}"));
+                    if server.read(api).unwrap().starts_with(b"marker-0\n") {
+                        before.push(line);
+                    }
+                }
+
+                before
+            });
+            std::thread::sleep(Duration::from_millis(100 + 10 * round));
+            let seen = version(&ours);
+            let text = fs::read_to_string(&ours).unwrap();
+            let new = ours.with_extension("new");
+            fs::write(&new, text.replace("marker-0", "marker-1")).unwrap();
+            let output = replace(&seen, &new, &ours);
+            let _ = fs::remove_file(&new);
+            stop.store(true, ordering);
+
+            (output, writer.join().unwrap())
+        });
+        if output.status.code() == CHANGED {
+            refused += 1;
+            continue;
+        }
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(server.read(&api).unwrap()).unwrap();
+        assert!(text.starts_with("marker-1\n"), "{text}");
+        let lines: std::collections::HashSet<&str> = text.lines().collect();
+        let lost: Vec<_> = first
+            .iter()
+            .filter(|line| !lines.contains(format!("L{line}").as_str()))
+            .collect();
+        assert!(lost.is_empty(), "round {round} lost {lost:?} of {first:?}");
+    }
+    println!("{refused} of 12 edits refused");
+    assert!(refused < 12, "no edit went through");
+}
+
+/// A write of the API with `if_version` sees what a mount has not sent too: it is refused.
+#[test]
+fn an_api_edit_sees_what_a_mount_has_not_sent() {
+    let server = Server::start(false);
+    let start = || Mount::start(&server.mounts, &server.token(), &["--no-writeback-cache"]);
+    let (Some(_a), Some(b)) = (start(), start()) else {
+        return;
+    };
+    for round in 0..3 {
+        for (method, query) in [
+            ("PUT", ""),
+            ("POST", "&append=1"),
+            ("PATCH", "&mode=384"),
+            ("DELETE", ""),
+        ] {
+            let api = format!("/{method}-{round}");
+            assert!(server.put(&format!("{api}&mode=438"), b"one\n"));
+            let theirs = b.path().join(&api[1..]);
+            eventually("the file", || theirs.exists());
+            let mut file = Appender::open(&theirs);
+            let seen = version(&theirs);
+            file.append("unsent");
+            let path = format!("/v1/disks/main/file?path={api}&if_version={seen}{query}");
+            assert!(
+                server.api(method, &path, None).is_none(),
+                "{method} went over an unsent line"
+            );
+            assert_eq!(server.read(&api).unwrap(), b"one\nunsent\n");
+        }
+    }
+}
+
+/// A mount that does not answer holds an edit up for seconds, not for good: the edit fails with
+/// an error that says to try again, what the mount held stays, and later the edit goes through.
+#[test]
+fn an_edit_gives_up_on_a_mount_that_does_not_answer() {
+    let server = Server::start(false);
+    let start = || Mount::start(&server.mounts, &server.token(), &["--no-writeback-cache"]);
+    let (Some(a), Some(b)) = (start(), start()) else {
+        return;
+    };
+    assert!(server.put("/f&mode=438", b"one\n"));
+    let (ours, theirs) = (a.path().join("f"), b.path().join("f"));
+    for path in [&ours, &theirs] {
+        eventually("the file", || path.exists());
+    }
+    let seen = version(&ours);
+    let new = ours.with_extension("new");
+    fs::write(&new, "edit\n").unwrap();
+    let mut file = Appender::open(&theirs);
+    file.append("theirs");
+    b.signal(libc::SIGSTOP);
+    let began = Instant::now();
+    let asked = byeol(&["file-version", shown(&ours)]);
+    let replaced = replace(&seen, &new, &ours);
+    let took = began.elapsed();
+    b.signal(libc::SIGCONT);
+    for output in [&asked, &replaced] {
+        let said = String::from_utf8_lossy(&output.stderr).to_string();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(said.contains("try again"), "{said}");
+    }
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    eventually("the line of the mount", || {
+        server.read("/f").unwrap() == b"one\ntheirs\n"
+    });
+    assert_eq!(replace(&seen, &new, &ours).status.code(), CHANGED);
+    let done = edit(&ours, "edit\n", || {});
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(server.read("/f").unwrap(), b"one\ntheirs\nedit\n");
+    file.append("after");
+}
+
+/// Lines that sit in the writeback cache of another mount's kernel count too: the mount has the
+/// kernel write them back before it answers.
+#[test]
+fn an_edit_keeps_what_another_mounts_kernel_caches() {
+    let server = Server::start(false);
+    let token = server.token();
+    // The first mount is the lone writer, so it gets the kernel's writeback cache.
+    let (Some(b), Some(a)) = (
+        Mount::start(&server.mounts, &token, &[]),
+        Mount::start(&server.mounts, &token, &["--no-writeback-cache"]),
+    ) else {
+        return;
+    };
+    for round in 0..3 {
+        let name = format!("f-{round}");
+        assert!(server.put(&format!("/{name}&mode=438"), b"one\n"));
+        let (ours, theirs) = (a.path().join(&name), b.path().join(&name));
+        for path in [&ours, &theirs] {
+            eventually("the file", || path.exists());
+        }
+        let mut file = Appender::open(&theirs);
+        file.append("cached");
+        let done = edit(&ours, "edit\n", || {});
+        assert!(done.status.success(), "{done:?}");
+        let text = server.read(&format!("/{name}")).unwrap();
+        assert_eq!(text, b"one\ncached\nedit\n");
+    }
+}
+
+/// A mount that was cut off while another edited a file it wrote to is told when it comes back:
+/// what it had not sent went with the replaced file, and its fsync says so.
+#[test]
+fn a_mount_that_was_away_is_told_what_an_edit_dropped() {
+    let server = Harness::start(&["--idle-secs", "2"]);
+    assert_eq!(server.json("PUT", "/v1/disks/main?mode=511", None).0, 201);
+    let token = server.token("main", true);
+    let start = || Mount::start(&server.mounts_address(), &token, &["--no-writeback-cache"]);
+    let (Some(a), Some(b)) = (start(), start()) else {
+        return;
+    };
+    let body = Some(b"one\n".as_slice());
+    assert_eq!(
+        server
+            .http("PUT", "/v1/disks/main/file?path=/f&mode=438", body, &[])
+            .0,
+        200
+    );
+    let (ours, theirs) = (a.path().join("f"), b.path().join("f"));
+    for path in [&ours, &theirs] {
+        eventually("the file", || path.exists());
+    }
+    // Keeps the file open, writes a line, and says what fsync answers once it is asked to.
+    let script = "import os,sys\nfd=os.open(sys.argv[1],os.O_WRONLY|os.O_APPEND)\nos.write(fd,b'theirs\\n')\nprint('w',flush=True)\nsys.stdin.readline()\ntry:\n os.fsync(fd);print('ok')\nexcept OSError as e: print(e.errno)";
+    let mut writer = Command::new("python3")
+        .args(["-c", script])
+        .arg(&theirs)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = writer.stdout.take().unwrap();
+    out.read_exact(&mut [0u8; 2]).unwrap();
+    b.signal(libc::SIGSTOP);
+    std::thread::sleep(Duration::from_secs(8));
+    let done = edit(&ours, "edit\n", || {});
+    b.signal(libc::SIGCONT);
+    assert!(done.status.success(), "{done:?}");
+    std::thread::sleep(Duration::from_secs(2));
+    writer.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let mut said = String::new();
+    out.read_to_string(&mut said).unwrap();
+    writer.wait().unwrap();
+    assert_eq!(said.trim(), libc::EIO.to_string());
+    let (_, printed) = b.stop();
+    assert!(printed.contains("another writer replaced it"), "{printed}");
 }

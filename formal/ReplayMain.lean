@@ -3,6 +3,7 @@ import Byeol.Admin
 import Byeol.Snapshot
 import Byeol.Token
 import Byeol.Replace
+import Byeol.Hold
 
 /-!
 `lake exe byeol-replay [--fault <name>]... <trace.jsonl>...` runs the model over steps the real
@@ -29,6 +30,8 @@ structure Faults where
   storeOnlyRecovery : Bool := false
   /-- `Request::Replace` renames without the check. -/
   noReplaceCheck : Bool := false
+  /-- `Request::Replace` checks the version and waits for no other mount. -/
+  noHold : Bool := false
   twoRecordRestore : Bool := false
   labelsIgnored : Bool := false
   accessedStamps : Bool := false
@@ -44,12 +47,20 @@ structure DiskM where
   cut : Nat
   times : List (Nat × Nat)
   acked : Nat
+  /-- The mounts that write, and the edit of `edited` by mount `editor` that holds them. -/
+  hold : Hold.State := {}
+  editor : Nat := 0
+  edited : Nat := 0
+  /-- The holder of the whole lease gave it up. One that is only silent loses its place. -/
+  released : Bool := false
   history : List (Nat × Table)
   restarted : Bool
 
 structure ConnM where
   disk : String
   write : Bool
+  /-- Its number among the mounts of `DiskM.hold`. -/
+  mount : Nat
   token : Token.Conn
 
 structure St where
@@ -429,11 +440,16 @@ def run1 (step answer : Json) : M Unit := do
     let code := Token.admit signed c now d.cut st.faults.revocationLe
     if code != 0 then expect "error" code (nat answer "error")
     else
-      let lease := if !c.write then "ReadOnly" else if d.exclude.any (!·.isEmpty) then "Shared" else "Whole"
+      let beside := d.released && !d.hold.mounts.isEmpty
+      let shared := d.exclude.any (!·.isEmpty) || beside
+      let lease := if !c.write then "ReadOnly" else if shared then "Shared" else "Whole"
       expect "lease" lease (str answer "lease")
       expect "next_ino" d.table.nextIno (nat answer "next_ino")
       expect "head_seq" d.seq (nat answer "head_seq")
-      addConn conn { disk := id, write := c.write, token := Token.open_ c now d.cut }
+      if c.write then
+        let hold := if beside then d.hold else {}
+        setDisk id { d with hold := Hold.step hold (.join st.step), released := beside }
+      addConn conn { disk := id, write := c.write, mount := st.step, token := Token.open_ c now d.cut }
   | "commit" =>
     let conn := str step "conn"
     let some c := st.conns.lookup conn | problem s!"no connection {conn}"; return
@@ -461,14 +477,33 @@ def run1 (step answer : Json) : M Unit := do
     let made := if st.faults.noReplaceCheck then .ok [.rename parent name newParent newName]
       else Replace.ops d.table parent name newParent newName ino (seq.getD 0)
     match made with
-    | .error e => expect "error" e (nat answer "error")
+    | .error e =>
+      expect "error" e (nat answer "error")
+      setDisk c.disk { d with hold := Hold.step d.hold .over }
     | .ok ops =>
+      if !st.faults.noHold && !Hold.settled d.hold c.mount then
+        expect "error" Errno.EAGAIN (nat answer "error")
+        setDisk c.disk { d with hold := Hold.step d.hold .ask, editor := c.mount, edited := ino }
+        return
       match ← commitOps c.disk ops (fromMount := true) with
       | .error e => expect "error" e (nat answer "error")
       | .ok (seq, _) =>
         expect "seq" seq (nat answer "seq")
         let some d ← getDisk c.disk | return
-        setDisk c.disk { d with acked := seq }
+        setDisk c.disk { d with acked := seq, hold := Hold.step d.hold .over }
+  | "pull" =>
+    let conn := str step "conn"
+    let some c := st.conns.lookup conn | problem s!"no connection {conn}"; return
+    let some d ← getDisk c.disk | return
+    let hold := if (step.getObjValAs? Bool "flushed").toOption.getD false
+      then Hold.step d.hold (.flush c.mount) else Hold.step d.hold (.resume c.mount)
+    let release := (step.getObjValAs? Bool "release").toOption.getD false
+    setDisk c.disk { d with hold := hold, released := d.released || release }
+    let others := hold.holding && d.editor != c.mount
+    expect "held" (if others then [d.edited] else [])
+      (((field answer "held").getArr?.toOption.getD #[]).toList.map (fun j => j.getNat?.toOption.getD 0))
+    let owes := others && hold.mounts.any fun m => m.id == c.mount && !m.settled
+    expect "flush" owes ((answer.getObjValAs? Bool "flush").toOption.getD false)
   | "tree" =>
     let conn := str step "conn"
     let some c := st.conns.lookup conn | problem s!"no connection {conn}"; return
@@ -479,10 +514,15 @@ def run1 (step answer : Json) : M Unit := do
     else
       let some d ← getDisk c.disk | return
       expect "head_seq" d.seq (nat answer "head_seq")
-  | "bye" => modify fun s => { s with conns := s.conns.filter (·.1 != str step "conn") }
+  | "bye" =>
+    let conn := str step "conn"
+    if let some c := st.conns.lookup conn then
+      if let some d ← getDisk c.disk then
+        setDisk c.disk { d with hold := Hold.step d.hold (.leave c.mount) }
+    modify fun s => { s with conns := s.conns.filter (·.1 != conn) }
   | "wait" => pure ()
   | "restart" =>
-    modify fun s => { s with conns := [], disks := s.disks.map (fun (n, d) => (n, { d with restarted := true })) }
+    modify fun s => { s with conns := [], disks := s.disks.map (fun (n, d) => (n, { d with restarted := true, hold := {} })) }
   | "bucket_keys" =>
     let some d ← getDisk id | return
     let exclude := ((d.exclude.getD []).map (fun pre => joinSlash pre ++ ['/']))
@@ -505,6 +545,7 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "no-if-version" => some { f with noIfVersion := true }
       | "store-only-recovery" => some { f with storeOnlyRecovery := true }
       | "no-replace-check" => some { f with noReplaceCheck := true }
+      | "no-hold" => some { f with noHold := true }
       | _ => none
     match f with
     | some f => parseFaults rest f

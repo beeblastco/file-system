@@ -374,7 +374,7 @@ impl S3 for Endpoint {
             at: 0,
             offset: 0,
         };
-        let (_, etag, _) = write_object(&disk, &names, &owner, &mut source, |table| {
+        let (_, etag, _) = write_object(&disk, &names, &owner, false, &mut source, |table| {
             upload_cleanup(table, id)
         })
         .await
@@ -431,7 +431,15 @@ impl S3 for Endpoint {
             offset: 0,
         };
         let (_, etag, _) =
-            write_object(&disk, &names, &owner, &mut source, |_| Ok(Vec::new())).await?;
+            write_object(
+                &disk,
+                &names,
+                &owner,
+                false,
+                &mut source,
+                |_| Ok(Vec::new()),
+            )
+            .await?;
 
         Ok(S3Response::new(dto::CopyObjectOutput {
             copy_object_result: Some(dto::CopyObjectResult {
@@ -984,10 +992,17 @@ impl S3 for Endpoint {
             .map_err(refused)?;
             return Ok(S3Response::new(dto::PutObjectOutput::default()));
         }
-        let (_, etag, size) = write_object(&disk, &names, &owner, &mut body, |table| {
-            check_put(table, &names, if_match.as_ref(), if_none_match.as_ref())?;
-            Ok(Vec::new())
-        })
+        let (_, etag, size) = write_object(
+            &disk,
+            &names,
+            &owner,
+            if_match.is_some(),
+            &mut body,
+            |table| {
+                check_put(table, &names, if_match.as_ref(), if_none_match.as_ref())?;
+                Ok(Vec::new())
+            },
+        )
         .await?;
 
         Ok(S3Response::new(dto::PutObjectOutput {
@@ -1017,10 +1032,17 @@ impl S3 for Endpoint {
         )?;
         let names = upload_path(id, input.part_number.to_string().as_bytes());
         let record = upload_path(id, b"key");
-        let written = write_object(&disk, &names, &OwnerQuery::default(), &mut body, |table| {
-            table.resolve(&record)?;
-            Ok(Vec::new())
-        })
+        let written = write_object(
+            &disk,
+            &names,
+            &OwnerQuery::default(),
+            false,
+            &mut body,
+            |table| {
+                table.resolve(&record)?;
+                Ok(Vec::new())
+            },
+        )
         .await;
         let (_, etag, _) = written.map_err(no_such_upload)?;
 
@@ -1384,6 +1406,14 @@ fn check_put(
     Ok(())
 }
 
+/// What a write at `names` with a condition on it waits for, see `Disk::commit_settled`.
+fn edited(names: &[Vec<u8>], settle: bool) -> impl Fn(&Table) -> Option<Ino> {
+    move |table| match settle {
+        true => table.resolve(names).ok(),
+        false => None,
+    }
+}
+
 /// The content type of a found object: a directory's, else the one its extension names.
 fn content_type(key: &str, found: &Found) -> String {
     match found.view {
@@ -1537,6 +1567,7 @@ async fn place_staged(
     disk: &Disk,
     names: &[Vec<u8>],
     owner: &OwnerQuery,
+    settle: bool,
     source: &mut impl Source,
     ready: impl Fn(&Table) -> Result<Vec<LogOp>, Refusal>,
     staged: &Staged,
@@ -1572,7 +1603,7 @@ async fn place_staged(
     }
     source.finish()?;
     let committed = disk
-        .commit_shared(None, |table| {
+        .commit_settled(None, edited(names, settle), |table| {
             still_staged(table)?;
             let extra = ready(table)?;
             let (name, parents) = names
@@ -1639,7 +1670,7 @@ fn refused(refusal: Refusal) -> S3Error {
         libc::EEXIST | libc::ENOTEMPTY | libc::EISDIR | libc::ENOTDIR => {
             S3ErrorCode::InvalidRequest
         }
-        libc::EAGAIN | libc::EBUSY => S3ErrorCode::SlowDown,
+        libc::EAGAIN | libc::EBUSY | libc::ETIMEDOUT => S3ErrorCode::SlowDown,
         libc::E2BIG => S3ErrorCode::EntityTooLarge,
         libc::ENAMETOOLONG => S3ErrorCode::KeyTooLongError,
         libc::EINVAL => S3ErrorCode::InvalidArgument,
@@ -1814,11 +1845,13 @@ fn writable(key: &str) -> S3Result<(Vec<Vec<u8>>, bool)> {
 /// in a chunk is one commit, as a file API upload; a larger one is staged in `.byeol/tmp` a
 /// chunk per commit and renamed into place, so a reader sees the old object or all of the new.
 /// `ready` runs under the disk lock in the commit that places the object: it may refuse, and
-/// the ops it answers join that commit.
+/// the ops it answers join that commit. With `settle` it has a condition on what is at `names`
+/// (`Disk::commit_settled`).
 async fn write_object(
     disk: &Disk,
     names: &[Vec<u8>],
     owner: &OwnerQuery,
+    settle: bool,
     source: &mut impl Source,
     ready: impl Fn(&Table) -> Result<Vec<LogOp>, Refusal>,
 ) -> S3Result<(Ino, String, u64)> {
@@ -1827,7 +1860,7 @@ async fn write_object(
     if !more {
         source.finish()?;
         let committed = disk
-            .commit_shared(None, |table| {
+            .commit_settled(None, edited(names, settle), |table| {
                 let mut extra = ready(table)?;
                 let (mut ops, ino) = upload_ops(table, names, owner, first.len() as u64)?;
                 target.store(ino, Ordering::Relaxed);
@@ -1861,7 +1894,17 @@ async fn write_object(
         names: staged,
         ino: target.load(Ordering::Relaxed),
     };
-    let placed = place_staged(disk, names, owner, source, ready, &staged, first.len()).await;
+    let placed = place_staged(
+        disk,
+        names,
+        owner,
+        settle,
+        source,
+        ready,
+        &staged,
+        first.len(),
+    )
+    .await;
     if placed.is_err() {
         let _ = disk
             .commit_shared(None, |table| {

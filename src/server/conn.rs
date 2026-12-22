@@ -7,7 +7,9 @@
 //! log without another copy.
 
 use super::admin::components;
-use super::disk::{ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation};
+use super::disk::{
+    ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation, unsettled,
+};
 use super::locks::Held;
 use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Server, is_disk_id};
@@ -25,7 +27,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::PoisonError;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -131,6 +133,10 @@ enum Incoming<'a> {
         new_name: Vec<u8>,
         ino: Ino,
         ctime_ns: i64,
+    },
+    Version {
+        ino: Ino,
+        flush: u64,
     },
 }
 
@@ -246,6 +252,7 @@ impl Session {
             changes,
             flush,
             recalled,
+            held,
         } = pulled
         else {
             return pulled;
@@ -272,6 +279,10 @@ impl Session {
             changes: changes,
             flush: flush,
             recalled: recalled.into_iter().map(|ino| self.outbound(ino)).collect(),
+            held: held
+                .into_iter()
+                .filter(|ino| table.inside(*ino, root))
+                .collect(),
         }
     }
 
@@ -581,6 +592,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             durable,
         } => {
             let origin = Some((session.client_id.as_str(), id));
+            let mut lost = Vec::new();
             let committed = block_in_place(|| {
                 session
                     .disk
@@ -593,6 +605,10 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                         if let Some(root) = session.root {
                             confine(root, table, &mut ops)?;
                         }
+                        lost = edited_away(&ops, |ino| {
+                            !table.inodes.contains_key(&ino)
+                                && leases.edited_without(ino, &session.client_id)
+                        });
                         let (ops, data) = log_ops(ops, table, !whole);
 
                         Ok(Change::Ops(ops, data))
@@ -606,6 +622,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 created: out(committed.created),
                 delegated: out(committed.delegated),
                 inos: committed.inos,
+                lost: lost,
             })
         }
         Incoming::Pull {
@@ -773,7 +790,36 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             ino,
             ctime_ns,
         } => {
+            let (disk, holder) = (&session.disk, Some(session.client_id.as_str()));
             let origin = Some((session.client_id.as_str(), id));
+            let dir = session.inbound(new_parent);
+            let unchanged = |table: &Table| match table.dir(dir)?.get(&new_name) == Some(&ino)
+                && table
+                    .inodes
+                    .get(&ino)
+                    .is_some_and(|inode| inode.ctime_ns == ctime_ns)
+            {
+                true => Ok(()),
+                false => Err(Refusal::new(
+                    libc::ECANCELED,
+                    "the file changed since that version",
+                )),
+            };
+            if !session.reaches(&disk.head().0, dir) {
+                return Err(outside());
+            }
+            if let Err(refusal) = unchanged(&disk.head().0) {
+                disk.unhold(ino, holder);
+                return Err(refusal);
+            }
+            let client = &session.client_id;
+            let hold = || disk.hold(ino, holder);
+            disk.settle_soon(
+                client,
+                hold,
+                |held| matches!(held, Err(refusal) if refusal.code == libc::EAGAIN),
+            )
+            .await?;
             let committed = block_in_place(|| {
                 session
                     .disk
@@ -790,29 +836,55 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                         if let Some(root) = session.root {
                             confine(root, table, &mut ops)?;
                         }
-                        let there = table.dir(session.inbound(new_parent))?.get(&new_name);
-                        let unchanged = there == Some(&ino)
-                            && table
-                                .inodes
-                                .get(&ino)
-                                .is_some_and(|inode| inode.ctime_ns == ctime_ns);
-                        if !unchanged {
-                            return Err(Refusal::new(
-                                libc::ECANCELED,
-                                "the file changed since that version",
-                            ));
+                        unchanged(table)?;
+                        if !leases.settled(ino, holder, std::time::Instant::now()) {
+                            return Err(unsettled());
                         }
                         let (ops, data) = log_ops(ops.into(), table, false);
 
                         Ok(Change::Ops(ops, data))
                     })
-            })?;
+            });
+            if !matches!(&committed, Err(refusal) if refusal.code == libc::EAGAIN) {
+                disk.unhold(ino, holder);
+            }
+            let committed = committed?;
 
             Ok(Response::Committed {
                 seq: committed.seq,
                 created: Vec::new(),
                 delegated: Vec::new(),
                 inos: None,
+                lost: Vec::new(),
+            })
+        }
+        Incoming::Version { ino, flush } => {
+            let ino = session.inbound(ino);
+            let disk = &session.disk;
+            if session.write && session.reaches(&disk.head().0, ino) {
+                let client = &session.client_id;
+                let asked = AtomicU64::new(flush);
+                let settle = || {
+                    let waiting = disk.settle_others(asked.load(Ordering::Relaxed), client)?;
+                    asked.store(waiting.unwrap_or_default(), Ordering::Relaxed);
+                    Ok(waiting)
+                };
+                let settled =
+                    disk.settle_soon(client, settle, |waiting| matches!(waiting, Ok(Some(_))));
+                if let Some(flush) = settled.await? {
+                    return Ok(Response::Flushing { flush: flush });
+                }
+            }
+            let (table, head_seq, restored) = disk.tree();
+            let node = match session.reaches(&table, ino) {
+                true => table.node(ino, None),
+                false => None,
+            };
+
+            Ok(Response::Nodes {
+                head_seq: head_seq,
+                restored: restored,
+                nodes: vec![node.map(|node| session.node_out(node))],
             })
         }
         Incoming::Usage => {
@@ -831,6 +903,17 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
 
 fn decode<'a>(frame: &'a [u8]) -> io::Result<Incoming<'a>> {
     bincode::deserialize(frame).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// The files `ops` write data to that `edited` says another writer replaced meanwhile.
+fn edited_away(ops: &[IncomingOp<'_>], edited: impl Fn(Ino) -> bool) -> Vec<Ino> {
+    let written = ops.iter().filter_map(|op| match op {
+        IncomingOp::Write { ino, .. } | IncomingOp::Append { ino, .. } => Some(*ino),
+        _ => None,
+    });
+    let written: HashSet<Ino> = written.collect();
+
+    written.into_iter().filter(|ino| edited(*ino)).collect()
 }
 
 /// Tells a client that its token expired and closes the connection, as far as the client lets
@@ -1907,6 +1990,11 @@ mod tests {
             Incoming::Replace { id: 1, seen: 2, parent: 3, name, new_parent: 4, new_name, ino: 5, ctime_ns: 6 }
                 if name == b"a" && new_name == b"b"
         ));
+        let version = bincode::serialize(&Request::Version { ino: 7, flush: 8 }).unwrap();
+        assert!(matches!(
+            decode(&version).unwrap(),
+            Incoming::Version { ino: 7, flush: 8 }
+        ));
         let xattrs = bincode::serialize(&Request::Xattrs { ino: 7 }).unwrap();
         assert!(matches!(
             decode(&xattrs).unwrap(),
@@ -1938,7 +2026,8 @@ mod tests {
                 | Request::Reader { .. }
                 | Request::Xattrs { .. }
                 | Request::Lock { .. }
-                | Request::Replace { .. } => {}
+                | Request::Replace { .. }
+                | Request::Version { .. } => {}
             }
         }
     }

@@ -7,7 +7,8 @@ the version of. The check and the rename are one commit, under the disk lock, so
 between them.
 
 Not modelled: the client, which ships what its mount kept back before it asks, and has the
-kernel hold writes to both files during the rename; `tests/edits.rs` covers those.
+kernel hold writes to both files during the rename; `tests/edits.rs` covers those. What other
+mounts hold back is `Hold.lean`.
 -/
 
 namespace Byeol.Replace

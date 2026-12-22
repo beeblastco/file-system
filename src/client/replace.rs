@@ -124,7 +124,7 @@ fn replace(version: &str, new: &Path, file: &Path) -> anyhow::Result<()> {
     match std::fs::rename(new, &target) {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(libc::ECANCELED) => Err(changed().into()),
-        Err(error) => Err(error).context(format!("replacing {}", file.display())),
+        Err(error) => Err(refused(error, file)),
     }
 }
 
@@ -133,6 +133,19 @@ fn asked_of(error: io::Error, file: &Path) -> anyhow::Error {
     let what = match error.raw_os_error() {
         Some(libc::ENOTTY | libc::ENOSYS) => {
             "it is not on a byeol mount, or on one of an older version"
+        }
+        _ => return refused(error, file),
+    };
+
+    anyhow::Error::from(error).context(format!("{}: {what}", file.display()))
+}
+
+/// What the mount refused on `file`, with what to do when another mount is the reason.
+fn refused(error: io::Error, file: &Path) -> anyhow::Error {
+    let what = match error.raw_os_error() {
+        Some(libc::EAGAIN) => "another mount is still sending what it wrote: try again",
+        Some(libc::ETIMEDOUT) => {
+            "another mount of the disk does not answer, and may hold changes: try again"
         }
         _ => "the mount refused",
     };

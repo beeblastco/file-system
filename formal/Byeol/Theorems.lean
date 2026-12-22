@@ -679,6 +679,24 @@ theorem replace_never_loses_a_write {a b : Head} (r : Reach a b)
       (b.table.get ino).map Inode.sansAtime = some n.sansAtime :=
   Replace.replaces_what_was_read r inv read version h
 
+/-- An edit on a condition loses no line that another mount answered and had not sent: when it goes
+ahead, every line answered so far was in the file the editor read, but for those on a mount that
+went away (it is told when it comes back) and on the editor's own (its client sends first).
+`Controls.H_*` are the edit without the hold and one whose mounts go on answering writes. -/
+theorem edit_loses_no_unsent_line (before after : List Hold.Input) (editor : Nat) :
+    let read := Hold.run {} before
+    let now := Hold.run read after
+    Hold.goes now editor read.version = true →
+      ∀ l ∈ now.answered, l ∈ read.file ∨ l ∈ now.away ∨
+        ∃ m ∈ now.mounts, m.id = editor ∧ l ∈ m.unsent :=
+  Hold.edit_sees_every_answered_line before after editor
+
+/-- Once every mount answered the hold, an edit of a file nobody wrote to since goes ahead. -/
+theorem held_edit_goes_ahead (s : Hold.State) (editor : Nat)
+    (h : ∀ m ∈ s.mounts, m.settled = true) (hold : s.holding = true) :
+    Hold.goes s editor s.version = true :=
+  Hold.answered_hold_settles s editor h hold
+
 /-! ## Turns on disks (`Turns.lean`) -/
 
 /-- A call that makes, changes or deletes a disk waits for calls on that disk only, however long

@@ -343,6 +343,7 @@ impl Link {
                 created: Vec::new(),
                 delegated: Vec::new(),
                 inos: None,
+                lost: Vec::new(),
             }]);
         }
         let started = Instant::now();

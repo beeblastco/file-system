@@ -348,7 +348,7 @@ impl From<Refusal> for ApiError {
             libc::EACCES | libc::EROFS => StatusCode::FORBIDDEN,
             libc::EBUSY | libc::EEXIST | libc::ENOTEMPTY => StatusCode::CONFLICT,
             libc::E2BIG => StatusCode::PAYLOAD_TOO_LARGE,
-            libc::EAGAIN | libc::ESTALE => StatusCode::SERVICE_UNAVAILABLE,
+            libc::EAGAIN | libc::ESTALE | libc::ETIMEDOUT => StatusCode::SERVICE_UNAVAILABLE,
             libc::EIO => StatusCode::INTERNAL_SERVER_ERROR,
             libc::EDQUOT | libc::ENOSPC => StatusCode::INSUFFICIENT_STORAGE,
             _ => StatusCode::BAD_REQUEST,
@@ -1748,8 +1748,8 @@ fn checkpoints(disk: &Disk) -> Api<()> {
 }
 
 /// `commit_shared` for a write that may be conditional: with `if_version` the change is built
-/// only while the entry at `names` has that version, checked under the disk lock. Otherwise
-/// the answer is 412 with the version it has now, null when it is gone.
+/// only while the entry at `names` has that version, checked under the disk lock once every
+/// mount sent what it held. Otherwise the answer is 412 with the version it has now, null when it is gone.
 async fn commit_if<'a>(
     disk: &Disk,
     names: &[Vec<u8>],
@@ -1757,8 +1757,12 @@ async fn commit_if<'a>(
     build: impl Fn(&Table) -> Result<Change<'a>, Refusal>,
 ) -> Api<Committed> {
     let changed: Mutex<Option<Option<String>>> = Mutex::new(None);
+    let target = |table: &Table| match &condition.if_version {
+        Some(wanted) if version(table, names).as_ref() == Some(wanted) => table.resolve(names).ok(),
+        _ => None,
+    };
     let committed = disk
-        .commit_shared(None, |table| {
+        .commit_settled(None, target, |table| {
             let current = version(table, names);
             if let Some(wanted) = &condition.if_version
                 && current.as_ref() != Some(wanted)

@@ -105,6 +105,27 @@ impl Trace {
         answer
     }
 
+    /// Pulls as a mount does. `flushed` answers the latest flush it was asked for, `release`
+    /// gives up the whole lease. Records the files it must hold its writes to back, and whether
+    /// it owes a flush.
+    fn pull(&mut self, conn: &str, flushed: Option<u64>, release: bool) -> Option<u64> {
+        let request = Request::Pull {
+            since: 0,
+            release: release,
+            flushed: flushed.unwrap_or(0),
+            released: Vec::new(),
+            holding: Vec::new(),
+        };
+        let Some(Response::Pulled { flush, held, .. }) = self.request(conn, &request) else {
+            panic!("pull refused");
+        };
+        let step =
+            json!({ "op": "pull", "conn": conn, "flushed": flushed.is_some(), "release": release });
+        self.push(step, json!({ "flush": flush.is_some(), "held": held }));
+
+        flush
+    }
+
     fn commit(&mut self, conn: &str, id: u64, durable: bool, ops: Vec<Op>) -> Value {
         let step = json!({ "op": "commit", "conn": conn, "id": id, "durable": durable, "ops": ops_json(&ops) });
         let answer = match self.request(
@@ -796,6 +817,55 @@ fn replay_replace() {
     trace.replace("m3", 1, "late", "f", &third);
     trace.bye("m3");
     read(&mut trace, &server, "ed", "/f");
+    trace.save();
+}
+
+/// A replace while other mounts hold back lines they answered: it waits until each has sent them,
+/// is refused by a line one had, and goes ahead once each says it has nothing left, a mount
+/// that came meanwhile included.
+#[test]
+fn replay_replace_beside_writers() {
+    let server = Harness::start(&[]);
+    let mut trace = Trace::new("replace_beside_writers");
+    create_disk(&mut trace, &server, "held", None);
+    let now = unix_now();
+    let writes = claims("held", now + 600, now, true);
+    write_file(&mut trace, &server, "held", "/f", "one", None);
+    let first = read(&mut trace, &server, "held", "/f");
+    let file = first["version"]
+        .as_str()
+        .unwrap()
+        .split_once('-')
+        .unwrap()
+        .0;
+    let file: u64 = file.parse().unwrap();
+    trace.hello(&server, "editor", &writes, true);
+    trace.pull("editor", None, true);
+    trace.hello(&server, "writer", &writes, true);
+    trace.commit("editor", 1, false, vec![file_op(1, "new")]);
+    // The writer holds a line it answered: the version alone would let the replace through.
+    trace.replace("editor", 2, "new", "f", &first);
+    let flush = trace.pull("writer", None, false);
+    trace.pull("editor", None, false);
+    trace.commit("writer", 1, false, vec![write_op(file, 3, b"line")]);
+    trace.pull("writer", flush, false);
+    trace.replace("editor", 3, "new", "f", &first);
+    trace.pull("writer", None, false);
+
+    let second = read(&mut trace, &server, "held", "/f");
+    trace.replace("editor", 4, "new", "f", &second);
+    let flush = trace.pull("writer", None, false);
+    trace.pull("writer", flush, false);
+    trace.hello(&server, "late", &writes, true);
+    trace.replace("editor", 5, "new", "f", &second);
+    let flush = trace.pull("late", None, false);
+    trace.pull("late", flush, false);
+    trace.replace("editor", 6, "new", "f", &second);
+    trace.pull("writer", None, false);
+    trace.bye("writer");
+    trace.bye("late");
+    trace.bye("editor");
+    read(&mut trace, &server, "held", "/f");
     trace.save();
 }
 

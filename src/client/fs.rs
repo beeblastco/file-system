@@ -149,6 +149,7 @@ enum Job {
     },
     Sync {
         durable: bool,
+        ino: Ino,
         reply: ReplyEmpty,
     },
 }
@@ -367,11 +368,13 @@ impl ByeolFs {
         });
     }
 
-    /// Answers an fsync, or a close that waits for the ship, once the server has everything.
+    /// Answers an fsync of `ino`, or a close that waits for the ship, once the server has
+    /// everything, with EIO when what was written to the file was dropped.
     /// After a lost lease dropped changes it answers EIO, until the disk is mounted again.
-    fn sync(&self, durable: bool, reply: ReplyEmpty) {
+    fn sync(&self, ino: Ino, durable: bool, reply: ReplyEmpty) {
         let job = Job::Sync {
             durable: durable,
+            ino: ino,
             reply: reply,
         };
         if self.shared.lost() {
@@ -584,7 +587,7 @@ impl Filesystem for ByeolFs {
         match attr {
             Err(code) => reply.error(code),
             Ok(_) if dropped => reply.error(libc::EIO),
-            Ok(_) if waits => self.sync(false, reply),
+            Ok(_) if waits => self.sync(ino, false, reply),
             Ok(_) => reply.ok(),
         }
     }
@@ -605,7 +608,7 @@ impl Filesystem for ByeolFs {
         let _timed = self.ops.time(3);
         let attr = self.shared.table().attr(ino);
         match attr {
-            Ok(_) => self.sync(true, reply),
+            Ok(_) => self.sync(ino, true, reply),
             Err(code) => reply.error(code),
         }
     }
@@ -613,13 +616,13 @@ impl Filesystem for ByeolFs {
     fn fsyncdir(
         &mut self,
         _request: &Request,
-        _ino: u64,
+        ino: u64,
         _handle: u64,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(4);
-        self.sync(true, reply);
+        self.sync(ino, true, reply);
     }
 
     fn getattr(&mut self, _request: &Request, ino: u64, _handle: Option<u64>, reply: ReplyAttr) {
@@ -1225,7 +1228,11 @@ impl Filesystem for ByeolFs {
             false => table.write(ino, offset as u64, data),
         };
         match written {
-            Ok(()) => self.shared.finish_write(table, reply, data.len() as u32),
+            Ok(()) => {
+                let file = (!from_cache).then_some(ino);
+                self.shared
+                    .finish_write(table, file, reply, data.len() as u32)
+            }
             Err(code) => reply.error(code),
         }
     }
@@ -1300,7 +1307,7 @@ fn no_inode() -> Attr {
 /// Locks a mutex, also one a panicked thread held.
 /// Has the kernel write what it holds dirty on this mount, mapped pages included, to the mount
 /// (syncfs on its root), so a lock given up leaves nothing behind for the next holder.
-fn write_back(root: &Path) -> Result<(), Errno> {
+pub fn write_back(root: &Path) -> Result<(), Errno> {
     let dir =
         std::fs::File::open(root).map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?;
     match unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&dir)) } {
@@ -1436,9 +1443,13 @@ fn work(shared: &Shared, queue: &Mutex<Receiver<Job>>) {
                 }
                 Err(code) => reply.error(code),
             },
-            Ok(Job::Sync { durable, reply }) => match shared.ship(durable) {
-                Ok(()) => reply.ok(),
-                Err(_) => reply.error(libc::EIO),
+            Ok(Job::Sync {
+                durable,
+                ino,
+                reply,
+            }) => match shared.ship(durable) {
+                Ok(()) if !shared.table().dropped(ino) => reply.ok(),
+                _ => reply.error(libc::EIO),
             },
             Err(_) => return,
         }

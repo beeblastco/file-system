@@ -11,10 +11,12 @@
 //! gone for the grace.
 
 use super::table::{LogOp, Table};
-use crate::proto::{Ino, Kind, Lease, Op, WriteMode};
-use std::collections::{HashMap, HashSet};
+use crate::proto::{HOLD, Ino, Kind, Lease, Op, WriteMode};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+/// Files replaced on a condition whose late writers are told, at most; the oldest go first.
+const EDITS_KEPT: usize = 4096;
 /// How long a writer that went silent keeps its place: a dropped connection may come back, and
 /// a recalled holder may still be flushing.
 pub const GRACE: Duration = Duration::from_secs(5);
@@ -52,17 +54,43 @@ pub enum Join {
     Wait(Instant),
 }
 
-/// The writers of one disk. `flushes` counts the flushes asked for, by snapshots.
+/// How far the other writers are with a flush that `hold` or `settle` waits for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settling {
+    /// Each committed what it held, or there is none.
+    Done,
+    /// One has not yet. With `asked` it was asked only now, so the watchers must be woken.
+    Waiting { flush: u64, asked: bool },
+    /// One that has not is connected and was silent for the grace.
+    Silent,
+}
+
+/// A file that a conditional edit of `holder` (None for the API) is about to change. Until
+/// `until` every other writer that answered flush `flush` answers no write to it, so what it
+/// wrote is committed and it writes nothing unseen before the edit's commit.
+#[derive(Debug)]
+struct Hold {
+    flush: u64,
+    holder: Option<String>,
+    ino: Ino,
+    until: Instant,
+}
+
+/// The writers of one disk. `flushes` counts the flushes asked for, by snapshots and edits.
 /// `delegations` holds, by directory, the subtrees that one shared writer changes alone.
 #[derive(Debug, Default)]
 pub struct LeaseTable {
     delegations: HashMap<Ino, Delegation>,
     /// The holder of the whole lease when it holds the disk exclusively.
+    /// The files edited on a condition, oldest first, each with the writers that had settled.
+    /// Data that any other one kept back for such a file was written before the edit.
+    edits: VecDeque<(Ino, HashSet<String>)>,
     exclusive: Option<String>,
     flushes: u64,
     /// Set when no writer may work ahead of the server: there is no whole lease and no
     /// delegation, so every namespace change reaches the server before it is answered.
     guarded: bool,
+    holds: Vec<Hold>,
     /// When a second writer or an API write was last seen.
     other_at: Option<Instant>,
     /// True while someone waits for the holder of the whole lease to share it.
@@ -84,13 +112,15 @@ struct Delegation {
 /// One writable mount. `connection` tells a reconnect apart from the connection it replaced.
 /// `seen` is when it last sent anything, or when its connection dropped. `asked` is the
 /// latest flush asked of it and `flushed` the latest it answered; both survive a reconnect.
-/// `pooled` while inode numbers it has not run out of are set aside for it.
+/// `pooled` while inode numbers it has not run out of are set aside for it. `held` are the files
+/// of other writers' holds that its last pull was told.
 #[derive(Debug)]
 struct Writer {
     asked: u64,
     connected: bool,
     connection: u64,
     flushed: u64,
+    held: Vec<Ino>,
     pooled: bool,
     seen: Instant,
 }
@@ -369,6 +399,7 @@ impl LeaseTable {
             connected: true,
             connection: connection,
             flushed: flushed,
+            held: Vec::new(),
             pooled: pooled,
             seen: now,
         };
@@ -393,6 +424,103 @@ impl LeaseTable {
     /// The client that holds the disk exclusively.
     pub fn exclusive(&self) -> Option<&str> {
         self.exclusive.as_deref()
+    }
+
+    /// Holds file `ino` for a conditional edit of `holder`, None for the API: every other writer
+    /// is asked to commit what it holds and to answer no write to the file from then on. Ask
+    /// again until it is `Done`, then commit while `settled`, then `unhold`. A hold that ran out
+    /// starts over, with less to commit. Unlike `unflushed` it takes no silent writer's place:
+    /// an edit is not worth what that one still holds.
+    pub fn hold(&mut self, ino: Ino, holder: Option<&str>, now: Instant) -> Settling {
+        self.expire(now);
+        self.holds.retain(|hold| now < hold.until);
+        if self.others(holder).next().is_none() {
+            self.note_edit(ino, HashSet::new());
+            return Settling::Done;
+        }
+        let mine = |hold: &&Hold| hold.ino == ino && hold.holder.as_deref() == holder;
+        let flush = match self.holds.iter().find(mine) {
+            Some(hold) => hold.flush,
+            None => {
+                self.flushes += 1;
+                self.holds.push(Hold {
+                    flush: self.flushes,
+                    holder: holder.map(str::to_string),
+                    ino: ino,
+                    until: now + HOLD,
+                });
+                self.flushes
+            }
+        };
+        let settling = self.settle(flush, holder, now);
+        if settling == Settling::Done {
+            let settled = self.others(holder).map(|(client, _)| client.clone());
+            let settled = settled.collect();
+            self.note_edit(ino, settled);
+        }
+
+        settling
+    }
+
+    /// Asks every writer but `asker` to commit what it holds, with `flush` 0, or says how far
+    /// they are with the `flush` a call before answered.
+    pub fn settle_others(&mut self, flush: u64, asker: &str, now: Instant) -> Settling {
+        self.expire(now);
+        if self.others(Some(asker)).next().is_none() {
+            return Settling::Done;
+        }
+        let known = flush > 0 && flush <= self.flushes;
+        if !known {
+            self.flushes += 1;
+        }
+        let flush = if known { flush } else { self.flushes };
+
+        self.settle(flush, Some(asker), now)
+    }
+
+    /// True while a commit of `holder` may change file `ino` on the condition it checked: every
+    /// other writer has committed what it held and holds back its writes to the file.
+    pub fn settled(&self, ino: Ino, holder: Option<&str>, now: Instant) -> bool {
+        let hold = self
+            .holds
+            .iter()
+            .find(|hold| hold.ino == ino && hold.holder.as_deref() == holder && now < hold.until);
+
+        self.others(holder)
+            .all(|(_, writer)| hold.is_some_and(|hold| writer.flushed >= hold.flush))
+    }
+
+    /// Ends a hold, after the commit it was for or without one. A file that is not `gone` loses
+    /// no data of a writer that was away.
+    pub fn unhold(&mut self, ino: Ino, holder: Option<&str>, gone: bool) {
+        self.holds
+            .retain(|hold| hold.ino != ino || hold.holder.as_deref() != holder);
+        if !gone {
+            self.edits.retain(|(edit, _)| *edit != ino);
+        }
+    }
+
+    /// The files other writers hold, for the `Pulled` of a writer.
+    pub fn held(&mut self, client_id: &str, connection: u64, now: Instant) -> Vec<Ino> {
+        self.holds.retain(|hold| now < hold.until);
+        let foreign = self.holds.iter();
+        let foreign = foreign.filter(|hold| hold.holder.as_deref() != Some(client_id));
+        let held: Vec<Ino> = foreign.map(|hold| hold.ino).collect();
+        let writer = self.writers.get_mut(client_id);
+        let Some(writer) = writer.filter(|writer| writer.connection == connection) else {
+            return Vec::new();
+        };
+        writer.held = held.clone();
+
+        held
+    }
+
+    /// True for a file, gone since, that was edited on a condition while `client` was away: what
+    /// it kept back for the file was written before that and seen by nobody.
+    pub fn edited_without(&self, ino: Ino, client: &str) -> bool {
+        self.edits
+            .iter()
+            .any(|(edit, settled)| *edit == ino && !settled.contains(client))
     }
 
     /// The flush this connection still owes, for its `Pulled`.
@@ -610,17 +738,21 @@ impl LeaseTable {
     }
 
     /// True while the server waits for this client: its whole lease or a delegation is
-    /// recalled or it owes a flush.
+    /// recalled, it owes a flush, or it still holds back writes to a file nobody holds any more.
     pub fn wanted(&self, client_id: &str) -> bool {
         let recalled = self.recalled && self.whole.as_deref() == Some(client_id);
         let delegation = self
             .delegations
             .values()
             .any(|delegation| delegation.recalled && delegation.holder == client_id);
-        let owes = self
-            .writers
-            .get(client_id)
-            .is_some_and(|writer| writer.asked > writer.flushed);
+        let foreign = |ino: &Ino| {
+            self.holds
+                .iter()
+                .any(|hold| hold.ino == *ino && hold.holder.as_deref() != Some(client_id))
+        };
+        let owes = self.writers.get(client_id).is_some_and(|writer| {
+            writer.asked > writer.flushed || !writer.held.iter().all(foreign)
+        });
 
         recalled || delegation || owes
     }
@@ -657,6 +789,45 @@ impl LeaseTable {
         self.writers
             .get(client_id)
             .is_some_and(|writer| writer.connected && writer.connection == connection)
+    }
+
+    /// Keeps which writers had settled for an edit of `ino`.
+    fn note_edit(&mut self, ino: Ino, settled: HashSet<String>) {
+        self.edits.retain(|(edit, _)| *edit != ino);
+        self.edits.push_back((ino, settled));
+        if self.edits.len() > EDITS_KEPT {
+            self.edits.pop_front();
+        }
+    }
+
+    /// Every writer but `client`.
+    fn others(&self, client: Option<&str>) -> impl Iterator<Item = (&String, &Writer)> {
+        let writers = self.writers.iter();
+
+        writers.filter(move |(id, _)| Some(id.as_str()) != client)
+    }
+
+    /// Asks every writer but `asker` for `flush` that was not asked yet, and says how far they
+    /// are.
+    fn settle(&mut self, flush: u64, asker: Option<&str>, now: Instant) -> Settling {
+        let mut asked = false;
+        let mut settling = Settling::Done;
+        for (client, writer) in self.writers.iter_mut() {
+            if Some(client.as_str()) == asker || writer.flushed >= flush {
+                continue;
+            }
+            if writer.connected && now >= writer.seen + GRACE {
+                return Settling::Silent;
+            }
+            asked |= writer.asked < flush;
+            writer.asked = writer.asked.max(flush);
+            settling = Settling::Waiting {
+                flush: flush,
+                asked: asked,
+            };
+        }
+
+        settling
     }
 
     /// Drops writers whose connection has been gone for the grace, and a recalled holder of
@@ -1033,6 +1204,75 @@ mod tests {
         assert_eq!(leases.unflushed(next, start + 2 * SECOND + GRACE), None);
         assert!(!leases.writes("b", 4));
         assert_eq!(leases.writers(), 2);
+    }
+
+    /// An edit goes ahead once every other writer committed what it held and holds back its
+    /// writes: at once without one, never past the hold's time or beside a newcomer, and it
+    /// takes no silent writer's place.
+    #[test]
+    fn an_edit_waits_for_every_other_writer() {
+        let start = Instant::now();
+        let join = |leases: &mut LeaseTable, client: &str, connection: u64, now: Instant| {
+            leases.join(
+                client,
+                connection,
+                Resume::Nothing,
+                false,
+                WriteMode::Auto,
+                now,
+            )
+        };
+        let waiting = |flush: u64, asked: bool| Settling::Waiting {
+            flush: flush,
+            asked: asked,
+        };
+        let mut leases = LeaseTable::default();
+        join(&mut leases, "a", 1, start);
+        assert_eq!(leases.hold(9, Some("a"), start), Settling::Done);
+        assert!(leases.settled(9, Some("a"), start));
+        leases.unhold(9, Some("a"), false);
+
+        leases.share("a", 1, start);
+        join(&mut leases, "b", 2, start);
+        assert!(!leases.settled(9, Some("a"), start));
+        assert_eq!(leases.hold(9, Some("a"), start), waiting(1, true));
+        assert_eq!(leases.hold(9, Some("a"), start), waiting(1, false));
+        assert!(leases.wanted("b") && !leases.wanted("a"));
+        assert_eq!(leases.held("b", 2, start), [9]);
+        assert!(leases.held("a", 1, start).is_empty());
+        leases.flushed("b", 2, 1);
+        assert_eq!(leases.hold(9, Some("a"), start), Settling::Done);
+        assert!(leases.settled(9, Some("a"), start));
+        assert!(!leases.settled(8, Some("a"), start));
+        assert!(!leases.settled(9, None, start), "the hold is of another");
+        assert!(!leases.settled(9, Some("a"), start + HOLD), "it ran out");
+
+        join(&mut leases, "c", 3, start);
+        assert!(
+            !leases.settled(9, Some("a"), start),
+            "a newcomer was not asked"
+        );
+        assert_eq!(leases.hold(9, Some("a"), start), waiting(1, true));
+        leases.flushed("c", 3, 1);
+        assert_eq!(leases.hold(9, Some("a"), start), Settling::Done);
+        leases.unhold(9, Some("a"), true);
+        assert!(leases.wanted("b"), "b still holds its writes back");
+        assert!(leases.held("b", 2, start).is_empty());
+        assert!(!leases.wanted("b"));
+        assert!(!leases.edited_without(9, "b") && leases.edited_without(9, "d"));
+
+        let later = start + GRACE;
+        leases.touch("b", 2, later);
+        assert_eq!(leases.hold(9, Some("a"), later), Settling::Silent);
+        assert!(leases.writes("c", 3), "a silent writer keeps its place");
+        leases.leave("c", 3, false, later);
+        leases.touch("a", 1, later + GRACE);
+        assert_eq!(
+            leases.settle_others(0, "b", later + GRACE),
+            waiting(3, true)
+        );
+        leases.flushed("a", 1, 3);
+        assert_eq!(leases.settle_others(3, "b", later + GRACE), Settling::Done);
     }
 
     #[test]

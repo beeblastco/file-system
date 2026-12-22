@@ -20,6 +20,7 @@ import Byeol.StoreAck
 import Byeol.Exclusive
 import Byeol.Identity
 import Byeol.Replace
+import Byeol.Hold
 import Byeol.Turns
 import Byeol.Listing
 
@@ -889,6 +890,28 @@ theorem R_was_rename_after_the_check_loses_a_write :
         (fun t => (t.resolve [nm "f"]).toOption) = some 3 ∧
       refusal (Replace.ops edited.2 1 (nm "new") 1 (nm "f") 2 1) = Errno.ECANCELED ∧
       refusal (Replace.ops edited.1 1 (nm "new") 1 (nm "f") 2 1) = 0 := by
+  decide
+
+/-- Mount 2 answered line 7 and has not sent it when mount 1 reads the version and replaces the
+file. The check of the version alone lets the edit go ahead without the line; with the hold the
+edit waits, and once mount 2 sent the line the version is another. -/
+theorem H_was_the_version_check_alone_loses_an_unsent_line :
+    let s := Hold.run {} [.join 1, .join 2, .write 2 7]
+    (s.version == 0) = true ∧ s.answered = [7] ∧ s.file = [] ∧
+      Hold.goes s 1 0 = false ∧
+      Hold.goes (Hold.run s [.ask, .flush 2]) 1 0 = false ∧
+      (Hold.run s [.ask, .flush 2]).file = [7] := by
+  decide
+
+/-- Mounts that send what they hold when asked, as for a checkpoint, and go on answering writes: a
+line answered between that and the commit is lost. One that holds back its writes does not answer
+it before the commit. -/
+theorem H_sending_without_holding_back_loses_a_line :
+    let inputs : List Hold.Input := [.join 1, .join 2, .ask, .flush 2, .write 2 7]
+    Hold.goes (Hold.run {} inputs (holdsBack := false)) 1 0 = true ∧
+      (Hold.run {} inputs (holdsBack := false)).answered = [7] ∧
+      (Hold.run {} inputs (holdsBack := false)).file = [] ∧
+      Hold.goes (Hold.run {} inputs) 1 0 = true ∧ (Hold.run {} inputs).answered = [] := by
   decide
 
 /-! ### One lock for all disks -/

@@ -10,8 +10,12 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::io::{Read, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// How long a mount keeps the answers to writes of a file back while another writer replaces it
+/// on a condition, counted from when it learns of that. The server counts from before it says
+/// so, and commits the replace only within it.
+pub const HOLD: Duration = Duration::from_secs(5);
 pub const MAX_COMMIT_BYTES: usize = 64 << 20;
 pub const MAX_FRAME_BYTES: usize = 256 << 20;
 pub const ROOT_INO: Ino = 1;
@@ -283,6 +287,14 @@ pub enum Request {
         ino: Ino,
         ctime_ns: i64,
     },
+    /// The node of `ino`, answered with `Nodes`, once every other writer committed what it held
+    /// when this was first asked. Until then the answer is `Flushing`, and the caller asks again
+    /// with its number as `flush` (0 the first time). A mount that may not write is answered at
+    /// once.
+    Version {
+        ino: Ino,
+        flush: u64,
+    },
 }
 
 /// A byte range lock: `start` to `end` inclusive, `typ` `F_RDLCK`, `F_WRLCK` or `F_UNLCK`, and
@@ -320,19 +332,24 @@ pub enum Response {
     /// `created` holds the inode numbers the server picked for `Create` ops sent with `ino` 0,
     /// in order. It is empty when the commit was a resend that had been applied before.
     /// `delegated` lists the new directories the caller now changes alone, and `inos` is a
-    /// range `[first, end)` of inode numbers it may give what it makes inside them.
+    /// range `[first, end)` of inode numbers it may give what it makes inside them. `lost` lists
+    /// files whose data in this commit was dropped because another writer replaced them on a
+    /// condition while this one was away: the caller says so to whoever wrote it.
     Committed {
         seq: u64,
         created: Vec<Ino>,
         delegated: Vec<Ino>,
         inos: Option<(Ino, Ino)>,
+        lost: Vec<Ino>,
     },
     /// `changes` is None when `since` is too far back: the client then asks for `Tree`.
     /// `recall` tells the holder of the whole lease that someone else wants to write.
     /// `Lease::ReadOnly` to a client that had a write lease means it lost it. `flush` asks a
     /// writer to commit everything it holds and then pull with that number as `flushed`: a
     /// snapshot waits for it. `recalled` lists delegations of the caller that someone else
-    /// waits for: it commits what it made inside them and releases them.
+    /// waits for: it commits what it made inside them and releases them. `held` lists the files
+    /// another writer is replacing on a condition: until a later answer leaves one out, and for
+    /// at most `HOLD`, the caller answers no write to it, before it ships for `flush`.
     Pulled {
         head_seq: u64,
         lease: Lease,
@@ -341,6 +358,7 @@ pub enum Response {
         changes: Option<Vec<Changed>>,
         flush: Option<u64>,
         recalled: Vec<Ino>,
+        held: Vec<Ino>,
     },
     /// `code` is a Linux errno. `EKEYEXPIRED` may come unasked: the token of the connection
     /// expired, and the server closes it.
@@ -386,6 +404,10 @@ pub enum Response {
     Lock {
         head_seq: u64,
         conflict: Option<FileLock>,
+    },
+    /// Other writers have not committed what they held yet: ask `Version` again with `flush`.
+    Flushing {
+        flush: u64,
     },
 }
 

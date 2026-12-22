@@ -40,6 +40,8 @@ def damages(lines):
          lambda a: a["created"].__setitem__(0, a["created"][0] + 1)),
         ("errno", lambda l: isinstance(l["answer"], dict) and isinstance(l["answer"].get("error"), int),
          lambda a: a.__setitem__("error", a["error"] + 1)),
+        ("held", lambda l: l["do"]["op"] == "pull" and l["answer"]["held"],
+         lambda a: a["held"].clear()),
         ("bucket", lambda l: l["do"]["op"] == "bucket_keys",
          lambda a: a["keys"].append("agent/evil")),
     ]
