@@ -430,6 +430,42 @@ fn an_append_stays_whole_while_the_kernel_waits_for_its_bytes() {
     assert!(body == format!("-api-{whole}"), "{body}");
 }
 
+/// An append that reaches the server together with a new directory lands after what another mount
+/// appended meanwhile, and the mount that made it reads the file as the server has it.
+#[test]
+fn an_append_sent_with_a_new_name_reads_as_the_server_has_it() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &["--no-writeback-cache"]).unwrap();
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    for round in 0..5 {
+        let name = format!("log-{round}");
+        assert!(server.put(&format!("/{name}"), b""));
+        let open = |mount: &Mount| {
+            let path = mount.path().join(&name);
+            eventually("the log", SEEN_WITHIN, || path.exists());
+            OpenOptions::new().append(true).open(path).unwrap()
+        };
+        let (mut log, mut other) = (open(&first), open(&second));
+        log.write_all(&[b'a'; 100]).unwrap();
+        other.write_all(b"0123456789").unwrap();
+        other.sync_all().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        fs::create_dir(first.path().join(format!("dir-{round}"))).unwrap();
+        let body = String::from_utf8(server.read(&format!("/{name}")).unwrap()).unwrap();
+        assert_eq!(body.len(), 110);
+        eventually("the file as the server has it", SEEN_WITHIN, || {
+            read(first.path().join(&name)) == body
+        });
+        log.write_all(b"end").unwrap();
+        log.sync_all().unwrap();
+        let after = String::from_utf8(server.read(&format!("/{name}")).unwrap()).unwrap();
+        assert_eq!(after, body + "end");
+    }
+}
+
 /// A mount appends through one open file before, while and after another writer has the disk.
 /// Back under the whole lease its next append goes after what the other one appended.
 #[test]

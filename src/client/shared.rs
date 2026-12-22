@@ -1312,17 +1312,25 @@ impl Shared {
     }
 
     /// Drops what a confirmed commit covered: `done` whole items and the next data item up to
-    /// `partial`.
+    /// `partial`. Files it appended to are read from the server again where it did.
     fn confirm(&self, backlog: &mut Backlog, done: usize, partial: u64) {
         let mut confirmed = 0;
+        let mut appended = Vec::new();
         let mut table = self.table();
         for item in backlog.items.drain(..done) {
             if let Item::Data {
-                ino, start, end, ..
+                ino,
+                start,
+                end,
+                append,
+                ..
             } = item
             {
                 confirmed += end - start;
                 table.sent(ino, start, end);
+                if append {
+                    appended.push((ino, start));
+                }
             }
         }
         if let Some(Item::Data { ino, start, .. }) = backlog.items.front_mut()
@@ -1333,6 +1341,7 @@ impl Shared {
             *start = partial;
         }
         drop(table);
+        self.settle_appends(appended);
         self.in_flight_bytes.fetch_sub(confirmed, Ordering::Relaxed);
         self.release_parked();
     }
@@ -2016,22 +2025,7 @@ impl Shared {
             self.stats
                 .bytes_shipped
                 .fetch_add(shipped as u64, Ordering::Relaxed);
-            let appended: Vec<(Ino, u64)> = backlog
-                .items
-                .iter()
-                .take(built.done)
-                .filter_map(|item| match item {
-                    Item::Data {
-                        ino,
-                        start,
-                        append: true,
-                        ..
-                    } => Some((*ino, *start)),
-                    _ => None,
-                })
-                .collect();
             self.confirm(backlog, built.done, built.partial);
-            self.settle_appends(appended);
         }
         backlog.last_error.clear();
 
