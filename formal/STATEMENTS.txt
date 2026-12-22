@@ -1,4 +1,4 @@
-AUDIT PASSED: 4537 declarations, 2059 theorems, standard axioms only
+AUDIT PASSED: 4622 declarations, 2096 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -283,6 +283,10 @@ Byeol.Controls.K_accessed_stamping_breaks_if_version
 Byeol.Controls.K_append_at_the_end_a_mount_saw_overwrites
   Byeol.Append.serveAt [] [(0, [1]), (1, [2])] 0 = [2] ∧ Byeol.Append.serve [] [(0, [1]), (1, [2])] = [1, 2]
 
+Byeol.Controls.K_append_in_two_requests_is_torn
+  Byeol.Append.serve [] [(0, [1]), (1, [9]), (0, [2])] = [1, 9, 2] ∧
+  Byeol.Append.serve [] [(0, [1, 2]), (1, [9])] = [1, 2, 9]
+
 Byeol.Controls.K_bucket_clock_ahead_loses_local_write
   Byeol.Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true
 
@@ -305,6 +309,17 @@ Byeol.Controls.K_evict_keeps_the_whole_lease
   Byeol.Controls.soleHolder.Inv ∧
   ¬(Byeol.Controls.evictWriterOnly Byeol.Controls.soleHolder 1).Inv ∧
     (Byeol.Lease.step (fun x => none) Byeol.Controls.soleHolder (Byeol.Lease.Input.evict 1 5)).Inv
+
+Byeol.Controls.K_guarding_only_dirty_bytes_loses_them
+  have inputs := [Byeol.Unsent.Input.write 0 1, Byeol.Unsent.Input.take, Byeol.Unsent.Input.drop 0];
+(Byeol.Unsent.run (fun s i => s.dirty i) inputs).cache 0 = none ∧
+  (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).cache 0 = some 1
+
+Byeol.Controls.K_guarding_only_dirty_bytes_ships_anothers
+  have inputs :=
+  [Byeol.Unsent.Input.write 0 1, Byeol.Unsent.Input.take, Byeol.Unsent.Input.drop 0, Byeol.Unsent.Input.fill 0 2];
+(Byeol.Unsent.run (fun s i => s.dirty i) inputs).cache 0 = some 2 ∧
+  (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).cache 0 = some 1
 
 Byeol.Controls.K_heartbeat_holds_edits_up
   have s :=
@@ -541,6 +556,14 @@ Byeol.Theorems.allowlist_refuses_outside
   ∀ (allowed : List Byeol.Access.Net) (peer : Nat),
   allowed ≠ [] →
     (∀ (n : Byeol.Access.Net), n ∈ allowed → n.holds peer = false) → Byeol.Access.admits allowed peer false = false
+
+Byeol.Theorems.an_appended_write_lands_whole
+  ∀ {α : Type} (f : List α) (commits : List (Nat × List α)) (i : Nat) (h : i < commits.length)
+  (before write after : List α),
+  commits[i].snd = before ++ write ++ after →
+    List.take write.length
+        (List.drop (Byeol.Append.offset f commits i + before.length) (Byeol.Append.serve f commits)) =
+      write
 
 Byeol.Theorems.api_paths_stay_inside
   ∀ {path : List Char} {names : List Byeol.Name},
@@ -1070,6 +1093,12 @@ Byeol.Theorems.token_kid_names_a_held_secret
 Byeol.Theorems.token_never_revokes_another_session
   ∀ (r : Byeol.Security.Revocation) (own : String) (iat : Nat) (sub : Option String),
   sub ≠ some own → Byeol.Security.refuses (Byeol.Security.revokeSelf r own) iat sub = Byeol.Security.refuses r iat sub
+
+Byeol.Theorems.unsent_bytes_stay_as_written
+  ∀ (inputs : List Byeol.Unsent.Input) (i : Nat),
+  (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).unsent i = true →
+    (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).cache i =
+      some ((Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).mine i)
 
 Byeol.Theorems.whole_lease_single_writer
   ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h c conn : Nat},

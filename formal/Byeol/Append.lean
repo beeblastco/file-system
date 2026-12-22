@@ -6,8 +6,12 @@ puts an append at the end of the file as it is then, after the ops before it in 
 commit. A commit is `(mount, bytes)`; the list is the order the server took them in, any
 interleaving of what the mounts sent.
 
-Not modelled: positional writes and truncation mixed in, and the mount's own view of its
-appends before they reach the server.
+One `write` of a program is whole only while its bytes stay in one commit, which `write_whole`
+takes as given: the kernel must hand the write over in one request (`open_flags` in
+`src/client/fs.rs`), and the mount keeps a request in one append.
+
+Not modelled: positional writes and truncation mixed in. What the mount's cache holds until the
+server has the appends is `Unsent`.
 -/
 
 namespace Byeol.Append
@@ -56,6 +60,23 @@ theorem lands_whole {α : Type} (f : List α) (commits : List (Nat × List α)) 
 theorem nothing_lost {α : Type} (f : List α) (commits : List (Nat × List α)) :
     (serve f commits).length = f.length + (commits.map (fun c => c.2.length)).sum := by
   rw [serve_eq, List.length_append, flatten_length]
+
+/-- A write inside a commit, with what the mount appended before and after it in there, sits
+whole in the file. -/
+theorem write_whole {α : Type} (f : List α) (commits : List (Nat × List α)) (i : Nat)
+    (h : i < commits.length) (before write after : List α)
+    (one : commits[i].2 = before ++ write ++ after) :
+    ((serve f commits).drop (offset f commits i + before.length)).take write.length = write := by
+  have whole := lands_whole f commits i h
+  have front : ((serve f commits).drop (offset f commits i)).take
+      (before.length + write.length) = before ++ write := by
+    have short : before.length + write.length ≤ commits[i].2.length := by
+      rw [one]; simp only [List.length_append]; omega
+    rw [← Nat.min_eq_left short, ← List.take_take, whole, one, ← List.length_append,
+      List.take_left]
+  have rest := congrArg (List.drop before.length) front
+  rw [List.drop_take, List.drop_drop, List.drop_left, Nat.add_sub_cancel_left] at rest
+  exact rest
 
 /-- What the server did before: a mount wrote its bytes at the end of the file as it last saw
 it, `seen`, as a positional write. -/

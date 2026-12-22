@@ -399,6 +399,28 @@ theorem appends_land_whole_in_serial_order {α : Type} (f : List α)
       (Append.serve f commits).length = f.length + (commits.map (fun c => c.2.length)).sum :=
   ⟨Append.lands_whole f commits i h, Append.nothing_lost f commits⟩
 
+/-- One write to an O_APPEND file sits whole in the file, whatever other mounts append meanwhile,
+as long as it reached the server inside one commit. `Controls.K_append_in_two_requests_is_torn`
+is a write the kernel handed over in two pieces. -/
+theorem an_appended_write_lands_whole {α : Type} (f : List α) (commits : List (Nat × List α))
+    (i : Nat) (h : i < commits.length) (before write after : List α)
+    (one : commits[i].2 = before ++ write ++ after) :
+    ((Append.serve f commits).drop (Append.offset f commits i + before.length)).take
+      write.length = write :=
+  Append.write_whole f commits i h before write after one
+
+/-! ## A mount's unsent bytes (`Unsent.lean`) -/
+
+/-- What a commit carries is what this mount wrote: until the server confirmed a byte, the cache
+holds it as it was last written here, whatever other mounts write there, reads bring or a full
+cache drops in between, in any order. `Controls.K_guarding_only_dirty_bytes_ships_anothers` and
+`Controls.K_guarding_only_dirty_bytes_loses_them` guard only what `take` has not handed over. -/
+theorem unsent_bytes_stay_as_written (inputs : List Unsent.Input) (i : Nat)
+    (unsent : (Unsent.run Unsent.State.unsent inputs).unsent i = true) :
+    (Unsent.run Unsent.State.unsent inputs).cache i =
+      some ((Unsent.run Unsent.State.unsent inputs).mine i) :=
+  Unsent.run_kept inputs i unsent
+
 /-! ## Staleness on reconnect (`Stale.lean`) -/
 
 /-- `Writers::stale`, keeping one more seq (the F6 fix), answers what its doc says. -/

@@ -12,6 +12,7 @@ import Byeol.Stale
 import Byeol.Security
 import Byeol.Lazy
 import Byeol.Append
+import Byeol.Unsent
 import Byeol.Xattr
 import Byeol.Locks
 import Byeol.S3
@@ -589,6 +590,31 @@ empty file and append `[1]` and `[2]`: the second write lands on the first, and 
 theorem K_append_at_the_end_a_mount_saw_overwrites :
     Append.serveAt ([] : List Nat) [(0, [1]), (1, [2])] 0 = [2] ∧
       Append.serve ([] : List Nat) [(0, [1]), (1, [2])] = [1, 2] := by
+  decide
+
+/-- K: the kernel cut one write, `[1, 2]`, at a page boundary into two requests, and they went in
+two commits with another mount's append `[9]` taken in between: no byte is lost, and the write is
+nowhere whole. -/
+theorem K_append_in_two_requests_is_torn :
+    Append.serve ([] : List Nat) [(0, [1]), (1, [9]), (0, [2])] = [1, 9, 2] ∧
+      Append.serve ([] : List Nat) [(0, [1, 2]), (1, [9])] = [1, 2, 9] := by
+  decide
+
+/-! ### Unsent bytes: a guard on what `take` has not handed over yet only -/
+
+/-- K: this mount wrote 1 and `take` handed it over; another mount's 2 at the same place came in
+and a read fetched it before the commit was built. The commit carries 2. -/
+theorem K_guarding_only_dirty_bytes_ships_anothers :
+    let inputs := [.write 0 1, .take, .drop 0, .fill 0 2]
+    (Unsent.run (fun s i => s.dirty i) inputs).cache 0 = some 2 ∧
+      (Unsent.run Unsent.State.unsent inputs).cache 0 = some 1 := by
+  decide
+
+/-- K: a full cache drops the byte before the commit was built: the commit carries a hole. -/
+theorem K_guarding_only_dirty_bytes_loses_them :
+    let inputs := [.write 0 1, .take, .drop 0]
+    (Unsent.run (fun s i => s.dirty i) inputs).cache 0 = none ∧
+      (Unsent.run Unsent.State.unsent inputs).cache 0 = some 1 := by
   decide
 
 /-! ### S3 keys: a check that forgets the key's mode, its disk, its session or its expiry -/
