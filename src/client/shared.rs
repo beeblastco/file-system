@@ -1315,17 +1315,24 @@ impl Shared {
     /// `partial`.
     fn confirm(&self, backlog: &mut Backlog, done: usize, partial: u64) {
         let mut confirmed = 0;
+        let mut table = self.table();
         for item in backlog.items.drain(..done) {
-            if let Item::Data { start, end, .. } = item {
+            if let Item::Data {
+                ino, start, end, ..
+            } = item
+            {
                 confirmed += end - start;
+                table.sent(ino, start, end);
             }
         }
-        if let Some(Item::Data { start, .. }) = backlog.items.front_mut()
+        if let Some(Item::Data { ino, start, .. }) = backlog.items.front_mut()
             && partial > *start
         {
             confirmed += partial - *start;
+            table.sent(*ino, *start, partial);
             *start = partial;
         }
+        drop(table);
         self.in_flight_bytes.fetch_sub(confirmed, Ordering::Relaxed);
         self.release_parked();
     }
@@ -1335,18 +1342,27 @@ impl Shared {
     fn drop_replaced(&self, backlog: &mut Backlog, replaced: &HashSet<Ino>) {
         backlog.built = None;
         let mut dropped = 0;
+        let mut table = self.table();
         backlog.items.retain(|item| {
             let ino = match item {
                 Item::Data { ino, .. } => Some(*ino),
                 Item::Meta(op) => named_ino(op),
             };
             let keep = ino.is_none_or(|ino| !replaced.contains(&ino));
-            if let (false, Item::Data { start, end, .. }) = (keep, item) {
+            if let (
+                false,
+                Item::Data {
+                    ino, start, end, ..
+                },
+            ) = (keep, item)
+            {
                 dropped += end - start;
+                table.sent(*ino, *start, *end);
             }
 
             keep
         });
+        drop(table);
         self.in_flight_bytes.fetch_sub(dropped, Ordering::Relaxed);
         self.release_parked();
     }
@@ -1526,6 +1542,14 @@ impl Shared {
                 })
                 .collect();
             table.disown(&made);
+            for item in &backlog.items {
+                if let Item::Data {
+                    ino, start, end, ..
+                } = item
+                {
+                    table.sent(*ino, *start, *end);
+                }
+            }
 
             lost
         };

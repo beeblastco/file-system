@@ -1006,6 +1006,39 @@ fn cache_stays_under_its_cap() {
     mount.stop();
 }
 
+/// While a mount sends a large file, reads of other files push its cache over the cap: the bytes
+/// on their way to the server stay in the cache until they are there.
+#[test]
+fn cache_cap_keeps_what_is_not_sent_yet() {
+    let server = Server::start(false);
+    let cold = vec![7u8; 4 << 20];
+    for index in 0..40 {
+        assert!(server.put(&format!("/cold-{index}"), &cold));
+    }
+    let args = ["--no-writeback-cache", "--max-cache-bytes", "4194304"];
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &args) else {
+        return;
+    };
+    let body: Vec<u8> = (0..160u32 << 20).map(|at| (at % 251) as u8 | 1).collect();
+    std::thread::scope(|scope| {
+        let root = mount.path();
+        scope.spawn(move || {
+            for index in 0..40 {
+                assert!(
+                    fs::read(root.join(format!("cold-{index}"))).unwrap() == vec![7u8; 4 << 20]
+                );
+            }
+        });
+        let mut file = fs::File::create(mount.path().join("large")).unwrap();
+        std::io::Write::write_all(&mut file, &body).unwrap();
+        file.sync_all().unwrap();
+    });
+    let sent = server.read("/large").unwrap();
+    let wrong = sent.iter().zip(&body).filter(|(a, b)| a != b).count();
+    assert_eq!((sent.len(), wrong), (body.len(), 0));
+    mount.stop();
+}
+
 /// `byeol prefetch` brings a directory into the cache: its files then read with the server down.
 #[test]
 fn prefetch_then_server_down_still_serves() {

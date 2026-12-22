@@ -212,6 +212,9 @@ struct FileState {
     /// A directory that names the file, to find the files likely read next. 0 when unknown.
     home: Ino,
     present: Ranges,
+    /// What `take` handed over and the server has not confirmed, one range per item, oldest
+    /// first. The shipper reads these bytes from the cache when it builds the commit.
+    sending: Vec<(u64, u64)>,
     /// Where the whole file sits in the slab, while it was written once and never changed.
     slab_at: Option<u64>,
     /// The smallest size since the last `take`, when the file was cut.
@@ -224,6 +227,19 @@ struct FileState {
     window: u64,
     /// Read-ahead was asked for up to here.
     asked_to: u64,
+}
+
+impl FileState {
+    /// The bytes only this mount has: written here and not confirmed by the server. They stay
+    /// in the cache as they were written.
+    fn unsent(&self) -> Ranges {
+        let mut unsent = self.dirty.clone();
+        for (start, end) in &self.sending {
+            unsent.insert(*start, *end);
+        }
+
+        unsent
+    }
 }
 
 struct Inode {
@@ -677,15 +693,15 @@ impl Table {
     }
 
     /// Drops the cached bytes of every file that are shipped already, so the next read asks the
-    /// server, and returns the kernel's copies to drop: every inode. Call it with nothing on its
-    /// way to the server: what is not shipped yet stays.
+    /// server, and returns the kernel's copies to drop: every inode. What is not shipped yet
+    /// stays.
     pub fn forget_cached(&mut self) -> Vec<Stale> {
         let inos: Vec<Ino> = self.inodes.keys().copied().collect();
         for ino in &inos {
             if self.leave_slab(*ino).is_ok()
                 && let Ok(file) = self.file(*ino)
             {
-                file.present = file.dirty.clone();
+                file.present = file.unsent();
             }
         }
         self.data_epoch += 1;
@@ -712,7 +728,7 @@ impl Table {
             .iter()
             .filter_map(|(ino, inode)| match &inode.body {
                 Body::File(file) if file.slab_at.is_none() => {
-                    let clean = file.present.total().saturating_sub(file.dirty.total());
+                    let clean = file.present.total().saturating_sub(file.unsent().total());
                     (clean > 0).then_some((file.used, *ino, clean))
                 }
                 _ => None,
@@ -1349,6 +1365,7 @@ impl Table {
                 }
                 for (start, end) in file.appends.drain(..) {
                     file.dirty.remove(start, end);
+                    file.sending.push((start, end));
                     items.push(Item::Data {
                         ino: ino,
                         slab: None,
@@ -1358,6 +1375,7 @@ impl Table {
                     });
                 }
                 for (start, end) in file.dirty.take() {
+                    file.sending.push((start, end));
                     items.push(Item::Data {
                         ino: ino,
                         slab: file.slab_at,
@@ -1379,6 +1397,21 @@ impl Table {
         }
 
         (items, std::mem::take(&mut self.unshipped_bytes))
+    }
+
+    /// The server has bytes `start..end` of an item `take` handed over, or the item was dropped:
+    /// from now on the server says what they are. A part of an item is its front.
+    pub fn sent(&mut self, ino: Ino, start: u64, end: u64) {
+        let Ok(file) = self.file(ino) else {
+            return;
+        };
+        let Some(index) = file.sending.iter().position(|item| item.0 == start) else {
+            return;
+        };
+        match file.sending[index].1 > end {
+            true => file.sending[index].0 = end,
+            false => drop(file.sending.remove(index)),
+        }
     }
 
     /// Lists a directory with the entries the server sent: name and node of each, as one seq
@@ -1528,11 +1561,11 @@ impl Table {
         let Body::File(file) = &mut inode.body else {
             return Vec::new();
         };
-        let dirty = file.dirty.clone();
-        for (start, end) in dirty.gaps(from, u64::MAX) {
+        let unsent = file.unsent();
+        for (start, end) in unsent.gaps(from, u64::MAX) {
             file.present.remove(start, end);
         }
-        inode.attr.size = server_size.max(file.dirty.end());
+        inode.attr.size = server_size.max(unsent.end());
         file.present.truncate(inode.attr.size);
         self.data_epoch += 1;
 
@@ -1682,19 +1715,19 @@ impl Table {
             }
             (Body::File(file), _) => {
                 let overwritten = data != Overwrite::Nothing;
+                let unsent = file.unsent();
                 match data {
                     Overwrite::Nothing => {}
                     Overwrite::Ranges(ranges) => {
                         for (offset, len) in ranges {
-                            for (start, end) in file.dirty.gaps(offset, offset.saturating_add(len))
-                            {
+                            for (start, end) in unsent.gaps(offset, offset.saturating_add(len)) {
                                 file.present.remove(start, end);
                             }
                         }
                     }
-                    Overwrite::All => file.present = file.dirty.clone(),
+                    Overwrite::All => file.present = unsent.clone(),
                 }
-                attr.size = attr.size.max(file.dirty.end());
+                attr.size = attr.size.max(unsent.end());
                 file.present.truncate(attr.size);
                 let rewritten =
                     attr.size != inode.attr.size || attr.mtime_ns != inode.attr.mtime_ns;
@@ -1771,9 +1804,10 @@ impl Table {
         let Ok(file) = self.file(ino) else {
             return 0;
         };
+        let unsent = file.unsent();
         let mut clean = Vec::new();
         for (start, end) in file.present.spans() {
-            for (from, to) in file.dirty.gaps(*start, *end) {
+            for (from, to) in unsent.gaps(*start, *end) {
                 if from < keep.0 {
                     clean.push((from, to.min(keep.0)));
                 }
@@ -1782,7 +1816,7 @@ impl Table {
                 }
             }
         }
-        let whole = file.dirty.is_empty() && keep.0 >= keep.1;
+        let whole = unsent.is_empty() && keep.0 >= keep.1;
         let mut freed = 0;
         for (from, to) in clean.iter().filter(|(from, to)| from < to) {
             file.present.remove(*from, *to);
@@ -2032,6 +2066,11 @@ impl Table {
             if ahead {
                 file.truncated_to = Some(file.truncated_to.map_or(size, |cut| cut.min(size)));
             }
+            file.appends.clear();
+            file.sending.retain_mut(|item| {
+                item.1 = item.1.min(size);
+                item.0 < item.1
+            });
             let dropped = file.dirty.truncate(size);
             self.unshipped_bytes -= dropped;
         } else {
@@ -2229,6 +2268,7 @@ mod tests {
         let mine = table.create(ROOT_INO, b"mine", &file(), None).unwrap().attr;
         table.write(mine.ino, 0, &[1u8; 100]).unwrap();
         table.take();
+        table.sent(mine.ino, 0, 100);
         table.set_shared(true);
         table.write(mine.ino, 40, &[2u8; 20]).unwrap();
 
@@ -2446,6 +2486,7 @@ mod tests {
         let attr = table.create(ROOT_INO, b"same", &file(), None).unwrap().attr;
         table.write(attr.ino, 0, &[1u8; 64]).unwrap();
         table.take();
+        table.sent(attr.ino, 0, 64);
         table.set_shared(true);
         let now = table.attr(attr.ino).unwrap();
         let theirs = Changed {
@@ -2467,6 +2508,99 @@ mod tests {
         assert_eq!(table.lookup(ROOT_INO, b"same").unwrap().generation, 0);
         assert_eq!(table.read_local(attr.ino, 0, 64).unwrap(), None);
         std::fs::remove_dir_all(&table.cache_dir).unwrap();
+    }
+
+    /// Appends kept back in shared mode are plain writes once the file is cut under the whole
+    /// lease: appended after the cut, they would land behind it and leave a hole.
+    #[test]
+    fn a_cut_file_ships_no_append_from_before_the_cut() {
+        let mut table = table("cut-append");
+        table.set_shared(true);
+        let made = table.create(ROOT_INO, b"log", &file(), Some(5));
+        let ino = made.unwrap().attr.ino;
+        table.append(ino, &[1u8; 200]).unwrap();
+        table.set_shared(false);
+        let cut = Change {
+            size: Some(100),
+            ..Change::default()
+        };
+        table.set_attr(ino, &cut, false).unwrap();
+        let (items, _) = table.take();
+        let data: Vec<(u64, u64, bool)> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Data {
+                    start, end, append, ..
+                } => Some((*start, *end, *append)),
+                Item::Meta(_) => None,
+            })
+            .collect();
+        assert_eq!(data, vec![(0, 100, false)]);
+        std::fs::remove_dir_all(&table.cache_dir).unwrap();
+    }
+
+    /// Bytes `take` handed over stay in the cache as this mount wrote them until the server has
+    /// them, whatever another mount wrote there, a fill brings or the cache drops.
+    #[test]
+    fn bytes_on_their_way_are_never_overwritten() {
+        for append in [false, true] {
+            let mut table = table(&format!("sending-{append}"));
+            table.set_shared(true);
+            let made = table.create(ROOT_INO, b"log", &file(), Some(5));
+            let ino = made.unwrap().attr.ino;
+            table.write(ino, 0, &[1u8; 64]).unwrap();
+            table.take();
+            table.sent(ino, 0, 64);
+            match append {
+                true => table.append(ino, &[2u8; 32]).unwrap(),
+                false => table.write(ino, 64, &[2u8; 32]).unwrap(),
+            }
+            let (items, _) = table.take();
+            assert!(items.iter().any(|item| matches!(
+                item,
+                Item::Data { start: 64, end: 96, append: as_append, .. } if *as_append == append
+            )));
+
+            let kept = |table: &mut Table| {
+                let bytes = table.read_local(ino, 64, 32).unwrap();
+                assert_eq!(bytes, Some(vec![2u8; 32]), "append: {append}");
+            };
+            for data in [Overwrite::Ranges(vec![(0, 96)]), Overwrite::All] {
+                let attr = Attr {
+                    mtime_ns: 1,
+                    size: 80,
+                    ..table.attr(ino).unwrap()
+                };
+                let node = Node {
+                    attr: attr,
+                    entries: None,
+                    target: None,
+                };
+                table.adopt(vec![Changed {
+                    ino: ino,
+                    node: Some(node),
+                    data: data,
+                }]);
+                table.fill(ino, 0, 96, &[3u8; 96]).unwrap();
+                kept(&mut table);
+            }
+            table.appended(ino, 0, 80);
+            table.fill(ino, 0, 96, &[3u8; 96]).unwrap();
+            kept(&mut table);
+            table.forget_cached();
+            table.set_cache(0, 0);
+            table.trim_cache((0, 0, 0));
+            table.fill(ino, 0, 96, &[3u8; 96]).unwrap();
+            kept(&mut table);
+            table.append(ino, &[4u8; 8]).unwrap();
+            assert_eq!(table.attr(ino).unwrap().size, 104);
+            kept(&mut table);
+
+            table.sent(ino, 64, 96);
+            table.forget_cached();
+            assert_eq!(table.read_local(ino, 64, 32).unwrap(), None);
+            std::fs::remove_dir_all(&table.cache_dir).unwrap();
+        }
     }
 
     #[test]
