@@ -223,35 +223,38 @@ fn answer(stream: &UnixStream, shared: &Shared, mounted: &Mounted) -> serde_json
         ("update-token", Some(token)) => shared
             .update_token(token)
             .map(|()| serde_json::json!({ "updated": true, "read_only": shared.read_only() })),
+        // A mount that lost its place has nothing to save, and asking its kernel may hang.
+        ("flush", _) if shared.lost() => Ok(serde_json::json!({ "saved": false, "lost": true })),
         // Everything written before this is on the server when it answers `saved`.
         ("flush", _) => {
             let written = write_back(&mounted.mountpoint)
                 .map_err(|code| std::io::Error::from_raw_os_error(code).into());
             let saved = written.and_then(|()| shared.ship(true));
             shared.note_sent();
-            match (shared.lost(), saved) {
-                (true, _) => Ok(serde_json::json!({ "saved": false, "lost": true })),
-                (false, saved) => saved.map(|()| serde_json::json!({ "saved": true })),
+            match shared.lost() {
+                true => Ok(serde_json::json!({ "saved": false, "lost": true })),
+                false => saved.map(|()| serde_json::json!({ "saved": true })),
             }
         }
         // Ends the mount, users or not, and only while it holds nothing the server lacks.
+        ("quit", _) if shared.lost() => quit(stream, shared),
         ("quit", _) => {
-            if !shared.lost() {
-                let _ = write_back(&mounted.mountpoint);
-            }
-            match shared.finish(|| still_asking(stream)) {
-                Ok(_nothing_changes) => {
-                    shared.leave();
-                    let _ = (&*stream).write_all(b"{\"quit\":true}\n");
-                    std::process::exit(0);
-                }
-                Err(error) => Err(error),
-            }
+            let _ = write_back(&mounted.mountpoint);
+            shared
+                .finish(|| still_asking(stream))
+                .map(|_nothing_changes| quit(stream, shared))
         }
         (command, _) => Err(anyhow::anyhow!("unknown command {command}")),
     };
 
     done.unwrap_or_else(|error| serde_json::json!({ "error": format!("{error:#}") }))
+}
+
+/// Answers that the mount ends, and ends it.
+fn quit(mut stream: &UnixStream, shared: &Shared) -> ! {
+    shared.leave();
+    let _ = stream.write_all(b"{\"quit\":true}\n");
+    std::process::exit(0);
 }
 
 /// False once the asker hung up: it gave up waiting, and may use the mount again.

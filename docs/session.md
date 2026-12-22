@@ -93,5 +93,5 @@ The folder `.<name>.byeol` beside the mount point (0700) holds the token, cache,
 - A mount that is frozen for good, or cut off from a server that never comes back, stays a 5 until someone passes `down --discard`.
 - A user who is not root needs `fusermount3`, and `down` cannot name a process of another user, only say that there is one.
 - What a program wrote through a shared `mmap` and never synced is with the kernel, not the mount: `flush` and `down` save it, but a kill can lose it without a notice.
-- A disk that was purged and made again under the same id looks like the same disk to a mount that wrote beside others and was cut off meanwhile: what it held can land in another file there. Give a new disk a new id.
+- A disk that was purged and made again under the same id looks like the same disk to a mount that was cut off meanwhile. It can go on showing the old files, and what it wrote beside other mounts can land in another file of the new disk. Give a new disk a new id.
 - A machine that loses power keeps the mark only as far as its disk keeps what was synced.

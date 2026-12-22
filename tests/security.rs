@@ -2,6 +2,7 @@
 
 mod common;
 
+use byeol::proto::REVOKED_FOR_GOOD;
 use common::{ADMIN_SECRET, TOKEN_SECRET};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -532,7 +533,7 @@ fn sessions_are_revoked_and_kept_apart() {
         Some(serde_json::json!({ "sub": "sbx-1" })),
     );
     assert_eq!(revoked.0, 200);
-    assert_eq!(server.connect(&one, "again").err(), Some(libc::EACCES));
+    assert_eq!(server.connect(&one, "again").err(), Some(REVOKED_FOR_GOOD));
     assert!(
         server.connect(&two, "again").is_ok(),
         "another session goes on"
@@ -546,7 +547,7 @@ fn sessions_are_revoked_and_kept_apart() {
     drop(other);
     server.kill();
     server.restart();
-    assert_eq!(server.connect(&one, "after").err(), Some(libc::EACCES));
+    assert_eq!(server.connect(&one, "after").err(), Some(REVOKED_FOR_GOOD));
     assert!(server.connect(&two, "after").is_ok());
 }
 
@@ -591,7 +592,7 @@ fn token_life_is_capped_and_revocations_outlast_every_token() {
     revoke("sbx-old");
     revoke("s3-key");
     assert_eq!(subs(), ["s3-key", "sbx-old"]);
-    assert_eq!(server.connect(&old, "again").err(), Some(libc::EACCES));
+    assert_eq!(server.connect(&old, "again").err(), Some(REVOKED_FOR_GOOD));
     // A token may be stamped up to 60 s ahead, so it outlives its revocation by that much more.
     std::thread::sleep(Duration::from_secs(8));
     revoke("sbx-mid");
@@ -600,7 +601,10 @@ fn token_life_is_capped_and_revocations_outlast_every_token() {
     ahead.iat += 40;
     ahead.exp += 40;
     let ahead = byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &ahead);
-    assert_eq!(server.connect(&ahead, "ahead").err(), Some(libc::EACCES));
+    assert_eq!(
+        server.connect(&ahead, "ahead").err(),
+        Some(REVOKED_FOR_GOOD)
+    );
     let (status, again) = server.json("PUT", "/v1/disks/life", None);
     assert_eq!((status, again.get("revoked")), (200, None), "{again}");
     assert!(
@@ -630,7 +634,7 @@ fn a_token_revokes_its_own_session_only() {
     let (done, printed) = revoke_self(&one);
     assert!(done, "{printed}");
     assert!(printed.contains(r#"{"revoked":"sbx-1"}"#), "{printed}");
-    assert_eq!(server.connect(&one, "after").err(), Some(libc::EACCES));
+    assert_eq!(server.connect(&one, "after").err(), Some(REVOKED_FOR_GOOD));
     assert!(
         server.connect(&two, "after").is_ok(),
         "another session goes on"
@@ -924,8 +928,15 @@ fn deleted_disks_go_to_the_trash() {
             .contains(&serde_json::json!("bin"))
     );
     let refused = hello(&server.mounts_address(), &token("bin", true), "late").0;
+    // Not `DISK_GONE`: a mount waits for the undelete.
     assert!(
-        matches!(refused, byeol::proto::Response::Error { .. }),
+        matches!(
+            refused,
+            byeol::proto::Response::Error {
+                code: libc::ENOENT,
+                ..
+            }
+        ),
         "{refused:?}"
     );
     assert_eq!(server.json("PUT", "/v1/disks/bin", None).0, 409);

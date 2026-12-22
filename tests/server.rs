@@ -4,8 +4,8 @@
 mod common;
 
 use byeol::proto::{
-    Audience, Claims, Kind, Lease, MAX_FRAME_BYTES, Op, ROOT_INO, Request, Response, mint_token,
-    read_claims, read_frame, read_frame_and, unix_now, write_frame,
+    Audience, Claims, DISK_GONE, Kind, Lease, MAX_FRAME_BYTES, Op, ROOT_INO, Request, Response,
+    mint_token, read_claims, read_frame, read_frame_and, unix_now, write_frame,
 };
 use common::s3::FakeS3;
 use common::{ADMIN_SECRET, Harness, TOKEN_SECRET, create, find, write};
@@ -231,7 +231,7 @@ fn core_path() {
     }
     assert_eq!(
         server.connect(&server.token("nope", true), "mount-c").err(),
-        Some(libc::ENOENT)
+        Some(DISK_GONE)
     );
 
     // The file API reads the latest commit and refuses writes while the lease is held.
