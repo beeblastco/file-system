@@ -24,6 +24,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// How long a request keeps retrying once the mount is going away.
 const CLOSING_RETRY: Duration = Duration::from_secs(15);
+/// How long the server has to say that the disk is gone before the mount gives up its changes.
+const GONE_FOR_GOOD: Duration = Duration::from_secs(5);
 /// How long before its token expires a mount starts to look for a new one in the token file.
 const RENEW_BEFORE: Duration = Duration::from_secs(60);
 /// How often it looks once it has started.
@@ -73,6 +75,22 @@ pub struct Session {
     /// Set while the server says that this session may never write to this disk again, or, with
     /// true, that the disk is another one now.
     ended: Option<(String, bool)>,
+    /// Since when the server says that the disk is gone, and nothing else.
+    gone_since: Option<Instant>,
+}
+
+/// A mount that did not start because no server answered it. Another try may go better.
+#[derive(Debug)]
+pub struct Unreachable;
+
+impl Unreachable {
+    pub const EXIT_CODE: u8 = 5;
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server cannot be reached")
+    }
 }
 
 /// The server's no to a `Hello`.
@@ -182,17 +200,16 @@ impl Link {
         reader: bool,
     ) -> anyhow::Result<Link> {
         let token = target.read_token()?;
-        let mut stream = open(&target)?;
-        let welcome = hello(
-            &mut stream,
-            &target,
-            &token,
-            None,
-            None,
-            &[],
-            reader,
-            target.mode,
-        )?;
+        let greeted = open(&target).and_then(|mut stream| {
+            let mode = target.mode;
+            let welcome = hello(&mut stream, &target, &token, None, None, &[], reader, mode)?;
+
+            Ok((stream, welcome))
+        });
+        let (stream, welcome) = greeted.map_err(|error| match error.is::<Refused>() {
+            true => error,
+            false => error.context(Unreachable),
+        })?;
 
         Ok(Link {
             closing: closing,
@@ -524,8 +541,17 @@ impl Target {
     fn heard(&self, error: Option<&anyhow::Error>) {
         let refused = error.map(|error| error.downcast_ref::<Refused>());
         let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let gone = matches!(refused, Some(Some(refused)) if refused.code == DISK_GONE);
+        if refused.is_none_or(|refused| refused.is_some()) {
+            let since = session.gone_since.unwrap_or_else(Instant::now);
+            session.gone_since = gone.then_some(since);
+        }
+        // A server that has just started, or lost its data dir, may not know the disk yet.
+        let since = session.gone_since.map(|since| since.elapsed());
+        let doubt = gone && since.is_some_and(|since| since < GONE_FOR_GOOD);
         session.ended = match refused {
             Some(None) => return,
+            _ if doubt => None,
             Some(Some(refused))
                 if [DISK_GONE, DISK_REPLACED, REVOKED_FOR_GOOD].contains(&refused.code) =>
             {
@@ -867,4 +893,56 @@ fn tls(
     let connection = rustls::ClientConnection::new(Arc::new(config), name)?;
 
     Ok(rustls::StreamOwned::new(connection, tcp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Target {
+        Target {
+            ca: None,
+            client_id: "c".to_string(),
+            mode: WriteMode::Auto,
+            server: "nowhere:1".to_string(),
+            tls: false,
+            token: TokenSource::Fixed(String::new()),
+            given: Arc::default(),
+            session: Arc::default(),
+        }
+    }
+
+    fn refused(code: i32) -> anyhow::Error {
+        anyhow!(Refused {
+            code: code,
+            message: "no".to_string()
+        })
+    }
+
+    /// One "no such disk" is not believed: only when the server has said it for `GONE_FOR_GOOD`
+    /// with nothing else in between. A revoked session is believed at once.
+    #[test]
+    fn a_disk_is_gone_only_when_the_server_keeps_saying_so() {
+        let target = target();
+        let long_ago = |target: &Target| {
+            let mut session = target.session.lock().unwrap();
+            session.gone_since = session.gone_since.map(|since| since - GONE_FOR_GOOD);
+        };
+        target.heard(Some(&refused(DISK_GONE)));
+        assert_eq!(target.ended(), None);
+        long_ago(&target);
+        // A broken connection says nothing, an admission takes it back.
+        target.heard(Some(&anyhow!("broken pipe")));
+        target.heard(None);
+        target.heard(Some(&refused(DISK_GONE)));
+        assert_eq!(target.ended(), None, "the server knew the disk in between");
+        long_ago(&target);
+        target.heard(Some(&anyhow!("broken pipe")));
+        target.heard(Some(&refused(DISK_GONE)));
+        assert!(target.ended().is_some() && !target.replaced());
+
+        let target = self::target();
+        target.heard(Some(&refused(REVOKED_FOR_GOOD)));
+        assert!(target.ended().is_some());
+    }
 }

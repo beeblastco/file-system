@@ -6,6 +6,7 @@
 //! itself, on `quit` or once it is unmounted, and `quit` is refused while it holds a change the
 //! server lacks. So a mount that could still save is never lost here, only waited for.
 
+use crate::client::Unreachable;
 use crate::client::control;
 use crate::client::helper::octal;
 use crate::client::record::{
@@ -24,7 +25,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ALIVE: &str = "alive";
 const CACHE: &str = "cache";
@@ -39,6 +40,8 @@ const BY_HAND: &str = "a byeol mount that byeol session did not start is here";
 const CUT_OFF: &str = "the server does not answer the mount";
 const SENDING: &str = "the mount is unmounted and still sending";
 const SILENT: &str = "the mount does not answer";
+/// How far below its root `--all` looks for mount points that are not mounted now.
+const DEEPEST: usize = 8;
 const LOG_LINES: usize = 5;
 /// `exec` did not run the command.
 const NOT_RUN: u8 = 125;
@@ -239,6 +242,13 @@ fn on_mount(command: &str, options: &Options, given: &Path) -> (Option<Session>,
             "down" => session.down(options.stop_users, false),
             _ => session.status(),
         });
+    let done = done.and_then(|state| {
+        if let Some(bare) = File::open(&session.point).ok().filter(|_| options.clear) {
+            session.set_aside(&bare)?;
+        }
+
+        Ok(state)
+    });
     let mut answer = answer(&session.point, Some(&session.folder), done);
     answer.fresh = session.fresh;
     if command != "up" && answer.outcome == Outcome::Done && answer.lost {
@@ -258,25 +268,31 @@ impl Session {
         let Ok((point, folder)) = beside(given) else {
             return Ok(None);
         };
-        if !folder.exists() {
-            if mounted(&point)? {
-                return Err(anyhow::anyhow!(BY_HAND).into());
-            }
-            let makes = up || (options.clear && point.exists());
-            if !makes {
-                return Ok(None);
-            }
+        if !folder.exists() && mounted(&point)? {
+            return Err(anyhow::anyhow!(BY_HAND).into());
         }
+        // A folder with files in it where nothing was ever mounted is no business of `--clear`.
+        let empty = || std::fs::read_dir(&point).is_ok_and(|mut files| files.next().is_none());
+        let makes = up || (options.clear && !folder.exists() && empty());
 
-        Session::open(&point, &folder, Instant::now() + options.timeout).map(Some)
+        Session::open(&point, &folder, makes, Instant::now() + options.timeout)
     }
 
     /// Takes the lock of a mount point. A `down --clear` deletes the lock's file with the
     /// folder, so the lock counts only while that file is still the one in the folder.
-    fn open(point: &Path, folder: &Path, deadline: Instant) -> Result<Session, Stop> {
+    /// Makes the folder only with `makes`; None when there is none.
+    fn open(
+        point: &Path,
+        folder: &Path,
+        makes: bool,
+        deadline: Instant,
+    ) -> Result<Option<Session>, Stop> {
         let mut nap = FIRST_NAP;
         loop {
-            if let Err(error) = private_dir(folder) {
+            if !makes && !folder.exists() {
+                return Ok(None);
+            }
+            if let Err(error) = private_dir(folder, makes) {
                 let kind = error.downcast_ref().map(std::io::Error::kind);
                 match kind {
                     // A `--clear` took it away between two looks.
@@ -292,14 +308,14 @@ impl Session {
             let taken = try_lock(&lock)?;
             let there = std::fs::metadata(folder.join(LOCK)).map(|meta| meta.ino());
             if taken && there.ok() == Some(lock.metadata()?.ino()) {
-                return Ok(Session {
+                return Ok(Some(Session {
                     point: point.to_path_buf(),
                     folder: folder.to_path_buf(),
                     fresh: false,
                     deadline: deadline,
                     nap: FIRST_NAP,
                     _lock: lock,
-                });
+                }));
             }
             if !taken && !rest(deadline, &mut nap) {
                 let why = "another byeol session command still works on this mount point";
@@ -332,16 +348,17 @@ impl Session {
         let before = std::fs::read(self.folder.join(MADE_FOR)).unwrap_or_default();
         let same = before == made_for.as_bytes();
         // One of another sandbox never sees this token: it would not take it.
-        if same {
-            self.write(TOKEN, token.trim().as_bytes())?;
-        }
+        let renewed = match same {
+            true => self.write(TOKEN, token.trim().as_bytes()),
+            false => Ok(()),
+        };
         let mut shipped = None;
         let vacant = loop {
             if let Some(vacant) = self.vacant()? {
                 break vacant;
             }
             if !mounted(&self.point)? {
-                self.wait("sending", "an earlier mount is still starting or sending")?;
+                self.detached("an earlier mount is still starting or sending")?;
                 continue;
             }
             let Some(status) = self.ask("status") else {
@@ -359,7 +376,10 @@ impl Session {
             if status["lost"] == true || !same || !status["ended"].is_null() {
                 self.quit()?;
             } else if answered {
-                return Ok("up");
+                let why = |error| format!("the new token could not be written: {error}");
+                return renewed
+                    .map(|()| "up")
+                    .map_err(|error| Stop(Outcome::Retry, "up", why(error)));
             } else {
                 self.wait("cut off", CUT_OFF)?;
             }
@@ -379,7 +399,7 @@ impl Session {
                 return self.ended();
             }
             if !mounted(&self.point)? {
-                self.wait("sending", SENDING)?;
+                self.detached(SENDING)?;
             } else if self.saved()? {
                 return Ok("up");
             }
@@ -398,7 +418,7 @@ impl Session {
                 return Ok("down");
             }
             if !mounted(&self.point)? {
-                self.wait("sending", SENDING)?;
+                self.detached(SENDING)?;
                 continue;
             }
             if !force && let Some(user) = users(&self.point).first() {
@@ -511,6 +531,15 @@ impl Session {
         Ok(false)
     }
 
+    /// A live mount that is not on its mount point ends once it has sent what it holds, unless a
+    /// copy of the mount namespace or an open file keeps it. So it is asked to end.
+    fn detached(&mut self, why: &str) -> Result<(), Stop> {
+        match self.ask("quit") {
+            Some(answer) if answer["error"].is_null() => Ok(()),
+            _ => self.wait("sending", why),
+        }
+    }
+
     /// Has the mount end itself, which it does only with nothing left to save.
     fn quit(&mut self) -> Result<(), Stop> {
         match self.ask("quit") {
@@ -573,11 +602,10 @@ impl Session {
 
     fn start(&mut self, vacant: File, server: &str, tls: bool) -> Result<(), Stop> {
         let made = std::fs::create_dir_all(&self.point);
-        let writable = CString::new(self.point.as_os_str().as_bytes())
-            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0);
-        if made.is_err() || !writable {
+        if made.is_err() || !may(&self.point, libc::W_OK) {
             return Err(needs_root(&self.point));
         }
+        let bare = File::open(&self.point)?;
         let log = File::create(self.folder.join(LOG))?;
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -618,7 +646,12 @@ impl Session {
                 let log = String::from_utf8_lossy(&log).into_owned();
                 let lines: Vec<&str> = log.lines().collect();
                 let last = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
-                return Err(anyhow::anyhow!("byeol mount ended ({status}): {last}").into());
+                let outcome = match status.code() == Some(Unreachable::EXIT_CODE.into()) {
+                    true => Outcome::Retry,
+                    false => Outcome::Failed,
+                };
+                let why = format!("byeol mount ended ({status}): {last}");
+                return Err(Stop(outcome, "down", why));
             }
             let there = self.folder.join(control::SOCKET).exists();
             if there
@@ -626,10 +659,36 @@ impl Session {
                     .ask("status")
                     .is_some_and(|status| status["checked"] == true)
             {
-                return Ok(());
+                return Ok(self.set_aside(&bare)?);
             }
             self.wait("starting", "the mount did not come up in time")?;
         }
+    }
+
+    /// Moves what lies in the bare mount point, open as `bare` also once something is mounted over
+    /// it, into a folder of its own beside it, and notes where.
+    fn set_aside(&self, bare: &File) -> anyhow::Result<()> {
+        let under = PathBuf::from(format!("/proc/self/fd/{}", bare.as_raw_fd()));
+        let mut files = std::fs::read_dir(&under)?.peekable();
+        if files.peek().is_none() {
+            return Ok(());
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
+        let mut aside = self.point.clone().into_os_string();
+        aside.push(format!(".aside-{now}"));
+        let aside = PathBuf::from(aside);
+        std::fs::create_dir(&aside).context("making a folder for the files in the way")?;
+        let what = format!(
+            "files were written here while the workspace was not mounted, so they are not in it: they are in {}",
+            aside.display()
+        );
+        add_loss(&self.folder, &what)?;
+        for file in files {
+            let name = file?.file_name();
+            std::fs::rename(under.join(&name), aside.join(&name))?;
+        }
+
+        Ok(())
     }
 
     /// Replaces a file of the folder whole.
@@ -646,8 +705,7 @@ impl Session {
     fn clear(self) -> anyhow::Result<()> {
         gone(std::fs::remove_dir(&self.point)).with_context(|| {
             format!(
-                "{} cannot be removed, nothing was cleared (files in it were written while the \
-                 workspace was not mounted)",
+                "{} cannot be removed, nothing was cleared",
                 self.point.display()
             )
         })?;
@@ -676,10 +734,8 @@ fn exec(args: &[String]) -> Result<std::convert::Infallible, Stop> {
     }
     let (point, folder) = beside(Path::new(given))?;
     let not_mounted = || Stop::from(anyhow::anyhow!("the workspace is not mounted"));
-    if !folder.exists() {
-        return Err(not_mounted());
-    }
-    let session = Session::open(&point, &folder, Instant::now() + DEFAULT_TIMEOUT)?;
+    let session = Session::open(&point, &folder, false, Instant::now() + DEFAULT_TIMEOUT)?;
+    let session = session.ok_or_else(not_mounted)?;
     if session.vacant()?.is_some() || !mounted(&point)? {
         return Err(not_mounted());
     }
@@ -747,25 +803,29 @@ fn needs_root(point: &Path) -> Stop {
     Stop(Outcome::NeedsRoot, "down", why)
 }
 
-/// Every mount point under `root` with a folder of ours, mounted or not, and every byeol mount.
-/// Mounts are not entered: one may hang. Fails when a directory cannot be read.
+/// Every byeol mount of this user, wherever it is, and every mount point down to `DEEPEST` below
+/// `root` with a folder of ours. Mounts are not entered: one may hang. A directory that cannot be
+/// listed is passed over when this user may not enter it either: then no mount of this user is in
+/// it. Otherwise it is an error.
 fn find(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    if !root.exists() {
-        return Ok(Vec::new());
-    }
     let mounts = mounts()?;
-    let mut found = BTreeSet::new();
-    let mut left = vec![std::fs::canonicalize(root)?];
-    while let Some(dir) = left.pop() {
-        let entries = std::fs::read_dir(&dir);
-        for entry in entries.with_context(|| format!("looking in {}", dir.display()))? {
+    let ours = mounts.iter().filter(|(_, mount)| **mount == Some(true));
+    let mut found: BTreeSet<PathBuf> = ours.map(|(path, _)| unescape(path)).collect();
+    let mut left = match std::fs::canonicalize(root) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+        root => vec![(root?, 0)],
+    };
+    while let Some((dir, depth)) = left.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) if !may(&dir, libc::X_OK) => continue,
+            entries => entries.with_context(|| format!("looking in {}", dir.display()))?,
+        };
+        for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            if let Some(byeol) = mounts.get(&octal(&path.to_string_lossy())) {
-                found.extend(byeol.then_some(path));
-                continue;
-            }
-            if !entry.file_type()?.is_dir() {
+            let mounted = mounts.contains_key(&octal(&path.to_string_lossy()));
+            if mounted || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let name = entry.file_name();
@@ -774,7 +834,8 @@ fn find(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
                 Some(name) if !name.is_empty() => {
                     found.insert(dir.join(OsStr::from_bytes(name)));
                 }
-                _ => left.push(path),
+                _ if depth < DEEPEST => left.push((path, depth + 1)),
+                _ => {}
             }
         }
     }
@@ -784,11 +845,18 @@ fn find(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
 
 /// True when a byeol mount, dead or alive, is on `point`. Does not touch it.
 fn mounted(point: &Path) -> anyhow::Result<bool> {
-    Ok(mounts()?.get(&octal(&point.to_string_lossy())) == Some(&true))
+    let mounts = mounts()?;
+
+    Ok(mounts
+        .get(&octal(&point.to_string_lossy()))
+        .is_some_and(Option::is_some))
 }
 
-/// Every mount point as mountinfo writes it, and whether byeol is mounted there, on top.
-fn mounts() -> anyhow::Result<HashMap<String, bool>> {
+/// Every mount point as mountinfo writes it, and for a byeol mount, on top, whether it is this
+/// user's. All are root's.
+fn mounts() -> anyhow::Result<HashMap<String, Option<bool>>> {
+    let uid = unsafe { libc::geteuid() };
+    let owner = format!("user_id={uid}");
     let info = std::fs::read("/proc/self/mountinfo").context("reading the mounts")?;
 
     Ok(String::from_utf8_lossy(&info)
@@ -798,9 +866,30 @@ fn mounts() -> anyhow::Result<HashMap<String, bool>> {
             // Plain `fuse` when root mounted it without fusermount3.
             let byeol = after.starts_with("fuse.byeol ") || after.starts_with("fuse byeol ");
 
-            Some((before.split(' ').nth(4)?.to_string(), byeol))
+            let ours = uid == 0 || after.split([' ', ',']).any(|option| option == owner);
+
+            Some((before.split(' ').nth(4)?.to_string(), byeol.then_some(ours)))
         })
         .collect())
+}
+
+/// Whether this user may do `how` with `path`.
+fn may(path: &Path, how: libc::c_int) -> bool {
+    CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), how) } == 0)
+}
+
+/// The path that `octal` wrote.
+fn unescape(path: &str) -> PathBuf {
+    let codes = [
+        ("\\040", " "),
+        ("\\011", "\t"),
+        ("\\012", "\n"),
+        ("\\134", "\\"),
+    ];
+    let plain = |path: String, (code, byte): (&str, &str)| path.replace(code, byte);
+
+    codes.into_iter().fold(path.to_string(), plain).into()
 }
 
 /// The processes with their working directory, root, program, an open file or a mapping in the

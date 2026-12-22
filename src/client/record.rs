@@ -7,6 +7,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,8 @@ pub struct Record {
     mark: File,
     /// Since when the mark is set. Changed while the caller holds the mount's table.
     since: Mutex<Option<Instant>>,
+    /// A loss could not be written down: the mark stays, so the next mount tells of one.
+    untold: AtomicBool,
 }
 
 impl Record {
@@ -37,6 +40,7 @@ impl Record {
             dir: dir.to_path_buf(),
             mark: mark,
             since: Mutex::new(None),
+            untold: AtomicBool::new(false),
         })
     }
 
@@ -56,7 +60,7 @@ impl Record {
     /// Clears the mark: the server has everything.
     pub fn settle(&self) {
         let mut since = self.since.lock().unwrap_or_else(PoisonError::into_inner);
-        if since.is_none() {
+        if since.is_none() || self.untold.load(Ordering::SeqCst) {
             return;
         }
         match self.mark.write_all_at(CLEAN, 0) {
@@ -75,6 +79,8 @@ impl Record {
     pub fn lost(&self, what: &str) {
         if let Err(error) = add_loss(&self.dir, what) {
             eprintln!("byeol: could not note what was lost: {error:#}");
+            self.untold.store(true, Ordering::SeqCst);
+            self.hold();
         }
     }
 }
@@ -159,10 +165,12 @@ pub fn beside(mountpoint: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
     Ok((parent.join(name), parent.join(folder)))
 }
 
-/// Makes `dir` when it is missing and refuses one that another user made or may enter.
-pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
-    let made = DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    made.with_context(|| format!("making {}", dir.display()))?;
+/// Refuses a `dir` that another user made or may enter. With `makes` it is made when missing.
+pub fn private_dir(dir: &Path, makes: bool) -> anyhow::Result<()> {
+    if makes {
+        let made = DirBuilder::new().recursive(true).mode(0o700).create(dir);
+        made.with_context(|| format!("making {}", dir.display()))?;
+    }
     let meta = std::fs::symlink_metadata(dir)?;
     let uid = unsafe { libc::geteuid() };
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {

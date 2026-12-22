@@ -1,4 +1,4 @@
-use byeol::client::replace;
+use byeol::client::{Unreachable, replace};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -39,6 +39,7 @@ fn main() -> ExitCode {
             eprintln!("byeol: {error:#}");
             match error.is::<replace::Changed>() {
                 true => ExitCode::from(replace::Changed::EXIT_CODE),
+                false if error.is::<Unreachable>() => ExitCode::from(Unreachable::EXIT_CODE),
                 false => ExitCode::FAILURE,
             }
         }

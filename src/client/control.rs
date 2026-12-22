@@ -275,7 +275,7 @@ fn socket_path(mountpoint: &Path) -> anyhow::Result<PathBuf> {
         Some(runtime) => PathBuf::from(runtime).join("byeol"),
         None => std::env::temp_dir().join(format!("byeol-{uid}")),
     };
-    private_dir(&dir)?;
+    private_dir(&dir, true)?;
     let digest = Sha256::digest(absolute.as_os_str().as_encoded_bytes());
     let name: String = digest[..8]
         .iter()

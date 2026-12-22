@@ -15,7 +15,8 @@ Every command but `exec` takes `--ack <notice id>`, `--timeout <seconds>` (defau
 - `up` leaves the mount up and gives it the new token. A mount for another server, disk, session (`sub`), root or right to write, all read from the token, saves what it holds and is replaced. So is one that lost its place or died. It makes the mount point and its parents.
 - `flush` returns once everything written before it is on the server.
 - `status` asks the server first, for at most a second.
-- `down` saves, unmounts and waits until the mount process is gone. It refuses while a process uses the mount. With `--stop-users` it first ends those processes (SIGTERM, SIGKILL after half the time), but never itself or the processes it runs under. `--clear` then removes the mount point and the folder with the token, also for a mount that is long gone. It refuses when files are left in the mount point or a directory under `<root>` cannot be read, and clears nothing until every mount is down.
+- `down` saves, unmounts and waits until the mount process is gone. It refuses while a process uses the mount. With `--stop-users` it first ends those processes (SIGTERM, SIGKILL after half the time), but never itself or the processes it runs under. `--clear` then removes the mount point and the folder with the token, also for a mount that is long gone, once every mount is down. Files left in the mount point are moved aside first, see below. A folder with files in it where no session ever was is left alone.
+- `--all <root>` takes every byeol mount of this user on the machine (as root, of every user), wherever it is mounted, and every mount point below `<root>` where one was. A `<root>` that is not there is no error. It looks for those that are no longer mounted down to 8 directories below `<root>`, not inside other mounts. A directory that vanishes meanwhile is passed over, and so is one this user may not enter, as no mount of this user can be in it. One this user may enter and not list is an error (7).
 - `down --discard` gives up what is not saved. It tries to save for half of `--timeout`, then ends the mount whatever it takes, also one that is frozen or in use. When something was or may have been unsent it writes the notice that says so and exits 3, else 0. Only a caller who decided to give the changes up passes it: no command does this by itself.
 - `exec` becomes the command, standing in the workspace, or does not run it and exits 125. The command counts as a user of the mount until it ends, wherever it goes. It does not see `BYEOL_TOKEN`.
 
@@ -26,7 +27,7 @@ Every command but `exec` takes `--ack <notice id>`, `--timeout <seconds>` (defau
 | 0 | Done. For `up`: the mount is up. A loss before it is in `notice`. | Read `notice`. |
 | 3 | Writes are lost, and nobody has acknowledged that. Trying again saves nothing. | Tell someone, then `--ack`. |
 | 4 | A process uses the mount. | Stop it, or `--stop-users`. |
-| 5 | Not now. Nothing was given up: the mount still holds what it could not save. | Try again. |
+| 5 | Not now. Nothing was given up: the mount still holds what it could not save. For `up` also: the server cannot be reached, or the token could not be written beside a mount that goes on. | Try again. |
 | 6 | Root has to make the folders in `needs_root` and give them to this user. | Do that, then `up` again. |
 | 7 | Anything else: bad arguments, the server refused the token, a folder could not be read. | Read `error`. |
 
@@ -53,6 +54,8 @@ With `--all` the highest code wins.
 `saved` is true when at this moment nothing is unsent and no loss is unacknowledged. After a `flush` that exits 0 it can be false: something wrote again since. `state` is `up`, `down`, `dead` (killed, still mounted), `lost` (takes no more writes), `cut off` (the server does not answer the mount), `silent` (the mount does not answer), `sending` (unmounted, not done), `starting` or `unknown`. `fresh` is true when this `up` made a new mount, and false when it found one that goes on; it is false for every other command. `in_use` is filled when the code is 4.
 
 A notice comes back with every command until `--ack <id>`, which acknowledges that loss and older ones, not newer ones. `down --clear` tells it one last time.
+
+A notice also tells of files that were written into the bare mount point while no workspace was mounted there. They never reached the workspace, so `lost` is true. `up`, once it has made a mount, and `down --clear` move them into `<name>.aside-<number>` beside the mount point, and the notice says where. Nothing deletes them.
 
 ## Every state times every command
 
@@ -90,11 +93,13 @@ The folder `.<name>.byeol` beside the mount point (0700) holds the token, cache,
 - The mark says the mount holds changes. It is on disk before a write is answered, and gone once the server has everything: at most about 1.2 s later, or with the next `flush`. A dead mount with a mark becomes a notice. A mount killed within that second is reported although nothing was lost.
 - A mount that loses changes while it lives writes the notice itself, with the files. So does one whose server says for good that it may never save again: its session is revoked, or its disk is purged or was never there. A lost connection, an expired token and a disk in the trash are not that.
 - A disk made again under the id of a purged one is another disk. The mount of the old one hears that when it comes back: it writes down what it held as lost and ends, so nothing of the old disk is shown or sent, and `up` starts a new mount.
-- A mount ends by itself when asked to `quit`, and only with nothing unsent, or once it is unmounted. No command but `down --discard` sends it a signal.
+- A mount ends by itself when asked to `quit`, and only with nothing unsent, or once it is unmounted. One that is unmounted here but kept alive by a process with a copy of the mount namespace, or with a file still open, is asked too: that process gets an error from then on.
+- A mount gives up its changes to a disk that is gone only when the server says so for 5 s, as a server that has just started may not know it yet.
+- No command but `down --discard` sends it a signal.
 
 ## Limits
 
 - A mount that is frozen for good, or cut off from a server that never comes back, stays a 5 until someone passes `down --discard`.
-- A user who is not root needs `fusermount3`, and `down` cannot name a process of another user, only say that there is one.
+- A user who is not root needs `fusermount3`, and `down` cannot name a process of another user, only say, at the end of `--timeout`, that there is one.
 - What a program wrote through a shared `mmap` and never synced is with the kernel, not the mount: `flush` and `down` save it, but a kill can lose it without a notice.
 - A machine that loses power keeps the mark only as far as its disk keeps what was synced.

@@ -215,6 +215,17 @@ fn wait(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Where a command moved what lay in the bare mount point.
+fn set_aside(sandbox: &Sandbox) -> PathBuf {
+    let entries = fs::read_dir(sandbox.dir.path()).unwrap().flatten();
+    let mut aside = entries.filter(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        name.starts_with("work space.aside-")
+    });
+
+    aside.next().expect("nothing was moved aside").path()
+}
+
 fn no_fuse() -> bool {
     !Path::new("/dev/fuse").exists()
 }
@@ -857,6 +868,211 @@ fn stop_users_spares_the_mount_itself() {
     assert!(sandbox.on_server("held.txt"));
 }
 
+/// Files written into the bare mount point, before a mount and while a killed one is replaced, are
+/// kept beside it and told, and the workspace does not hide or hold them.
+#[test]
+fn files_in_the_bare_folder_are_moved_aside() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("restarted", &server, "saved.txt");
+    fs::create_dir(sandbox.point().join("dir")).unwrap();
+    fs::write(sandbox.point().join("dir/early.txt"), "early").unwrap();
+    // The server holds the killed mount's place for some seconds: until then the folder is bare.
+    let up = sandbox.command("up", "one", &["--timeout", "20"]);
+    let up = { up }.stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    fs::write(sandbox.point().join("late.txt"), "late").unwrap();
+    let output = up.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (output.status.code(), &answer["lost"]),
+        (Some(DONE), &true.into()),
+        "{answer}"
+    );
+    let aside = set_aside(&sandbox);
+    let told = answer["notice"]["text"].as_str().unwrap();
+    assert!(told.contains(aside.to_str().unwrap()), "{told}");
+    assert_eq!(fs::read(aside.join("dir/early.txt")).unwrap(), b"early");
+    assert_eq!(fs::read(aside.join("late.txt")).unwrap(), b"late");
+    assert!(sandbox.point().join("saved.txt").exists() && !sandbox.point().join("dir").exists());
+    let id = answer["notice"]["id"].to_string();
+    let (code, answer) = sandbox.run("down", &["--clear", "--ack", &id]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
+}
+
+/// `--all` finds a mount outside the root and one below it that is gone, is not stopped by a
+/// folder it may not enter, and needs no root.
+#[test]
+fn all_finds_every_mount_and_is_not_stopped_by_a_closed_folder() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let (outside, inside) = (Sandbox::new(&server), bring("restarted", &server, "a"));
+    outside.up();
+    let all = |root: &Path| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        run.args(["session", "status", "--json", "--timeout", "5", "--all"]);
+        let output = run.arg(root).output().unwrap();
+        let answer: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        let mounts = answer["mounts"].as_array().unwrap().iter();
+        let found: Vec<String> = mounts
+            .map(|mount| mount["mount"].as_str().unwrap().to_string())
+            .collect();
+
+        (output.status.code().unwrap(), found)
+    };
+    let has = |found: &[String], sandbox: &Sandbox| {
+        found.contains(&sandbox.point().to_str().unwrap().to_string())
+    };
+    let closed = inside.dir.path().join("closed");
+    fs::create_dir(&closed).unwrap();
+    let mode = |mode: u32| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        fs::set_permissions(&closed, mode).unwrap();
+    };
+    mode(0);
+    let (_, found) = all(inside.dir.path());
+    assert!(has(&found, &outside) && has(&found, &inside), "{found:?}");
+    let (_, found) = all(Path::new("/nowhere/at/all"));
+    assert!(has(&found, &outside) && !has(&found, &inside), "{found:?}");
+    mode(0o700);
+}
+
+/// A server that cannot be reached at the start is one to try again, a refused token is not. So
+/// is a token that cannot be written beside a mount that goes on.
+#[test]
+fn up_says_try_again_when_that_may_help() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    sandbox.proxy.cut();
+    let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
+    assert_eq!((code, &answer["fresh"]), (RETRY, &false.into()), "{answer}");
+    sandbox.proxy.join();
+    sandbox.up();
+    // Stands in for a full disk: the new token's file cannot be made.
+    fs::create_dir(sandbox.folder().join("token.new")).unwrap();
+    let (code, answer) = sandbox.run("up", &[]);
+    assert_eq!(
+        (code, answer["state"].as_str()),
+        (RETRY, Some("up")),
+        "{answer}"
+    );
+    fs::remove_dir(sandbox.folder().join("token.new")).unwrap();
+    sandbox.up();
+}
+
+/// A loss is told once, and one that could not be written down is told by the next `up`.
+#[test]
+fn a_loss_is_told_once_and_never_forgotten() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("revoked, unsent", &server, "gone.txt");
+    wait("the loss", || {
+        sandbox.run("status", &[]).1["state"] == "lost"
+    });
+    let (_, answer) = sandbox.run_as("up", "next", &["--timeout", "20"]);
+    let losses = || {
+        let entries = fs::read_dir(sandbox.folder()).unwrap().flatten();
+        let names = entries.map(|entry| entry.file_name().to_string_lossy().into_owned());
+        names.filter(|name| name.starts_with("lost-")).count()
+    };
+    assert_eq!(losses(), 1, "{answer}");
+    drop(sandbox);
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = bring("cut off, unsent", &server, "gone too.txt");
+    // Stands in for a full disk: no file can be made in the folder.
+    let mode = |mode: u32| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        fs::set_permissions(sandbox.folder(), mode).unwrap();
+    };
+    mode(0o500);
+    let revoke = serde_json::json!({ "sub": "one" });
+    assert!(server.post_json("/v1/disks/main/revoke", &revoke).is_some());
+    sandbox.proxy.join();
+    let log = || fs::read_to_string(sandbox.folder().join("log")).unwrap();
+    wait("the loss", || log().contains("LEASE LOST"));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(sandbox.mark(), "the mark went with the loss untold");
+    mode(0o700);
+    let (code, answer) = sandbox.run_as("up", "last", &["--timeout", "20"]);
+    assert_eq!((code, &answer["lost"]), (DONE, &true.into()), "{answer}");
+}
+
+/// A mount that is unmounted here and lives on in a copy of the mount namespace, or behind an
+/// open file, is ended by the next command once it holds nothing.
+#[test]
+fn a_mount_kept_alive_elsewhere_is_ended() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    sandbox.up();
+    fs::write(sandbox.point().join("kept.txt"), "kept").unwrap();
+    let copied = Command::new("unshare").args(["-m", "sleep", "600"]).spawn();
+    let mut copied = copied.unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let copies = copied.try_wait().unwrap().is_none();
+    let (code, answer) = sandbox.run("down", &["--timeout", "5"]);
+    assert_eq!(
+        (code, &answer["notice"]),
+        (DONE, &Value::Null),
+        "copies: {copies}, {answer}"
+    );
+    assert!(sandbox.on_server("kept.txt"));
+    sandbox.up();
+    let _ = (copied.kill(), copied.wait());
+}
+
+/// `exec` on a mount point that was cleared makes no folder there.
+#[test]
+fn exec_makes_no_folder() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    let exec = || {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        run.args(["session", "exec"]).arg(sandbox.point());
+        run.args(["--", "true"])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+    };
+    for _ in 0..12 {
+        sandbox.up();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        exec();
+                    }
+                });
+            }
+            let stop = ["--clear", "--stop-users", "2", "--timeout", "20"];
+            let (code, answer) = sandbox.run("down", &stop);
+            done.store(true, Ordering::SeqCst);
+            assert!(answer["notice"].is_null(), "{code} {answer}");
+        });
+        assert!(!sandbox.folder().exists(), "exec made the folder again");
+    }
+}
+
 /// `--discard` gives up nothing that can still be saved, also of a mount in use, and nothing but
 /// it ends a frozen mount.
 #[test]
@@ -953,11 +1169,13 @@ fn a_loss_is_told_until_someone_read_it() {
     );
 }
 
-/// `down --clear` leaves nothing of the token, also for a mount that is long gone, and refuses
-/// while files lie in the bare mount point.
+/// `down --clear` leaves nothing of the token, also for a mount that is long gone, and moves files
+/// in the bare mount point aside.
 #[test]
-fn clear_leaves_nothing_behind_or_refuses() {
-    if no_fuse() {
+fn clear_leaves_nothing_behind() {
+    // `--all` ends every mount of this user on the machine, other tests' and yours too: only
+    // where nothing else runs, with `--test-threads 1`.
+    if no_fuse() || std::env::var_os("BYEOL_TEST_ALONE").is_none() {
         return;
     }
     let server = Server::start(false);
@@ -973,9 +1191,14 @@ fn clear_leaves_nothing_behind_or_refuses() {
     };
     fs::write(sandbox.point().join("bare.txt"), "written to nothing").unwrap();
     let (code, answer) = all(&[]);
-    assert_eq!(code, FAILED, "{answer}");
-    assert!(sandbox.folder().exists() && sandbox.point().join("bare.txt").exists());
-    fs::remove_file(sandbox.point().join("bare.txt")).unwrap();
+    assert_eq!(code, LOST, "{answer}");
+    let told = answer["mounts"][0]["notice"]["text"].as_str().unwrap();
+    assert!(!sandbox.folder().exists() && !sandbox.point().exists());
+    let aside = set_aside(&sandbox);
+    assert!(told.contains(aside.to_str().unwrap()), "{told}");
+    let bare = fs::read(aside.join("bare.txt")).unwrap();
+    assert_eq!(bare, b"written to nothing");
+    sandbox.up();
     // One mount in use keeps the others' folders too: the caller tries again as a whole.
     let deep = sandbox.dir.path().join("deep/er");
     let mut up = sandbox.command("up", "one", &["--timeout", "20"]);
@@ -1180,8 +1403,8 @@ fn exec_never_runs_on_the_bare_folder() {
     assert_eq!(fs::read_dir(sandbox.point()).unwrap().count(), 0);
 }
 
-/// Every SIGTERM asks again, and a mount in use gets away from its mount point, serves who
-/// still uses it and saves what they write.
+/// Every SIGTERM asks again, and a mount in use gets away from its mount point, serves who still
+/// uses it and saves what they write, until the next `up` replaces it.
 #[test]
 fn sigterm_while_busy_keeps_the_mount_working_until_it_is_free() {
     if no_fuse() {
@@ -1194,13 +1417,13 @@ fn sigterm_while_busy_keeps_the_mount_working_until_it_is_free() {
     sandbox.signal(libc::SIGTERM);
     wait("the detach", || !sandbox.point().join("open.txt").exists());
     sandbox.signal(libc::SIGTERM);
-    assert_eq!(sandbox.run("up", &[]).0, RETRY);
     std::io::Write::write_all(&mut &file, b"after the signal").unwrap();
-    drop(file);
     let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
     assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
     let read = fs::read(sandbox.point().join("open.txt")).unwrap();
     assert_eq!(read, b"after the signal");
+    // The mount that served it saved that and is gone: whoever goes on writing hears it.
+    assert!(std::io::Write::write_all(&mut &file, b"too late").is_err());
 }
 
 /// How long `up` takes on a healthy mount and how often a busy one writes its mark. Printed, and

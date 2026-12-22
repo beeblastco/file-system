@@ -1723,6 +1723,14 @@ impl Shared {
             }
         }
         drop(link);
+        // Told, so the mark is not to tell it again, unless something was written meanwhile.
+        let table = lock(&self.table);
+        if let Some(record) = self.record.get()
+            && !table.has_unshipped()
+        {
+            record.settle();
+        }
+        drop(table);
         self.reload(backlog);
         self.release_parked();
     }
