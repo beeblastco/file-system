@@ -5,7 +5,7 @@
 use super::admin::{
     ApiError, OwnerQuery, body_length, existing, now_ns, parent_ops, pieces, upload_ops, version_of,
 };
-use super::budget::SMALL_BYTES;
+use super::budget::{Growing, Pace, SMALL_BYTES};
 use super::conn::{Admission, cut_stuck};
 use super::disk::{Change, Disk, FileView, KEY_SESSION_PREFIX, Revocation};
 use super::table::{LogOp, Refusal, Table, check_name};
@@ -153,6 +153,11 @@ struct ListQuery<'a> {
 /// A request body, checked at its end against Content-MD5 and the x-amz-checksum-* header or
 /// trailer it came with.
 struct RequestBody {
+    server: Arc<Server>,
+    disk: String,
+    pace: Pace,
+    /// Room for what is held of a body that did not say its length; else `check` took it.
+    room: Option<Growing>,
     stream: Option<StreamingBlob>,
     ahead: Vec<u8>,
     ended: bool,
@@ -269,7 +274,8 @@ impl S3Host for Domain {
 #[async_trait::async_trait]
 impl S3Access for Endpoint {
     /// Lets a signed request go on, with room in the server's budget for what is held of its body
-    /// at once. The room stays with the request until it is answered.
+    /// at once. The room stays with the request until it is answered. An object of unknown length
+    /// gets its room as it arrives (`RequestBody`).
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
         let credentials = cx.credentials().ok_or_else(|| {
             s3_error!(AccessDenied, "sign requests with an access key of the disk")
@@ -287,7 +293,11 @@ impl S3Access for Endpoint {
         };
 
         admits(&key, bucket, write, unix_now(), &revocation).map_err(denied)?;
-        let held = body_length(cx.headers()).min(CHUNK + SMALL_BYTES);
+        let object = ["PutObject", "UploadPart"].contains(&cx.s3_op().name());
+        let held = match body_length(cx.headers()) {
+            usize::MAX if object => 0,
+            length => length.min(CHUNK + SMALL_BYTES),
+        };
         let room = self.server.budget.http.take_soon(&key.disk, held).await;
         cx.extensions_mut()
             .insert(room.map_err(refused)?.map(Arc::new));
@@ -972,6 +982,7 @@ impl S3 for Endpoint {
             ));
         }
         let mut body = RequestBody::new(
+            (&self.server, &input.bucket),
             &req.headers,
             input.body,
             input.content_md5,
@@ -1031,6 +1042,7 @@ impl S3 for Endpoint {
         }
         read_upload(&disk, &disk.head().0, id, &input.key).await?;
         let mut body = RequestBody::new(
+            (&self.server, &input.bucket),
             &req.headers,
             input.body,
             input.content_md5,
@@ -1075,6 +1087,7 @@ impl RequestBody {
     /// Reads `body` of at most `limit` bytes, hashing what `headers` and its trailer ask to be
     /// checked: Content-MD5, x-amz-checksum-* headers, and the one x-amz-trailer names.
     fn new(
+        (server, disk): (&Arc<Server>, &str),
         headers: &HeaderMap,
         body: Option<StreamingBlob>,
         content_md5: Option<String>,
@@ -1102,6 +1115,10 @@ impl RequestBody {
             .collect();
 
         Ok(RequestBody {
+            server: server.clone(),
+            disk: disk.to_string(),
+            pace: Pace::new(server.limits.idle),
+            room: (body_length(headers) == usize::MAX).then(Growing::default),
             stream: body,
             ahead: Vec::new(),
             ended: false,
@@ -1122,11 +1139,19 @@ impl Source for RequestBody {
                 self.ended = true;
                 break;
             };
-            match stream.next().await {
+            let next = self.pace.wait(stream.next()).await;
+            match next.ok_or_else(|| s3_error!(RequestTimeout, "the body arrives too slowly"))? {
                 Some(Ok(bytes)) => {
+                    self.pace.brought(bytes.len());
                     self.read += bytes.len() as u64;
                     if self.read > self.limit {
                         return Err(s3_error!(EntityTooLarge));
+                    }
+                    if let Some(room) = self.room.as_mut() {
+                        let (pool, held) = (&self.server.budget.http, self.ahead.len());
+                        room.reach(pool, &self.disk, held + bytes.len(), CHUNK + SMALL_BYTES)
+                            .await
+                            .map_err(refused)?;
                     }
                     self.hasher.update(&bytes);
                     if let Some((md5, _)) = self.md5.as_mut() {

@@ -2,7 +2,7 @@
 //! `BYEOL_ADMIN_SECRET` bearer. Paths are resolved through the inode table only.
 
 use super::archive;
-use super::budget;
+use super::budget::{self, Growing, Pace, SMALL_BYTES};
 use super::conn::{Admission, cut_stuck};
 use super::disk::{self, Change, Committed, Disk, FileView};
 use super::grep;
@@ -12,7 +12,7 @@ use super::plain::{self, Credentials};
 use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
 use crate::proto::{Attr, Ino, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO};
-use axum::body::{Body, Bytes};
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, RawPathParams, Request, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, EXPECT, RANGE,
@@ -557,33 +557,91 @@ pub async fn serve(
     Ok(())
 }
 
-/// Holds room in the server's budget for the body of a request until it is answered. Without room
-/// the body is read and dropped first: a client in the middle of sending it would see its
-/// connection break and not the answer.
+/// Reads the body of a request with room in the server's budget, which it holds until the request
+/// is answered. A body that says its length has room for it before it is read, another one gets
+/// room as it arrives. A sender that is too slow is told so and loses its connection.
 async fn admit(
     State(server): App,
     params: RawPathParams,
     request: Request,
     next: Next,
 ) -> Response {
+    let length = body_length(request.headers());
+    if length <= SMALL_BYTES {
+        return next.run(request).await;
+    }
     let disk = params.iter().find(|(name, _)| *name == "id");
     let disk = disk.map_or("", |(_, id)| id);
-    let length = body_length(request.headers()).min(MAX_COMMIT_BYTES);
-    match server.budget.http.take_soon(disk, length).await {
-        Ok(_room) => next.run(request).await,
-        Err(refusal) => {
-            if !request.headers().contains_key(EXPECT) {
-                let mut body = request.into_body().into_data_stream();
-                let mut read = 0;
-                while let Some(Ok(bytes)) = body.next().await
-                    && read <= MAX_COMMIT_BYTES
-                {
-                    read += bytes.len();
-                }
+    let known = (length != usize::MAX).then_some(length.min(MAX_COMMIT_BYTES));
+    let waits = request.headers().contains_key(EXPECT);
+    let (parts, body) = request.into_parts();
+    let mut body = body.into_data_stream();
+    let mut pace = Pace::new(server.limits.idle);
+    let mut room = Growing::default();
+    let read = async {
+        room.reach(
+            &server.budget.http,
+            disk,
+            known.unwrap_or(0),
+            MAX_COMMIT_BYTES,
+        )
+        .await?;
+        let mut data = Vec::with_capacity(known.unwrap_or(0));
+        while let Some(bytes) = next_bytes(&mut body, &mut pace).await? {
+            let size = data.len() + bytes.len();
+            if size > MAX_COMMIT_BYTES {
+                return Err(refuse(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "the body is over 64 MiB",
+                ));
             }
-            ApiError::from(refusal).into_response()
+            room.reach(&server.budget.http, disk, size, MAX_COMMIT_BYTES)
+                .await?;
+            data.extend_from_slice(&bytes);
+        }
+
+        Ok::<_, ApiError>(data)
+    };
+    match read.await {
+        Ok(data) => next.run(Request::from_parts(parts, data.into())).await,
+        Err(refusal) => {
+            drop(room);
+            if refusal.status == StatusCode::SERVICE_UNAVAILABLE && !(waits && known.is_some()) {
+                drain(&mut body, &mut pace).await;
+            }
+
+            refusal.into_response()
         }
     }
+}
+
+/// Reads and drops the rest of a body that found no room: a client in the middle of sending it
+/// would see its connection break and not the answer.
+async fn drain(body: &mut BodyDataStream, pace: &mut Pace) {
+    let mut read = 0;
+    while read <= MAX_COMMIT_BYTES
+        && let Ok(Some(bytes)) = next_bytes(body, pace).await
+    {
+        read += bytes.len();
+    }
+}
+
+/// The next bytes of a body, None at its end.
+async fn next_bytes(body: &mut BodyDataStream, pace: &mut Pace) -> Api<Option<Bytes>> {
+    let next = pace.wait(body.next()).await;
+    let next = next.ok_or_else(|| {
+        refuse(
+            StatusCode::REQUEST_TIMEOUT,
+            "the body arrives too slowly, try again",
+        )
+    })?;
+    let bytes = next.transpose().map_err(|error| {
+        let why = format!("the body did not arrive: {error}");
+        refuse(StatusCode::BAD_REQUEST, &why)
+    })?;
+    pace.brought(bytes.as_ref().map_or(0, Bytes::len));
+
+    Ok(bytes)
 }
 
 /// Adds the body at the end of a file, in one commit, at the size the file has when the commit

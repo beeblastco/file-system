@@ -865,6 +865,52 @@ fn bodies_wait_for_room_and_are_told_to_slow_down() {
     assert_eq!(other.status, 200, "{}", other.text());
 }
 
+/// An object that does not say how long it is takes room as its bytes arrive, and a sender that
+/// makes almost no progress is told so.
+#[test]
+fn an_object_of_unknown_length_takes_room_as_it_arrives() {
+    use std::io::{Read, Write};
+    let s3 = S3::start_with(&["--max-receive-bytes", "272629760", "--idle-secs", "4"]);
+    s3.disk("d");
+    let key = s3.key("d", json!({}));
+    let url = s3.presign(&key, "PUT", "/d/f", 600);
+    let path = url.strip_prefix(&format!("http://{}", s3.address)).unwrap();
+    let start = || {
+        let mut stream = std::net::TcpStream::connect(&s3.address).unwrap();
+        let head = format!(
+            "PUT {path} HTTP/1.1\r\nhost: {}\r\ntransfer-encoding: chunked\r\n\r\n",
+            s3.address
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(b"3\r\nabc\r\n").unwrap();
+        stream
+    };
+    let status = |stream: &mut std::net::TcpStream| {
+        let mut answer = [0u8; 12];
+        stream.read_exact(&mut answer).unwrap();
+        String::from_utf8_lossy(&answer[9..]).into_owned()
+    };
+    let mut object = start();
+    std::thread::sleep(Duration::from_millis(300));
+    let path = "/v1/disks/d/file?path=/large";
+    let large = vec![1u8; byeol::proto::MAX_COMMIT_BYTES];
+    let put = s3.server.http("PUT", path, Some(&large), &[]);
+    assert_eq!(put.0, 200, "3 bytes took the room of the disk");
+    let rest = vec![b'd'; 20 << 20];
+    for part in rest.chunks(1 << 20) {
+        object.write_all(b"100000\r\n").unwrap();
+        object.write_all(part).unwrap();
+        object.write_all(b"\r\n").unwrap();
+    }
+    object.write_all(b"0\r\n\r\n").unwrap();
+    assert_eq!(status(&mut object), "200");
+    let got = s3.get(&key, "/d/f");
+    assert!(got.body == [&b"abc"[..], &rest].concat());
+
+    let mut slow = start();
+    assert_eq!(status(&mut slow), "400");
+}
+
 /// Downloads that nobody reads hold little of the server's memory: the pieces of an object have
 /// room in `--max-send-bytes` until they are sent.
 #[test]

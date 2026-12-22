@@ -185,8 +185,8 @@ fn a_mount_that_waits_for_room_is_not_taken_for_dead() {
         let ends = Instant::now() + Duration::from_secs(9);
         scope.spawn(move || {
             while Instant::now() < ends {
-                trickle.write_all(&[0u8]).unwrap();
-                std::thread::sleep(Duration::from_millis(500));
+                trickle.write_all(&[0u8; 64 << 10]).unwrap();
+                std::thread::sleep(Duration::from_millis(250));
             }
             trickle.shutdown(std::net::Shutdown::Both).unwrap();
         });
@@ -205,6 +205,124 @@ fn a_mount_that_waits_for_room_is_not_taken_for_dead() {
     });
     drop(hog);
     assert_eq!(held.read(file, 0, 4), [5u8; 4]);
+}
+
+/// A frame that has room and brings a byte now and then loses its connection, and the mount that
+/// waited behind it, recalled meanwhile, commits and keeps its place.
+#[test]
+fn a_frame_that_makes_no_progress_gives_its_room_back() {
+    let server = Harness::start(&["--max-receive-bytes", LEAST, "--idle-secs", "3"]);
+    make(&server, "d");
+    let mut held = server.connect(&server.token("d", true), "held").unwrap();
+    let file = held.commit_create(ROOT_INO, "f", Kind::File);
+    let mut hog = reader(&server, "d", "hog");
+    let full = MAX_COMMIT_BYTES + MIB / 2;
+    hog.write_all(&frame(file, full)[..full / 2]).unwrap();
+    wait_metric(&server, "byeol_receiving_bytes", full as u64);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (server, done) = (&server, &done);
+        let trickle = scope.spawn(move || trickle(hog, done));
+        let joined = scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            server
+                .connect(&server.token("d", true), "other")
+                .map(|_| ())
+        });
+        let watchdog = scope.spawn(move || {
+            let gives_up = Instant::now() + Duration::from_secs(20);
+            while !done.load(Ordering::Relaxed) && Instant::now() < gives_up {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            !done.swap(true, Ordering::Relaxed)
+        });
+        held.commit(vec![write(file, 0, &vec![5u8; 2 * MIB])], true);
+        done.store(true, Ordering::Relaxed);
+        assert!(!watchdog.join().unwrap(), "the slow frame kept its room");
+        assert!(trickle.join().unwrap(), "the slow connection is still open");
+        let (_, recalled, _) = held.pull(0, false);
+        assert!(recalled, "the other mount asked for nothing");
+        held.pull(0, true);
+        assert_eq!(joined.join().unwrap(), Ok(()));
+    });
+    assert_eq!(held.read(file, 0, 4), [5u8; 4]);
+}
+
+/// The same for the body of an upload.
+#[test]
+fn an_upload_that_makes_no_progress_gives_its_room_back() {
+    let server = Harness::start(&["--max-receive-bytes", LEAST, "--idle-secs", "3"]);
+    make(&server, "d");
+    let mut slow = slow_upload(&server, "d", MAX_COMMIT_BYTES);
+    slow.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut answer = [0u8; 12];
+    slow.read_exact(&mut answer)
+        .expect("the slow upload is still open");
+    assert_eq!(&answer, b"HTTP/1.1 408");
+    let (status, _, _) = put(&server, "/v1/disks/d/file?path=/large", MAX_COMMIT_BYTES);
+    assert_eq!(status, 200);
+}
+
+/// An upload that does not say how long it is takes room as its bytes arrive: one that sent little
+/// leaves the disk's room to others, and what it sends is taken up to the usual limit.
+#[test]
+fn an_upload_of_unknown_length_takes_room_as_it_arrives() {
+    let server = Harness::start(&["--max-receive-bytes", LEAST]);
+    make(&server, "d");
+    let chunk = |bytes: &[u8]| {
+        let size = format!("{:x}\r\n", bytes.len());
+        [size.as_bytes(), bytes, b"\r\n"].concat()
+    };
+    let start = |path: &str| {
+        let mut stream = TcpStream::connect(server.admin_address()).unwrap();
+        let head = format!(
+            "PUT /v1/disks/d/file?path={path} HTTP/1.1\r\nhost: byeol\r\n\
+             authorization: Bearer {ADMIN_SECRET}\r\ntransfer-encoding: chunked\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream
+    };
+    let status = |stream: &mut TcpStream| {
+        let mut answer = [0u8; 12];
+        stream.read_exact(&mut answer).unwrap();
+        String::from_utf8_lossy(&answer[9..]).into_owned()
+    };
+    let mut small = start("/small");
+    small.write_all(&chunk(&[1u8; 1000])).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let large = put(&server, "/v1/disks/d/file?path=/large", MAX_COMMIT_BYTES);
+    assert_eq!(large.0, 200, "1,000 bytes took the room of the disk");
+
+    let body: Vec<u8> = (0..5 * MIB).map(|at| (at % 251) as u8).collect();
+    for part in body.chunks(100_000) {
+        small.write_all(&chunk(part)).unwrap();
+    }
+    wait_metric(&server, "byeol_receiving_bytes", 5 * MIB as u64);
+    let refused = put(&server, "/v1/disks/d/file?path=/large", MAX_COMMIT_BYTES);
+    assert_eq!(refused.0, 503, "what arrived has no room");
+    small.write_all(b"0\r\n\r\n").unwrap();
+    assert_eq!(status(&mut small), "200");
+    let (_, read) = server.http("GET", "/v1/disks/d/file?path=/small", None, &[]);
+    assert!(read == [&[1u8; 1000][..], &body].concat());
+
+    let mut over = start("/over");
+    for _ in 0..=MAX_COMMIT_BYTES / MIB {
+        over.write_all(&chunk(&vec![1u8; MIB])).unwrap();
+    }
+    assert_eq!(status(&mut over), "413");
+}
+
+/// Sends a byte now and then until `done`. True when the server ended the connection.
+fn trickle(mut stream: TcpStream, done: &AtomicBool) -> bool {
+    while stream.write_all(&[0u8]).is_ok() {
+        if done.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    true
 }
 
 /// An upload that finds no room waits a little and is told to come back; one to another disk goes

@@ -7,7 +7,7 @@
 //! log without another copy.
 
 use super::admin::components;
-use super::budget::{Pool, Room};
+use super::budget::{Pace, Pool, Room};
 use super::disk::{
     ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation, unsettled,
 };
@@ -1441,19 +1441,23 @@ fn log_ops<'a>(
     (ops, data)
 }
 
-/// Reads on until `frame` holds its first `length` bytes. `alive` is called whenever bytes arrive,
-/// so a slow large frame is not silence.
+/// Reads on until `frame` holds its first `length` bytes, for as long as they keep `pace`. `alive`
+/// is called whenever bytes arrive, so a slow large frame is not silence.
 async fn read_frame(
     stream: &mut (impl AsyncRead + Unpin),
     length: usize,
     frame: &mut Vec<u8>,
+    pace: &mut Pace,
     alive: impl Fn(),
 ) -> io::Result<()> {
     frame.reserve_exact(length.saturating_sub(frame.len()));
     while frame.len() < length {
         let left = (length - frame.len()) as u64;
-        if (&mut *stream).take(left).read_buf(frame).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        let mut rest = (&mut *stream).take(left);
+        let read = pace.wait(rest.read_buf(frame)).await;
+        match read.ok_or(io::ErrorKind::TimedOut)?? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            read => pace.brought(read),
         }
         alive();
     }
@@ -1500,7 +1504,8 @@ async fn talk(
     let hello = async {
         let length = read_length(&mut stream, HELLO_BYTES).await?;
         let length = length.ok_or(io::ErrorKind::UnexpectedEof)?;
-        read_frame(&mut stream, length, &mut frame, || {}).await
+        let mut pace = Pace::new(HELLO_TIMEOUT);
+        read_frame(&mut stream, length, &mut frame, &mut pace, || {}).await
     };
     let Ok(Ok(())) = tokio::time::timeout(HELLO_TIMEOUT, hello).await else {
         return;
@@ -1568,7 +1573,9 @@ async fn talk(
                 };
                 hear();
                 frame.clear();
-                read_frame(&mut stream, length.min(COMMIT_START), &mut frame, hear).await?;
+                let mut pace = Pace::new(idle);
+                let start = length.min(COMMIT_START);
+                read_frame(&mut stream, start, &mut frame, &mut pace, hear).await?;
                 let decoded = decoded_bytes(length, &frame);
                 if decoded > MAX_REQUEST_BYTES {
                     let why = "it takes too much memory once decoded";
@@ -1579,7 +1586,7 @@ async fn talk(
                     hear();
                     session.touch(length >= SHIPPING_FRAME_BYTES)
                 };
-                read_frame(&mut stream, length, &mut frame, alive).await?;
+                read_frame(&mut stream, length, &mut frame, &mut pace, alive).await?;
 
                 Ok(Some(room))
             };

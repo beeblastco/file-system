@@ -6,6 +6,9 @@
 //! mounts to send what they hold; a mount frame is handled without waiting for another request.
 //! So mount frames always get their turn, and with them everything that waits for one.
 //!
+//! Room is held while a request arrives, so a sender has to keep a pace (`Pace`), and a body that
+//! does not say how long it is takes room as it grows (`Growing`).
+//!
 //! Large answers have room of their own (`--max-send-bytes`), from before they are read until they
 //! are sent. No request waits for an answer to go out, so the two never wait for each other; a
 //! client that stops reading loses its connection (`conn::cut_stuck`), and with it the room.
@@ -17,7 +20,7 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The least `--max-receive-bytes`: in each half, room for the largest request on two disks.
@@ -31,6 +34,10 @@ const MAX_ANSWER_BYTES: usize = 32 << 20;
 pub const SMALL_BYTES: usize = 64 << 10;
 /// How long an HTTP request waits for room before it is told to come back.
 const HTTP_WAIT: Duration = Duration::from_secs(5);
+/// What a sender has to bring in every `SLOW_AFTER` the server waits for it, or in `--idle-secs`
+/// when that is less.
+const SLOW_BYTES: usize = 256 << 10;
+const SLOW_AFTER: Duration = Duration::from_secs(30);
 /// The part of a half that one disk may take, when that is room for the largest request.
 const DISK_PART: usize = 8;
 
@@ -54,6 +61,21 @@ pub struct Pool {
 pub struct Room {
     _all: OwnedSemaphorePermit,
     _disk: OwnedSemaphorePermit,
+}
+
+/// Room for a body of unknown length, which grows as its bytes arrive.
+#[derive(Default)]
+pub struct Growing {
+    bytes: usize,
+    rooms: Vec<Room>,
+}
+
+/// How long the server still waits for a sender that brings next to nothing. Only the time spent
+/// waiting for its bytes counts.
+pub struct Pace {
+    brought: usize,
+    left: Duration,
+    window: Duration,
 }
 
 impl Budget {
@@ -113,6 +135,59 @@ impl Pool {
     }
 }
 
+impl Growing {
+    /// Makes room for `bytes` in all, of the `most` the body may take, twice what it had or more.
+    /// Refused as `take_soon` is; what it had before stays until it is dropped.
+    pub async fn reach(
+        &mut self,
+        pool: &Pool,
+        disk: &str,
+        bytes: usize,
+        most: usize,
+    ) -> Result<(), Refusal> {
+        if bytes <= self.bytes.max(SMALL_BYTES) {
+            return Ok(());
+        }
+        let goal = bytes.max(2 * self.bytes).min(most);
+        let more = goal.saturating_sub(self.bytes);
+        self.rooms.extend(pool.take_soon(disk, more).await?);
+        self.bytes = goal;
+
+        Ok(())
+    }
+}
+
+impl Pace {
+    /// The pace of one request, on a server that closes a silent connection after `idle`.
+    pub fn new(idle: Duration) -> Pace {
+        let window = idle.min(SLOW_AFTER);
+
+        Pace {
+            brought: 0,
+            left: window,
+            window: window,
+        }
+    }
+
+    /// Notes that `bytes` came.
+    pub fn brought(&mut self, bytes: usize) {
+        self.brought += bytes;
+        if self.brought >= SLOW_BYTES {
+            self.brought = 0;
+            self.left = self.window;
+        }
+    }
+
+    /// Waits for `next` bytes of the sender. None when it is too slow.
+    pub async fn wait<T>(&mut self, next: impl Future<Output = T>) -> Option<T> {
+        let asked = Instant::now();
+        let came = tokio::time::timeout(self.left, next).await.ok()?;
+        self.left = self.left.saturating_sub(asked.elapsed());
+
+        Some(came)
+    }
+}
+
 /// The memory this process can still get: the machine's, or less when its cgroup or one above it
 /// has a limit, as a container's does. `root` is `/`.
 pub fn available(root: &Path) -> Option<usize> {
@@ -157,6 +232,41 @@ pub fn held(data: Vec<u8>, room: Option<Room>) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sender that brings enough is waited for as long as it takes; one that brings next to
+    /// nothing gets one window in all, however often it brings that.
+    #[tokio::test]
+    async fn a_slow_sender_gets_one_window() {
+        let window = Duration::from_millis(300);
+        let nap = || tokio::time::sleep(window / 10);
+        let mut pace = Pace::new(window);
+        for _ in 0..20 {
+            assert!(pace.wait(nap()).await.is_some());
+            pace.brought(SLOW_BYTES / 3);
+        }
+        let mut naps = 0;
+        while pace.wait(nap()).await.is_some() {
+            pace.brought(1);
+            naps += 1;
+        }
+        assert!((1..10).contains(&naps), "{naps}");
+    }
+
+    /// Room for a body of unknown length doubles, up to the most it may take, and goes at once.
+    #[tokio::test]
+    async fn room_grows_with_what_arrives() {
+        let pool = Pool::new(100 << 20, 40 << 20);
+        let mut room = Growing::default();
+        let mut taken = Vec::new();
+        for mib in [0, 1, 2, 3, 30, 40] {
+            let reached = room.reach(&pool, "d", mib << 20, 40 << 20).await;
+            assert!(reached.is_ok());
+            taken.push(pool.taken() >> 20);
+        }
+        assert_eq!(taken, [0, 1, 2, 4, 30, 40]);
+        drop(room);
+        assert_eq!(pool.taken(), 0);
+    }
 
     /// A container may use what its cgroup lets it, not what the host has.
     #[test]
