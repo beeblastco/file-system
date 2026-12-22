@@ -630,3 +630,45 @@ fn a_rename_puts_no_file_at_an_excluded_prefix() {
     let left = ["/chat", "/chat/k2", "/other", "/other/k1"];
     assert_eq!(paths, left.map(str::to_string).into());
 }
+
+/// A file the API makes without a mode can be used by whoever the disk's root lets write: it
+/// gets the root's read and write bits, in folders made for it too, which take their parent's
+/// mode. A file that exists keeps its own.
+#[test]
+fn a_new_file_takes_its_mode_from_the_root() {
+    let server = Harness::start(&[]);
+    for (disk, root, file, dir) in [
+        ("open", 0o777, 0o666, 0o777),
+        ("usual", 0o755, 0o644, 0o755),
+        ("closed", 0o700, 0o600, 0o700),
+    ] {
+        let made = server.json("PUT", &format!("/v1/disks/{disk}?mode={root}"), None);
+        assert_eq!(made.0, 201);
+        let send = |method: &str, query: &str| {
+            let path = format!("/v1/disks/{disk}/file?path={query}");
+            assert_eq!(
+                server.http(method, &path, Some(b"x"), &[]).0,
+                200,
+                "{query}"
+            );
+        };
+        let mode = |dir: &str, name: &str| {
+            let path = format!("/v1/disks/{disk}/files?path={dir}");
+            let listed = server.json("GET", &path, None).1;
+            let entry = listed["files"].as_array().unwrap().iter();
+            let mut entry = entry.filter(|entry| entry["name"] == name);
+            entry.next().unwrap()["mode"].as_u64().unwrap()
+        };
+        send("PUT", "/put");
+        send("PUT", "/made/for/it");
+        send("POST", "/appended&append=1&create=1");
+        send("PUT", "/asked&mode=384");
+        send("PUT", "/asked");
+        assert_eq!(mode("/", "put"), file, "{disk}");
+        assert_eq!(mode("/", "appended"), file, "{disk}");
+        assert_eq!(mode("/made/for", "it"), file, "{disk}");
+        assert_eq!(mode("/", "made"), dir, "{disk}");
+        assert_eq!(mode("/made", "for"), dir, "{disk}");
+        assert_eq!(mode("/", "asked"), 0o600, "{disk}");
+    }
+}

@@ -20,7 +20,9 @@ def status (errno : Nat) : Nat :=
   else if errno = Errno.EIO then 500
   else 400
 
-def DEFAULT_FILE_MODE : Nat := 420
+/-- The mode of a file the caller names none for: of read and write (`DEFAULT_FILE_MODE`) what the
+disk's root has. -/
+def defaultFileMode (t : Table) : Nat := 438 &&& ((t.get rootIno).map (·.mode)).getD 0
 
 /-- `parent_ops`: creates for the missing directories of `names`, each taking its parent's
 mode, numbered from `nextIno`. Returns the ops, the last directory, whether it is new, and the
@@ -57,7 +59,7 @@ def fileOps (t : Table) (names : List Name) (mode : Option Nat) :
       | .dir => throw Errno.EISDIR
       | .symlink => throw Errno.EINVAL
     | none => throw Errno.ENOENT
-  | none => pure (ops ++ [.create parent name next .file (mode.getD DEFAULT_FILE_MODE) none], next, none)
+  | none => pure (ops ++ [.create parent name next .file (mode.getD (defaultFileMode t)) none], next, none)
 
 def uploadOps (t : Table) (names : List Name) (mode : Option Nat) (data : List Nat) :
     Except Nat (List Op) := do

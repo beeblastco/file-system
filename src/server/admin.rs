@@ -47,7 +47,9 @@ const DEFAULT_TREE_PAGE: usize = 1_000;
 const MAX_TREE_PAGE: usize = 10_000;
 /// The most entries a recursive delete removes in one commit.
 const DELETE_BATCH: usize = 10_000;
-const DEFAULT_FILE_MODE: u32 = 0o644;
+/// Of the bits a new file may have when the caller names no mode, it gets those its disk's root
+/// has: whoever may write in the root may write the file.
+const DEFAULT_FILE_MODE: u32 = 0o666;
 /// How long the `pause-delete` test hook holds a delete after it started, to let a mount try.
 const FAULT_PAUSE: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1938,12 +1940,15 @@ fn file_ops(
     if let Some(ino) = found {
         return Ok((ops, ino, Some(FileView::of(table, ino)?.size)));
     }
+    let root = table
+        .attr(ROOT_INO)
+        .ok_or_else(|| Refusal::new(libc::ENOENT, "the disk has no root"))?;
     ops.push(LogOp::Change(Op::Create {
         parent: parent.ino,
         name: name.clone(),
         ino: parent.next_ino,
         kind: Kind::File,
-        mode: owner.mode.unwrap_or(DEFAULT_FILE_MODE),
+        mode: owner.mode.unwrap_or(DEFAULT_FILE_MODE & root.mode),
         uid: parent.owner.uid,
         gid: parent.owner.gid,
         target: None,
