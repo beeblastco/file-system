@@ -237,9 +237,11 @@ fn a_frame_that_makes_no_progress_gives_its_room_back() {
             !done.swap(true, Ordering::Relaxed)
         });
         held.commit(vec![write(file, 0, &vec![5u8; 2 * MIB])], true);
+        // Before `done`, which ends it: it may hear of its end a little after the commit.
+        let cut = trickle.join().unwrap();
         done.store(true, Ordering::Relaxed);
         assert!(!watchdog.join().unwrap(), "the slow frame kept its room");
-        assert!(trickle.join().unwrap(), "the slow connection is still open");
+        assert!(cut, "the slow connection is still open");
         let (_, recalled, _) = held.pull(0, false);
         assert!(recalled, "the other mount asked for nothing");
         held.pull(0, true);
