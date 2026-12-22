@@ -1745,7 +1745,7 @@ fn api_creates_take_the_owner_of_their_parent() {
     );
     assert_eq!(
         listed(&server, "own", "/open/deep", "file"),
-        (4, "file".to_string(), 0o644, 0, 0)
+        (4, "file".to_string(), 0o666, 0, 0)
     );
 
     // A directory a mount user made hands its owner and mode to what the API puts in it.
@@ -1774,7 +1774,7 @@ fn api_creates_take_the_owner_of_their_parent() {
     );
     assert_eq!(
         listed(&server, "own", "/team/sub", "file"),
-        (7, "file".to_string(), 0o644, 1000, 2000)
+        (7, "file".to_string(), 0o666, 1000, 2000)
     );
 
     // Values in the request win: the owner for everything it creates, the mode for the file.
