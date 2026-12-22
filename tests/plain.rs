@@ -2036,7 +2036,7 @@ fn private_endpoints_are_refused_for_every_scheme() {
         "service_account_key": json!({"disable_oauth": true, "client_email": "", "private_key": "", "private_key_id": ""}).to_string(),
         "account_key": AZURITE_KEY,
     });
-    for store in ["s3://b/p", "gs://b/p", "az://account/container/p"] {
+    for store in ["s3://bucket/p", "gs://bucket/p", "az://account/container/p"] {
         for endpoint in [
             "http://127.0.0.1:9",
             "http://169.254.169.254",

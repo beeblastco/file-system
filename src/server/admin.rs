@@ -1650,12 +1650,14 @@ fn append_ops(
 }
 
 /// The answer when a plain disk's bucket cannot be reached or set up: 413 when it holds more
-/// than a listing takes in, 504 when it was not listed in time, 502 for the rest. The detail is
+/// than a listing takes in, 504 when it was not listed in time, 400 for a config that cannot
+/// be right, 502 for the rest. The detail is
 /// about the bucket and never holds credentials.
 fn bad_bucket(error: anyhow::Error) -> ApiError {
     let status = match error.downcast_ref::<plain::OverCap>() {
         Some(plain::OverCap::Objects(_)) => StatusCode::PAYLOAD_TOO_LARGE,
         Some(plain::OverCap::Time(_)) => StatusCode::GATEWAY_TIMEOUT,
+        None if error.is::<plain::BadConfig>() => StatusCode::BAD_REQUEST,
         None => StatusCode::BAD_GATEWAY,
     };
 

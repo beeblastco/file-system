@@ -842,6 +842,42 @@ fn plain_buckets_reach_public_endpoints_only() {
     );
 }
 
+/// 9b: no field of a bucket moves its requests to another host. The region ends up in the host of
+/// AWS's own endpoint, where `x@<address>/` would make that address the host.
+#[test]
+fn no_bucket_field_names_another_host() {
+    let near = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    near.set_nonblocking(true).unwrap();
+    let port = near.local_addr().unwrap().port();
+    let region = format!("x@127.0.0.1:{port}/v1/disks?");
+    let keys = serde_json::json!({ "access_key_id": "id", "secret_access_key": "secret",
+        "account_key": "a2V5", "service_account_key": "{}" });
+    let bucket = |store: &str, region: Option<&str>| serde_json::json!({ "store": store, "region": region, "credentials": keys });
+    let strict = Running::start(&[]);
+    for (index, config) in [
+        bucket("s3://bucket/p", Some(&region)),
+        bucket("s3://bucket/p", Some("")),
+        bucket("s3://bucket/p", Some("EU-West-1")),
+        bucket("s3://bucket/p", Some(&"a".repeat(33))),
+        bucket("s3://b!cket/p", Some("eu-west-1")),
+        bucket("s3://..bucket/p", Some("eu-west-1")),
+        bucket("gs://b!cket/p", None),
+        bucket("az://acc.ount/container/p", None),
+        bucket("az://account/cont!ainer/p", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for kind in ["plain", "import"] {
+            let mut body = serde_json::json!({});
+            body[kind] = config.clone();
+            let (status, said) = strict.http("PUT", &format!("/v1/disks/d{index}"), Some(body));
+            assert_eq!(status, 400, "{kind} {config}: {said}");
+            assert!(near.accept().is_err(), "{kind} {config} reached this host");
+        }
+    }
+}
+
 /// 11: built without the `faults` feature, the binary holds no `BYEOL_FAULT` hook to set.
 #[test]
 #[cfg_attr(feature = "faults", ignore = "the faults feature builds the hooks in")]

@@ -33,7 +33,10 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential};
 use object_store::azure::{AzureCredential, MicrosoftAzureBuilder};
-use object_store::client::{ClientOptions, HttpClient, HttpConnector, HttpRequestBody};
+use object_store::client::{
+    ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
+    HttpRequestBody, HttpResponse, HttpService,
+};
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
@@ -173,6 +176,18 @@ pub struct ListingCaps {
     pub objects: usize,
     pub time: Duration,
 }
+
+/// A bucket config that names no bucket there could be; nothing was sent.
+#[derive(Debug)]
+pub struct BadConfig(String);
+
+impl std::fmt::Display for BadConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for BadConfig {}
 
 /// A listing that was given up because it went over `ListingCaps`.
 #[derive(Debug)]
@@ -1426,6 +1441,54 @@ fn bookkeep(disk: &Disk, ops: Vec<LogOp>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses a region or a name in the store that is none: they become part of URLs and hosts.
+fn check_names(config: &Config, url: &url::Url) -> anyhow::Result<()> {
+    let bad = |what: &str| Err(BadConfig(what.to_string()).into());
+    if config
+        .region
+        .as_deref()
+        .is_some_and(|region| !is_region(region))
+    {
+        return bad("region is 1 to 32 of a-z, 0-9 and -");
+    }
+    let host = url.host_str().unwrap_or_default();
+    let container = url.path().trim_matches('/').split('/').next();
+    let container = container.unwrap_or_default();
+    match url.scheme() {
+        "s3" if !is_bucket(host, 63) => bad("the store names no valid bucket"),
+        "gs" if !is_bucket(host, 222) => bad("the store names no valid bucket"),
+        "az" if !is_bucket(host, 24) || !host.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
+            bad("the store names no valid storage account")
+        }
+        "az" if !is_bucket(container.trim_start_matches('$'), 63) => {
+            bad("the store names no valid container: use az://account/container/prefix")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// True for a bucket name: 3 to `most` of `a-z 0-9 . _ -`, a letter or digit at both ends and no
+/// two dots in a row.
+fn is_bucket(name: &str, most: usize) -> bool {
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = name.as_bytes();
+
+    (3..=most).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| plain(*byte) || b"._-".contains(byte))
+        && [bytes[0], bytes[bytes.len() - 1]].into_iter().all(plain)
+        && !name.contains("..")
+}
+
+/// True for a region: 1 to 32 of `a-z 0-9 -`.
+fn is_region(region: &str) -> bool {
+    (1..=32).contains(&region.len())
+        && region
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
 /// The region an `s3://` bucket names in `x-amz-bucket-region` when asked with a HEAD, signed
 /// for the default region when there are keys. None when it names none, as some S3-compatible
 /// stores do.
@@ -1455,12 +1518,7 @@ async fn bucket_region(
         .headers()
         .get("x-amz-bucket-region")
         .and_then(|value| value.to_str().ok())
-        .filter(|region| {
-            (1..=32).contains(&region.len())
-                && region
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        });
+        .filter(|region| is_region(region));
 
     Ok(region.map(str::to_string))
 }
@@ -1553,6 +1611,7 @@ fn connect(
     let url = url::Url::parse(&config.store).context("the store is not a URL")?;
     let expires_at = credentials.and_then(|credentials| credentials.expires_at);
     let secrets = credentials.map_or_else(Vec::new, Credentials::secrets);
+    check_names(config, &url)?;
     if config.anonymous && credentials.is_some() {
         bail!("an anonymous bucket takes no credentials");
     }
@@ -2603,9 +2662,39 @@ impl HttpConnector for NoRedirects {
                 source: Box::new(error),
             })?;
 
-        Ok(HttpClient::new(client))
+        Ok(match self.private {
+            true => HttpClient::new(client),
+            false => HttpClient::new(PublicHosts(client)),
+        })
     }
 }
+
+/// A client that sends nothing to a private address its URL gives as an IP: those skip the
+/// resolver. It looks at the URL of each request, whatever that was put together from.
+#[derive(Debug)]
+struct PublicHosts(reqwest::Client);
+
+#[async_trait::async_trait]
+impl HttpService for PublicHosts {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        refuse_private_literal(&request.uri().to_string())
+            .map_err(|error| HttpError::new(HttpErrorKind::Unknown, Refused(error.to_string())))?;
+
+        HttpService::call(&self.0, request).await
+    }
+}
+
+/// Why `PublicHosts` sent nothing.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for Refused {}
 
 /// Resolves bucket hosts to public addresses only, at every connect, so a name that later
 /// resolves to this host, its network or a metadata service is refused then.
@@ -2662,9 +2751,9 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// Refuses an endpoint whose host is a non-public IP address: those skip the resolver.
-fn refuse_private_literal(endpoint: &str) -> anyhow::Result<()> {
-    let url = url::Url::parse(endpoint).context("the endpoint is not a URL")?;
+/// Refuses a URL whose host is a non-public IP address: those skip the resolver.
+fn refuse_private_literal(url: &str) -> anyhow::Result<()> {
+    let url = url::Url::parse(url).context("the endpoint is not a URL")?;
     let ip = match url.host() {
         Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4),
         Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6),
@@ -2697,6 +2786,29 @@ mod tests {
         assert!(part <= MAX_PART_BYTES);
         assert_eq!(part_bytes(u64::MAX / 2), MAX_PART_BYTES);
         assert_eq!((UPLOAD_BUFFER_BYTES / part).max(1), 1);
+    }
+
+    /// The check is on the URL a request goes to, however the address in it is written.
+    #[tokio::test]
+    async fn no_request_goes_to_a_private_literal() {
+        let connector = NoRedirects {
+            http: true,
+            private: false,
+        };
+        let client = connector.connect(&ClientOptions::new()).unwrap();
+        for url in [
+            "http://127.0.0.1:9/b",
+            "http://x@127.0.0.1:9/b",
+            "http://2130706433:9/b",
+            "http://0x7f.1:9/b",
+            "http://[::ffff:127.0.0.1]:9/b",
+        ] {
+            let request = axum::http::Request::get(url);
+            let request = request.body(HttpRequestBody::from(Vec::new())).unwrap();
+            let error = client.execute(request).await.unwrap_err();
+            let said = format!("{:?}", error.source());
+            assert!(said.contains("not a public address"), "{url}: {said}");
+        }
     }
 
     #[test]
