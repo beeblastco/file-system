@@ -324,6 +324,16 @@ theorem inv_poll {s : Leases} (inv : Inv s) (c conn now : Nat) : Inv (s.poll c c
         rw [hy, ← hx, hxc]
       · exact i2
 
+theorem inv_shipped {s : Leases} (inv : Inv s) (c now : Nat) : Inv (s.shipped c now) := by
+  have inv := inv_renewed inv c now
+  unfold Leases.shipped
+  simp only
+  split
+  · split
+    · exact inv_congr inv rfl rfl
+    · exact inv
+  · exact inv
+
 theorem inv_step (parent : Nat → Option Nat) {s : Leases} (inv : Inv s) (i : Input) :
     Inv (step parent s i) := by
   cases i with
@@ -340,9 +350,10 @@ theorem inv_step (parent : Nat → Option Nat) {s : Leases} (inv : Inv s) (i : I
   | answerFlush c conn f now => exact inv_answerFlush inv c conn f now
   | unflushed f now => exact inv_unflushed inv f now
   | guard on => exact fun h hh => inv h hh
-  | shipped c now =>
-    have inv := inv_renewed inv c now
-    simp only [step]; unfold Leases.shipped
+  | shipped c now => exact inv_shipped inv c now
+  | stalled c now =>
+    have inv := inv_shipped inv c now
+    simp only [step]; unfold Leases.stalled
     simp only
     split
     · split

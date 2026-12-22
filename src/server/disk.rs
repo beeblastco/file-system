@@ -2297,6 +2297,16 @@ impl Disk {
         }
     }
 
+    /// Notes that this server keeps a commit of a writer waiting, see `LeaseTable::stalled`.
+    pub fn stalled(&self, client_id: &str, connection: u64) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        state.leases.touch(client_id, connection, now);
+        if state.leases.writes(client_id, connection) {
+            state.leases.stalled(client_id, now);
+        }
+    }
+
     /// The sum of all file sizes and the number of inodes in the head's tree.
     pub fn usage(&self) -> (u64, u64) {
         let state = self.lock();

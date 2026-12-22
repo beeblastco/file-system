@@ -744,6 +744,15 @@ impl LeaseTable {
         }
     }
 
+    /// Notes that the server keeps a commit of `client` waiting for memory. That is no time the
+    /// client took: a flush it owes and a recall of its whole lease count from now on.
+    pub fn stalled(&mut self, client: &str, now: Instant) {
+        self.shipped(client, now);
+        if self.whole.as_deref() == Some(client) && self.recall_deadline.is_some() {
+            self.recall_deadline = Some((now, now + GRACE));
+        }
+    }
+
     /// Takes out writers gone for the grace or owing a flush for too long, and a recalled holder
     /// past its deadline. The commit path calls it, so their commits are refused at once.
     pub fn tick(&mut self, now: Instant) {
@@ -1397,6 +1406,28 @@ mod tests {
             let kept = leases.writes("b", 2);
             assert_eq!(kept, now < start + SHIP_LIMIT, "at {second} s");
         }
+    }
+
+    #[test]
+    fn a_holder_the_server_keeps_waiting_loses_no_time() {
+        let start = Instant::now();
+        let at = |secs: u64| start + SECOND * secs as u32;
+        let mut leases = LeaseTable::default();
+        leases.join("a", 1, Resume::Nothing, false, WriteMode::Auto, start);
+        assert!(leases.recall(start).is_some());
+        for secs in 1..=60 {
+            leases.touch("a", 1, at(secs));
+            leases.stalled("a", at(secs));
+            assert!(leases.recall(at(secs)).is_some(), "passed over at {secs} s");
+        }
+        leases.touch("a", 1, at(64));
+        assert!(leases.recall(at(64)).is_some());
+        leases.touch("a", 1, at(65));
+        assert_eq!(
+            leases.recall(at(65)),
+            None,
+            "it has the usual time after that"
+        );
     }
 
     #[test]

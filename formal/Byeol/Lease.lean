@@ -156,6 +156,14 @@ def shipped (s : Leases) (c now : Nat) : Leases :=
     if h = c then { s with recallDeadline := some (r, max d (min (now + GRACE) (r + SHIP_LIMIT))) } else s
   | _, _ => s
 
+/-- `stalled`: the server keeps a commit of `c` waiting for memory, so the recall of its whole
+lease counts from now on. -/
+def stalled (s : Leases) (c now : Nat) : Leases :=
+  let s := s.shipped c now
+  match s.whole, s.recallDeadline with
+  | some h, some _ => if h = c then { s with recallDeadline := some (now, now + GRACE) } else s
+  | _, _ => s
+
 def share (s : Leases) (c conn now : Nat) : Leases :=
   if s.whole = some c ∧ s.writes c conn then
     { s with whole := none, recalled := false, recallDeadline := none, otherAt := some now }
@@ -311,6 +319,8 @@ inductive Input where
   | guard (on : Bool)
   /-- A commit of `c` went in (`Disk::apply`), or bytes of a large commit frame arrived. -/
   | shipped (c now : Nat)
+  /-- A commit frame of `c` waits for room in the server's budget (`Session::room`). -/
+  | stalled (c now : Nat)
   /-- The commit path's `tick`: the expiry every commit runs first. -/
   | tick (now : Nat)
   /-- An operator takes everything `c` holds away (`LeaseTable::evict`, `POST .../leases/release`). -/
@@ -332,6 +342,7 @@ def step (parent : Nat → Option Nat) (s : Leases) : Input → Leases
   | .unflushed f now => (s.unflushed f now).1
   | .guard on => { s with guarded := on }
   | .shipped c now => s.shipped c now
+  | .stalled c now => s.stalled c now
   | .tick now => s.expire now
   | .evict c now => if (s.find c).isSome then s.remove c now else s
 

@@ -4,6 +4,7 @@
 
 mod admin;
 mod archive;
+mod budget;
 mod cache;
 mod changes;
 mod conn;
@@ -26,6 +27,7 @@ mod table;
 
 use crate::proto::{MIN_SECRET_BYTES, parse_version};
 use anyhow::{Context, bail};
+use budget::Budget;
 use cache::SegCache;
 use disk::{Disk, Shared};
 use futures_util::StreamExt;
@@ -72,7 +74,8 @@ const DEFAULT_MAX_HANDSHAKES_PER_IP: &str = "16";
 const DEFAULT_TRASH_DAYS: &str = "7";
 /// 24 hours, the life of a mount token Broods mints.
 const DEFAULT_MAX_TOKEN_LIFE: &str = "86400";
-const FLAGS: [&str; 32] = [
+const FLAGS: [&str; 33] = [
+    "max-receive-bytes",
     "max-snapshots",
     "listing-secs",
     "max-listed-objects",
@@ -118,7 +121,7 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
 [--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--listing-secs <n>] [--max-listed-objects <n>] [--max-connections <n>] [--max-disk-connections <n>] \
-[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--max-snapshots <n>] [--min-client-version <x.y.z>] [--warn-client-version <x.y.z>] [--sse-kms-key <kms key id or arn>] [--sts-endpoint <url>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
+[--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--max-receive-bytes <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--max-snapshots <n>] [--min-client-version <x.y.z>] [--warn-client-version <x.y.z>] [--sse-kms-key <kms key id or arn>] [--sts-endpoint <url>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
 secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
 
 /// Everything one server process holds: its secrets and the disks it has opened. `known` is
@@ -126,6 +129,8 @@ secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PR
 /// `labels` holds the label of every known disk that has one.
 pub struct Server {
     admin_secret: Zeroizing<Vec<u8>>,
+    /// Room for large requests while they arrive.
+    budget: Budget,
     /// Mount connections open now, Hello finished or not.
     connections: AtomicUsize,
     /// Connections that have not finished Hello, by peer address.
@@ -187,6 +192,7 @@ struct Config {
     evict_after: u64,
     trash_days: u64,
     max_token_life: u64,
+    max_receive_bytes: usize,
     listing: plain::ListingCaps,
     max_snapshots: u64,
     allow_file_plain: bool,
@@ -396,6 +402,7 @@ impl Server {
         let server = metrics::ServerSample {
             connections: self.connections.load(std::sync::atomic::Ordering::SeqCst) as u64,
             open_disks: open.len() as u64,
+            receiving_bytes: self.budget.taken() as u64,
             data_dir_free_bytes: disk::free_bytes(&self.shared.data_dir).unwrap_or(0),
         };
 
@@ -657,6 +664,14 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             as usize,
     };
 
+    let max_receive_bytes = match values.get("max-receive-bytes") {
+        Some(_) => number("max-receive-bytes", "0")? as usize,
+        None => budget::default_bytes(),
+    };
+    if max_receive_bytes < budget::LEAST_BYTES {
+        bail!("--max-receive-bytes is at least {}", budget::LEAST_BYTES);
+    }
+
     let version = |name: &str| match values.get(name) {
         Some(text) => parse_version(text)
             .map(Some)
@@ -677,6 +692,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Config> {
         evict_after: number("evict-after-secs", DEFAULT_EVICT_AFTER_SECS)?,
         trash_days: number("trash-days", DEFAULT_TRASH_DAYS)?,
         max_token_life: number("max-token-life", DEFAULT_MAX_TOKEN_LIFE)?,
+        max_receive_bytes: max_receive_bytes,
         max_snapshots: number("max-snapshots", "0")?,
         listing: plain::ListingCaps {
             objects: number("max-listed-objects", DEFAULT_MAX_LISTED_OBJECTS)? as usize,
@@ -780,6 +796,7 @@ async fn run(
         .filter_map(|prefix| prefix.filename().map(str::to_string));
     let server = Arc::new(Server {
         admin_secret: admin_secret,
+        budget: Budget::new(config.max_receive_bytes),
         connections: AtomicUsize::new(0),
         handshakes: Mutex::new(conn::Handshakes::default()),
         limits: config.limits,

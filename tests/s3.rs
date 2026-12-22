@@ -814,3 +814,53 @@ fn reserved_keys_are_not_read() {
     let copied = s3.call(&key, "PUT", "/kept/copy", &[], &source, b"");
     assert_eq!(copied.status, 403, "{}", copied.text());
 }
+
+/// A body the server holds takes room in `--max-receive-bytes`, an XML one too. Without room the
+/// request is told to slow down, also when its whole body is on the way; a form upload, which the
+/// S3 layer would hold whole, is not taken.
+#[test]
+fn bodies_wait_for_room_and_are_told_to_slow_down() {
+    use std::io::Write;
+    let s3 = S3::start_with(&["--max-receive-bytes", "272629760"]);
+    s3.disk("full");
+    s3.disk("free");
+    let full = s3.key("full", json!({}));
+    let free = s3.key("free", json!({}));
+    let form = b"--b\r\ncontent-disposition: form-data; name=\"key\"\r\n\r\nf\r\n\
+        --b\r\ncontent-disposition: form-data; name=\"file\"\r\n\r\nx\r\n--b--\r\n";
+    let kind = [("content-type", "multipart/form-data; boundary=b")];
+    let posted = s3.call(&full, "POST", "/full", &[], &kind, form);
+    assert_eq!(posted.status, 400, "{}", posted.text());
+
+    let mut slow = std::net::TcpStream::connect(s3.server.admin_address()).unwrap();
+    let length = byeol::proto::MAX_COMMIT_BYTES + (1 << 20) - 1;
+    let head = format!(
+        "PUT /v1/disks/full/file?path=/slow HTTP/1.1\r\nhost: byeol\r\nauthorization: Bearer {}\r\n\
+         content-length: {length}\r\n\r\n",
+        common::ADMIN_SECRET
+    );
+    slow.write_all(head.as_bytes()).unwrap();
+    slow.write_all(&[1u8; 4096]).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let small = s3.call(&full, "PUT", "/full/small", &[], &[], &[1u8; 4096]);
+    assert_eq!(small.status, 200, "{}", small.text());
+    let put = s3.call(&full, "PUT", "/full/f", &[], &[], &vec![1u8; 8 << 20]);
+    assert_eq!(put.status, 503, "{}", put.text());
+    assert_eq!(put.header("retry-after"), Some("1"));
+    assert!(put.text().contains("SlowDown"), "{}", put.text());
+    let xml = format!(
+        "<Delete>{}</Delete>",
+        "<Object><Key>small</Key></Object>".repeat(70_000)
+    );
+    let deleted = s3.call(
+        &full,
+        "POST",
+        "/full",
+        &[("delete", "")],
+        &[],
+        xml.as_bytes(),
+    );
+    assert_eq!(deleted.status, 503, "{}", deleted.text());
+    let other = s3.call(&free, "PUT", "/free/f", &[], &[], &vec![1u8; 20 << 20]);
+    assert_eq!(other.status, 200, "{}", other.text());
+}

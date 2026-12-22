@@ -2,7 +2,10 @@
 //! with access keys made per disk through the admin API. Writes commit the way the file API's do,
 //! so mounts see them at once and quotas, exclude prefixes and read-only keys apply.
 
-use super::admin::{ApiError, OwnerQuery, existing, now_ns, parent_ops, upload_ops, version_of};
+use super::admin::{
+    ApiError, OwnerQuery, body_length, existing, now_ns, parent_ops, upload_ops, version_of,
+};
+use super::budget::SMALL_BYTES;
 use super::conn::Admission;
 use super::disk::{Change, Disk, FileView, KEY_SESSION_PREFIX, Revocation};
 use super::table::{LogOp, Refusal, Table, check_name};
@@ -11,7 +14,8 @@ use crate::proto::{Attr, Ino, Kind, Op, ROOT_INO, kid, unix_now};
 use anyhow::{Context, bail};
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -24,6 +28,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{S3Auth, SecretKey};
 use s3s::checksum::ChecksumHasher;
+use s3s::config::{S3Config, StaticConfigProvider};
 use s3s::crypto::{Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256 as Sha256Sum};
 use s3s::dto::{self, ETag, ETagCondition, StreamingBlob, Timestamp};
 use s3s::host::{S3Host, VirtualHost};
@@ -265,6 +270,8 @@ impl S3Host for Domain {
 
 #[async_trait::async_trait]
 impl S3Access for Endpoint {
+    /// Lets a signed request go on, with room in the server's budget for what is held of its body
+    /// at once. The room stays with the request until it is answered.
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
         let credentials = cx.credentials().ok_or_else(|| {
             s3_error!(AccessDenied, "sign requests with an access key of the disk")
@@ -281,7 +288,13 @@ impl S3Access for Endpoint {
             None => return Err(s3_error!(AccessDenied, "the key's disk is gone")),
         };
 
-        admits(&key, bucket, write, unix_now(), &revocation).map_err(denied)
+        admits(&key, bucket, write, unix_now(), &revocation).map_err(denied)?;
+        let held = body_length(cx.headers()).min(CHUNK + SMALL_BYTES);
+        let room = self.server.budget.http.take_soon(&key.disk, held).await;
+        cx.extensions_mut()
+            .insert(room.map_err(refused)?.map(Arc::new));
+
+        Ok(())
     }
 }
 
@@ -1318,6 +1331,10 @@ pub(super) async fn serve(
     builder.set_auth(endpoint.clone());
     builder.set_access(endpoint);
     builder.set_validation(DiskIds);
+    let mut config = S3Config::default();
+    config.xml_max_body_size = CHUNK;
+    config.form_max_fields_size = 0;
+    builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(config))));
     if let Some(domain) = domain {
         builder.set_host(Domain(domain));
     }
@@ -1704,7 +1721,14 @@ fn refused(refusal: Refusal) -> S3Error {
         _ => S3ErrorCode::InternalError,
     };
 
-    S3Error::with_message(code, refusal.message)
+    let slow_down = code == S3ErrorCode::SlowDown;
+    let mut error = S3Error::with_message(code, refusal.message);
+    if slow_down {
+        let soon = HeaderValue::from_static("1");
+        error.set_headers(HeaderMap::from_iter([(RETRY_AFTER, soon)]));
+    }
+
+    error
 }
 
 /// The table a read looks at: the head, or the checkpoint a `versionId` names.

@@ -175,6 +175,18 @@ theorem sub_step (parent : Nat → Option Nat) (s : Leases) (i : Input)
     split
     · split <;> exact sub_same _ _ rfl
     · exact sub_same _ _ rfl
+  | stalled c now =>
+    have same : (s.shipped c now).delegs = s.delegs := by
+      unfold Leases.shipped
+      simp only
+      split
+      · split <;> rfl
+      · rfl
+    simp only [step]; unfold Leases.stalled
+    simp only
+    split
+    · split <;> exact sub_same _ _ same
+    · exact sub_same _ _ same
   | tick now => exact Leases.sub_expire s now
   | evict c now => simp only [step]; split
                    · exact Leases.sub_remove s c now
@@ -497,6 +509,21 @@ theorem dl_shipped {s : Leases} (h : DlOk s.recallDeadline) (c now : Nat) :
     · exact h
   · exact h
 
+theorem dl_stalled {s : Leases} (h : DlOk s.recallDeadline) (c now : Nat) :
+    DlOk (s.stalled c now).recallDeadline := by
+  have h := dl_shipped h c now
+  unfold stalled
+  simp only
+  split
+  · split
+    · intro r' d' e
+      simp only [Option.some.injEq, Prod.mk.injEq] at e
+      obtain ⟨rfl, rfl⟩ := e
+      simp only [GRACE, SHIP_LIMIT]
+      omega
+    · exact h
+  · exact h
+
 theorem dl_admit {s : Leases} (h : DlOk s.recallDeadline) (c conn : Nat) (r : Resume) (now : Nat) :
     DlOk (s.admit c conn r now).1.recallDeadline := by
   unfold admit
@@ -561,6 +588,7 @@ theorem dl_step (parent : Nat → Option Nat) {s : Leases} (h : DlOk s.recallDea
     exact dl_removeAll (dl_expire h now) _ _
   | guard on => exact h
   | shipped c now => exact dl_shipped h c now
+  | stalled c now => exact dl_stalled h c now
   | tick now => exact dl_expire h now
   | evict c now => simp only [step]; split
                    · exact dl_remove h c now
@@ -575,7 +603,7 @@ theorem dl_run (parent : Nat → Option Nat) (inputs : List Input) :
   | nil => intro s h; exact h
   | cons i rest ih => intro s h; exact ih _ (dl_step parent h i)
 
-/-- Over any run, a holder recalled at `r` has lost the whole lease by `r + SHIP_LIMIT`, alive
+/-- Over any run, a holder recalled at `r`, or last kept waiting by the server at `r`, has lost the whole lease by `r + SHIP_LIMIT`, alive
 and shipping or not: the commit path's expiry takes it, and its commits are refused. -/
 theorem recalled_holder_bounded (parent : Nat → Option Nat) (inputs : List Input) {h r d now : Nat}
     (hw : (run parent inputs).whole = some h) (hd : (run parent inputs).recallDeadline = some (r, d))

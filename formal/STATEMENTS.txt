@@ -1,4 +1,4 @@
-AUDIT PASSED: 4514 declarations, 2045 theorems, standard axioms only
+AUDIT PASSED: 4537 declarations, 2059 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];

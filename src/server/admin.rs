@@ -12,9 +12,10 @@ use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
 use crate::proto::{Attr, Ino, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO};
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, RawPathParams, Request, State};
 use axum::http::header::{
-    ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, EXPECT, RANGE,
+    RETRY_AFTER, TRANSFER_ENCODING,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -372,7 +373,13 @@ impl From<Refusal> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(self.body)).into_response()
+        let mut response = (self.status, Json(self.body)).into_response();
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            let soon = HeaderValue::from_static("1");
+            response.headers_mut().insert(RETRY_AFTER, soon);
+        }
+
+        response
     }
 }
 
@@ -535,6 +542,35 @@ pub async fn serve(
     }
 
     Ok(())
+}
+
+/// Holds room in the server's budget for the body of a request until it is answered. Without room
+/// the body is read and dropped first: a client in the middle of sending it would see its
+/// connection break and not the answer.
+async fn admit(
+    State(server): App,
+    params: RawPathParams,
+    request: Request,
+    next: Next,
+) -> Response {
+    let disk = params.iter().find(|(name, _)| *name == "id");
+    let disk = disk.map_or("", |(_, id)| id);
+    let length = body_length(request.headers()).min(MAX_COMMIT_BYTES);
+    match server.budget.http.take_soon(disk, length).await {
+        Ok(_room) => next.run(request).await,
+        Err(refusal) => {
+            if !request.headers().contains_key(EXPECT) {
+                let mut body = request.into_body().into_data_stream();
+                let mut read = 0;
+                while let Some(Ok(bytes)) = body.next().await
+                    && read <= MAX_COMMIT_BYTES
+                {
+                    read += bytes.len();
+                }
+            }
+            ApiError::from(refusal).into_response()
+        }
+    }
 }
 
 /// Adds the body at the end of a file, in one commit, at the size the file has when the commit
@@ -1568,6 +1604,7 @@ fn router(server: Arc<Server>) -> Router {
             post(restore_snapshot),
         )
         .layer(DefaultBodyLimit::max(MAX_COMMIT_BYTES))
+        .layer(axum::middleware::from_fn_with_state(server.clone(), admit))
         .layer(axum::middleware::from_fn_with_state(
             server.clone(),
             authorize,
@@ -2281,6 +2318,17 @@ fn read_cursor(text: &str) -> Api<Vec<Vec<u8>>> {
         .split(|byte| *byte == b'/')
         .map(<[u8]>::to_vec)
         .collect())
+}
+
+/// How long the body of a request with `headers` says it is: without end when it is chunked.
+pub(super) fn body_length(headers: &HeaderMap) -> usize {
+    let length = headers.get(CONTENT_LENGTH);
+    let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
+
+    length.unwrap_or(match headers.contains_key(TRANSFER_ENCODING) {
+        true => usize::MAX,
+        false => 0,
+    })
 }
 
 fn refuse(status: StatusCode, message: &str) -> ApiError {

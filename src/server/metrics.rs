@@ -44,6 +44,7 @@ pub struct DiskSample<'a> {
 pub struct ServerSample {
     pub connections: u64,
     pub open_disks: u64,
+    pub receiving_bytes: u64,
     pub data_dir_free_bytes: u64,
 }
 
@@ -74,6 +75,12 @@ pub fn render(server: &ServerSample, disks: &[DiskSample]) -> String {
         "byeol_open_disks",
         "Disks open in this server.",
         server.open_disks,
+    );
+    gauge(
+        &mut out,
+        "byeol_receiving_bytes",
+        "Bytes of --max-receive-bytes that large requests have now.",
+        server.receiving_bytes,
     );
     gauge(
         &mut out,

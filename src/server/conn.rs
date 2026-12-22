@@ -7,6 +7,7 @@
 //! log without another copy.
 
 use super::admin::components;
+use super::budget::Room;
 use super::disk::{
     ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation, unsettled,
 };
@@ -39,7 +40,6 @@ use tokio_rustls::TlsAcceptor;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const HELLO_BYTES: usize = 64 << 10;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-const KEPT_BUFFER_BYTES: usize = MAX_COMMIT_BYTES + (1 << 20);
 /// Entries in one page of a listing: a name is at most 255 bytes, so a page stays a few MiB.
 const LIST_PAGE: usize = 10_000;
 const MAX_CLIENT_ID_BYTES: usize = 128;
@@ -48,15 +48,14 @@ const MAX_NODES: usize = 50_000;
 const MAX_READ_BYTES: u32 = MAX_COMMIT_BYTES as u32;
 /// The largest frame a client may send after Hello: a full commit and room for its ops. The
 /// client keeps every commit below `MAX_COMMIT_BYTES` (client/shared.rs).
-const MAX_REQUEST_BYTES: usize = MAX_COMMIT_BYTES + (1 << 20);
-/// A frame's buffer grows by at most this much ahead of the bytes that arrived, so a declared
-/// length costs nothing until it is sent.
-const RESERVE_STEP: usize = 64 << 10;
+pub(super) const MAX_REQUEST_BYTES: usize = MAX_COMMIT_BYTES + (1 << 20);
 /// A frame at least this large is a commit on its way: while its bytes arrive, a recalled
 /// holder of the whole lease counts as shipping. Pulls and reads are far smaller.
 const SHIPPING_FRAME_BYTES: usize = 64 << 10;
 /// How long after its token expires or is revoked a connection may still send requests.
 pub const TOKEN_GRACE: Duration = Duration::from_secs(5);
+/// How often a mount whose frame waits for room is noted as alive.
+const STALL_POLL: Duration = Duration::from_secs(1);
 /// How long a frame the client did not ask for may take to send: a `Notify`, or the last frame
 /// to a client whose token expired. A client that stops reading cannot keep the connection.
 const UNASKED_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -314,6 +313,24 @@ impl Session {
     /// True when the token may reach `ino`: always without a root, else when it is inside.
     fn reaches(&self, table: &Table, ino: Ino) -> bool {
         self.root.is_none_or(|root| table.inside(ino, root))
+    }
+
+    /// Waits for room for a frame of `length` bytes. The mount cannot say anything meanwhile, so
+    /// `alive` is called and no deadline of its writer runs.
+    async fn room(&self, server: &Server, length: usize, alive: impl Fn()) -> Option<Room> {
+        let taking = server.budget.mounts.take(&self.disk.id, length);
+        tokio::pin!(taking);
+        loop {
+            tokio::select! {
+                room = &mut taking => return room,
+                _ = tokio::time::sleep(STALL_POLL) => {
+                    alive();
+                    if self.write {
+                        self.disk.stalled(&self.client_id, self.connection);
+                    }
+                }
+            }
+        }
     }
 
     /// Tells the disk that this writer is alive, and with `shipping` that it is sending a commit.
@@ -1351,18 +1368,35 @@ fn log_ops<'a>(
     (ops, data)
 }
 
-/// Reads one frame of at most `limit` bytes into `frame`. False when the peer closed between
-/// frames. `alive` is called with the frame's length whenever bytes arrive, so a slow large
-/// frame is not silence.
+/// Reads the `length` bytes of a frame into `frame`. `alive` is called whenever bytes arrive, so
+/// a slow large frame is not silence.
 async fn read_frame(
     stream: &mut (impl AsyncRead + Unpin),
-    limit: usize,
+    length: usize,
     frame: &mut Vec<u8>,
-    alive: impl Fn(usize),
-) -> io::Result<bool> {
+    alive: impl Fn(),
+) -> io::Result<()> {
+    frame.clear();
+    frame.reserve_exact(length);
+    while frame.len() < length {
+        let left = (length - frame.len()) as u64;
+        if (&mut *stream).take(left).read_buf(frame).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        alive();
+    }
+
+    Ok(())
+}
+
+/// Reads the length of the next frame, at most `limit`. None when the peer closed between frames.
+async fn read_length(
+    stream: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> io::Result<Option<usize>> {
     let mut length = [0u8; 4];
     match stream.read_exact(&mut length).await {
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         other => other?,
     };
     let length = u32::from_le_bytes(length) as usize;
@@ -1372,17 +1406,8 @@ async fn read_frame(
             "frame is over the limit",
         ));
     }
-    frame.clear();
-    frame.reserve(length.min(RESERVE_STEP));
-    while frame.len() < length {
-        let left = (length - frame.len()) as u64;
-        if (&mut *stream).take(left).read_buf(frame).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        alive(length);
-    }
 
-    Ok(true)
+    Ok(Some(length))
 }
 
 fn refused(refusal: Refusal) -> Response {
@@ -1392,20 +1417,20 @@ fn refused(refusal: Refusal) -> Response {
     }
 }
 
-/// Runs one connection from `Hello` to the end. The frame buffer is reused between requests,
-/// because fresh memory for every large commit costs more than the copy into it.
+/// Runs one connection from `Hello` to the end. The buffer of a small frame is reused; that of a
+/// large one goes with its room in the server's budget.
 async fn talk(
     server: &Server,
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     mut admission: Admission,
 ) {
     let mut frame = Vec::new();
-    let Ok(Ok(true)) = tokio::time::timeout(
-        HELLO_TIMEOUT,
-        read_frame(&mut stream, HELLO_BYTES, &mut frame, |_| {}),
-    )
-    .await
-    else {
+    let hello = async {
+        let length = read_length(&mut stream, HELLO_BYTES).await?;
+        let length = length.ok_or(io::ErrorKind::UnexpectedEof)?;
+        read_frame(&mut stream, length, &mut frame, || {}).await
+    };
+    let Ok(Ok(())) = tokio::time::timeout(HELLO_TIMEOUT, hello).await else {
         return;
     };
     let greeted = match decode(&frame) {
@@ -1464,10 +1489,21 @@ async fn talk(
     while alive {
         let heard = std::sync::Mutex::new(Instant::now());
         let read = {
-            let reading = read_frame(&mut stream, MAX_REQUEST_BYTES, &mut frame, |length| {
-                *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-                session.touch(length >= SHIPPING_FRAME_BYTES)
-            });
+            let hear = || *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+            let reading = async {
+                let Some(length) = read_length(&mut stream, MAX_REQUEST_BYTES).await? else {
+                    return Ok::<_, io::Error>(None);
+                };
+                hear();
+                let room = session.room(server, length, hear).await;
+                let alive = || {
+                    hear();
+                    session.touch(length >= SHIPPING_FRAME_BYTES)
+                };
+                read_frame(&mut stream, length, &mut frame, alive).await?;
+
+                Ok(Some(room))
+            };
             tokio::pin!(reading);
             loop {
                 if revoked(&revocations, &session.claims) {
@@ -1495,13 +1531,17 @@ async fn talk(
             expire(&mut stream).await;
             break;
         };
-        let response = match read.and_then(|open| open.then(|| decode(&frame)).transpose()) {
-            Ok(Some(Incoming::Bye)) => {
+        let read = read.and_then(|open| match open {
+            Some(room) => Ok(Some((decode(&frame)?, room))),
+            None => Ok(None),
+        });
+        let response = match read {
+            Ok(Some((Incoming::Bye, _))) => {
                 session.clean = true;
                 break;
             }
             Ok(None) => break,
-            Ok(Some(request)) => {
+            Ok(Some((request, room))) => {
                 let io = &session.io;
                 io.requests.fetch_add(1, Ordering::Relaxed);
                 io.bytes_in
@@ -1512,6 +1552,9 @@ async fn talk(
                     io.commits.fetch_add(1, Ordering::Relaxed);
                 }
                 session.touch(false);
+                if room.is_some() {
+                    frame = Vec::new();
+                }
                 response
             }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -1540,9 +1583,6 @@ async fn talk(
                 })
                 .is_ok(),
         };
-        if frame.capacity() > KEPT_BUFFER_BYTES {
-            frame = Vec::new();
-        }
     }
 }
 
