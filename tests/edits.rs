@@ -545,3 +545,84 @@ fn a_mount_that_was_away_is_told_what_an_edit_dropped() {
     let (_, printed) = b.stop();
     assert!(printed.contains("another writer replaced it"), "{printed}");
 }
+
+/// Between a mount's answer that it sent what it held and the commit of the edit, no write to
+/// the file returns there: here a third mount takes its time to answer, so the edit waits.
+#[test]
+fn no_write_returns_while_an_edit_waits_for_its_commit() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main?mode=511", None).0, 201);
+    let path = "/v1/disks/main/file?path=/f&mode=438";
+    assert_eq!(server.http("PUT", path, Some(b"one\n"), &[]).0, 200);
+    let token = server.token("main", true);
+    let address = server.mounts_address();
+    let Some(mount) = Mount::start(&address, &token, &["--no-writeback-cache"]) else {
+        return;
+    };
+    let (theirs, other) = (mount.path().join("f"), mount.path().join("other"));
+    let (ino, ctime_ns) = {
+        let seen = version(&theirs);
+        let (ino, ctime_ns) = seen.split_once('-').unwrap();
+        (ino.parse().unwrap(), ctime_ns.parse().unwrap())
+    };
+    let mut slow = server.connect(&token, "slow").unwrap();
+    let mut editor = server.connect(&token, "editor").unwrap();
+    editor.commit(
+        vec![common::create(1, "new", 0, byeol::proto::Kind::File)],
+        false,
+    );
+    let mut replace = |id: u64| {
+        editor.request(&byeol::proto::Request::Replace {
+            id: id,
+            seen: 0,
+            parent: 1,
+            name: b"new".to_vec(),
+            new_parent: 1,
+            new_name: b"f".to_vec(),
+            ino: ino,
+            ctime_ns: ctime_ns,
+        })
+    };
+    let (mut file, mut beside) = (Appender::open(&theirs), Appender::open(&other));
+    let waits = |answer: byeol::proto::Response| {
+        let again = matches!(
+            answer,
+            byeol::proto::Response::Error {
+                code: libc::EAGAIN,
+                ..
+            }
+        );
+        assert!(again, "{answer:?}");
+    };
+    waits(replace(2));
+    waits(replace(3));
+    std::thread::scope(|scope| {
+        let (returned, seen) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            file.append("late");
+            returned.send(()).unwrap();
+        });
+        beside.append("another file is not held up");
+        let early = seen.recv_timeout(Duration::from_millis(500));
+        assert!(early.is_err(), "the write returned before the edit");
+        slow.pull(0, false);
+        slow.answer_flush();
+        let done = replace(4);
+        // The mount may have sent the line meanwhile, unanswered: then it refuses the edit.
+        match done {
+            byeol::proto::Response::Committed { .. } => {}
+            byeol::proto::Response::Error { code, .. } => {
+                assert_eq!(code, libc::ECANCELED);
+                let (_, now) = server.http("GET", "/v1/disks/main/file?path=/f", None, &[]);
+                assert_eq!(now, b"one\nlate\n");
+            }
+            other => panic!("{other:?}"),
+        }
+        let after = Instant::now();
+        seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            after.elapsed() < Duration::from_secs(1),
+            "held for too long"
+        );
+    });
+}
