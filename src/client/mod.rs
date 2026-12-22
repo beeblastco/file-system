@@ -12,6 +12,9 @@
 //! place end up as the server took them last, and every mount converges to that. O_APPEND is
 //! atomic across mounts: a shared mount ships what it appended as appends, which the server
 //! puts at the end of the file as it has it then, each flush in one piece and in some order.
+//! One write of up to about 1 MiB is never split by another mount's append. For that a file
+//! opened with O_APPEND goes past the kernel's page cache, so `mmap` with MAP_SHARED of a file
+//! opened to read and append fails with ENODEV; open it without O_APPEND to map it.
 //! A mount that started as the lone writer keeps the kernel's writeback cache, which turns
 //! appends into plain writes; it appends atomically only when started with
 //! `--no-writeback-cache`.

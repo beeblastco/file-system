@@ -11,8 +11,8 @@ use crate::client::table::{
 };
 use crate::proto::{Attr, FileLock, Ino, Kind, Usage};
 use fuser::consts::{
-    FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_FLOCK_LOCKS, FUSE_PARALLEL_DIROPS,
-    FUSE_POSIX_ACL, FUSE_POSIX_LOCKS, FUSE_WRITEBACK_CACHE,
+    FOPEN_DIRECT_IO, FOPEN_KEEP_CACHE, FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_FLOCK_LOCKS,
+    FUSE_PARALLEL_DIROPS, FUSE_POSIX_ACL, FUSE_POSIX_LOCKS, FUSE_WRITEBACK_CACHE,
 };
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
@@ -473,6 +473,7 @@ impl Filesystem for ByeolFs {
         let _timed = self.ops.time(0);
         let (uid, gid, xattrs) = (request.uid(), request.gid(), self.xattrs);
         let handle = self.handle();
+        let opened = open_flags(flags, self.writeback) & FOPEN_DIRECT_IO;
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
         self.change(&[parent], local, move |shared| {
@@ -502,7 +503,7 @@ impl Filesystem for ByeolFs {
             match made {
                 Ok(found) => {
                     let attr = file_attr(&found.attr);
-                    reply.created(&ttl(shared), &attr, found.generation, handle, 0);
+                    reply.created(&ttl(shared), &attr, found.generation, handle, opened);
                 }
                 Err(code) => reply.error(code),
             }
@@ -807,12 +808,12 @@ impl Filesystem for ByeolFs {
 
     /// ESTALE for a file another mount removed, reached by a name the kernel had cached: it
     /// then looks the path up again and opens what the name holds now.
-    fn open(&mut self, request: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
+    fn open(&mut self, request: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
         let _timed = self.ops.time(10);
         let stale = self.shared.table().open_is_stale(ino, request.pid());
         match stale {
             true => reply.error(libc::ESTALE),
-            false => reply.opened(self.handle(), fuser::consts::FOPEN_KEEP_CACHE),
+            false => reply.opened(self.handle(), open_flags(flags, self.writeback)),
         }
     }
 
@@ -1223,9 +1224,13 @@ impl Filesystem for ByeolFs {
         let mut table = self.shared.table();
         let from_cache = write_flags & fuser::consts::FUSE_WRITE_CACHE != 0;
         let append = flags & libc::O_APPEND != 0 && !from_cache;
-        let written = match append && table.is_shared() {
-            true => table.append(ino, data),
-            false => table.write(ino, offset as u64, data),
+        let written = match (append, table.is_shared()) {
+            (true, true) => table.append(ino, data),
+            // The kernel's offset is the size it last knew, before what another writer appended.
+            (true, false) => table
+                .attr(ino)
+                .and_then(|attr| table.write(ino, attr.size, data)),
+            (false, _) => table.write(ino, offset as u64, data),
         };
         match written {
             Ok(()) => {
@@ -1258,6 +1263,17 @@ fn file_attr(attr: &Attr) -> FileAttr {
         rdev: 0,
         blksize: BLOCK_BYTES,
         flags: 0,
+    }
+}
+
+/// How the kernel handles a file opened with `flags`. Through its page cache it hands one write
+/// over in pieces, cut at a page boundary, and another mount's append can land in between, so a
+/// file opened with O_APPEND goes past that cache: a write of up to about 1 MiB is one request.
+/// With the writeback cache it turns appends into plain writes anyway.
+fn open_flags(flags: i32, writeback: bool) -> u32 {
+    match flags & libc::O_APPEND != 0 && !writeback {
+        true => FOPEN_DIRECT_IO,
+        false => FOPEN_KEEP_CACHE,
     }
 }
 

@@ -378,6 +378,95 @@ fn appends_from_two_mounts_keep_every_line() {
     assert!(second.stop().0);
 }
 
+/// One `write` to an O_APPEND file lands in one piece while others append, also when the kernel
+/// has to wait for the second half of the caller's memory: here that half is a mapped file of
+/// a mount that is stopped until the API appended a line of its own.
+#[test]
+fn an_append_stays_whole_while_the_kernel_waits_for_its_bytes() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &["--no-writeback-cache"]).unwrap();
+    let slow = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    assert!(server.put("/tail", &[b't'; 100]));
+    fs::write(first.path().join("shared.log"), "").unwrap();
+    eventually("the tail on the slow mount", SEEN_WITHIN, || {
+        fs::metadata(slow.path().join("tail")).is_ok_and(|tail| tail.len() == 100)
+    });
+    let tail = Mapping::new(&File::open(slow.path().join("tail")).unwrap(), 100);
+    let log = OpenOptions::new()
+        .append(true)
+        .open(first.path().join("shared.log"))
+        .unwrap();
+    slow.signal(libc::SIGSTOP);
+    let written = std::thread::scope(|scope| {
+        let (tail, log) = (tail.at as usize, &log);
+        let writer = scope.spawn(move || {
+            let parts = [
+                (b"h".repeat(100).leak().as_ptr() as usize, 100),
+                (tail, 100),
+            ];
+            let parts = parts.map(|(at, len)| libc::iovec {
+                iov_base: at as *mut libc::c_void,
+                iov_len: len,
+            });
+
+            unsafe { libc::writev(log.as_raw_fd(), parts.as_ptr(), 2) }
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(server.append("/shared.log", b"-api-"));
+        slow.signal(libc::SIGCONT);
+
+        writer.join().unwrap()
+    });
+    assert_eq!(written, 200);
+    log.sync_all().unwrap();
+    let body = server
+        .api("GET", "/v1/disks/main/file", Some("/shared.log"))
+        .unwrap();
+    let whole = "h".repeat(100) + &"t".repeat(100);
+    let body = String::from_utf8(body).unwrap();
+    assert!(body == format!("-api-{whole}"), "{body}");
+}
+
+/// A mount appends through one open file before, while and after another writer has the disk.
+/// Back under the whole lease its next append goes after what the other one appended.
+#[test]
+fn an_append_under_the_whole_lease_follows_what_others_appended() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &["--no-writeback-cache"]).unwrap();
+    let path = first.path().join("shared.log");
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    log.write_all(b"first\n").unwrap();
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let mut other = OpenOptions::new()
+        .append(true)
+        .open(second.path().join("shared.log"))
+        .unwrap();
+    other.write_all(b"second\n").unwrap();
+    drop(other);
+    assert!(second.stop().0);
+    eventually("the whole lease back", Duration::from_secs(15), || {
+        server.status()["lease_holder"].is_string()
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    log.write_all(b"third\n").unwrap();
+    log.sync_all().unwrap();
+    let body = server.api("GET", "/v1/disks/main/file", Some("/shared.log"));
+    assert_eq!(
+        String::from_utf8(body.unwrap()).unwrap(),
+        "first\nsecond\nthird\n"
+    );
+}
+
 #[test]
 fn api_write_recalls_the_whole_lease_and_it_comes_back() {
     if !Path::new("/dev/fuse").exists() {
