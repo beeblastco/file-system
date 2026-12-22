@@ -274,7 +274,7 @@ impl Import {
             region: record.source.region,
             endpoint: record.source.endpoint,
             exclude: record.source.exclude,
-            credentials: self.source.bucket().err().unwrap_or("valid"),
+            credentials: self.source.credentials(),
             state: state,
             files: record.files,
             bytes: record.bytes,

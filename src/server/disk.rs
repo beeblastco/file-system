@@ -1816,6 +1816,37 @@ impl Disk {
         Ok(data)
     }
 
+    /// Before an answer promises bytes `[start, end)` of a file: why the bucket of a plain disk
+    /// cannot give those it has to, as its credentials are missing or expired. What the server's
+    /// read cache holds needs none.
+    pub fn reachable(&self, view: &FileView, start: u64, end: u64) -> Result<(), &'static str> {
+        let Some(Err(why)) = self.plain.as_ref().map(|plain| plain.bucket()) else {
+            return Ok(());
+        };
+        let Some(source) = view.source.as_ref().filter(|_| view.kept.is_none()) else {
+            return Ok(());
+        };
+        let bucket_end = view.bucket_end();
+        let cached = |extent: &Extent| {
+            source.etag.as_ref().is_some_and(|etag| {
+                bucket_block(&source.key, etag, extent, bucket_end)
+                    .is_ok_and(|(_, id)| self.shared.cache.block_path(&self.id, id).exists())
+            })
+        };
+        let pieces = view.extents.resolve(start, end.saturating_sub(start));
+        let mut pieces = pieces
+            .into_iter()
+            .filter(|piece| piece.extent.disk == BUCKET);
+        let all = block_in_place(|| {
+            pieces.all(|piece| {
+                let mut blocks = split_bucket_piece(piece).into_iter();
+                blocks.all(|block| cached(&block.extent))
+            })
+        });
+
+        if all { Ok(()) } else { Err(why) }
+    }
+
     /// Brings bytes `offset..offset + len` of file `ino` (to its end without `len`) next to
     /// the server, into its read cache, so they read without the store. Returns how many bytes
     /// that asked for within the file, and how many of them now read locally.
@@ -2920,18 +2951,10 @@ impl Disk {
         let Some(etag) = &source.etag else {
             return fetch(*extent).await;
         };
-        let start = extent.off / BUCKET_RANGE_BYTES * BUCKET_RANGE_BYTES;
-        let block = Extent {
-            off: start,
-            len: (start + BUCKET_RANGE_BYTES).min(end.max(extent.off + extent.len)) - start,
-            ..*extent
-        };
-        let named = (&source.key, etag, block.off, block.len);
-        let digest = Sha256::digest(bincode::serialize(&named).map_err(storage)?);
-        let id = u64::from_le_bytes(digest[..8].try_into().unwrap_or_default());
+        let (block, id) = bucket_block(&source.key, etag, extent, end)?;
         let cache = &self.shared.cache;
         let path = cache.block_path(&self.id, id);
-        let at = extent.off - start;
+        let at = extent.off - block.off;
         let mut out = vec![0u8; extent.len as usize];
         let read = |file: File| file.read_exact_at(&mut out, at).is_ok();
         if block_in_place(|| File::open(&path).is_ok_and(read)) {
@@ -4256,6 +4279,29 @@ fn split_bucket_piece(piece: Piece) -> Vec<Piece> {
     }
 
     pieces
+}
+
+/// The aligned block of `BUCKET_RANGE_BYTES` that holds `extent` of the object `key` as it was at
+/// `etag`, cut at `end`, and its number in the read cache.
+fn bucket_block(
+    key: &str,
+    etag: &str,
+    extent: &Extent,
+    end: u64,
+) -> Result<(Extent, u64), Refusal> {
+    let start = extent.off / BUCKET_RANGE_BYTES * BUCKET_RANGE_BYTES;
+    let block = Extent {
+        off: start,
+        len: (start + BUCKET_RANGE_BYTES).min(end.max(extent.off + extent.len)) - start,
+        ..*extent
+    };
+    let named = (key, etag, block.off, block.len);
+    let digest = Sha256::digest(bincode::serialize(&named).map_err(storage)?);
+
+    Ok((
+        block,
+        u64::from_le_bytes(digest[..8].try_into().unwrap_or_default()),
+    ))
 }
 
 /// Why a disk another server took over refuses commits.

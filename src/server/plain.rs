@@ -229,8 +229,8 @@ pub struct Reach {
     pub private: bool,
 }
 
-/// What a disk's status says about its bucket. `credentials` is `valid`, `expired` or
-/// `missing`; `pending` counts the objects that are behind the tree. `not_mirrored` are names
+/// What a disk's status says about its bucket. `credentials` is `valid`, `expired`, `missing` or,
+/// when the bucket answered 401 or 403 to its latest request, `rejected`; `pending` counts the objects that are behind the tree. `not_mirrored` are names
 /// on the disk that cannot be object keys, which stay on the disk only; `not_imported` are keys
 /// of the bucket the tree cannot take, which stay in the bucket only. Each lists at most
 /// `MAX_LISTED`, its count is whole.
@@ -273,6 +273,8 @@ enum Arrival {
 pub(super) struct Bucket {
     pub(super) store: Arc<dyn ObjectStore>,
     expires_at: Option<u64>,
+    /// Set while the bucket answers 401 or 403 with these keys.
+    rejected: Arc<AtomicBool>,
     secrets: Arc<Zeroizing<Vec<String>>>,
     signer: Option<Signer>,
     metadata: bool,
@@ -582,7 +584,9 @@ impl Plain {
         };
         let path = object_path(&source.key).map_err(disk::storage)?;
         let storage = |error: object_store::Error| disk::storage(bucket.scrub(error));
-        let found = match bucket.store.get_opts(&path, options).await {
+        let found = bucket.store.get_opts(&path, options).await;
+        bucket.heard(found.as_ref().err().map(ToString::to_string));
+        let found = match found {
             Ok(found) => found.bytes().await.map_err(storage)?,
             Err(
                 object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. },
@@ -709,7 +713,7 @@ impl Plain {
             exclude: config.exclude,
             anonymous: config.anonymous,
             bucket_region: config.bucket_region,
-            credentials: self.bucket().err().unwrap_or("valid"),
+            credentials: self.credentials(),
             pending: behind + extra,
             not_mirrored: not_mirrored.collect(),
             not_mirrored_count: not_mirrored_count,
@@ -765,6 +769,15 @@ impl Plain {
         }
 
         Ok(bucket)
+    }
+
+    /// What the status says of the credentials.
+    pub fn credentials(&self) -> &'static str {
+        match self.bucket() {
+            Err(why) => why,
+            Ok(bucket) if bucket.rejected.load(Ordering::SeqCst) => "rejected",
+            Ok(_) => "valid",
+        }
     }
 
     /// Logs each path once that cannot go between the tree and the bucket.
@@ -875,9 +888,11 @@ impl Plain {
     async fn relist(&self, disk: &Disk, bucket: &Bucket) -> anyhow::Result<()> {
         let (table, _) = disk.head();
         self.relist.store(false, Ordering::SeqCst);
-        let arrivals = self.arrivals(bucket, &table).await.inspect_err(|_| {
+        let arrivals = self.arrivals(bucket, &table).await.inspect_err(|error| {
+            bucket.heard(Some(format!("{error:#}")));
             self.relist.store(true, Ordering::SeqCst);
         })?;
+        bucket.heard(None);
         *lock(&self.listed_at) = Some(Instant::now());
         let mut not_imported = BTreeMap::new();
         for batch in arrivals.chunks(IMPORT_BATCH) {
@@ -995,6 +1010,7 @@ impl Plain {
         let mut failed = 0;
         for (key, outcome) in &outcomes {
             if let Err(error) = outcome {
+                bucket.heard(Some(format!("{error:#}")));
                 let error = bucket.scrub(format!("{error:#}"));
                 eprintln!("byeol: disk {}: bucket object {key}: {error}", disk.id);
                 failed += 1;
@@ -1004,6 +1020,7 @@ impl Plain {
             bail!("{failed} bucket changes failed, will retry");
         }
         if !outcomes.is_empty() {
+            bucket.heard(None);
             return Ok(None);
         }
         let cycle = plan
@@ -1035,6 +1052,17 @@ impl Bucket {
             true => error,
             false => anyhow::anyhow!(self.scrub(format!("{error:#}"))),
         }
+    }
+
+    /// Notes whether the bucket took the keys in a request that ended with `error`, or well. The
+    /// status is read from the text: object_store gives a failed listing no kind of its own.
+    fn heard(&self, error: Option<String>) {
+        let refused = |text: String| {
+            let status = |code: &str| text.contains(&format!("status code: {code}"));
+            status("401") || status("403")
+        };
+        self.rejected
+            .store(error.is_some_and(refused), Ordering::SeqCst);
     }
 
     /// Error text with every credential value cut out.
@@ -1647,6 +1675,7 @@ fn connect(
     Ok(Bucket {
         store: store,
         expires_at: expires_at,
+        rejected: Arc::new(AtomicBool::new(false)),
         secrets: Arc::new(Zeroizing::new(secrets)),
         signer: signer,
         metadata: url.scheme() != "file",

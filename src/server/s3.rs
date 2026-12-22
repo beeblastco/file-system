@@ -635,6 +635,12 @@ impl S3 for Endpoint {
             }
             None => (0, size),
         };
+        if let Some(Err(why)) = found.view.as_ref().map(|v| disk.reachable(v, start, end)) {
+            return Err(s3_error!(
+                ServiceUnavailable,
+                "the disk's bucket credentials are {why}"
+            ));
+        }
         let body = found.view.as_ref().map(|view| {
             let chunks = futures_util::stream::try_unfold(
                 (disk.clone(), view.clone(), start),

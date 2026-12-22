@@ -15,7 +15,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -1240,6 +1240,7 @@ async fn read_file(
     State(server): App,
     Path(id): Path<String>,
     Query(query): Query<ReadQuery>,
+    method: Method,
     headers: HeaderMap,
 ) -> Api<Response> {
     let disk = existing(&server, &id).await?;
@@ -1261,8 +1262,26 @@ async fn read_file(
         }
         None => (0, size),
     };
-    let chunks =
-        futures_util::stream::try_unfold((disk, view, start), move |(disk, view, at)| async move {
+    let unreachable = |why: &str| {
+        let message = format!("bucket: credentials are {why}");
+        refuse(StatusCode::BAD_GATEWAY, &message)
+    };
+    // The first bytes come before the headers, so a bucket that refuses them is not answered 200.
+    // A HEAD sends none.
+    let sent = if method == Method::HEAD { start } else { end };
+    disk.reachable(&view, start, sent).map_err(unreachable)?;
+    let first = disk
+        .read_view(&view, start, (sent - start).min(STREAM_CHUNK))
+        .await
+        .map_err(
+            |refusal| match disk.plain.as_ref().map(|plain| plain.credentials()) {
+                None | Some("valid") => refusal.into(),
+                Some(why) => unreachable(why),
+            },
+        )?;
+    let next = start + first.len() as u64;
+    let rest =
+        futures_util::stream::try_unfold((disk, view, next), move |(disk, view, at)| async move {
             if at >= end {
                 return Ok(None);
             }
@@ -1274,7 +1293,8 @@ async fn read_file(
 
             Ok::<_, io::Error>(Some((Bytes::from(data), (disk, view, at + len))))
         });
-    let mut response = Response::new(Body::from_stream(chunks));
+    let first = futures_util::stream::iter([Ok(Bytes::from(first))]);
+    let mut response = Response::new(Body::from_stream(first.chain(rest)));
     let headers = response.headers_mut();
     headers.insert(ACCEPT_RANGES, "bytes".parse().map_err(internal)?);
     headers.insert(CONTENT_LENGTH, (end - start).into());

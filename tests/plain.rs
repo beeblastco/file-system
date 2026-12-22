@@ -907,6 +907,8 @@ fn newer_change_wins_between_a_mount_and_the_bucket() {
 fn expired_credentials_pause_uploads_until_new_ones_come() {
     let bucket = Bucket::new();
     bucket.write("old.txt", b"needs the bucket to be read");
+    let big = pattern(9 << 20, 7);
+    bucket.write("big.bin", &big);
     let server = Harness::start(&FAST);
     let keys = |expires_at: u64| {
         json!({
@@ -920,6 +922,12 @@ fn expired_credentials_pause_uploads_until_new_ones_come() {
         "own",
         json!({ "store": bucket.url(), "credentials": keys(unix_now() + 2) }),
     );
+    let get = |path: &str, range: &str| {
+        let path = format!("/v1/disks/own/file?path={path}");
+        server.http("GET", &path, None, &[("range", range)])
+    };
+    let head = (206, big[..1 << 20].to_vec());
+    assert_eq!(get("/big.bin", "bytes=0-1048575"), head);
     let config = fs::read_to_string(server.data_dir.join("disks/own/plain.json")).unwrap();
     assert_eq!(
         config,
@@ -937,6 +945,14 @@ fn expired_credentials_pause_uploads_until_new_ones_come() {
     );
     let (_, status) = server.json("GET", "/v1/disks/own", None);
     assert_eq!(status["plain"]["credentials"], "expired");
+    // What the bucket has to give is refused before the headers; what is cached still reads.
+    for (path, range) in [("/old.txt", "bytes=0-"), ("/big.bin", "bytes=0-")] {
+        let (status, said) = get(path, range);
+        let said = String::from_utf8_lossy(&said).to_string();
+        assert_eq!(status, 502, "{path}: {said}");
+        assert!(said.contains("credentials are expired"), "{said}");
+    }
+    assert_eq!(get("/big.bin", "bytes=0-1048575"), head);
     let mut client = server
         .connect(&server.token("own", false), "reader")
         .unwrap();
@@ -1810,6 +1826,38 @@ fn plain_disk_round_trip_on_minio() {
 
 /// A bucket that names its region gets requests signed for it when the create leaves the region
 /// out: MinIO refuses any other. Against a real bucket too when `BYEOL_PLAIN_TEST_STORE` is set.
+/// Keys the bucket itself refuses show as `rejected`, and a read that needs it answers 502, until
+/// keys that work come.
+#[test]
+fn rejected_credentials_show_on_minio() {
+    let Some(minio) = minio() else {
+        return;
+    };
+    let bucket = Bucket::minio(&minio);
+    bucket.write("old.txt", b"in the bucket");
+    let server = Harness::start(&LOCAL_FAST);
+    create_plain(&server, "own", bucket.plain());
+    let state = || server.json("GET", "/v1/disks/own", None).1["plain"]["credentials"].clone();
+    assert_eq!(state(), "valid");
+    let send = |secret: &str| {
+        let mut update = bucket.credentials_update().unwrap();
+        update["secret_access_key"] = json!(secret);
+        let (status, _) = server.json("PUT", "/v1/disks/own/credentials", Some(update));
+        assert_eq!(status, 204);
+    };
+    send("rotated-away");
+    let path = "/v1/disks/own/file?path=/old.txt";
+    assert_eq!(server.http("GET", path, None, &[]).0, 502);
+    assert_eq!(state(), "rejected");
+    send(MINIO_KEYS.1);
+    assert_eq!(read_file(&server, "own", "/old.txt").1, b"in the bucket");
+    assert_eq!(state(), "valid");
+    send("rotated-away");
+    eventually("the listing refused", Duration::from_secs(20), || {
+        state() == "rejected"
+    });
+}
+
 #[test]
 fn plain_disk_detects_bucket_region() {
     if let Some(minio) = minio() {
