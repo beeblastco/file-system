@@ -52,6 +52,8 @@ use tokio::task::block_in_place;
 /// Bucket bytes of a plain disk are fetched in ranges of at most this size, several at once.
 /// How far the clock that stamps tokens may be behind this server's when a disk is made.
 const BIRTH_SLACK_SECS: u64 = 60;
+/// The file of the data dir with `Shared::purged` as JSON.
+pub const PURGED: &str = "purged";
 const BUCKET_RANGE_BYTES: u64 = 1 << 20;
 const CHECKPOINT_SEGMENTS: u32 = 64;
 const CHECKPOINTS_KEPT: usize = 2;
@@ -313,7 +315,8 @@ pub struct Shared {
     /// The free space of `data_dir` and when it was read.
     pub free: Mutex<Option<(Instant, u64)>>,
     pub imports: super::import::Registry,
-    /// When each disk purged in the last `BIRTH_SLACK_SECS` went, in Unix seconds.
+    /// When each disk purged in the last `BIRTH_SLACK_SECS` went, in Unix seconds. Also in the
+    /// data dir, for the server after a restart.
     pub purged: Mutex<HashMap<String, u64>>,
 }
 
@@ -326,7 +329,7 @@ impl Shared {
 
         Ok(Birth {
             identity: super::random_id().map_err(storage)?,
-            tokens_from: purged.get(id).copied().unwrap_or(before),
+            tokens_from: purged.get(id).map_or(before, |at| before.max(*at)),
         })
     }
 
@@ -336,6 +339,10 @@ impl Shared {
         let mut purged = self.purged.lock().unwrap_or_else(PoisonError::into_inner);
         purged.retain(|_, at| at.saturating_add(BIRTH_SLACK_SECS) > now);
         purged.insert(id.to_string(), now);
+        let path = self.data_dir.join(PURGED);
+        if let Err(error) = block_in_place(|| plain::write_config(&path, &*purged)) {
+            eprintln!("byeol: disk {id}: its purge is not known after a restart: {error:#}");
+        }
     }
 
     /// How long after its revocation a session stays listed: until every token issued for it

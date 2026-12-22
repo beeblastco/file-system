@@ -2949,8 +2949,8 @@ async fn write(
     bookkeep(disk, ops)
 }
 
-/// Writes a plain config so that it survives a crash: the file, then its directory.
-fn write_config(path: &std::path::Path, config: &Config) -> anyhow::Result<()> {
+/// Writes `config` as JSON so that it survives a crash: the file, then its directory.
+pub(super) fn write_config(path: &std::path::Path, config: &impl Serialize) -> anyhow::Result<()> {
     let dir = path.parent().context("disk directory has no parent")?;
     std::fs::create_dir_all(dir)?;
     let partial = path.with_extension("part");

@@ -803,7 +803,10 @@ async fn run(
         min_free: config.min_free,
         free: Mutex::new(None),
         imports: Mutex::new(HashMap::new()),
-        purged: Mutex::default(),
+        purged: Mutex::new(match std::fs::read(config.data_dir.join(disk::PURGED)) {
+            Ok(purged) => serde_json::from_slice(&purged).context("reading the purged disks")?,
+            Err(_) => HashMap::new(),
+        }),
     });
     let listed = shared
         .store

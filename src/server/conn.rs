@@ -541,11 +541,8 @@ async fn admit(
         ));
     }
     // A workload identity is not for one disk, so it may be older than the disk.
-    if crate::identity::parse(token).is_none() && claims.iat < disk.birth.tokens_from {
-        return Err(Refusal::new(
-            libc::EACCES,
-            "the mount token is from before this disk was made",
-        ));
+    if crate::identity::parse(token).is_none() {
+        not_older(&claims, &disk)?;
     }
     if revoked(&disk.revocations(), &claims) {
         let ended = claims.sub.as_ref();
@@ -577,6 +574,17 @@ async fn admit(
     Ok((disk, claims))
 }
 
+/// Refuses a mount token that was for an earlier disk of this id.
+fn not_older(claims: &Claims, disk: &Disk) -> Result<(), Refusal> {
+    match claims.iat < disk.birth.tokens_from {
+        true => Err(Refusal::new(
+            libc::EACCES,
+            "the mount token is from before this disk was made",
+        )),
+        false => Ok(()),
+    }
+}
+
 /// True for a client id a mount may say: 1 to `MAX_CLIENT_ID_BYTES` of `A-Z a-z 0-9 . _ -`.
 fn is_client_id(client_id: &str) -> bool {
     !client_id.is_empty()
@@ -597,10 +605,12 @@ async fn revoke_self(server: &Server, token: &str) -> Result<String, Refusal> {
     let (disk, claims) = verify(server, token, "revoke-self").await?;
     let sub = claims
         .sub
+        .as_deref()
         .ok_or_else(|| Refusal::new(libc::EINVAL, "the token names no session"))?;
-    disk.revoke(None, Some(&sub)).await?;
+    not_older(&claims, &disk)?;
+    disk.revoke(None, Some(sub)).await?;
 
-    Ok(sub)
+    Ok(sub.to_string())
 }
 
 /// Checks a mount token and a client id, and finds the disk the token names, whatever the

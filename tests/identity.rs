@@ -291,6 +291,72 @@ fn a_token_of_the_old_disk_stays_dead() {
     server.connect(&early, "m").unwrap().bye();
 }
 
+/// The server knows of a purge after a restart, and forgets that a purge of long ago ever was: a
+/// disk made then refuses tokens older than a minute, not only those from before the purge.
+#[test]
+fn a_purge_is_known_after_a_restart_and_only_for_a_minute() {
+    let mut server = Harness::start(&[]);
+    make(&server, "d", None);
+    let recent = token_from("d", unix_now());
+    server.connect(&recent, "m").unwrap().bye();
+    let now = unix_now();
+    while unix_now() == now {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    purge(&server, "d");
+    server.kill();
+    server.restart();
+    make(&server, "d", None);
+    assert_eq!(server.connect(&recent, "m").err(), Some(libc::EACCES));
+    server.connect(&server.token("d", true), "m").unwrap().bye();
+
+    server.kill();
+    let long_ago = json!({ "e": unix_now() - 3600 }).to_string();
+    std::fs::write(server.data_dir.join("purged"), long_ago).unwrap();
+    server.restart();
+    make(&server, "e", None);
+    let old = token_from("e", unix_now() - 90);
+    assert_eq!(server.connect(&old, "m").err(), Some(libc::EACCES));
+}
+
+/// A token of the old disk does not revoke its session on the new one either.
+#[test]
+fn a_token_of_the_old_disk_revokes_nothing() {
+    let server = Harness::start(&[]);
+    make(&server, "d", None);
+    let mut claims = Claims {
+        aud: Audience::Mount,
+        disk: "d".to_string(),
+        exp: unix_now() + 3600,
+        iat: unix_now() - 90,
+        write: true,
+        sub: Some("one".to_string()),
+        root: None,
+        once: false,
+        anywhere: false,
+    };
+    let revoke = |claims: &Claims| {
+        let token = mint_token(TOKEN_SECRET.as_bytes(), claims);
+        first_answer(&server, &Request::RevokeSelf { token: token })
+    };
+    let answer = revoke(&claims);
+    assert!(
+        matches!(
+            answer,
+            Response::Error {
+                code: libc::EACCES,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let subs = || server.json("GET", "/v1/disks/d", None).1["revoked"]["subs"].clone();
+    assert_eq!(subs(), json!([]));
+    claims.iat = unix_now();
+    revoke(&claims);
+    assert_eq!(subs(), json!(["one"]));
+}
+
 /// The old disk's revocations, label, limits and commits go with it, and its segments, cached or
 /// stored, are not read for the new disk's, which have the same names.
 #[test]
