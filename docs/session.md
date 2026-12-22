@@ -40,6 +40,7 @@ With `--all` the highest code wins.
 {
   "mount": "/ws/a",
   "state": "up",
+  "fresh": true,
   "saved": false,
   "lost": true,
   "notice": { "id": 1797932929466874, "text": "the mount ended while it held changes ..." },
@@ -49,7 +50,7 @@ With `--all` the highest code wins.
 }
 ```
 
-`saved` is true when at this moment nothing is unsent and no loss is unacknowledged. After a `flush` that exits 0 it can be false: something wrote again since. `state` is `up`, `down`, `dead` (killed, still mounted), `lost` (takes no more writes), `cut off` (the server does not answer the mount), `silent` (the mount does not answer), `sending` (unmounted, not done), `starting` or `unknown`. `in_use` is filled when the code is 4.
+`saved` is true when at this moment nothing is unsent and no loss is unacknowledged. After a `flush` that exits 0 it can be false: something wrote again since. `state` is `up`, `down`, `dead` (killed, still mounted), `lost` (takes no more writes), `cut off` (the server does not answer the mount), `silent` (the mount does not answer), `sending` (unmounted, not done), `starting` or `unknown`. `fresh` is true when this `up` made a new mount, and false when it found one that goes on; it is false for every other command. `in_use` is filled when the code is 4.
 
 A notice comes back with every command until `--ack <id>`, which acknowledges that loss and older ones, not newer ones. `down --clear` tells it one last time.
 
