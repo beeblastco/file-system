@@ -727,7 +727,8 @@ fn replay_tokens() {
     let mut trace = Trace::new("tokens");
     create_disk(&mut trace, &server, "tok", None);
     let now = unix_now();
-    let cut = now - 100;
+    // A disk takes tokens from up to a minute before it was made.
+    let cut = now - 40;
     let live = claims("tok", now + 600, cut, true);
     trace.hello(&server, "live", &live, true);
     revoke(&mut trace, &server, "tok", cut);

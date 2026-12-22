@@ -1440,7 +1440,7 @@ fn new_disk_loses_to_an_owner_already_in_the_store() {
     std::fs::create_dir_all(format!("{store}/disks/taken")).unwrap();
     std::fs::write(
         format!("{store}/disks/taken/owner"),
-        r#"{"instance":"another-server","epoch":1,"origin":"another-disk"}"#,
+        r#"{"instance":"another-server","epoch":1,"birth":{"identity":"another-disk","tokens_from":0}}"#,
     )
     .unwrap();
     server.restart_with(&[]);
@@ -2133,7 +2133,7 @@ fn revoked_tokens_are_refused_and_their_connections_end() {
     assert_eq!(server.json("PUT", "/v1/disks/one", None).0, 201);
     assert_eq!(server.json("PUT", "/v1/disks/two", None).0, 201);
     let now = unix_now();
-    let old = |disk: &str, write: bool| token_for(disk, Audience::Mount, now - 100, write);
+    let old = |disk: &str, write: bool| token_for(disk, Audience::Mount, now - 55, write);
     let mut writer = server.connect(&old("one", true), "writer").unwrap();
     let mut reader = server.connect(&old("one", false), "reader").unwrap();
     let mut watcher = server.watch(&old("one", true), "writer");
