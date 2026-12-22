@@ -1,12 +1,12 @@
 # `byeol session`: a sandbox's mount, from start to end
 
-For a program that starts, saves and ends mounts in sandboxes it does not trust to stay up. Every command knows how the mount stands, works on one mount point at a time, and never kills a mount.
+For a program that starts, saves and ends mounts in sandboxes it does not trust to stay up. Every command knows how the mount stands, works on one mount point at a time, and never ends a mount that could still save, unless told to with `--discard`.
 
 ```
 BYEOL_TOKEN=<token> byeol session up --server <host:port> [--tls] <mountpoint>
 byeol session flush  <mountpoint> | --all <root>
 byeol session status <mountpoint> | --all <root>
-byeol session down [--stop-users <seconds>] [--clear] <mountpoint> | --all <root>
+byeol session down [--stop-users <seconds>] [--discard] [--clear] <mountpoint> | --all <root>
 byeol session exec <mountpoint> -- <command> [<argument>...]
 ```
 
@@ -16,6 +16,7 @@ Every command but `exec` takes `--ack <notice id>`, `--timeout <seconds>` (defau
 - `flush` returns once everything written before it is on the server.
 - `status` asks the server first, for at most a second.
 - `down` saves, unmounts and waits until the mount process is gone. It refuses while a process uses the mount. With `--stop-users` it first ends those processes (SIGTERM, SIGKILL after half the time), but never itself or the processes it runs under. `--clear` then removes the mount point and the folder with the token, also for a mount that is long gone. It refuses when files are left in the mount point or a directory under `<root>` cannot be read, and clears nothing until every mount is down.
+- `down --discard` gives up what is not saved. It tries to save for half of `--timeout`, then ends the mount whatever it takes, also one that is frozen or in use. When something was or may have been unsent it writes the notice that says so and exits 3, else 0. Only a caller who decided to give the changes up passes it: no command does this by itself.
 - `exec` becomes the command, standing in the workspace, or does not run it and exits 125. The command counts as a user of the mount until it ends, wherever it goes. It does not see `BYEOL_TOKEN`.
 
 ## Exit codes
@@ -81,11 +82,11 @@ The folder `.<name>.byeol` beside the mount point (0700) holds the token, cache,
 
 - Alive means a lock is held. The mount process has it as its standard input for as long as it lives, so there is no pid to go stale and a restart ends it.
 - The mark says the mount holds changes. It is on disk before a write is answered, and gone once the server has everything: at most about 1.2 s later, or with the next `flush`. A dead mount with a mark becomes a notice. A mount killed within that second is reported although nothing was lost.
-- A mount that loses changes while it lives writes the notice itself, with the files.
-- A mount ends by itself when asked to `quit`, and only with nothing unsent, or once it is unmounted. No command sends it a signal.
+- A mount that loses changes while it lives writes the notice itself, with the files. So does one whose server says for good that it may never save again: its session is revoked, or its disk is purged or was never there. A lost connection, an expired token and a disk in the trash are not that.
+- A mount ends by itself when asked to `quit`, and only with nothing unsent, or once it is unmounted. No command but `down --discard` sends it a signal.
 
 ## Limits
 
-- A mount that can never save again and does not say so stays a 5: frozen for good, its disk deleted, or its session revoked. Whoever knows that has to throw the sandbox away.
+- A mount that is frozen for good, or cut off from a server that never comes back, stays a 5 until someone passes `down --discard`.
 - A user who is not root needs `fusermount3`, and `down` cannot name a process of another user, only say that there is one.
 - A machine that loses power keeps the mark only as far as its disk keeps what was synced.
