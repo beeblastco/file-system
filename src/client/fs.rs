@@ -817,8 +817,12 @@ impl Filesystem for ByeolFs {
         }
     }
 
-    fn opendir(&mut self, _request: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
+    fn opendir(&mut self, request: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
         let _timed = self.ops.time(11);
+        let own = || Path::new(&format!("/proc/self/task/{}", request.pid())).exists();
+        if cfg!(feature = "faults") && own() && crate::server::fault("hang-opendir") {
+            std::thread::sleep(Duration::from_secs(12));
+        }
         let handle = self.handle();
         let entries = self.shared.table().entries(ino);
         match entries {
@@ -1320,23 +1324,39 @@ fn no_inode() -> Attr {
     }
 }
 
-/// Locks a mutex, also one a panicked thread held.
 /// Has the kernel write what it holds dirty on this mount, mapped pages included, to the mount
 /// (syncfs on its root), so a lock given up leaves nothing behind for the next holder.
+///
+/// This asks the mount itself, and a request it has read cannot be interrupted. Killed then, the
+/// thread that waits would keep `/dev/fuse` open, so the kernel would never end the mount and
+/// answer it. So it waits in a thread with a file table of its own, which has nothing open.
 pub fn write_back(root: &Path) -> Result<(), Errno> {
-    let dir =
-        std::fs::File::open(root).map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?;
-    if crate::server::fault("hang-syncfs") {
-        std::thread::sleep(Duration::from_secs(12));
-    }
-    match unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&dir)) } {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO)),
-    }
+    let root = root.to_path_buf();
+    let sync = std::thread::spawn(move || {
+        unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                0,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_UNSHARE,
+            );
+        }
+        let dir = std::fs::File::open(root)?;
+        if crate::server::fault("hang-syncfs") {
+            std::thread::sleep(Duration::from_secs(12));
+        }
+        match unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&dir)) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    });
+
+    sync.join()
+        .map_err(|_| libc::EIO)?
+        .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))
 }
 
+/// Locks a mutex, also one a panicked thread held.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()

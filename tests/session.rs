@@ -85,6 +85,13 @@ impl Proxy {
     }
 }
 
+impl Drop for Proxy {
+    /// A test that makes many would run out of open files.
+    fn drop(&mut self) {
+        self.cut();
+    }
+}
+
 impl<'a> Sandbox<'a> {
     fn new(server: &'a Server) -> Sandbox<'a> {
         Sandbox {
@@ -1071,6 +1078,29 @@ fn exec_makes_no_folder() {
         });
         assert!(!sandbox.folder().exists(), "exec made the folder again");
     }
+}
+
+/// A mount killed while it waits for an answer of its own, here to open its mount point for a sync,
+/// is gone at once and does not hold its lock for good.
+#[test]
+fn a_mount_killed_in_its_own_sync_is_gone() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let sandbox = Sandbox::new(&server);
+    let mut up = sandbox.command("up", "one", &["--timeout", "20"]);
+    assert!(
+        up.env("BYEOL_FAULT", "hang-opendir")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (code, answer) = sandbox.run("flush", &["--timeout", "0.5"]);
+    assert_eq!(code, RETRY, "{answer}");
+    sandbox.signal(libc::SIGKILL);
+    let (code, answer) = sandbox.run("down", &["--timeout", "5"]);
+    assert_eq!((code, &answer["notice"]), (DONE, &Value::Null), "{answer}");
 }
 
 /// `--discard` gives up nothing that can still be saved, also of a mount in use, and nothing but

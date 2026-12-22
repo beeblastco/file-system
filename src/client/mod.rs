@@ -231,6 +231,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         options.xattrs,
         options.mountpoint.clone(),
     );
+    let mountpoint = std::fs::canonicalize(&options.mountpoint)?;
     let mut session = match Session::new(
         filesystem,
         &options.mountpoint,
@@ -245,7 +246,6 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         }
     };
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
-    let mountpoint = std::fs::canonicalize(&options.mountpoint)?;
     std::thread::spawn(move || {
         // Once detached the mount point may be someone else's: never unmount there again.
         for _ in signals.forever() {
