@@ -29,7 +29,10 @@ fn free_address() -> String {
 /// A server in `scratch` with a self-signed certificate for `localhost`, up over TLS: the
 /// process, its mount and admin addresses, the certificate and a client config that trusts it.
 #[allow(deprecated)]
-fn tls_server(scratch: &Path) -> (Child, String, String, PathBuf, Arc<rustls::ClientConfig>) {
+fn tls_server(
+    scratch: &Path,
+    extra: &[&str],
+) -> (Child, String, String, PathBuf, Arc<rustls::ClientConfig>) {
     let (cert, key) = (scratch.join("cert.pem"), scratch.join("key.pem"));
     let made = Command::new("openssl")
         .args([
@@ -70,6 +73,7 @@ fn tls_server(scratch: &Path) -> (Child, String, String, PathBuf, Arc<rustls::Cl
         .arg(&cert)
         .arg("--tls-key")
         .arg(&key)
+        .args(extra)
         .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
         .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
         .stdout(Stdio::null())
@@ -103,7 +107,7 @@ fn tls_server(scratch: &Path) -> (Child, String, String, PathBuf, Arc<rustls::Cl
 #[test]
 fn mount_and_admin_over_tls() {
     let scratch = tempfile::tempdir().unwrap();
-    let (mut server, mounts, admin, _, config) = tls_server(scratch.path());
+    let (mut server, mounts, admin, _, config) = tls_server(scratch.path(), &[]);
     let agent = ureq::AgentBuilder::new().tls_config(config.clone()).build();
 
     // Admin API over HTTPS; plain HTTP to the same port gets nothing.
@@ -241,12 +245,50 @@ fn mount_and_admin_over_tls() {
     server.wait().unwrap();
 }
 
+/// The admin port counts among the server's connections and handshakes: a silent peer holds a
+/// handshake's place until it goes, one over the cap is dropped at once, and a connection that
+/// sent a request holds none.
+#[test]
+fn the_admin_port_has_the_connection_caps() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (mut server, _, admin, _, config) = tls_server(scratch.path(), &["--max-handshakes", "2"]);
+    let agent = ureq::AgentBuilder::new().tls_config(config).build();
+    let healthy = || {
+        agent
+            .get(&format!("https://{admin}/healthz"))
+            .call()
+            .is_ok()
+    };
+    let silent = || TcpStream::connect(&admin).unwrap();
+    let dropped = |mut stream: TcpStream| {
+        let wait = Some(Duration::from_secs(2));
+        stream.set_read_timeout(wait).unwrap();
+        match stream.read(&mut [0u8; 1]) {
+            Ok(read) => read == 0,
+            Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+        }
+    };
+    assert!(healthy());
+    let held = [silent(), silent()];
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(dropped(silent()), "a third handshake was let in");
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !healthy() {
+        assert!(Instant::now() < deadline, "the places were not given back");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
 /// Without `--ca` a mount trusts what the system trusts: a private CA in `SSL_CERT_FILE` is
 /// enough, and without it the same server is refused.
 #[test]
 fn system_trust_store_is_used() {
     let scratch = tempfile::tempdir().unwrap();
-    let (mut server, mounts, admin, cert, config) = tls_server(scratch.path());
+    let (mut server, mounts, admin, cert, config) = tls_server(scratch.path(), &[]);
     let agent = ureq::AgentBuilder::new().tls_config(config).build();
     let created = agent
         .put(&format!("https://{admin}/v1/disks/trusted"))

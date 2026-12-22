@@ -349,7 +349,8 @@ pub async fn serve(
                 continue;
             }
         };
-        let Some(admission) = Admission::enter(&server, peer.ip()) else {
+        let most = server.limits.max_handshakes_per_ip;
+        let Some(admission) = Admission::enter(&server, peer.ip(), most) else {
             continue;
         };
         let (server, tls) = (server.clone(), tls.clone());
@@ -377,7 +378,8 @@ pub struct Handshakes {
 }
 
 /// A connection's place among the server's connections, and among the handshakes until its
-/// Hello is answered, or on the S3 port its first request is in. A connection over a limit is dropped before anything is read from it.
+/// Hello is answered, or on the S3 and admin ports its first request is in. A connection over a
+/// limit is dropped before anything is read from it.
 pub(super) struct Admission {
     handshaking: bool,
     peer: IpAddr,
@@ -385,7 +387,8 @@ pub(super) struct Admission {
 }
 
 impl Admission {
-    pub(super) fn enter(server: &Arc<Server>, peer: IpAddr) -> Option<Admission> {
+    /// None when the server is at one of its limits, or `peer` holds `most` handshakes.
+    pub(super) fn enter(server: &Arc<Server>, peer: IpAddr, most: usize) -> Option<Admission> {
         let limits = &server.limits;
         if server.connections.fetch_add(1, Ordering::SeqCst) >= limits.max_connections {
             server.connections.fetch_sub(1, Ordering::SeqCst);
@@ -396,7 +399,7 @@ impl Admission {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let from_peer = handshakes.by_peer.get(&peer).copied().unwrap_or(0);
-        if handshakes.total >= limits.max_handshakes || from_peer >= limits.max_handshakes_per_ip {
+        if handshakes.total >= limits.max_handshakes || from_peer >= most {
             drop(handshakes);
             server.connections.fetch_sub(1, Ordering::SeqCst);
             return None;

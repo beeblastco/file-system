@@ -2,6 +2,7 @@
 //! `BYEOL_ADMIN_SECRET` bearer. Paths are resolved through the inode table only.
 
 use super::archive;
+use super::conn::Admission;
 use super::disk::{self, Change, Committed, Disk, FileView};
 use super::grep;
 use super::import;
@@ -30,10 +31,13 @@ use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Bound;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use tokio::task::block_in_place;
@@ -334,7 +338,13 @@ struct SnapshotRequest {
 /// client cannot hold up the others.
 struct TlsListener {
     address: SocketAddr,
-    ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    ready: mpsc::Receiver<(Admitted, SocketAddr)>,
+}
+
+/// A TLS connection with its place among the server's, a handshake until its first bytes are in.
+struct Admitted {
+    admission: Admission,
+    stream: TlsStream<TcpStream>,
 }
 
 /// With `if_version` a write goes through only while the file has that version.
@@ -461,9 +471,44 @@ impl Walk {
     }
 }
 
+impl AsyncRead for Admitted {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.admission.greeted();
+        }
+
+        read
+    }
+}
+
+impl AsyncWrite for Admitted {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
 impl axum::serve::Listener for TlsListener {
     type Addr = SocketAddr;
-    type Io = TlsStream<TcpStream>;
+    type Io = Admitted;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.ready.recv().await {
@@ -483,9 +528,9 @@ pub async fn serve(
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
 ) -> anyhow::Result<()> {
-    let app = router(server);
+    let app = router(server.clone());
     match tls {
-        Some(acceptor) => axum::serve(tls_listener(listener, acceptor)?, app).await?,
+        Some(acceptor) => axum::serve(tls_listener(server, listener, acceptor)?, app).await?,
         None => axum::serve(listener, app).await?,
     }
 
@@ -2304,7 +2349,13 @@ async fn table_at(disk: &Disk, reference: &str) -> Api<Table> {
     Ok(disk.snapshot_table(reference).await?.0)
 }
 
-fn tls_listener(listener: TcpListener, acceptor: TlsAcceptor) -> io::Result<TlsListener> {
+/// Takes connections on the admin port under the caps of the mount port, all but the one per
+/// peer: its callers are the operator's few hosts, which may open many at once.
+fn tls_listener(
+    server: Arc<Server>,
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+) -> io::Result<TlsListener> {
     let address = listener.local_addr()?;
     let (sender, ready) = mpsc::channel(64);
     tokio::spawn(async move {
@@ -2313,12 +2364,19 @@ fn tls_listener(listener: TcpListener, acceptor: TlsAcceptor) -> io::Result<TlsL
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
+            let Some(admission) = Admission::enter(&server, peer.ip(), usize::MAX) else {
+                continue;
+            };
             let (acceptor, sender) = (acceptor.clone(), sender.clone());
             tokio::spawn(async move {
                 if let Ok(Ok(stream)) =
                     tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
                 {
-                    let _ = sender.send((stream, peer)).await;
+                    let admitted = Admitted {
+                        admission: admission,
+                        stream: stream,
+                    };
+                    let _ = sender.send((admitted, peer)).await;
                 }
             });
         }

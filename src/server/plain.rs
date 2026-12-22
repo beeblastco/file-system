@@ -1550,6 +1550,33 @@ fn bookkeep(disk: &Disk, ops: Vec<LogOp>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses the ids of an Azure app that are none: they become part of the token request.
+fn check_app(credentials: Option<&Credentials>) -> anyhow::Result<()> {
+    let tenant = credentials.and_then(|keys| keys.tenant_id.as_deref());
+    let client = credentials.and_then(|keys| keys.client_id.as_deref());
+    let is_tenant = |id: &str| {
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || b".-".contains(&byte);
+        (1..=128).contains(&id.len())
+            && id.bytes().all(plain)
+            && !id.starts_with('.')
+            && !id.contains("..")
+    };
+    let is_uuid = |id: &str| {
+        let parts = id.split('-').map(str::len);
+        let hex = |byte: u8| byte.is_ascii_hexdigit() || byte == b'-';
+        parts.eq([8, 4, 4, 4, 12]) && id.bytes().all(hex)
+    };
+    match () {
+        _ if tenant.is_some_and(|id| !is_tenant(id)) => {
+            Err(BadConfig("tenant_id is no tenant id or domain".to_string()).into())
+        }
+        _ if client.is_some_and(|id| !is_uuid(id)) => {
+            Err(BadConfig("client_id is no UUID".to_string()).into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Refuses a region or a name in the store that is none: they become part of URLs and hosts.
 fn check_names(config: &Config, url: &url::Url) -> anyhow::Result<()> {
     let bad = |what: &str| Err(BadConfig(what.to_string()).into());
@@ -1764,6 +1791,7 @@ fn connect(
     let expires_at = credentials.and_then(|credentials| credentials.expires_at);
     let secrets = credentials.map_or_else(Vec::new, Credentials::secrets);
     check_names(config, &url)?;
+    check_app(credentials)?;
     if config.anonymous && credentials.is_some() {
         bail!("an anonymous bucket takes no credentials");
     }
@@ -3037,30 +3065,43 @@ impl reqwest::dns::Resolve for PublicOnly {
     }
 }
 
-/// False for loopback, private, carrier-grade NAT, link-local and unspecified addresses, and
-/// IPv6 unique-local and link-local ones; IPv4-mapped IPv6 is judged as IPv4.
+/// False for loopback, private, carrier-grade NAT, link-local, protocol (192.0.0.0/24), benchmark,
+/// multicast, reserved and unspecified addresses, and IPv6 unique-local, link-local, multicast and
+/// local NAT64 (64:ff9b:1::/48) ones. An IPv6 address that stands for an IPv4 one is judged as
+/// that: mapped, NAT64 (64:ff9b::/96) and 6to4 (2002::/16).
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let shared = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64;
+            let octets = v4.octets();
+            let shared = octets[0] == 100 && octets[1] & 0xc0 == 64;
+            let benchmark = octets[0] == 198 && octets[1] & 0xfe == 18;
             !(v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
-                || v4.is_broadcast()
+                || octets[..3] == [192, 0, 0]
+                || benchmark
                 || shared
-                || v4.octets()[0] == 0)
+                || octets[0] >= 224
+                || octets[0] == 0)
         }
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_public(IpAddr::V4(v4)),
-            None => {
-                let first = v6.segments()[0];
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || first & 0xfe00 == 0xfc00
-                    || first & 0xffc0 == 0xfe80)
+        IpAddr::V6(v6) => {
+            let v4 = |high: u16, low: u16| {
+                is_public(IpAddr::V4(
+                    ((u32::from(high) << 16) | u32::from(low)).into(),
+                ))
+            };
+            match v6.segments() {
+                [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
+                    v4(high, low)
+                }
+                [0x2002, high, low, ..] => v4(high, low),
+                [0x64, 0xff9b, ..] | [0, 0, 0, 0, 0, 0, ..] => false,
+                [first, ..] => {
+                    !(first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80 || first >> 8 == 0xff)
+                }
             }
-        },
+        }
     }
 }
 
@@ -3138,10 +3179,35 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:127.0.0.1",
+            "192.0.0.170",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "ff02::1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "64:ff9b:1::8.8.8.8",
+            "2002:a00:1::1",
+            "::10.0.0.1",
         ] {
             assert!(!is_public(private.parse().unwrap()), "{private}");
         }
-        for public in ["52.95.110.1", "8.8.8.8", "2600:1f18::1", "::ffff:8.8.8.8"] {
+        for public in [
+            "52.95.110.1",
+            "8.8.8.8",
+            "192.0.1.1",
+            "198.20.0.1",
+            "223.255.255.1",
+            "2600:1f18::1",
+            "2001:db9::1",
+            "2003::1",
+            "64:ff9b::8.8.8.8",
+            "2002:808:808::1",
+            "::ffff:8.8.8.8",
+        ] {
             assert!(is_public(public.parse().unwrap()), "{public}");
         }
     }
@@ -3174,6 +3240,37 @@ mod tests {
         table
     }
 
+    /// The Azure ids become part of the OAuth URL.
+    #[test]
+    fn azure_ids_are_checked_before_anything_is_sent() {
+        let config: Config =
+            serde_json::from_str(r#"{"store":"az://account/container","region":null}"#).unwrap();
+        let connected = |tenant: &str, client: &str| {
+            let keys: Credentials = serde_json::from_value(serde_json::json!({
+                "tenant_id": tenant, "client_id": client, "client_secret": "s",
+            }))
+            .unwrap();
+            connect(&config, Some(&keys), Reach::default())
+        };
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        for tenant in [id, "contoso.onmicrosoft.com"] {
+            assert!(connected(tenant, id).is_ok(), "{tenant}");
+        }
+        for (tenant, client) in [
+            ("../other", id),
+            ("..", id),
+            ("a/b", id),
+            ("a?b", id),
+            ("x@127.0.0.1", id),
+            ("", id),
+            (id, ""),
+            (id, "a&grant_type=x"),
+            (id, "a b"),
+        ] {
+            let error = connected(tenant, client).err().expect("refused");
+            assert!(error.is::<BadConfig>(), "{tenant} {client}: {error:#}");
+        }
+    }
 
     /// A bucket in memory that takes conditions as `conditions` says, holding `key` = `body`.
     async fn memory(conditions: Conditions, key: &str, body: &'static str) -> (Bucket, Stored) {

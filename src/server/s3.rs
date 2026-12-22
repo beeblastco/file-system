@@ -1327,7 +1327,8 @@ pub(super) async fn serve(
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let Some(admission) = Admission::enter(&server, peer.ip()) else {
+        let most = server.limits.max_handshakes_per_ip;
+        let Some(admission) = Admission::enter(&server, peer.ip(), most) else {
             continue;
         };
         let (service, tls) = (service.clone(), tls.clone());
