@@ -3,6 +3,7 @@
 //! so mounts see them at once and quotas, exclude prefixes and read-only keys apply.
 
 use super::admin::{ApiError, OwnerQuery, existing, now_ns, parent_ops, upload_ops, version_of};
+use super::conn::Admission;
 use super::disk::{Change, Disk, FileView, KEY_SESSION_PREFIX, Revocation};
 use super::table::{LogOp, Refusal, Table, check_name};
 use super::{Server, is_disk_id, random_id};
@@ -17,6 +18,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use hyper::server::conn::http1;
+use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use s3s::access::{S3Access, S3AccessContext};
@@ -71,7 +73,7 @@ const READS: [&str; 9] = [
     "ListParts",
 ];
 /// The directory the endpoint keeps uploads in progress in. It is not listed and keys under it
-/// cannot be written over S3.
+/// are neither read nor written over S3.
 const RESERVED: &[u8] = b".byeol";
 const STREAM_CHUNK: u64 = 4 << 20;
 /// What a listing with `encoding-type=url` leaves as it is.
@@ -326,7 +328,7 @@ impl S3 for Endpoint {
         let input = req.input;
         let disk = self.disk(&input.bucket).await?;
         let id = upload_id(&input.upload_id)?;
-        let (names, _) = writable(&input.key)?;
+        let (names, _) = served(&input.key)?;
         let parts = input
             .multipart_upload
             .and_then(|upload| upload.parts)
@@ -423,7 +425,7 @@ impl S3 for Endpoint {
         if view.size > MAX_OBJECT_BYTES {
             return Err(s3_error!(InvalidRequest, "the source is over 5 GiB"));
         }
-        let (names, _) = writable(&input.key)?;
+        let (names, _) = served(&input.key)?;
         let mut source = Views {
             disk: disk.clone(),
             views: vec![view],
@@ -459,7 +461,7 @@ impl S3 for Endpoint {
         let owner = owner(&req.headers)?;
         let input = req.input;
         let disk = self.disk(&input.bucket).await?;
-        let (_, dir) = writable(&input.key)?;
+        let (_, dir) = served(&input.key)?;
         if dir {
             return Err(s3_error!(
                 InvalidArgument,
@@ -496,7 +498,7 @@ impl S3 for Endpoint {
     ) -> S3Result<S3Response<dto::DeleteObjectOutput>> {
         let input = req.input;
         let disk = self.disk(&input.bucket).await?;
-        let (names, dir) = writable(&input.key)?;
+        let (names, dir) = served(&input.key)?;
         let deleted = match unlink_op(&disk.head().0, &names, dir) {
             Ok(_) => disk
                 .commit_shared(None, |table| {
@@ -532,7 +534,7 @@ impl S3 for Endpoint {
         let keys: Vec<(String, Result<(Vec<Vec<u8>>, bool), (String, String)>)> = objects
             .into_iter()
             .map(|object| {
-                let names = writable(&object.key).map_err(|error| failure(&error));
+                let names = served(&object.key).map_err(|error| failure(&error));
                 (object.key, names)
             })
             .collect();
@@ -957,7 +959,7 @@ impl S3 for Endpoint {
         let owner = owner(&req.headers)?;
         let input = req.input;
         let disk = self.disk(&input.bucket).await?;
-        let (names, dir) = writable(&input.key)?;
+        let (names, dir) = served(&input.key)?;
         if input.content_length.unwrap_or(0) as u64 > MAX_OBJECT_BYTES {
             return Err(s3_error!(
                 EntityTooLarge,
@@ -1301,7 +1303,9 @@ pub(super) async fn serve(
     let Some(listener) = listener else {
         return std::future::pending().await;
     };
-    let endpoint = Endpoint { server: server };
+    let endpoint = Endpoint {
+        server: server.clone(),
+    };
     let mut builder = S3ServiceBuilder::new(endpoint.clone());
     builder.set_auth(endpoint.clone());
     builder.set_access(endpoint);
@@ -1311,11 +1315,20 @@ pub(super) async fn serve(
     }
     let service = builder.build();
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        let Some(admission) = Admission::enter(&server, peer.ip()) else {
+            continue;
+        };
         let (service, tls) = (service.clone(), tls.clone());
+        let admission = Mutex::new(admission);
+        let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+            let mut admission = admission.lock().unwrap_or_else(PoisonError::into_inner);
+            admission.greeted();
+            Service::call(&service, request)
+        });
         tokio::spawn(async move {
             let mut http = http1::Builder::new();
             http.timer(TokioTimer::new())
@@ -1446,7 +1459,7 @@ fn failure(error: &S3Error) -> (String, String) {
 }
 
 fn find(table: &Table, key: &str) -> S3Result<Found> {
-    let (names, dir) = key_names(key)?;
+    let (names, dir) = served(key)?;
     let ino = table.resolve(&names).map_err(|_| s3_error!(NoSuchKey))?;
     let attr = table.attr(ino).ok_or_else(|| s3_error!(NoSuchKey))?;
     let view = match (attr.kind, dir) {
@@ -1828,8 +1841,8 @@ fn walk(
     Ok(())
 }
 
-/// The names of a key that may be written over S3: not under `.byeol/`.
-fn writable(key: &str) -> S3Result<(Vec<Vec<u8>>, bool)> {
+/// The names of a key that is served over S3: not under `.byeol/`.
+fn served(key: &str) -> S3Result<(Vec<Vec<u8>>, bool)> {
     let (names, dir) = key_names(key)?;
     if names.first().is_some_and(|first| first == RESERVED) {
         return Err(s3_error!(
@@ -2017,7 +2030,7 @@ mod tests {
         for bad in ["", "/", "a//b", "./a", "a/../b", "/a"] {
             assert!(key_names(bad).is_err(), "{bad}");
         }
-        assert!(writable(".byeol/uploads/x").is_err());
-        assert!(writable(".byeolx").is_ok());
+        assert!(served(".byeol/uploads/x").is_err());
+        assert!(served(".byeolx").is_ok());
     }
 }

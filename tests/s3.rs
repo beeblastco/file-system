@@ -48,9 +48,15 @@ impl Answer {
 impl S3 {
     /// A server with an S3 port, picked again when the one picked was taken meanwhile.
     fn start() -> S3 {
+        S3::start_with(&[])
+    }
+
+    fn start_with(extra: &[&str]) -> S3 {
         for _ in 0..5 {
             let address = free_address();
-            if let Some(server) = Harness::try_start(&["--s3-listen", &address]) {
+            let mut args = vec!["--s3-listen", &address];
+            args.extend_from_slice(extra);
+            if let Some(server) = Harness::try_start(&args) {
                 return S3 {
                     server: server,
                     address: address,
@@ -740,4 +746,71 @@ fn tags(xml: &str, name: &str) -> Vec<String> {
         .skip(1)
         .filter_map(|rest| rest.split_once(&close).map(|(text, _)| text.to_string()))
         .collect()
+}
+
+/// The port counts among the server's connections and handshakes as the mount port does: a peer
+/// with too many connections that sent no request yet is turned away, one that sent a request
+/// has its place, and `--max-connections` holds for both ports together.
+#[test]
+fn the_port_has_the_caps_of_the_mount_port() {
+    use std::io::Write;
+    let s3 = S3::start_with(&["--max-handshakes-per-ip", "2", "--max-connections", "4"]);
+    let open = || {
+        let stream = std::net::TcpStream::connect(&s3.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        stream
+    };
+    let closed = |stream: &mut std::net::TcpStream| match stream.read(&mut [0u8; 1]) {
+        Ok(count) => count == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+    };
+    let mut asked = [open(), open()];
+    assert!(closed(&mut open()), "a third silent connection got in");
+    for stream in &mut asked {
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+            .unwrap();
+        let mut answer = [0u8; 12];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 403");
+    }
+    let (_third, _fourth) = (open(), open());
+    let mut fifth = open();
+    assert!(closed(&mut fifth), "a fifth connection got in");
+    let mut mount = std::net::TcpStream::connect(s3.server.mounts_address()).unwrap();
+    mount
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert!(closed(&mut mount), "a mount got in over the cap");
+}
+
+/// What the server keeps under `.byeol/` is not served: parts of uploads in progress and their
+/// records are read neither by GET and HEAD nor as the source of a copy.
+#[test]
+fn reserved_keys_are_not_read() {
+    let s3 = S3::start();
+    s3.disk("kept");
+    let key = s3.key("kept", json!({ "write": true }));
+    let started = s3.call(&key, "POST", "/kept/big", &[("uploads", "")], &[], b"");
+    assert_eq!(started.status, 200, "{}", started.text());
+    let id = started.text();
+    let id = id.split("<UploadId>").nth(1).unwrap();
+    let id = id.split('<').next().unwrap();
+    let record = format!("/kept/.byeol/uploads/{id}/key");
+    let (status, _) = s3.server.json(
+        "GET",
+        &format!("/v1/disks/kept/file?path=/.byeol/uploads/{id}/key"),
+        None,
+    );
+    assert_eq!(status, 200, "the record is not where this test looks");
+    for method in ["GET", "HEAD"] {
+        let read = s3.call(&key, method, &record, &[], &[], b"");
+        assert_eq!(read.status, 403, "{method}: {}", read.text());
+    }
+    let source = [("x-amz-copy-source", &record[..])];
+    let copied = s3.call(&key, "PUT", "/kept/copy", &[], &source, b"");
+    assert_eq!(copied.status, 403, "{}", copied.text());
 }

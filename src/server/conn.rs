@@ -377,15 +377,15 @@ pub struct Handshakes {
 }
 
 /// A connection's place among the server's connections, and among the handshakes until its
-/// Hello is answered. A connection over a limit is dropped before anything is read from it.
-struct Admission {
+/// Hello is answered, or on the S3 port its first request is in. A connection over a limit is dropped before anything is read from it.
+pub(super) struct Admission {
     handshaking: bool,
     peer: IpAddr,
     server: Arc<Server>,
 }
 
 impl Admission {
-    fn enter(server: &Arc<Server>, peer: IpAddr) -> Option<Admission> {
+    pub(super) fn enter(server: &Arc<Server>, peer: IpAddr) -> Option<Admission> {
         let limits = &server.limits;
         if server.connections.fetch_add(1, Ordering::SeqCst) >= limits.max_connections {
             server.connections.fetch_sub(1, Ordering::SeqCst);
@@ -412,7 +412,7 @@ impl Admission {
     }
 
     /// The Hello is answered: the connection no longer counts as a handshake.
-    fn greeted(&mut self) {
+    pub(super) fn greeted(&mut self) {
         if !std::mem::take(&mut self.handshaking) {
             return;
         }
