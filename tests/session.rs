@@ -846,7 +846,9 @@ fn stop_users_spares_the_mount_itself() {
     // The mount now has its own mount point open, in a sync that does not end.
     assert_eq!(sandbox.run("flush", &["--timeout", "0.5"]).0, RETRY);
     let (code, answer) = sandbox.run("down", &["--stop-users", "0.5", "--timeout", "1"]);
-    assert_eq!((code, sandbox.pid()), (RETRY, mount), "{answer}");
+    // Told to stop it would be unmounted, and give up what it holds after 15 s.
+    let still = (code, answer["state"].as_str(), sandbox.pid());
+    assert_eq!(still, (RETRY, Some("silent"), mount), "{answer}");
     let (code, answer) = sandbox.run("down", &["--timeout", "1"]);
     assert_eq!((code, sandbox.pid()), (RETRY, mount), "{answer}");
     sandbox.proxy.join();
