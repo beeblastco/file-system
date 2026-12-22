@@ -551,14 +551,13 @@ fn sessions_are_revoked_and_kept_apart() {
 }
 
 /// A token that lives longer than `--max-token-life` is refused; the disk status shows what it
-/// revokes; a session revoked longer ago than the longest token life and the grace drops out
-/// of the list, while one revoked since stays, and so does a revoked S3 key's, which may live
-/// longer than any token.
+/// revokes; a session stays revoked while a token of it may live, one stamped ahead too. A create
+/// asked again leaves the list out of its answer.
 #[test]
-fn token_life_is_capped_and_old_revocations_are_dropped() {
-    let life = |seconds: u64| {
+fn token_life_is_capped_and_revocations_outlast_every_token() {
+    let claims = |seconds: u64| {
         let now = byeol::proto::unix_now();
-        let claims = byeol::proto::Claims {
+        byeol::proto::Claims {
             aud: byeol::proto::Audience::Mount,
             disk: "life".to_string(),
             exp: now + seconds,
@@ -568,9 +567,9 @@ fn token_life_is_capped_and_old_revocations_are_dropped() {
             root: None,
             once: false,
             anywhere: false,
-        };
-        byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
+        }
     };
+    let life = |seconds: u64| byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims(seconds));
     let server = common::Harness::start(&["--max-token-life", "2"]);
     assert_eq!(server.json("PUT", "/v1/disks/life", None).0, 201);
     assert_eq!(server.connect(&life(3), "long").err(), Some(libc::EACCES));
@@ -593,13 +592,17 @@ fn token_life_is_capped_and_old_revocations_are_dropped() {
     revoke("s3-key");
     assert_eq!(subs(), ["s3-key", "sbx-old"]);
     assert_eq!(server.connect(&old, "again").err(), Some(libc::EACCES));
+    // A token may be stamped up to 60 s ahead, so it outlives its revocation by that much more.
     std::thread::sleep(Duration::from_secs(8));
-    revoke("sbx-new");
-    assert_eq!(
-        subs(),
-        ["s3-key", "sbx-new"],
-        "2 s of token life and 5 s of grace are over"
-    );
+    revoke("sbx-mid");
+    assert_eq!(subs(), ["s3-key", "sbx-mid", "sbx-old"]);
+    let mut ahead = claims(2);
+    ahead.iat += 40;
+    ahead.exp += 40;
+    let ahead = byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &ahead);
+    assert_eq!(server.connect(&ahead, "ahead").err(), Some(libc::EACCES));
+    let (status, again) = server.json("PUT", "/v1/disks/life", None);
+    assert_eq!((status, again.get("revoked")), (200, None), "{again}");
     assert!(
         server.connect(&old, "late").is_err(),
         "the token issued before it expired"

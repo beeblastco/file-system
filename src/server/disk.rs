@@ -26,7 +26,8 @@ use super::segment::{self, Body, Header, Writer};
 use super::store;
 use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table, Usage};
 use crate::proto::{
-    Changed, Ino, Lease, MAX_COMMIT_BYTES, Op, ROOT_INO, Response, Restored, WriteMode, unix_now,
+    Changed, Ino, Lease, MAX_COMMIT_BYTES, MAX_IAT_AHEAD_SECS, Op, ROOT_INO, Response, Restored,
+    WriteMode, unix_now,
 };
 use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt};
@@ -313,9 +314,11 @@ pub struct Shared {
 
 impl Shared {
     /// How long after its revocation a session stays listed: until every token issued for it
-    /// before then has expired and the grace of its last connection has run out.
+    /// before then has expired, one stamped ahead by as much as admission takes too, and the grace
+    /// of its last connection has run out.
     pub fn revocation_kept(&self) -> u64 {
         self.max_token_life
+            .saturating_add(MAX_IAT_AHEAD_SECS)
             .saturating_add(super::conn::TOKEN_GRACE.as_secs())
     }
 
@@ -412,8 +415,10 @@ pub struct Status {
     pub plain: Option<plain::Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub import: Option<super::import::Status>,
-    /// Which tokens the disk refuses, for anyone that checks tokens of this disk itself.
-    pub revoked: Revocation,
+    /// Which tokens the disk refuses, for anyone that checks tokens of this disk itself. Left out
+    /// of a create's answer: the list may be long, and a create may be asked for each command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<Revocation>,
     /// When durable commits are acknowledged.
     pub ack: Ack,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -615,7 +620,8 @@ impl Revocation {
     }
 
     /// Forgets the mount sessions revoked more than `keep` seconds before `now`. With `keep` the
-    /// longest a token may live plus the grace of a live connection, every token of such a
+    /// longest a token may live plus the furthest ahead it may be stamped plus the grace of a live
+    /// connection, every token of such a
     /// session issued before its revocation has expired, so admission refuses it anyway. S3 key
     /// sessions stay: a key may live longer than any mount token.
     pub fn pruned(&self, now: u64, keep: u64) -> Revocation {
@@ -2348,7 +2354,7 @@ impl Disk {
                 limits: Some(self.limits()).filter(|limits| *limits != DiskLimits::default()),
                 plain: None,
                 import: self.import.as_ref().map(|import| import.status()),
-                revoked: (**self.revoked.borrow()).clone(),
+                revoked: Some((**self.revoked.borrow()).clone()),
                 ack: access.ack,
                 immutable: access.immutable,
                 allowed_ips: access.allowed_ips.clone(),
@@ -4393,4 +4399,24 @@ fn write_seed(shared: &Shared, id: &str, seed: &Seed) -> anyhow::Result<bool> {
     File::open(dir.parent().context("disk directory has no parent")?)?.sync_all()?;
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sessions go once they are older than what is kept, S3 keys' never do.
+    #[test]
+    fn old_revocations_are_pruned() {
+        let subs = ["old", "young", "s3-key"].map(str::to_string);
+        let revoked = Revocation {
+            before: 7,
+            subs: subs.clone().into(),
+            revoked_at: subs.into_iter().zip([100, 101, 100]).collect(),
+        };
+        let kept = revoked.pruned(166, 65);
+        assert_eq!(kept.before, 7);
+        assert_eq!(kept.subs, ["s3-key", "young"].map(str::to_string).into());
+        assert_eq!(kept.revoked_at.len(), 2);
+    }
 }

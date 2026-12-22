@@ -369,11 +369,13 @@ theorem token_never_revokes_another_session (r : Security.Revocation) (own : Str
 revocation never lets in a token issued before it: admission caps a token's life, so any such
 token has expired by then. `Controls.K_prune_without_life_cap_admits_a_revoked_token` shows the
 cap is what makes it safe. -/
-theorem pruned_revocation_admits_no_older_token (life grace now now' iat exp t : Nat)
-    (r : Security.Timed) (s : String) (mem : (s, t) ∈ r.subs) (older : iat < t)
+theorem pruned_revocation_admits_no_older_token (life ahead grace now now' iat exp t : Nat)
+    (r : Security.Timed) (s : String) (mem : (s, t) ∈ r.subs) (older : iat ≤ t + ahead)
     (later : now ≤ now') :
-    Security.admitTimed life (Security.prune (life + grace) now r) iat exp now' (some s) = false :=
-  Security.pruned_session_admits_no_older_token life grace now now' iat exp t r s mem older later
+    Security.admitTimed life (Security.prune (life + ahead + grace) now r) iat exp now' (some s) =
+      false :=
+  Security.pruned_session_admits_no_older_token life ahead grace now now' iat exp t r s mem older
+    later
 
 /-- A revoked S3 key session never drops out of the list: a key has no `--max-token-life`, so
 pruning it would let the key back in. `Controls.K_prune_forgets_a_revoked_key` is the prune

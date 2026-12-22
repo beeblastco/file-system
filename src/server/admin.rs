@@ -709,13 +709,13 @@ async fn create_disk(
     {
         let _stays = turn.read().await;
         if let Some(disk) = settled(&server, &id, &request).await? {
-            return Ok(Json(disk.status()).into_response());
+            return Ok(created(&disk).into_response());
         }
     }
     let making = tokio::spawn(async move {
         let _alone = turn.write().await;
         if let Some(disk) = settled(&server, &id, &request).await? {
-            return Ok(Json(disk.status()).into_response());
+            return Ok(created(&disk).into_response());
         }
 
         make_disk(&server, &id, &owner, &request).await
@@ -1686,6 +1686,14 @@ fn bad_bucket(error: anyhow::Error) -> ApiError {
     refuse(status, &format!("bucket: {error:#}"))
 }
 
+/// What a create answers: the disk's status without what it revoked.
+fn created(disk: &Disk) -> Json<disk::Status> {
+    Json(disk::Status {
+        revoked: None,
+        ..disk.status()
+    })
+}
+
 /// Holds the turn of a branch's parent, so it stays, and the new disk's alone, in the order of
 /// their ids, so that branches of two disks into each other's names never wait in a ring.
 async fn both<'a>(
@@ -2027,7 +2035,7 @@ async fn make_disk(
             .map_err(bad_bucket)?;
     }
 
-    Ok((StatusCode::CREATED, Json(disk.status())).into_response())
+    Ok((StatusCode::CREATED, created(&disk)).into_response())
 }
 
 /// Puts the label, the limits and the acknowledgement of a create in force. What is in force

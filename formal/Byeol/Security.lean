@@ -178,14 +178,16 @@ theorem pruned_keeps_key_sessions (keep now iat t : Nat) (r : Timed) (s : String
   simp only [Bool.or_eq_true, decide_eq_true_eq, List.any_eq_true, List.mem_filter, beq_iff_eq]
   exact Or.inr ⟨(s, t), ⟨mem, Or.inl key⟩, rfl⟩
 
-/-- A session pruned from the list never lets in a token issued before its revocation: at any
-time from the prune on, such a token is still listed as revoked or has expired. -/
-theorem pruned_session_admits_no_older_token (life grace now now' iat exp t : Nat)
-    (r : Timed) (s : String) (mem : (s, t) ∈ r.subs) (older : iat < t) (later : now ≤ now') :
-    admitTimed life (prune (life + grace) now r) iat exp now' (some s) = false := by
+/-- A session pruned from the list never lets in a token issued before its revocation, which may
+be stamped up to `ahead` (`MAX_IAT_AHEAD_SECS`) after it: at any time from the prune on, such a
+token is still listed as revoked or has expired. -/
+theorem pruned_session_admits_no_older_token (life ahead grace now now' iat exp t : Nat)
+    (r : Timed) (s : String) (mem : (s, t) ∈ r.subs) (older : iat ≤ t + ahead)
+    (later : now ≤ now') :
+    admitTimed life (prune (life + ahead + grace) now r) iat exp now' (some s) = false := by
   unfold admitTimed
-  by_cases kept : now ≤ t + (life + grace)
-  · have listed : refusesTimed (prune (life + grace) now r) iat (some s) = true := by
+  by_cases kept : now ≤ t + (life + ahead + grace)
+  · have listed : refusesTimed (prune (life + ahead + grace) now r) iat (some s) = true := by
       unfold refusesTimed prune
       simp only [Bool.or_eq_true, decide_eq_true_eq, List.any_eq_true, List.mem_filter,
         beq_iff_eq]

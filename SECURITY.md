@@ -13,7 +13,7 @@ Only the latest release gets security fixes.
 
 - Mount tokens are HMAC-SHA256, with a `kid` so the secret can rotate: the server accepts the current secret (`BYEOL_TOKEN_SECRET`) and the previous one (`BYEOL_TOKEN_SECRET_PREVIOUS`).
 - A token has audience `mount` and an expiry. An expired token is refused at connect, and so is one issued more than 60 s in the future, which would outlive a revocation; a live connection ends at most 5 s after its token expires or is revoked.
-- Tokens can be revoked by issue time and by session (`sub`). A holder of a mount token can revoke its own session with `byeol revoke-self` (a `RevokeSelf` frame on the mount port), and no other. A token may live at most `--max-token-life` (default 24 h); a revoked session is forgotten once every token issued for it before its revocation has expired.
+- Tokens can be revoked by issue time and by session (`sub`). A holder of a mount token can revoke its own session with `byeol revoke-self` (a `RevokeSelf` frame on the mount port), and no other. A token may live at most `--max-token-life` (default 24 h); a revoked session is forgotten once every token issued for it before its revocation has expired, one stamped 60 s ahead included.
 - Deleting a disk moves it to the trash and revokes every token issued so far; an undelete keeps them revoked. The trash is purged after `--trash-days` (default 7).
 - A token can be read-only: the server refuses every write from that mount.
 - A token can be one-use (`once`, with a session `sub`): the first mount takes the session, kept durably as the session id (never the token), and no other mount gets in with it, also after a restart.

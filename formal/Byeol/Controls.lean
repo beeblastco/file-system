@@ -482,6 +482,15 @@ theorem K_prune_without_life_cap_admits_a_revoked_token :
       Security.admitTimed 1 pruned 5 100 20 (some "s") = false := by
   decide
 
+/-- K: a prune that forgets how far ahead a token may be stamped. A token stamped 60 ahead of its
+issue at 100 lives until 260 with a life of 100. Its session, revoked at 100, was pruned at 206
+with a keep of life and grace, and the token got in again. -/
+theorem K_prune_without_the_stamp_ahead_admits_a_revoked_token :
+    let r : Security.Timed := { before := 0, subs := [("s", 100)] }
+    Security.admitTimed 100 (Security.prune (100 + 5) 206 r) 160 260 206 (some "s") = true ∧
+      Security.admitTimed 100 (Security.prune (100 + 60 + 5) 206 r) 160 260 206 (some "s") = false := by
+  decide
+
 /-- The prune before S3 keys: every session is dropped once `keep` has passed. -/
 def pruneEverySession (keep now : Nat) (r : Security.Timed) : Security.Timed :=
   { r with subs := r.subs.filter (fun p => decide (now ≤ p.2 + keep)) }

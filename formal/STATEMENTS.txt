@@ -1,4 +1,4 @@
-AUDIT PASSED: 4418 declarations, 2010 theorems, standard axioms only
+AUDIT PASSED: 4514 declarations, 2045 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -306,6 +306,18 @@ Byeol.Controls.K_evict_keeps_the_whole_lease
   ¬(Byeol.Controls.evictWriterOnly Byeol.Controls.soleHolder 1).Inv ∧
     (Byeol.Lease.step (fun x => none) Byeol.Controls.soleHolder (Byeol.Lease.Input.evict 1 5)).Inv
 
+Byeol.Controls.K_heartbeat_holds_edits_up
+  have s :=
+  have __src := Byeol.Lease.empty;
+  {
+    writers :=
+      [{ client := 1, conn := 1, connected := true, seen := 200000, asked := 1, flushed := 0, owes := some 0 }],
+    whole := __src.whole, delegs := __src.delegs, recalled := __src.recalled, guarded := __src.guarded,
+    flushes := __src.flushes, otherAt := __src.otherAt, recallDeadline := __src.recallDeadline };
+(Byeol.Controls.expireWithoutDeadline s 200000).writes 1 1 = true ∧
+  (s.expire 200000).writes 1 1 = false ∧
+    (s.expire 119999).writes 1 1 = true ∧ ((s.shipped 1 100000).expire 200000).writes 1 1 = true
+
 Byeol.Controls.K_lazy_kept_unsent_key_goes_stale
   have c := Byeol.Lazy.take Byeol.Controls.lazyS true (Byeol.Lazy.start 0) (Byeol.Lazy.Answer.fetch 0 fun k => k == 0);
 Byeol.Lazy.Sound Byeol.Controls.lazyS c (Byeol.Lazy.Answer.pull 1 (fun x => true) fun x => false) ∧
@@ -344,6 +356,11 @@ have pruned := Byeol.Security.prune 1 20 r;
 (decide (20 ≤ 100) && !Byeol.Security.refusesTimed pruned 5 (some "s")) = true ∧
   Byeol.Security.admitTimed 1 pruned 5 100 20 (some "s") = false
 
+Byeol.Controls.K_prune_without_the_stamp_ahead_admits_a_revoked_token
+  have r := { before := 0, subs := [("s", 100)] };
+Byeol.Security.admitTimed 100 (Byeol.Security.prune (100 + 5) 206 r) 160 260 206 (some "s") = true ∧
+  Byeol.Security.admitTimed 100 (Byeol.Security.prune (100 + 60 + 5) 206 r) 160 260 206 (some "s") = false
+
 Byeol.Controls.K_quota_one_late_breaks_the_limit
   Byeol.Controls.usageLate 10 0 [11] > 10 ∧ Byeol.Security.usageAfter (some 10) 0 [11] ≤ 10
 
@@ -360,6 +377,14 @@ Byeol.Controls.K_skipping_recovery_leaves_a_hole
   have after := [Byeol.Prealloc.Cell.record 1, Byeol.Prealloc.Cell.bad, Byeol.Prealloc.Cell.record 3];
 Byeol.Prealloc.Survives 1 (Byeol.Prealloc.file [1, 2, 3] 0) after ∧
   Byeol.Prealloc.recoverSkipping after = [1, 3] ∧ Byeol.Prealloc.recover after = [1]
+
+Byeol.Controls.K_unconditional_put_loses_an_object
+  (Byeol.Plain.prun false
+        [Byeol.Plain.PInput.other, Byeol.Plain.PInput.list, Byeol.Plain.PInput.other, Byeol.Plain.PInput.put]).lost =
+    [1] ∧
+  (Byeol.Plain.prun true
+        [Byeol.Plain.PInput.other, Byeol.Plain.PInput.list, Byeol.Plain.PInput.other, Byeol.Plain.PInput.put]).object =
+    some 1
 
 Byeol.Controls.K_unzeroed_tail_replays_a_stale_record
   have stale := [Byeol.Prealloc.Cell.record 1, Byeol.Prealloc.Cell.record 99];
@@ -819,6 +844,14 @@ Byeol.Theorems.orphan_readable_while_held
                 | x, other => True) →
                 (ino, r) ∈ (Byeol.Orphans.step s i).files ∧ m ∈ (Byeol.Orphans.step s i).mounts
 
+Byeol.Theorems.owing_writer_is_out
+  ∀ {s : Byeol.Lease.Leases} {w : Byeol.Lease.Writer} {t now : Nat},
+  w ∈ s.writers →
+    w.owes = some t → t + Byeol.Lease.OWED_LIMIT ≤ now → ∀ (conn : Nat), (s.expire now).writes w.client conn = false
+
+Byeol.Theorems.plain_conflict_keeps_both
+  ∀ (s : Byeol.Plain.Seen), s.dirty = true → s.intent = none → Byeol.Plain.kept s = (true, true)
+
 Byeol.Theorems.plain_crash_mid_upload_keeps_object
   ∀ (k : Byeol.Plain.Slot),
   k.inflight = none →
@@ -837,7 +870,7 @@ Byeol.Theorems.plain_exclude_check_sees_every_op
           (prefixes.all fun pre => !Byeol.Plain.intoPrefix tk pre ops[k]) = true
 
 Byeol.Theorems.plain_import_keeps_newer_local
-  ∀ (s : Byeol.Plain.Seen), Byeol.Plain.takesBucket s = true → s.dirty = true → s.ctime ≤ s.modified
+  ∀ (s : Byeol.Plain.Seen), Byeol.Plain.takesBucket s = true → s.dirty = true → s.stranded = false → s.ctime ≤ s.modified
 
 Byeol.Theorems.plain_multipart_never_shows_a_part
   ∀ (k : Byeol.Plain.Slot),
@@ -853,16 +886,19 @@ Byeol.Theorems.plain_never_touches_excluded
 Byeol.Theorems.plain_own_upload_never_wins
   ∀ (s : Byeol.Plain.Seen) (t : Nat), s.intent = some t → s.localTag ≠ t → Byeol.Plain.takesBucket s = false
 
+Byeol.Theorems.plain_put_replaces_only_what_it_saw
+  ∀ (inputs : List Byeol.Plain.PInput), (Byeol.Plain.prun true inputs).lost = []
+
 Byeol.Theorems.plaintext_needs_loopback_or_insecure
   ∀ (tls loopback insecure : Bool),
   Byeol.Security.refusesBind tls loopback insecure = false → tls = true ∨ loopback = true ∨ insecure = true
 
 Byeol.Theorems.pruned_revocation_admits_no_older_token
-  ∀ (life grace now now' iat exp t : Nat) (r : Byeol.Security.Timed) (s : String),
+  ∀ (life ahead grace now now' iat exp t : Nat) (r : Byeol.Security.Timed) (s : String),
   (s, t) ∈ r.subs →
-    iat < t →
+    iat ≤ t + ahead →
       now ≤ now' →
-        Byeol.Security.admitTimed life (Byeol.Security.prune (life + grace) now r) iat exp now' (some s) = false
+        Byeol.Security.admitTimed life (Byeol.Security.prune (life + ahead + grace) now r) iat exp now' (some s) = false
 
 Byeol.Theorems.pruned_revocation_keeps_key_sessions
   ∀ (keep now iat t : Nat) (r : Byeol.Security.Timed) (s : String),
