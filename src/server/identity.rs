@@ -222,6 +222,10 @@ pub async fn admit_aws(
     now: u64,
 ) -> Result<Claims, Refusal> {
     let refused = |why: &str| Refusal::new(libc::EACCES, why);
+    let aws = |principal: &Principal| matches!(principal.trust, Trust::Aws { .. });
+    if !principals.iter().any(aws) {
+        return Err(refused("the disk does not trust this identity"));
+    }
     let mut names: Vec<String> = request
         .headers
         .iter()
