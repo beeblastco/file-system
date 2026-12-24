@@ -1,73 +1,132 @@
 /-!
-What a mount does with changes the disk has no room for (`Shared::shed`, `drop_files` and `mend`
-in `src/client/shared.rs`, `grows_over` in `src/server/disk.rs`). The server refuses a commit that
-makes the disk larger while it is over its limit, and takes every other one. The mount sends what
-it answered in order; what is refused alone is dropped with what depends on it, and its file named.
+What a mount does with changes the disk has no room for (`Shared::sort_out` and `note_refusals` in
+`src/client/shared.rs`, `take` in `src/server/each.rs`). The mount sends what it answered in order,
+each change with the inodes its names led to when the program made it. The server takes each alone:
+only where its names still lead there, only what fits, and no more of a file that misses bytes, nor
+that file in the place of another, until it was emptied. What it does not take is named.
 
-`shed` first halves a refused commit until one item is alone. The model starts there: a commit is
-one item. A larger one that is taken grows the disk no further than its items one by one would.
+A commit is one change here. A larger one goes the same way, change by change.
 
-Not modelled: a file emptied after its data was refused, whose later data is whole again; the
-guess of `beyond_room`, which only drops what the server would refuse now; changes of others.
+Not modelled: how much each name change frees (`free` is every delete and cut), directories, and
+changes of other mounts, which look like a name that leads elsewhere.
 -/
 
 namespace Byeol.Full
 
+/-- Names lead to inodes, 0 for none. -/
 inductive Op where
   /-- Bytes that make file `file` larger. -/
   | data (file bytes : Nat)
   /-- A delete or a cut. -/
   | free (bytes : Nat)
-  /-- A rename that puts `file` in the place of a whole one (`Item::Over`). -/
-  | over (file : Nat)
+  /-- Cuts `file` to nothing: what is written to it then is whole. -/
+  | empty (file : Nat)
+  /-- Makes `file` at a free name. -/
+  | create (name file : Nat)
+  | link (name file : Nat)
+  | unlink (name was : Nat)
+  /-- Moves `file` from `name` to `to`, which led to `over`. -/
+  | rename (name file to over : Nat)
+  | exchange (name file to other : Nat)
   deriving Repr, DecidableEq
 
 structure State where
   used : Nat
   queue : List Op
+  /-- Where each name leads, and which files the server has. -/
+  names : List (Nat × Nat) := []
+  files : List Nat := []
   saved : List Op := []
   /-- The files told as not saved. -/
   named : List Nat := []
+  /-- The files that miss bytes. -/
+  short : List Nat := []
   /-- A whole file was replaced by one that misses data. -/
   harmed : Bool := false
   deriving Repr, DecidableEq
 
+/-- Whom a refused op is told for. A cut is never refused. -/
 def Op.file : Op → Option Nat
-  | .data file _ => some file
-  | .over file => some file
+  | .data file _ | .empty file | .create _ file | .link _ file | .unlink _ file
+  | .rename _ file _ _ | .exchange _ file _ _ => some file
   | .free _ => none
+
+/-- The inodes an op was made on: the ones whose names it changes. -/
+def Op.on : Op → List Nat
+  | .unlink _ was => [was]
+  | .rename _ file _ over => [file, over]
+  | .exchange _ file _ other => [file, other]
+  | _ => []
+
+def leads (names : List (Nat × Nat)) (name : Nat) : Nat := (names.lookup name).getD 0
+
+def drop (names : List (Nat × Nat)) (name : Nat) : List (Nat × Nat) :=
+  names.filter (fun entry => entry.1 != name)
+
+def point (names : List (Nat × Nat)) (name file : Nat) : List (Nat × Nat) :=
+  (name, file) :: drop names name
+
+/-- True when `op` still means what it meant, and fits. -/
+def takes (limit : Nat) (s : State) : Op → Bool
+  | .data file bytes =>
+    s.files.contains file && !s.short.contains file && (s.used + bytes ≤ limit || bytes == 0)
+  | .free _ => true
+  | .empty file => s.files.contains file
+  | .create name _ => leads s.names name == 0
+  | .link name file => leads s.names name == 0 && s.files.contains file
+  | .unlink name was => leads s.names name == was
+  | .rename name file to over =>
+    leads s.names name == file && leads s.names to == over &&
+      !(s.short.contains file && over != 0 && over != file)
+  | .exchange name file to other =>
+    leads s.names name == file && leads s.names to == other &&
+      !(s.short.contains file || s.short.contains other)
+
+/-- What the server does with an op it takes. -/
+def apply (s : State) : Op → State
+  | .data _ bytes => { s with used := s.used + bytes }
+  | .free bytes => { s with used := s.used - bytes }
+  | .empty file => { s with short := s.short.filter (· != file) }
+  | .create name file => { s with names := point s.names name file, files := file :: s.files }
+  | .link name file => { s with names := point s.names name file }
+  | .unlink name _ => { s with names := drop s.names name }
+  | .rename name file to over =>
+    { s with
+      names := point (drop s.names name) to file
+      harmed := s.harmed || (s.short.contains file && over != 0 && over != file) }
+  | .exchange name file to other =>
+    { s with
+      names := point (point s.names name other) to file
+      harmed := s.harmed || s.short.contains file || s.short.contains other }
+
+/-- What is left of an op that is not taken: its file is named, and misses its bytes. -/
+def refuse (s : State) (op : Op) : State :=
+  { s with
+    named := op.file.toList ++ s.named
+    short := match op with
+      | .data file _ => file :: s.short
+      | _ => s.short }
 
 def step (limit : Nat) (s : State) : State :=
   match s.queue with
   | [] => s
-  | .data file bytes :: rest =>
-    if s.used + bytes ≤ limit ∨ bytes = 0 then
-      { s with used := s.used + bytes, queue := rest, saved := .data file bytes :: s.saved }
-    else
-      { s with
-        queue := rest.filter (fun op => op.file != some file), named := file :: s.named }
-  | .free bytes :: rest =>
-    { s with used := s.used - bytes, queue := rest, saved := .free bytes :: s.saved }
-  | .over file :: rest =>
-    { s with
-      queue := rest, saved := .over file :: s.saved
-      harmed := s.harmed || s.named.contains file }
+  | op :: rest =>
+    if takes limit s op then { apply s op with queue := rest, saved := op :: s.saved }
+    else { refuse s op with queue := rest }
 
 def run (limit : Nat) : Nat → State → State
   | 0, s => s
   | n + 1, s => run limit n (step limit s)
 
-theorem step_shorter (limit : Nat) (s : State) : (step limit s).queue.length ≤ s.queue.length - 1 := by
+theorem apply_told (s : State) (op : Op) : (apply s op).named = s.named := by
+  cases op <;> rfl
+
+theorem step_shorter (limit : Nat) (s : State) :
+    (step limit s).queue.length ≤ s.queue.length - 1 := by
   unfold step
   split
   · simp_all
-  · split
-    · simp_all
-    · rename_i h _
-      simp only [h, List.length_cons, Nat.add_sub_cancel]
-      exact List.length_filter_le _ _
-  · simp_all
-  · simp_all
+  · split <;> simp_all
 
 /-- Nothing holds the queue up: every item is sent or dropped. -/
 theorem run_ends (limit : Nat) (n : Nat) (s : State) (h : s.queue.length ≤ n) :
@@ -88,40 +147,28 @@ theorem step_known (limit : Nat) (s : State) (op : Op) (h : Known s op) :
   unfold step
   split
   · exact h
-  · rename_i file bytes rest q
+  · rename_i head rest q
     split
-    · rcases h with h | h | h
+    · rcases h with h | h | ⟨file, of, h⟩
       · rw [q] at h
         rcases List.mem_cons.mp h with h | h
         · exact .inr (.inl (by simp [h]))
         · exact .inl h
       · exact .inr (.inl (List.mem_cons_of_mem _ h))
-      · exact .inr (.inr h)
-    · by_cases mine : op.file = some file
-      · exact .inr (.inr ⟨file, mine, by simp⟩)
-      · rcases h with h | h | ⟨other, of, h⟩
-        · rw [q] at h
-          rcases List.mem_cons.mp h with h | h
-          · exact absurd (by simp [h, Op.file]) mine
-          · exact .inl (by simp [h, mine])
-        · exact .inr (.inl h)
-        · exact .inr (.inr ⟨other, of, List.mem_cons_of_mem _ h⟩)
-  · rename_i bytes rest q
-    rcases h with h | h | h
-    · rw [q] at h
-      rcases List.mem_cons.mp h with h | h
-      · exact .inr (.inl (by simp [h]))
-      · exact .inl h
-    · exact .inr (.inl (List.mem_cons_of_mem _ h))
-    · exact .inr (.inr h)
-  · rename_i file rest q
-    rcases h with h | h | h
-    · rw [q] at h
-      rcases List.mem_cons.mp h with h | h
-      · exact .inr (.inl (by simp [h]))
-      · exact .inl h
-    · exact .inr (.inl (List.mem_cons_of_mem _ h))
-    · exact .inr (.inr h)
+      · exact .inr (.inr ⟨file, of, by simpa [apply_told] using h⟩)
+    · rename_i no
+      rcases h with h | h | ⟨file, of, h⟩
+      · rw [q] at h
+        rcases List.mem_cons.mp h with h | h
+        · subst h
+          cases hf : op.file with
+          | none =>
+            cases op <;> simp [Op.file] at hf
+            simp [takes] at no
+          | some file => exact .inr (.inr ⟨file, hf, by simp [refuse, hf]⟩)
+        · exact .inl h
+      · exact .inr (.inl h)
+      · exact .inr (.inr ⟨file, of, by simp [refuse, h]⟩)
 
 theorem run_known (limit n : Nat) (s : State) (op : Op) (h : Known s op) :
     Known (run limit n s) op := by
@@ -129,34 +176,28 @@ theorem run_known (limit n : Nat) (s : State) (op : Op) (h : Known s op) :
   | zero => exact h
   | succ n ih => exact ih _ (step_known limit s op h)
 
-/-- No rename is left of a file that lost data, and none happened. -/
-def Kept (s : State) : Prop :=
-  s.harmed = false ∧ ∀ file ∈ s.named, .over file ∉ s.queue
-
-theorem step_kept (limit : Nat) (s : State) (h : Kept s) : Kept (step limit s) := by
-  obtain ⟨fine, h⟩ := h
+/-- No file that misses bytes takes the place of a whole one. -/
+theorem step_unharmed (limit : Nat) (s : State) (h : s.harmed = false) :
+    (step limit s).harmed = false := by
   unfold step
   split
-  · exact ⟨fine, h⟩
-  · rename_i file bytes rest q
+  · exact h
+  · rename_i op rest q
     split
-    · exact ⟨fine, fun f m over => h f m (by rw [q]; exact List.mem_cons_of_mem _ over)⟩
-    · refine ⟨fine, fun f m over => ?_⟩
-      have over := List.mem_filter.mp over
-      rcases List.mem_cons.mp m with m | m
-      · simp [m, Op.file] at over
-      · exact h f m (by rw [q]; exact List.mem_cons_of_mem _ over.1)
-  · rename_i bytes rest q
-    exact ⟨fine, fun f m over => h f m (by rw [q]; exact List.mem_cons_of_mem _ over)⟩
-  · rename_i file rest q
-    refine ⟨?_, fun f m over => h f m (by rw [q]; exact List.mem_cons_of_mem _ over)⟩
-    have : file ∉ s.named := fun m => h file m (by rw [q]; exact List.mem_cons_self)
-    simp [fine, this]
+    · rename_i yes
+      cases op <;> simp_all [apply, takes]
+      intro misses over
+      rcases yes.2 with (whole | none) | same
+      · exact absurd misses whole
+      · exact absurd none over
+      · exact same
+    · exact h
 
-theorem run_kept (limit n : Nat) (s : State) (h : Kept s) : Kept (run limit n s) := by
+theorem run_unharmed (limit n : Nat) (s : State) (h : s.harmed = false) :
+    (run limit n s).harmed = false := by
   induction n generalizing s with
   | zero => exact h
-  | succ n ih => exact ih _ (step_kept limit s h)
+  | succ n ih => exact ih _ (step_unharmed limit s h)
 
 theorem run_within (limit n : Nat) (s : State) :
     (run limit n s).used ≤ max limit s.used := by
@@ -168,14 +209,99 @@ theorem run_within (limit n : Nat) (s : State) :
       unfold step
       split
       · exact Nat.le_max_right _ _
-      · split
-        · rename_i fits
-          simp only
-          omega
+      · rename_i op rest q
+        split
+        · rename_i yes
+          cases op <;> simp [apply, takes] at yes ⊢ <;> omega
         · exact Nat.le_max_right _ _
-      · simp only
-        omega
-      · exact Nat.le_max_right _ _
     omega
+
+theorem leads_drop (names : List (Nat × Nat)) (name other : Nat) (h : other ≠ name) :
+    leads (drop names name) other = leads names other := by
+  induction names with
+  | nil => rfl
+  | cons entry rest ih =>
+    obtain ⟨at', file⟩ := entry
+    simp only [leads, drop, List.filter, List.lookup] at ih ⊢
+    by_cases mine : at' = name
+    · subst mine
+      have ne : (other == at') = false := by simp [h]
+      simpa [ne] using ih
+    · have keep : (at' != name) = true := by simp [mine]
+      simp only [keep, List.lookup]
+      split
+      · rfl
+      · exact ih
+
+theorem leads_point (names : List (Nat × Nat)) (name other file : Nat) (h : other ≠ name) :
+    leads (point names name file) other = leads names other := by
+  have ne : (other == name) = false := by simp [h]
+  have := leads_drop names name other h
+  simpa [leads, point, List.lookup, ne] using this
+
+/-- A name that leads to `file` still does after a change that was not made on `file`. -/
+theorem step_spares (limit name file : Nat) (s : State) (here : leads s.names name = file)
+    (some' : file ≠ 0) (other : ∀ op ∈ s.queue, file ∉ op.on) :
+    leads (step limit s).names name = file := by
+  unfold step
+  split
+  · exact here
+  · rename_i op rest q
+    have mine : file ∉ op.on := other op (by simp [q])
+    split
+    · rename_i yes
+      cases op with
+      | data => exact here
+      | free => exact here
+      | empty => exact here
+      | create at' made | link at' made =>
+        have ne : name ≠ at' := by
+          rintro rfl
+          simp [takes, here, some'] at yes
+        simpa [apply, leads_point _ _ _ _ ne] using here
+      | unlink at' was =>
+        have ne : name ≠ at' := by
+          rintro rfl
+          simp [takes, here] at yes
+          simp [Op.on, yes] at mine
+        simpa [apply, leads_drop _ _ _ ne] using here
+      | rename at' moved to over =>
+        simp [takes] at yes
+        simp [Op.on] at mine
+        have first : name ≠ at' := by
+          rintro rfl
+          exact mine.1 (here.symm.trans yes.1.1)
+        have second : name ≠ to := by
+          rintro rfl
+          exact mine.2 (here.symm.trans yes.1.2)
+        simpa [apply, leads_point _ _ _ _ second, leads_drop _ _ _ first] using here
+      | exchange at' moved to swapped =>
+        simp [takes] at yes
+        simp [Op.on] at mine
+        have first : name ≠ at' := by
+          rintro rfl
+          exact mine.1 (here.symm.trans yes.1.1)
+        have second : name ≠ to := by
+          rintro rfl
+          exact mine.2 (here.symm.trans yes.1.2)
+        simpa [apply, leads_point _ _ _ _ second, leads_point _ _ _ _ first] using here
+    · exact here
+
+theorem step_queue (limit : Nat) (s : State) (op : Op) (h : op ∈ (step limit s).queue) :
+    op ∈ s.queue := by
+  unfold step at h
+  split at h
+  · exact h
+  · rename_i head rest q
+    split at h <;> exact q ▸ List.mem_cons_of_mem _ h
+
+theorem run_spares (limit n name file : Nat) (s : State) (here : leads s.names name = file)
+    (some' : file ≠ 0) (other : ∀ op ∈ s.queue, file ∉ op.on) :
+    leads (run limit n s).names name = file := by
+  induction n generalizing s with
+  | zero => exact here
+  | succ n ih =>
+    exact ih _ (step_spares limit name file s here some' other)
+      (fun op mem => other op (step_queue limit s op mem))
 
 end Byeol.Full

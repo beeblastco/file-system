@@ -30,6 +30,7 @@ import Byeol.Turns
 import Byeol.Session
 import Byeol.Birth
 import Byeol.Full
+import Byeol.Hide
 import Byeol.Refused
 import Byeol.Rules
 import Byeol.Listing

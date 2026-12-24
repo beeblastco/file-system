@@ -26,6 +26,7 @@ import Byeol.Turns
 import Byeol.Session
 import Byeol.Birth
 import Byeol.Full
+import Byeol.Hide
 import Byeol.Refused
 import Byeol.Rules
 import Byeol.Listing
@@ -1048,26 +1049,50 @@ def stuck (limit : Nat) (s : Full.State) : Full.State :=
   if next.named = s.named then next else s
 
 /-- One file too large, a small one, and a delete that would make room: nothing after the first is
-ever saved and nothing is told. As it is now the delete and the small file are saved. -/
+ever saved and nothing is told. As it is now the delete and the small file are saved, and the file
+the large one was to replace stays. -/
 theorem O_a_refused_change_at_the_head_stops_all :
     let s : Full.State :=
-      { used := 15, queue := [.data 1 9, .over 1, .data 2 1, .free 15, .data 3 9] }
+      { used := 15, files := [1, 2, 3, 4], names := [(1, 1), (4, 4)]
+        queue := [.data 1 9, .rename 1 1 4 4, .data 2 1, .free 15, .data 3 9] }
     let was := (List.range 9).foldl (fun s _ => stuck 20 s) s
-    (was = s) ∧ (Full.run 20 9 s).queue = [] ∧ (Full.run 20 9 s).named = [1] ∧
-      (Full.run 20 9 s).saved = [.data 3 9, .free 15, .data 2 1] := by
+    (was = s) ∧ (Full.run 20 9 s).queue = [] ∧ (Full.run 20 9 s).named = [1, 1] ∧
+      (Full.run 20 9 s).saved = [.data 3 9, .free 15, .data 2 1] ∧
+      Full.leads (Full.run 20 9 s).names 4 = 4 := by
   decide
 
-/-- Dropping only the refused bytes, not the rename that needs them. -/
+/-- Refusing only the bytes that do not fit, and taking whatever comes after them. -/
 def careless (limit : Nat) (s : Full.State) : Full.State :=
   match s.queue with
-  | .data file _ :: rest =>
-    let next := Full.step limit s
-    if next.named = s.named then next else { s with queue := rest, named := file :: s.named }
-  | _ => Full.step limit s
+  | [] => s
+  | op :: rest =>
+    match op with
+    | .data .. => Full.step limit s
+    | _ => { Full.apply s op with queue := rest, saved := op :: s.saved }
 
 theorem O_a_rename_without_its_data_harms :
-    let s : Full.State := { used := 15, queue := [.data 1 9, .over 1] }
+    let s : Full.State :=
+      { used := 15, files := [1, 4], names := [(1, 1), (4, 4)]
+        queue := [.data 1 9, .rename 1 1 4 4] }
     (careless 20 (careless 20 s)).harmed = true ∧ (Full.run 20 2 s).harmed = false := by
+  decide
+
+/-- Going by the name alone, as it was: a rename over a file is refused, and what the program did to
+its new file after that is done to the old one. -/
+def byName (limit : Nat) (s : Full.State) : Full.State :=
+  match s.queue with
+  | .unlink name _ :: rest =>
+    let made := Full.Op.unlink name (Full.leads s.names name)
+    { Full.apply s made with queue := rest, saved := made :: s.saved }
+  | _ => Full.step limit s
+
+theorem O_a_change_after_a_refused_one_hits_another_file :
+    let s : Full.State :=
+      { used := 15, files := [1, 4], names := [(1, 1), (4, 4)]
+        queue := [.data 1 9, .rename 1 1 4 4, .link 5 1, .unlink 4 1] }
+    let was := (List.range 4).foldl (fun s _ => byName 20 s) s
+    Full.leads was.names 4 = 0 ∧ Full.leads (Full.run 20 4 s).names 4 = 4 ∧
+      (Full.run 20 4 s).named = [1, 1, 1] := by
   decide
 
 /-! ### A refusal taken for a server that is away -/
@@ -1077,11 +1102,42 @@ def deaf (grace : Nat) (s : Refused.State) : Refused.Input → Refused.State
   | .no => s
   | i => Refused.step grace s i
 
+/-- As it was before a no had to be said again: time alone makes the first one stand. -/
+def impatient (grace : Nat) (s : Refused.State) : Bool :=
+  s.since.any (fun since => decide (since + grace ≤ s.now))
+
+theorem P_one_no_and_silence_ends_nothing :
+    let inputs : List Refused.Input := [.write, .no, .tick, .tick, .tick]
+    impatient 2 (Refused.run 2 {} inputs) = true ∧
+      Refused.stands 2 (Refused.run 2 {} inputs) = false ∧
+      Refused.stands 2 (Refused.run 2 {} (inputs ++ [.no])) = true ∧
+      Refused.stands 2 (Refused.run 2 {} (inputs ++ [.silence, .no])) = false := by
+  decide
+
 theorem P_a_no_taken_for_silence_hangs :
     let inputs : List Refused.Input := [.write, .no, .tick, .tick, .no, .tick, .no]
     Refused.stands 2 (inputs.foldl (deaf 2) {}) = false ∧
       Refused.stands 2 (Refused.run 2 {} inputs) = true ∧
       (Refused.run 2 {} inputs).held = true := by
+  decide
+
+/-! ### A folder hidden in the wrong order -/
+
+/-- Storing the rule before the folder is out of the tree, and taking it out whatever the bucket
+lacks. -/
+def eager (s : Hide.State) : Hide.Input → Hide.State
+  | .store => { s with stored := true }
+  | .hide => { s with shown := false, tree := [] }
+  | i => Hide.step s i
+
+theorem R_a_rule_stored_first_shows_what_it_hides :
+    ([Hide.Input.store].foldl eager {}).stored = true ∧
+      ([Hide.Input.store].foldl eager {}).shown = true ∧
+      ([Hide.Input.write 7, .send, .hide].foldl eager {}) = { shown := false } ∧
+      (Hide.run {} [.write 7, .send, .hide, .store]).tree = [7] ∧
+      (Hide.run {} [.write 7, .send, .hide, .store]).stored = false ∧
+      Hide.run {} [.write 7, .send, .upload, .write 8, .hide, .store, .send] =
+        { stored := true, shown := false, bucket := [7], named := [8] } := by
   decide
 
 /-! ### Rules that not every writer knows -/

@@ -807,41 +807,73 @@ theorem a_disk_takes_only_its_own_writes (inputs : List Birth.Input) :
 
 /-- Whatever a mount holds and however full the disk is: the queue ends empty, each change is on the
 server or its file is named, so a delete, which has no file to lose, is always saved; the disk is
-not larger than its limit or than it was; and no whole file was replaced by one that misses data. -/
-theorem a_full_disk_holds_nothing_up (limit used : Nat) (queue : List Full.Op) :
-    let after := Full.run limit queue.length { used := used, queue := queue }
+not larger than its limit or than it was; no whole file was replaced by one that misses data; and a
+name goes on leading to its file unless a change was made on that file: one that relied on a refused
+change hits no other. -/
+theorem a_full_disk_holds_nothing_up (limit : Nat) (s : Full.State) (fine : s.harmed = false) :
+    let after := Full.run limit s.queue.length s
     after.queue = [] ∧
-      (∀ op ∈ queue, op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named) ∧
-      (∀ bytes, .free bytes ∈ queue → .free bytes ∈ after.saved) ∧
-      after.used ≤ max limit used ∧ after.harmed = false := by
+      (∀ op ∈ s.queue, op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named) ∧
+      (∀ bytes, .free bytes ∈ s.queue → .free bytes ∈ after.saved) ∧
+      after.used ≤ max limit s.used ∧ after.harmed = false ∧
+      (∀ name file, Full.leads s.names name = file → file ≠ 0 → (∀ op ∈ s.queue, file ∉ op.on) →
+        Full.leads after.names name = file) := by
   intro after
   have empty : after.queue = [] := Full.run_ends limit _ _ (Nat.le_refl _)
-  have known : ∀ op ∈ queue, op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named := by
+  have known : ∀ op ∈ s.queue,
+      op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named := by
     intro op mem
-    rcases Full.run_known limit queue.length { used := used, queue := queue } op (.inl mem) with h | h
+    rcases Full.run_known limit s.queue.length s op (.inl mem) with h | h
     · exact absurd (show op ∈ after.queue from h) (by simp [empty])
     · exact h
-  refine ⟨empty, known, fun bytes mem => ?_, Full.run_within limit _ _, ?_⟩
-  · rcases known _ mem with h | ⟨file, of, _⟩
-    · exact h
-    · simp [Full.Op.file] at of
-  · exact (Full.run_kept limit queue.length _ ⟨rfl, by simp⟩).1
+  refine ⟨empty, known, fun bytes mem => ?_, Full.run_within limit _ _,
+    Full.run_unharmed limit _ s fine, fun name file here some' other =>
+      Full.run_spares limit _ name file s here some' other⟩
+  rcases known _ mem with h | ⟨file, of, _⟩
+  · exact h
+  · simp [Full.Op.file] at of
 
 /-! ## A server that says no (`Refused.lean`) -/
 
-/-- A server that is away fails nobody. One that says no since `since`, with no yes in between,
-fails what needs it once the grace is over. Nothing held is lost before it says no for good. -/
-theorem a_no_is_heard_and_silence_waited_for (grace since : Nat) (inputs : List Refused.Input) :
+/-- A server that is away fails nobody, also after a no that did not stand yet. One that says no since
+`since`, with no yes and no silence in between, fails what needs it with its first answer after the
+grace, and goes on to do so while it is silent. Nothing held is lost before it says no for good. -/
+theorem a_no_is_heard_and_silence_waited_for (grace since : Nat) (inputs : List Refused.Input)
+    (s : Refused.State) :
     ((∀ i ∈ inputs, i = .tick ∨ i = .silence ∨ i = .write) →
-        Refused.stands grace (Refused.run grace {} inputs) = false) ∧
-      (∀ s : Refused.State, s.since = some since →
-        (∀ i ∈ inputs, i = .tick ∨ i = .silence ∨ i = .no ∨ i = .write) →
+        Refused.stands grace (Refused.run grace s inputs) = Refused.stands grace s) ∧
+      (s.since = some since → (∀ i ∈ inputs, i = .tick ∨ i = .no ∨ i = .write) →
         since + grace ≤ (Refused.run grace s inputs).now →
-        Refused.stands grace (Refused.run grace s inputs) = true) ∧
-      (.noForGood ∉ inputs → (Refused.run grace {} inputs).lost = false) :=
-  ⟨fun away => Refused.silence_fails_nobody grace inputs away {} ⟨rfl, rfl⟩,
-    fun s h still late => Refused.a_no_is_heard grace since inputs still s h late,
-    fun open' => Refused.kept_until_final grace inputs open' {} rfl⟩
+        Refused.stands grace (Refused.run grace s (inputs ++ [.no])) = true) ∧
+      (.noForGood ∉ inputs → s.lost = false → (Refused.run grace s inputs).lost = false) := by
+  refine ⟨fun away => ?_, fun h still late => ?_, fun open' kept =>
+    Refused.kept_until_final grace inputs open' s kept⟩
+  · cases h : Refused.stands grace s with
+    | false => exact Refused.silence_fails_nobody grace inputs away s h
+    | true => exact Refused.heard_stays grace inputs away s h
+  · simpa [Refused.run] using Refused.a_no_is_heard grace since inputs still s h late
+
+/-! ## A folder that a new rule hides (`Hide.lean`) -/
+
+/-- Whatever is written meanwhile and wherever the server is killed: a disk that has the rule shows
+nothing of the folder, and each line that a program was told is written is with its mount, on the
+server while the folder still shows, in the bucket, or named as lost. -/
+theorem a_rule_hides_all_and_loses_nothing_unsaid (inputs : List Hide.Input) :
+    let after := Hide.run {} inputs
+    (after.stored = true → after.shown = false) ∧
+      ∀ line, .write line ∈ inputs →
+        line ∈ after.pending ∨ (after.shown = true ∧ line ∈ after.tree) ∨ line ∈ after.bucket ∨
+          line ∈ after.named := by
+  intro after
+  refine ⟨Hide.run_hidden inputs {} (by simp), fun line mem => ?_⟩
+  have safe : Hide.Safe after := Hide.run_safe inputs {} (by simp [Hide.Safe])
+  rcases Hide.run_known inputs {} line (.inr mem) with h | h | h | h
+  · exact .inl h
+  · cases shown : after.shown with
+    | true => exact .inr (.inl ⟨rfl, h⟩)
+    | false => exact absurd (show line ∈ after.tree from h) (by simp [safe shown])
+  · exact .inr (.inr (.inl h))
+  · exact .inr (.inr (.inr h))
 
 /-! ## Folders left out by name (`Rules.lean`) -/
 
