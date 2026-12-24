@@ -1530,6 +1530,9 @@ impl Shared {
             return Ok(());
         }
         let result = self.ship_all(&mut backlog, durable);
+        if result.is_err() {
+            self.lose_if_ended(&mut backlog);
+        }
         let message = result.as_ref().err().map(|error| format!("{error:#}"));
         let message = message.unwrap_or_default();
         let before = std::mem::replace(&mut *lock(&self.ship_error), message.clone());
@@ -1984,6 +1987,14 @@ impl Shared {
         true
     }
 
+    /// `lose_lease` for a mount that holds changes and will never be let in again.
+    fn lose_if_ended(&self, backlog: &mut Backlog) {
+        let holds = backlog.has_unshipped() || self.table().has_unshipped();
+        if holds && !self.read_only() && self.shown.1.ended().is_some() {
+            self.lose_lease(backlog);
+        }
+    }
+
     /// The server no longer counts this mount as the writer it thinks it is: it was silent for
     /// too long while someone else wanted to write, or the server restarted. What it kept back
     /// was made on a tree that others have changed since, so it is dropped, listed in the log,
@@ -2149,10 +2160,7 @@ impl Shared {
         else {
             drop(link);
             backlog.releasing.extend(released);
-            let holds = backlog.has_unshipped() || self.table().has_unshipped();
-            if holds && !self.read_only() && self.shown.1.ended().is_some() {
-                self.lose_lease(backlog);
-            }
+            self.lose_if_ended(backlog);
             if self.shown.1.replaced() {
                 self.end(backlog);
             } else if self.shown.1.ended().is_some() && self.record.get().is_none() {
