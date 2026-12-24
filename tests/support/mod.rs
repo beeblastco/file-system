@@ -545,7 +545,10 @@ impl Drop for Server {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        self.unmount();
+        let (_, printed) = self.unmount();
+        if std::thread::panicking() {
+            println!("the mount said:\n{printed}");
+        }
     }
 }
 
@@ -614,13 +617,25 @@ fn walk(path: &Path, shown: &str, lines: &mut Vec<String>) -> io::Result<()> {
     Ok(())
 }
 
+/// An address nobody listens on. The ports come in blocks of 100, each held by a listener on its first
+/// one, so no two processes give out the same, and lie below those the kernel gives to outgoing
+/// connections: a server that is started again finds its port free.
 fn free_address() -> String {
-    format!(
-        "localhost:{}",
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    )
+    static BLOCK: Mutex<Option<(TcpListener, u16)>> = Mutex::new(None);
+    let mut block = BLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if let Some((guard, used)) = block.as_mut().filter(|(_, used)| *used < 99) {
+            *used += 1;
+            let port = guard.local_addr().unwrap().port() + *used;
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return format!("localhost:{port}");
+            }
+            continue;
+        }
+        let start = std::process::id() as u16 % 200;
+        let mut starts = (0..200).map(|at| 10_000 + (start + at) % 200 * 100);
+        let guard = starts.find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok());
+        // The servers in the last block may still run.
+        std::mem::forget(block.replace((guard.expect("a free block of ports"), 0)));
+    }
 }

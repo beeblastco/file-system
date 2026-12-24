@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How often a server is started on new ports when one it was given was taken meanwhile.
@@ -591,12 +592,27 @@ pub fn write(ino: Ino, offset: u64, data: &[u8]) -> Op {
     }
 }
 
+/// An address nobody listens on. The ports come in blocks of 100, each held by a listener on its first
+/// one, so no two processes give out the same, and lie below those the kernel gives to outgoing
+/// connections: a server that is started again finds its port free.
 pub fn free_address() -> String {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string()
+    static BLOCK: Mutex<Option<(TcpListener, u16)>> = Mutex::new(None);
+    let mut block = BLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if let Some((guard, used)) = block.as_mut().filter(|(_, used)| *used < 99) {
+            *used += 1;
+            let port = guard.local_addr().unwrap().port() + *used;
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return format!("127.0.0.1:{port}");
+            }
+            continue;
+        }
+        let start = std::process::id() as u16 % 200;
+        let mut starts = (0..200).map(|at| 10_000 + (start + at) % 200 * 100);
+        let guard = starts.find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok());
+        // The servers in the last block may still run.
+        std::mem::forget(block.replace((guard.expect("a free block of ports"), 0)));
+    }
 }
 
 fn spawn(
