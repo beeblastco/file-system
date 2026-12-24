@@ -309,6 +309,8 @@ impl Server {
                 if !unused {
                     continue;
                 }
+                // Before it goes, so that it is at no moment neither open nor measured.
+                lock(&self.usages).insert(id.clone(), disk.measure());
                 disks.remove(&id);
                 self.closing
                     .lock()
@@ -331,12 +333,12 @@ impl Server {
     /// as last measured for the others, which are not opened for it. A disk that was never
     /// measured is left out.
     fn usages(&self, prefix: &str) -> BTreeMap<String, disk::Measured> {
+        let open = self.open_disks().into_iter();
         let mut found: BTreeMap<String, disk::Measured> = lock(&self.usages)
             .range(prefix.to_string()..)
             .take_while(|(id, _)| id.starts_with(prefix))
             .map(|(id, held)| (id.clone(), *held))
             .collect();
-        let open = self.open_disks().into_iter();
         found.extend(
             open.filter(|disk| disk.id.starts_with(prefix))
                 .map(|disk| (disk.id.clone(), disk.measure())),
