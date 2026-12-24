@@ -6,7 +6,8 @@
 mod common;
 
 use byeol::proto::{
-    Audience, Claims, Kind, Op, Request, Response, mint_token, read_frame, unix_now, write_frame,
+    Audience, Claims, Greeting, Kind, Op, Request, Response, mint_token, read_frame, unix_now,
+    write_frame,
 };
 use common::{ADMIN_SECRET, Harness, TOKEN_SECRET};
 use serde_json::{Value, json};
@@ -163,7 +164,7 @@ impl Trace {
             .unwrap();
         write_frame(
             &mut stream,
-            &Request::Hello {
+            &Greeting::new(&Request::Hello {
                 token: token,
                 client_id: conn.to_string(),
                 identity: None,
@@ -171,7 +172,7 @@ impl Trace {
                 delegated: Vec::new(),
                 mode: byeol::proto::WriteMode::Auto,
                 rules: Vec::new(),
-            },
+            }),
         )
         .unwrap();
         let answer = match read_frame::<Response>(&mut stream).unwrap() {

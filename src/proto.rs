@@ -187,7 +187,7 @@ pub enum WriteMode {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Request {
-    /// Must be the first frame. `client_id` is stable across reconnects of one mount. A writer
+    /// Comes in a `Greeting`, as do `Watch`, `Reader` and `RevokeSelf`. `client_id` is stable across reconnects of one mount. A writer
     /// that is new to the disk waits here until the holder of the whole lease has shared it.
     /// `resume_at` is sent by a client that reconnects while it holds the whole lease, or the
     /// delegations in `delegated`: the seq its copy of the disk stands at. It gets back what it
@@ -510,8 +510,37 @@ pub struct Claims {
     pub anywhere: bool,
 }
 
-/// This build's version. A mount sends it after its `Hello` or `Reader`, in the same frame,
-/// where a server that does not look for it ignores it.
+/// The revision of what goes over a mount's connections. It counts up with every change of a request
+/// or an answer: client and server talk only when both have the same. 1 is everything before
+/// `Greeting`.
+pub const PROTOCOL: u32 = 2;
+/// How a `Greeting` starts. No request of revision 1 starts so.
+pub const GREETING: u32 = u32::from_le_bytes(*b"byeo");
+/// What a server of revision 1 answers to a `Greeting`, with EPROTO.
+pub const BAD_FRAME: &str = "bad frame";
+
+/// The first frame of every connection, around the request that opens it. Its first two fields stay
+/// as they are in every revision, so each side can tell the other which one it speaks.
+#[derive(Serialize)]
+pub struct Greeting<'a> {
+    pub mark: u32,
+    pub protocol: u32,
+    pub request: &'a Request,
+    pub version: &'a str,
+}
+
+impl Greeting<'_> {
+    pub fn new(request: &Request) -> Greeting<'_> {
+        Greeting {
+            mark: GREETING,
+            protocol: PROTOCOL,
+            request: request,
+            version: VERSION,
+        }
+    }
+}
+
+/// This build's version, for `Greeting`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The answer to a `Hello` with a good token for a disk that is in the trash.

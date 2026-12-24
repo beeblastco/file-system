@@ -4,7 +4,9 @@
 
 mod common;
 
-use byeol::proto::{Kind, Lease, Op, ROOT_INO, Request, Response, read_frame, write_frame};
+use byeol::proto::{
+    Greeting, Kind, Lease, Op, ROOT_INO, Request, Response, read_frame, write_frame,
+};
 use common::{Harness, create, write};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -29,7 +31,7 @@ fn hello_resuming(
         mode: byeol::proto::WriteMode::Auto,
         rules: Vec::new(),
     };
-    write_frame(&mut stream, &hello).unwrap();
+    write_frame(&mut stream, &Greeting::new(&hello)).unwrap();
     match read_frame(&mut stream).unwrap() {
         Response::Welcome { lease, .. } => lease,
         other => panic!("unexpected answer {other:?}"),
@@ -443,7 +445,7 @@ fn n7_read_only_watch_hears_nothing_of_a_writer() {
         token: reader,
         client_id: "w".to_string(),
     };
-    write_frame(&mut spy, &watch).unwrap();
+    write_frame(&mut spy, &Greeting::new(&watch)).unwrap();
     let mut writer_side = server.watch(&token, "w");
     let mut spy_heard_wanted = false;
     std::thread::scope(|scope| {

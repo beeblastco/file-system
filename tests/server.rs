@@ -4,8 +4,9 @@
 mod common;
 
 use byeol::proto::{
-    Audience, Claims, DISK_GONE, Kind, Lease, MAX_FRAME_BYTES, Op, ROOT_INO, Request, Response,
-    mint_token, read_claims, read_frame, read_frame_and, unix_now, write_frame,
+    Audience, Claims, DISK_GONE, Greeting, Kind, Lease, MAX_FRAME_BYTES, Op, PROTOCOL,
+    REVOKED_FOR_GOOD, ROOT_INO, Request, Response, mint_token, read_claims, read_frame,
+    read_frame_and, unix_now, write_frame,
 };
 use common::s3::FakeS3;
 use common::{ADMIN_SECRET, Harness, TOKEN_SECRET, create, find, write};
@@ -873,7 +874,7 @@ fn hostile_clients_are_refused() {
 
     // Garbage, a frame before Hello, and oversized frames close that connection only.
     let mut raw = server.raw();
-    write_frame(&mut raw, &Request::Tree).unwrap();
+    write_frame(&mut raw, &Greeting::new(&Request::Tree)).unwrap();
     assert!(matches!(
         read_frame::<Response>(&mut raw).unwrap(),
         Response::Error {
@@ -899,7 +900,7 @@ fn hostile_clients_are_refused() {
     let mut raw = server.raw();
     write_frame(
         &mut raw,
-        &Request::Hello {
+        &Greeting::new(&Request::Hello {
             token: server.token("two", false),
             client_id: "mount-c".to_string(),
             identity: None,
@@ -907,7 +908,7 @@ fn hostile_clients_are_refused() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
-        },
+        }),
     )
     .unwrap();
     assert!(matches!(
@@ -2962,7 +2963,7 @@ fn a_reader_connection_only_reads() {
         client_id: "m".to_string(),
         identity: None,
     };
-    write_frame(&mut raw, &reader).unwrap();
+    write_frame(&mut raw, &Greeting::new(&reader)).unwrap();
     assert!(matches!(
         read_frame::<Response>(&mut raw).unwrap(),
         Response::Welcome {
@@ -3561,7 +3562,7 @@ fn mount_from_outside_allowlist_is_refused() {
 fn old_client_is_refused_with_upgrade_message() {
     let server = Harness::start(&["--min-client-version", "0.2.0"]);
     assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
-    let hello = |version: Option<&str>| {
+    let hello = |version: &str| {
         let mut stream = server.raw();
         let request = Request::Hello {
             token: server.token("main", true),
@@ -3572,13 +3573,12 @@ fn old_client_is_refused_with_upgrade_message() {
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
         };
-        match version {
-            Some(version) => write_frame(&mut stream, &(&request, version)).unwrap(),
-            None => write_frame(&mut stream, &request).unwrap(),
-        }
+        let mut greeting = Greeting::new(&request);
+        greeting.version = version;
+        write_frame(&mut stream, &greeting).unwrap();
         read_frame::<Response>(&mut stream).unwrap()
     };
-    for version in [None, Some("0.1.9"), Some("junk")] {
+    for version in ["", "0.1.9", "junk"] {
         let Response::Error { message, .. } = hello(version) else {
             panic!("{version:?} was let in");
         };
@@ -3587,8 +3587,43 @@ fn old_client_is_refused_with_upgrade_message() {
             "{message}"
         );
     }
-    assert!(matches!(hello(Some("0.2.0")), Response::Welcome { .. }));
-    assert!(matches!(hello(Some("1.0.0")), Response::Welcome { .. }));
+    assert!(matches!(hello("0.2.0"), Response::Welcome { .. }));
+    assert!(matches!(hello("1.0.0"), Response::Welcome { .. }));
+}
+
+/// A mount of another protocol revision is told so in words. One from before there were revisions
+/// hears that its session is revoked, which ends it, as it takes nothing else for an end.
+#[test]
+fn another_protocol_revision_is_refused_in_words() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let request = Request::Hello {
+        token: server.token("main", true),
+        client_id: "m".to_string(),
+        identity: None,
+        resume_at: None,
+        delegated: Vec::new(),
+        mode: byeol::proto::WriteMode::Auto,
+        rules: Vec::new(),
+    };
+    let refusal = |mut stream: std::net::TcpStream| match read_frame(&mut stream).unwrap() {
+        Response::Error { code, message } => (code, message),
+        other => panic!("{other:?}"),
+    };
+    let mut old = server.raw();
+    write_frame(&mut old, &(&request, "0.1.0")).unwrap();
+    let (code, message) = refusal(old);
+    assert_eq!(code, REVOKED_FOR_GOOD);
+    assert!(message.contains("mount again"), "{message}");
+    for (protocol, todo) in [(1, "mount again"), (PROTOCOL + 1, "upgrade the server")] {
+        let mut stream = server.raw();
+        let mut greeting = Greeting::new(&request);
+        greeting.protocol = protocol;
+        write_frame(&mut stream, &greeting).unwrap();
+        let (code, message) = refusal(stream);
+        assert_eq!(code, libc::EPROTO);
+        assert!(message.contains(todo), "{message}");
+    }
 }
 
 /// A client older than `--warn-client-version` gets in with a warning after its `Welcome`,
@@ -3608,7 +3643,9 @@ fn deprecated_client_is_warned() {
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
         };
-        write_frame(&mut stream, &(&request, version)).unwrap();
+        let mut greeting = Greeting::new(&request);
+        greeting.version = version;
+        write_frame(&mut stream, &greeting).unwrap();
         read_frame_and::<Response, String>(&mut stream).unwrap()
     };
     let (welcome, warning) = hello("0.1.0");

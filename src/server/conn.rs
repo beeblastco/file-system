@@ -17,9 +17,10 @@ use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Limits, Server, is_disk_id};
 use crate::identity::Credential;
 use crate::proto::{
-    Audience, Changed, Claims, DISK_GONE, DISK_REPLACED, DISK_TRASHED, FileLock, Ino, Kind, Lease,
-    MAX_COMMIT_BYTES, MAX_FRAME_BYTES, MAX_READ_BYTES, Node, Op, REVOKED_FOR_GOOD, ROOT_INO,
-    Response, WriteMode, data_header, is_sub, parse_version, unix_now, verify_token,
+    Audience, BAD_FRAME, Changed, Claims, DISK_GONE, DISK_REPLACED, DISK_TRASHED, FileLock,
+    GREETING, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, MAX_READ_BYTES, Node, Op,
+    PROTOCOL, REVOKED_FOR_GOOD, ROOT_INO, Response, VERSION, WriteMode, data_header, is_sub,
+    parse_version, unix_now, verify_token,
 };
 use crate::server::identity;
 use crate::server::plain::KEYLESS;
@@ -1279,8 +1280,35 @@ fn check_version(server: &Server, version: Option<&str>) -> Result<(), Refusal> 
     ))
 }
 
-/// The version a mount sent after its `Hello` or `Reader`, None from a client too old to send
-/// one.
+/// The request in the first frame of a connection, `proto::Greeting`, and its version behind it.
+/// Refuses a client of another protocol revision. One from before there were any is told that its
+/// session is revoked, the only word it takes for an end: it would answer its programs ok for ever.
+fn greeting(frame: &[u8]) -> Result<&[u8], Refusal> {
+    let word = |at: usize| Some(u32::from_le_bytes(*frame.get(at..)?.first_chunk()?));
+    let (theirs, known) = match (word(0), word(4)) {
+        (Some(GREETING), Some(PROTOCOL)) => return Ok(&frame[8..]),
+        (Some(GREETING), Some(theirs)) => (theirs, true),
+        (Some(variant), _) if variant <= COMMIT_EACH => (1, false),
+        _ => return Err(Refusal::new(libc::EPROTO, BAD_FRAME)),
+    };
+    let todo = match theirs < PROTOCOL {
+        true => format!("unmount and mount again with byeol {VERSION}"),
+        false => "upgrade the server".to_string(),
+    };
+
+    Err(Refusal::new(
+        if known {
+            libc::EPROTO
+        } else {
+            REVOKED_FOR_GOOD
+        },
+        &format!(
+            "this mount speaks protocol {theirs} and the server, byeol {VERSION}, protocol {PROTOCOL}: {todo}"
+        ),
+    ))
+}
+
+/// The version a mount sent after the request in its `Greeting`.
 fn client_version(frame: &[u8]) -> Option<String> {
     bincode::deserialize::<(Incoming, String)>(frame)
         .ok()
@@ -1637,7 +1665,15 @@ async fn talk(
     let Ok(Ok(())) = tokio::time::timeout(HELLO_TIMEOUT, hello).await else {
         return;
     };
-    let greeted = match decode(&frame) {
+    let hello = match greeting(&frame) {
+        Ok(hello) => hello,
+        Err(refusal) => {
+            admission.greeted();
+            let _ = write_frame(&mut stream, &refused(refusal)).await;
+            return;
+        }
+    };
+    let greeted = match decode(hello) {
         Ok(Incoming::Watch { token, client_id }) => {
             return watch(server, stream, &token, &client_id, admission).await;
         }
@@ -1648,16 +1684,16 @@ async fn talk(
             let _ = write_frame(&mut stream, &answer).await;
             return;
         }
-        Ok(hello) => {
+        Ok(request) => {
             greet(
                 server,
-                hello,
-                client_version(&frame).as_deref(),
+                request,
+                client_version(hello).as_deref(),
                 admission.peer,
             )
             .await
         }
-        Err(_) => Err(Refusal::new(libc::EPROTO, "bad frame")),
+        Err(_) => Err(Refusal::new(libc::EPROTO, BAD_FRAME)),
     };
     admission.greeted();
     let mut session = match greeted {
@@ -1681,7 +1717,7 @@ async fn talk(
     };
     let warnings = [
         session.note.clone(),
-        deprecated(server, client_version(&frame).as_deref()),
+        deprecated(server, client_version(hello).as_deref()),
     ];
     let warnings: Vec<String> = warnings.into_iter().flatten().collect();
     let warning = (!warnings.is_empty()).then(|| warnings.join("; "));

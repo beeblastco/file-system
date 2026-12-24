@@ -6,7 +6,7 @@
 mod common;
 
 use byeol::proto::{
-    Kind, MAX_COMMIT_BYTES, Op, ROOT_INO, Request, Response, read_frame, write_frame,
+    Greeting, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO, Request, Response, read_frame, write_frame,
 };
 use common::{ADMIN_SECRET, Harness, create, write};
 use std::io::{Read, Write};
@@ -47,7 +47,7 @@ fn reader(server: &Harness, disk: &str, client_id: &str) -> TcpStream {
         mode: byeol::proto::WriteMode::Auto,
         rules: Vec::new(),
     };
-    write_frame(&mut stream, &hello).unwrap();
+    write_frame(&mut stream, &Greeting::new(&hello)).unwrap();
     let welcome = read_frame::<Response>(&mut stream).unwrap();
     assert!(matches!(welcome, Response::Welcome { .. }), "{welcome:?}");
 

@@ -2,8 +2,8 @@
 //! a rustls client that trusts exactly that certificate, mounts and admin API both over TLS.
 
 use byeol::proto::{
-    Audience, Claims, Kind, Lease, Op, ROOT_INO, Request, Response, mint_token, read_frame,
-    unix_now, write_frame,
+    Audience, Claims, Greeting, Kind, Lease, Op, ROOT_INO, Request, Response, mint_token,
+    read_frame, unix_now, write_frame,
 };
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -145,7 +145,7 @@ fn mount_and_admin_over_tls() {
     );
     write_frame(
         &mut stream,
-        &Request::Hello {
+        &Greeting::new(&Request::Hello {
             token: token.clone(),
             client_id: "tls-mount".to_string(),
             identity: None,
@@ -153,7 +153,7 @@ fn mount_and_admin_over_tls() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
-        },
+        }),
     )
     .unwrap();
     assert!(matches!(
@@ -231,7 +231,7 @@ fn mount_and_admin_over_tls() {
         .unwrap();
     write_frame(
         &mut plain,
-        &Request::Hello {
+        &Greeting::new(&Request::Hello {
             token: token,
             client_id: "plain".to_string(),
             identity: None,
@@ -239,7 +239,7 @@ fn mount_and_admin_over_tls() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
-        },
+        }),
     )
     .unwrap();
     plain.flush().unwrap();

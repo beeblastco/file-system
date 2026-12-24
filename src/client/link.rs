@@ -3,9 +3,9 @@
 
 use crate::identity;
 use crate::proto::{
-    DISK_GONE, DISK_REPLACED, DISK_TRASHED, Ino, Lease, Op, REVOKED_FOR_GOOD, Request, Response,
-    Usage, VERSION, WriteMode, read_claims, read_frame, read_frame_and, read_response, unix_now,
-    write_frame,
+    BAD_FRAME, DISK_GONE, DISK_REPLACED, DISK_TRASHED, Greeting, Ino, Lease, Op, REVOKED_FOR_GOOD,
+    Request, Response, Usage, VERSION, WriteMode, read_claims, read_frame, read_frame_and,
+    read_response, unix_now, write_frame,
 };
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
@@ -857,19 +857,33 @@ fn unknown(ops: &[Op], short: &[Ino]) -> Response {
     }
 }
 
+/// What a refusal of a greeting says to a person: a server of the first protocol revision knows no
+/// `Greeting`.
+fn explained(code: i32, message: String) -> String {
+    match code == libc::EPROTO && message == BAD_FRAME {
+        true => format!(
+            "the server is older than this byeol {VERSION} and speaks another protocol: upgrade the server"
+        ),
+        false => message,
+    }
+}
+
 /// Revokes the session of the token `target` holds, and only that one, for `byeol
 /// revoke-self`. Returns the session, or None when the server has no such disk any more.
 pub fn revoke_self(target: &Target) -> anyhow::Result<Option<String>> {
     let token = target.read_token()?;
     let mut stream = open(target)?;
     let request = Request::RevokeSelf { token: token };
-    match exchange(&mut stream, &[request])?.pop() {
-        Some(Response::Revoked { sub }) => Ok(Some(sub)),
-        Some(Response::Error {
+    write_frame(&mut stream, &Greeting::new(&request))?;
+    match read_response(&mut stream)? {
+        Response::Revoked { sub } => Ok(Some(sub)),
+        Response::Error {
             code: libc::ENOENT | DISK_GONE | DISK_TRASHED,
             ..
-        }) => Ok(None),
-        Some(Response::Error { code, message }) => bail!("refused: {message} (errno {code})"),
+        } => Ok(None),
+        Response::Error { code, message } => {
+            bail!("refused: {} (errno {code})", explained(code, message))
+        }
         _ => bail!("the server answered RevokeSelf with something else"),
     }
 }
@@ -964,7 +978,7 @@ fn hello(
             rules: rules.to_vec(),
         },
     };
-    write_frame(stream, &(&request, VERSION))?;
+    write_frame(stream, &Greeting::new(&request))?;
     let (answer, warning) = read_frame_and::<Response, String>(stream)?;
     if let Some(warning) = &warning {
         eprintln!("byeol: warning: {warning}");
@@ -991,7 +1005,10 @@ fn hello(
             rules: rules,
             warning: warning,
         }),
-        Response::Error { code, message } => bail!(Refused { code, message }),
+        Response::Error { code, message } => bail!(Refused {
+            code: code,
+            message: explained(code, message),
+        }),
         _ => bail!("the server answered Hello with something else"),
     }
 }
@@ -1005,7 +1022,7 @@ fn listen(target: &Target, mut notified: impl FnMut(u64, bool)) -> anyhow::Resul
         token: token,
         client_id: target.client_id.clone(),
     };
-    write_frame(&mut stream, &request)?;
+    write_frame(&mut stream, &Greeting::new(&request))?;
     loop {
         match read_frame(&mut stream)? {
             Response::Notify { head_seq, wanted } => notified(head_seq, wanted),
@@ -1014,7 +1031,10 @@ fn listen(target: &Target, mut notified: impl FnMut(u64, bool)) -> anyhow::Resul
                 ..
             } => return Ok(()),
             Response::Error { code, message } => {
-                bail!("the server ended notifications: {message} (errno {code})")
+                bail!(
+                    "the server ended notifications: {} (errno {code})",
+                    explained(code, message)
+                )
             }
             _ => bail!("the server sent something other than Notify"),
         }

@@ -4,8 +4,8 @@
 mod common;
 
 use byeol::proto::{
-    Audience, Claims, DISK_REPLACED, Kind, ROOT_INO, Request, Response, WriteMode, mint_token,
-    read_frame, unix_now, write_frame,
+    Audience, Claims, DISK_REPLACED, Greeting, Kind, ROOT_INO, Request, Response, WriteMode,
+    mint_token, read_frame, unix_now, write_frame,
 };
 use common::{Client, Harness, write};
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ fn put(server: &Harness, path: &str, body: &[u8]) -> (u16, Value) {
 /// The first answer to `request`, on a connection of its own.
 fn first_answer(server: &Harness, request: &Request) -> Response {
     let mut stream = server.raw();
-    write_frame(&mut stream, request).unwrap();
+    write_frame(&mut stream, &Greeting::new(request)).unwrap();
 
     read_frame(&mut stream).unwrap()
 }

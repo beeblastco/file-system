@@ -4,7 +4,7 @@
 pub mod s3;
 
 use byeol::proto::{
-    Audience, Changed, Claims, Ino, Kind, Lease, Node, Op, Request, Response, mint_token,
+    Audience, Changed, Claims, Greeting, Ino, Kind, Lease, Node, Op, Request, Response, mint_token,
     read_frame, unix_now, write_frame,
 };
 use std::io::{Read, Write};
@@ -285,7 +285,7 @@ impl Harness {
         let mut stream = self.raw();
         write_frame(
             &mut stream,
-            &Request::Hello {
+            &Greeting::new(&Request::Hello {
                 token: token.to_string(),
                 client_id: client_id.to_string(),
                 identity: None,
@@ -293,7 +293,7 @@ impl Harness {
                 delegated: Vec::new(),
                 mode: byeol::proto::WriteMode::Auto,
                 rules: Vec::new(),
-            },
+            }),
         )
         .unwrap();
         match read_frame(&mut stream).unwrap() {
@@ -389,7 +389,7 @@ impl Harness {
             token: token.to_string(),
             client_id: client_id.to_string(),
         };
-        write_frame(&mut stream, &request).unwrap();
+        write_frame(&mut stream, &Greeting::new(&request)).unwrap();
 
         Watcher { stream: stream }
     }

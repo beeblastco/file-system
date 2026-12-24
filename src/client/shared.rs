@@ -3220,7 +3220,9 @@ mod tests {
         let address = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            while let Ok(request) = read_frame::<Request>(&mut stream) {
+            let (_, _, hello, _) = read_frame::<(u32, u32, Request, String)>(&mut stream).unwrap();
+            let requests = std::iter::from_fn(|| read_frame::<Request>(&mut &stream).ok());
+            for request in std::iter::once(hello).chain(requests) {
                 let response = match request {
                     Request::Hello { .. } => Response::Welcome {
                         identity: "one".to_string(),
@@ -3260,7 +3262,7 @@ mod tests {
                         message: "not in this test".to_string(),
                     },
                 };
-                write_frame(&mut stream, &response).unwrap();
+                write_frame(&mut &stream, &response).unwrap();
             }
         });
 

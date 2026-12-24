@@ -191,7 +191,7 @@ fn hello(
         mode: byeol::proto::WriteMode::Auto,
         rules: Vec::new(),
     };
-    byeol::proto::write_frame(&mut stream, &hello).unwrap();
+    byeol::proto::write_frame(&mut stream, &byeol::proto::Greeting::new(&hello)).unwrap();
     let answer = byeol::proto::read_frame(&mut stream).unwrap();
 
     (answer, stream)

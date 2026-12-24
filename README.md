@@ -13,7 +13,8 @@ A mount tells a server that is away from one that refuses it.
 - A server that does not answer is waited for: reads give up after 30 s, an fsync waits as long as it takes, and what was written is kept and sent once the server is back.
 - A server that says no for 5 s, from one answer to a later one with none missing in between, fails what needs it: ENODEV when the workspace was deleted, EACCES when the token or the address is refused (30 s for a token that only expired, as the next one may be on its way). A read of the kernel's says EIO for both. New changes are refused as well, except for an expired token. What was answered before is kept and tried again every second, so a mount goes on by itself after an undelete once it has a new token. A write that waited because too much was unsent fails as well. `byeol status` says why under `refused`.
 - A no for good (the session was revoked, the disk was purged or made again) drops what is held and names it. `byeol mount` in the foreground then unmounts and exits 1.
-- Asked to end while the server says no, a mount ends at once, in use or not, names what it could not save and exits 1.
+- Asked to end while the server says no, a mount ends at once, in use or not, names what it could not save and exits 1. With an expired token and a `--token-file` it waits for a new token instead while it holds changes: a second kind of end is SIGKILL.
+- A mount and a server have to speak the same protocol revision (`PROTOCOL` in `src/proto.rs`), and the one that does not says which side to upgrade. A mount from before there were revisions (0.1) that lives through an upgrade of its server hears that its session is over: it names what it had not sent, answers programs with errors and has to be mounted again with the new version. So let mounts save what they hold before the server is upgraded.
 
 ### A full disk
 
@@ -73,7 +74,7 @@ Each release has a `.deb`, `.rpm` and `.apk` per arch (x86_64, aarch64), a stati
 `install.sh` holds the release's version and the SHA-256 of every file, and refuses a download whose hash differs. It picks apt, dnf, microdnf, yum, zypper or apk, or installs the static binary in `/usr/local/bin` (`BYEOL_STATIC=1` forces that). Check the script itself before running it:
 
 ```sh
-curl -fsSLO https://github.com/beeblastco/byeol/releases/download/v0.1.0/install.sh
+curl -fsSLO https://github.com/beeblastco/byeol/releases/download/v0.2.0/install.sh
 gh attestation verify install.sh --repo beeblastco/byeol
 sh install.sh
 ```
@@ -174,7 +175,7 @@ At startup `byeol serve` prints a warning when the store is `file://` and when t
 - `PATCH /v1/disks/{id}` with `{"immutable": true}` makes a disk immutable: every writer ships what it holds first, then loses its lease, and every change from a mount (EROFS, when it is made), the file API (403) or S3 (`AccessDenied`) is refused. Snapshots and reads go on. `{"immutable": false}` lets changes in again, within about a second also from mounts that were there before or were made meanwhile. The flag is kept in the disk's store and survives restarts; the disk status shows `"immutable": true`.
 - `PUT /v1/disks/{id}/network` with `{"allowed_ips": ["10.0.0.0/8", "192.168.1.7"]}` (at most 100, empty allows any) lets mounts in only from those networks. A live mount outside a new list ends at once. A token with the claim `anywhere` mounts from any address: Broods mints those for its sandboxes, whose addresses their provider picks. `GET /v1/disks/{id}/network` answers the list.
 - A token with the claim `once` (and a session `sub`) mounts once: the first mount that uses it takes the session, durably in the disk's store before it gets in, and from then on only that mount's connections (reconnects, readers, notifications) get in with it, also after a restart. The server keeps the session id, never the token. The disk status lists `consumed` sessions with their mount and time until their token expires. `byeol token <disk> <ttl> sub=<id> once` mints one; `anywhere` adds that claim.
-- A mount says its version after its `Hello`. `--min-client-version x.y.z` refuses older clients, and clients that do not say a version, with a message to upgrade; `--warn-client-version x.y.z` lets them in and the mount prints a warning that its version is deprecated.
+- A mount says its protocol revision and its version in its first frame. `--min-client-version x.y.z` refuses older clients with a message to upgrade; `--warn-client-version x.y.z` lets them in and the mount prints a warning that its version is deprecated.
 - Without `--ca`, `byeol mount --tls` trusts the system's certificates (`SSL_CERT_FILE` and `SSL_CERT_DIR` when set), and the built-in Mozilla roots only when the system has none.
 
 ### Workload identity mounts
@@ -232,7 +233,7 @@ helm install byeol deploy/helm/byeol --namespace byeol \
   --set server.envFrom[0].secretRef.name=byeol-aws
 ```
 
-Each `v*` tag pushes the images `ghcr.io/beeblastco/byeol` and `ghcr.io/beeblastco/byeol-csi` for linux/amd64 and linux/arm64, tagged with the version (no `v`), with build provenance and an SBOM in the image and a GitHub attestation: `gh attestation verify oci://ghcr.io/beeblastco/byeol:0.1.0 --repo beeblastco/byeol`.
+Each `v*` tag pushes the images `ghcr.io/beeblastco/byeol` and `ghcr.io/beeblastco/byeol-csi` for linux/amd64 and linux/arm64, tagged with the version (no `v`), with build provenance and an SBOM in the image and a GitHub attestation: `gh attestation verify oci://ghcr.io/beeblastco/byeol:0.2.0 --repo beeblastco/byeol`.
 
 The certificate names both Services: `<release>.<namespace>.svc` and `<release>-admin.<namespace>.svc` (the release name gets a `-byeol` suffix when it does not contain `byeol`).
 
