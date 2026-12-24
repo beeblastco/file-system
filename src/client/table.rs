@@ -83,6 +83,18 @@ struct Dropped {
     left: Left,
 }
 
+impl Dropped {
+    /// True for what has to be known of a file that the server has, also while the table lets go of it:
+    /// that it misses bytes, or an error that nobody heard yet.
+    fn lasts(&self) -> bool {
+        match self.left {
+            Left::Gone => false,
+            Left::Short | Left::Mended => true,
+            Left::Whole => !self.told,
+        }
+    }
+}
+
 /// How a file stands after one of its changes was refused.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Left {
@@ -1268,7 +1280,8 @@ impl Table {
 
     /// The table shows every file as the server has it again.
     pub fn mend(&mut self) {
-        self.dropped.retain(|ino, _| self.inodes.contains_key(ino));
+        self.dropped
+            .retain(|ino, dropped| dropped.lasts() || self.inodes.contains_key(ino));
         for dropped in self.dropped.values_mut() {
             if dropped.left == Left::Short {
                 dropped.left = Left::Mended;
@@ -2727,7 +2740,14 @@ impl Table {
         self.outdated.remove(&ino);
         self.unlinked.remove(&ino);
         self.lost.remove(&ino);
-        self.dropped.remove(&ino);
+        // The server may still have it, under a name whose change was refused.
+        if self
+            .dropped
+            .get(&ino)
+            .is_some_and(|dropped| !dropped.lasts())
+        {
+            self.dropped.remove(&ino);
+        }
         if let Some(Inode {
             body: Body::File(file),
             ..

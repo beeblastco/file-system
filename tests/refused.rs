@@ -1128,6 +1128,21 @@ fn an_fsync_of_the_name_hears_of_a_refused_save() {
     sync(mount.at("file")).unwrap();
     assert_eq!(fs::read(mount.at("file")).unwrap(), b"old");
     assert_eq!(server.read("/file").as_deref(), Some(&b"old"[..]));
+
+    // The same of a file that the save was to replace before the server ever saw it.
+    limit(&server, json!({}));
+    wait("room", || fs::write(mount.at("warm"), "up").is_ok());
+    mount.flush_is(DONE);
+    mount.proxy.cut();
+    fs::write(mount.at("twice"), vec![1u8; 60_000]).unwrap();
+    fs::write(mount.at("tmp"), vec![2u8; 60_000]).unwrap();
+    fs::rename(mount.at("tmp"), mount.at("twice")).unwrap();
+    fill_up(&server, 0);
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    mount.read_notice(&told);
+    assert_eq!(size(&server, "/twice"), Some(0));
+    assert_eq!(errno(sync(mount.at("twice"))), libc::EDQUOT);
 }
 
 /// The close of a copy of the open file, such as every child process makes as it starts, does not take

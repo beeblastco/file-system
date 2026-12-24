@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use support::Server;
 
 /// Seeds that failed once.
-const KNOWN: [u64; 0] = [];
+const KNOWN: [u64; 2] = [6_037, 21_122];
 const SEQUENCES: u64 = 24;
 const WORKERS: u64 = 8;
 const ROUNDS: usize = 3;
