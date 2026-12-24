@@ -16,6 +16,7 @@
 use super::cache::SegCache;
 use super::changes::{Changes, Entry};
 use super::conn::TOKEN_GRACE;
+use super::each::Room;
 use super::exclude::{Placed, below};
 use super::extent::{BUCKET, Extent, ExtentMap, Piece};
 use super::lease::{Join, LeaseTable, Resume, Settling};
@@ -842,6 +843,40 @@ impl Disk {
             }
 
             build(&state.leases, &state.head.table)
+        })
+    }
+
+    /// `commit` for a mount whose changes are taken one by one: `build` is told how much room there is.
+    pub fn commit_each<'a>(
+        &self,
+        origin: (&str, u64),
+        seen: u64,
+        build: impl FnOnce(&LeaseTable, &Table, &Room) -> Result<Change<'a>, Refusal>,
+    ) -> Result<Committed, Refusal> {
+        self.commit_with(false, Some(origin), |state| {
+            let restored = state.head.writers.restored;
+            if restored.is_some_and(|restored| seen < restored.seq) {
+                return Err(Refusal::new(
+                    libc::ESTALE,
+                    "the disk was restored after this mount last looked",
+                ));
+            }
+            let admits = |table: &Table, op: &LogOp| {
+                let op = std::slice::from_ref(op);
+                check_inos(state, origin.0, op)?;
+                if let Some(plain) = &self.plain {
+                    plain.check_namespace(None, table, op)?;
+                }
+
+                Ok(())
+            };
+            let room = Room {
+                admits: &admits,
+                bytes: state.usage.bytes,
+                limits: self.limits(),
+            };
+
+            build(&state.leases, &state.head.table, &room)
         })
     }
 
@@ -4104,7 +4139,7 @@ fn check_inos(state: &State, client_id: &str, ops: &[LogOp]) -> Result<(), Refus
 /// Gives every `Create` that came with `ino` 0 the next free inode number, counting up from
 /// `next_ino`, and returns the numbers it gave. A `Reserve` with `first` 0 is placed the same
 /// way, and its range `[first, end)` is returned too.
-fn number_creates(ops: &mut [LogOp], next_ino: Ino) -> (Vec<Ino>, Option<(Ino, Ino)>) {
+pub(super) fn number_creates(ops: &mut [LogOp], next_ino: Ino) -> (Vec<Ino>, Option<(Ino, Ino)>) {
     let mut next = next_ino;
     let mut created = Vec::new();
     let mut reserved = None;

@@ -576,6 +576,9 @@ impl Filesystem for ByeolFs {
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(1);
+        if let Err(code) = self.shared.table().is_of(ino, handle) {
+            return reply.error(code);
+        }
         if self.shared.may_lock(ino, lock_owner) {
             let root = Arc::clone(&self.mountpoint);
             self.later(move |shared| {
@@ -614,7 +617,10 @@ impl Filesystem for ByeolFs {
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(3);
-        let attr = self.shared.table().attr(ino);
+        let attr = {
+            let table = self.shared.table();
+            table.is_of(ino, handle).and_then(|()| table.attr(ino))
+        };
         match attr {
             Ok(_) => self.sync((ino, handle), true, reply),
             Err(code) => reply.error(code),
@@ -862,7 +868,7 @@ impl Filesystem for ByeolFs {
         &mut self,
         _request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         offset: i64,
         size: u32,
         _flags: i32,
@@ -876,7 +882,9 @@ impl Filesystem for ByeolFs {
             if writable {
                 table.note_read(ino);
             }
-            let located = table.locate_local(ino, offset as u64, size);
+            let located = table
+                .is_of(ino, handle)
+                .and_then(|()| table.locate_local(ino, offset as u64, size));
             let ahead = match located {
                 Ok(Some(_)) => table.ahead(ino, offset as u64, size),
                 _ => None,
@@ -1063,7 +1071,7 @@ impl Filesystem for ByeolFs {
         atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
         ctime: Option<SystemTime>,
-        _handle: Option<u64>,
+        handle: Option<u64>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
@@ -1071,6 +1079,10 @@ impl Filesystem for ByeolFs {
         reply: ReplyAttr,
     ) {
         let _timed = self.ops.time(18);
+        let of = handle.map_or(Ok(()), |handle| self.shared.table().is_of(ino, handle));
+        if let Err(code) = of {
+            return reply.error(code);
+        }
         let time_ns = |time: TimeOrNow| match time {
             TimeOrNow::Now => now_ns(),
             TimeOrNow::SpecificTime(time) => to_ns(time),
@@ -1219,7 +1231,7 @@ impl Filesystem for ByeolFs {
         &mut self,
         _request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         offset: i64,
         data: &[u8],
         write_flags: u32,
@@ -1238,6 +1250,7 @@ impl Filesystem for ByeolFs {
             true => Ok(()),
             false => self.shared.takes_changes(),
         };
+        let taken = taken.and_then(|()| table.is_of(ino, handle));
         let written = taken.and_then(|()| match (append, table.is_shared()) {
             (true, true) => table.append(ino, data),
             // The kernel's offset is the size it last knew, before what another writer appended.
@@ -1257,7 +1270,12 @@ impl Filesystem for ByeolFs {
             }
             // The program was told that this is written: its fsync or close fails instead, and the
             // file is named as not saved.
-            Err(code) if from_cache && !self.shared.read_only() && table.attr(ino).is_ok() => {
+            Err(code)
+                if from_cache
+                    && !self.shared.read_only()
+                    && table.is_of(ino, handle).is_ok()
+                    && table.attr(ino).is_ok() =>
+            {
                 drop(table);
                 self.shared.refuse_answered(ino, code);
                 reply.written(data.len() as u32);

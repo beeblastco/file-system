@@ -3,8 +3,8 @@
 
 use crate::identity;
 use crate::proto::{
-    DISK_GONE, DISK_REPLACED, DISK_TRASHED, Ino, Lease, REVOKED_FOR_GOOD, Request, Response, Usage,
-    VERSION, WriteMode, read_claims, read_frame, read_frame_and, read_response, unix_now,
+    DISK_GONE, DISK_REPLACED, DISK_TRASHED, Ino, Lease, Op, REVOKED_FOR_GOOD, Request, Response,
+    Usage, VERSION, WriteMode, read_claims, read_frame, read_frame_and, read_response, unix_now,
     write_frame,
 };
 use anyhow::{Context, anyhow, bail};
@@ -31,6 +31,8 @@ const CLOSING_RETRY: Duration = Duration::from_secs(15);
 const NO_FOR_GOOD: Duration = Duration::from_secs(5);
 /// The same for a token that expired: whoever replaces it may be waking up with this machine.
 const EXPIRED_FOR_GOOD: Duration = Duration::from_secs(30);
+/// What a change counts as refused with when nobody knows whether the server took it.
+pub const UNKNOWN: i32 = libc::ECONNRESET;
 /// How often a mount whose server says no asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(900);
 /// The answers to a `Hello` that stay until someone changes something. Any other, such as a server
@@ -463,6 +465,12 @@ impl Link {
             Some(stream) => stream,
             None => self.reconnect()?,
         };
+        if let [Request::CommitEach { id, ops, short, .. }] = requests
+            && *id <= self.welcome.last_commit
+        {
+            self.stream = Some(stream);
+            return Ok(vec![unknown(ops, short)]);
+        }
         if let [Request::Commit { id, .. } | Request::Replace { id, .. }] = requests
             && *id <= self.welcome.last_commit
         {
@@ -822,6 +830,22 @@ impl TokenSource {
         let left = exp.saturating_sub(unix_now());
 
         Some(Instant::now() + Duration::from_secs(left).saturating_sub(RENEW_BEFORE))
+    }
+}
+
+/// The answer to a `CommitEach` that the server took and whose answer was lost: each change may have
+/// been refused.
+fn unknown(ops: &[Op], short: &[Ino]) -> Response {
+    let written = ops.iter().filter_map(|op| match op {
+        Op::Write { ino, .. } | Op::Append { ino, .. } => Some(*ino),
+        _ => None,
+    });
+
+    Response::CommittedEach {
+        seq: 0,
+        refused: (0..ops.len() as u32).map(|at| (at, UNKNOWN)).collect(),
+        short: short.iter().copied().chain(written).collect(),
+        lost: Vec::new(),
     }
 }
 

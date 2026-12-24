@@ -18,10 +18,11 @@ A mount tells a server that is away from one that refuses it.
 ### A full disk
 
 - A write, create, append or truncate that takes more room than the disk's limits leave fails with EDQUOT when it is made. A mount knows what the disk holds from the server, at most a second late, plus its own changes. The server decides: its answer to a commit is the rule.
-- What was answered and then does not fit, because others filled the disk or the limit went down, is dropped: the open file's fsync and close fail with EDQUOT, and so does the next fsync of it by anyone, once. `byeol status` names the file under `not_saved`, the log and `byeol session` name it too, and `byeol mount` exits 1 at the end. Everything else is saved, in the order it was made, and the mount goes on.
+- What was answered and then does not fit, because others filled the disk or the limit went down, is dropped: the open file's fsync and close fail with EDQUOT, and so does the next fsync of it by anyone, once. `byeol status` names the file under `not_saved`, the log and `byeol session` name it too, and `byeol mount` exits 1 at the end. Everything else is saved, in the order it was made, and the mount goes on: the server takes each change by itself, and only where its names still lead to the files they led to when the program made it. A change that builds on a refused one is refused with it and hits no other file.
 - A delete, a truncate and a write that takes no more room always work and are saved, also behind changes that do not fit.
 - A file that was half sent keeps the part that fits. A file emptied and written again after its data was refused is saved again.
-- A rename over another file does not happen when the data of the renamed file was refused: the old file stays, and the new data's file is named. A rename to a new name happens.
+- A rename over another file, or an exchange with one, does not happen while the renamed file misses data: the old file stays, the new data's file is named, and the next fsync of the name fails once. A rename to a new name happens. Emptied and written again the file is whole.
+- When the connection breaks before the server said what it took of such a queue, its files are named with the words that nobody knows whether they were saved.
 - An append is dropped whole, never cut.
 - Without inodes left a directory is refused with everything made in it, each named.
 - Two mounts that fill the disk at once each keep what the server took first; a file whose fsync succeeded is there.

@@ -8,16 +8,17 @@
 //! works ahead again: a change there is shipped like one made under the whole lease, and
 //! when another mount wants the directory, `give_up` ships everything and releases it.
 //!
-//! A commit over the disk's limit is refused whole. Then `shed` sends the queue in smaller pieces,
-//! in order, and drops what is still refused alone, with what depends on it: the rest is saved.
-//! Meanwhile the table does not work ahead, and `mend` loads it from the server once the queue is
-//! empty and names what was dropped.
+//! A commit the server refuses for good, such as one over the disk's limit, is refused whole. Then
+//! `sort_out` has the queue go out again, each change with the inodes it was made on, and the server
+//! takes every change that still means what it meant (`server/each.rs`). What it does not take is
+//! named at once (`note_refusals`). Meanwhile the table does not work ahead, and `mend` loads it from
+//! the server once the queue is empty.
 
 use crate::client::link::{Link, Stats, Target};
 use crate::client::record::Record;
 use crate::client::table::{
-    Change, Errno, Found, Item, NOT_LISTED, NewInode, Stale, Table, Xattrs, cache_path, now_ns,
-    slab_path,
+    Change, Errno, Found, Item, Left, NOT_LISTED, NewInode, Stale, Table, Xattrs, cache_path,
+    now_ns, slab_path,
 };
 use crate::proto::{
     Attr, FileLock, HOLD, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_READ_BYTES, Node, Op, ROOT_INO,
@@ -73,6 +74,8 @@ const UNLOCK_ALL: FileLock = FileLock {
     typ: libc::F_UNLCK,
     pid: 0,
 };
+/// What a change is noted with when the connection broke before the server said whether it took it.
+const UNKNOWN: Errno = crate::client::link::UNKNOWN;
 /// The first and the longest wait before a change that waits for another mount to give up a
 /// delegation is sent again, and when the caller gets EAGAIN instead.
 const RECALL_FIRST_NAP: Duration = Duration::from_millis(1);
@@ -103,8 +106,8 @@ pub struct Shared {
     cache_dir: PathBuf,
     /// Set when the mount is going away.
     closing: Arc<AtomicBool>,
-    /// The handle the next open file or directory gets.
-    next_handle: AtomicU64,
+    /// How often `mend` gave the table another tree than the one a waiting call was made on.
+    mends: AtomicU64,
     /// Dirty bytes taken from the table that the server has not confirmed yet.
     in_flight_bytes: AtomicU64,
     /// Files another writer is replacing on a condition, each until when at the latest: writes
@@ -191,8 +194,10 @@ struct Backlog {
     mending: bool,
     /// The table worked ahead when that began, and nothing since ended it.
     ahead_after: bool,
-    /// How many items one commit holds at most: fewer while it looks for what is refused.
-    most: usize,
+    /// While `mending`: the files that miss bytes on the server, as its latest answer said.
+    short: HashSet<Ino>,
+    /// While `mending`: why the latest change was refused, 0 before the first.
+    cause: Errno,
     /// Commit ids count up from 1 for one mount.
     next_id: u64,
     /// The files that were dropped and not told yet, and why the first one was.
@@ -208,7 +213,7 @@ impl Backlog {
     fn has_unshipped(&self) -> bool {
         let built = self.built.iter().flat_map(|built| &built.ops);
         let queued = self.items.iter().map(|item| match item {
-            Item::Meta(op) | Item::Over { op, .. } => Some(op),
+            Item::Meta(op, _) => Some(op),
             Item::Data { .. } => None,
         });
         let holds = built
@@ -217,22 +222,6 @@ impl Backlog {
             .any(|op| !matches!(op, Some(Op::Accessed { .. })));
 
         holds || self.mending || !self.refused.is_empty()
-    }
-
-    /// True for a refusal that would be the same the next time: the disk is over its limit, the path
-    /// is not this disk's (which a mount knows itself, unless that is brand-new), or, once
-    /// something was dropped for that, a change that builds on what was dropped.
-    fn sheds(&self, code: Errno) -> bool {
-        const MISSING: [Errno; 6] = [
-            libc::ENOENT,
-            libc::EEXIST,
-            libc::ENOTDIR,
-            libc::EISDIR,
-            libc::ENOTEMPTY,
-            libc::EINVAL,
-        ];
-
-        [libc::EDQUOT, libc::EACCES].contains(&code) || (self.mending && MISSING.contains(&code))
     }
 
     fn refuse(&mut self, file: String, why: Errno) {
@@ -246,7 +235,8 @@ impl Backlog {
     fn settled(&mut self) {
         self.mending = false;
         self.ahead_after = false;
-        self.most = COMMIT_OPS;
+        self.short.clear();
+        self.cause = 0;
     }
 }
 
@@ -256,6 +246,27 @@ struct Built {
     id: u64,
     ops: Vec<Op>,
     partial: u64,
+    /// For each op the inodes it was made on, and the item it is of.
+    was: Vec<(Ino, Ino)>,
+    of: Vec<usize>,
+}
+
+/// What `build_commit` made of the front of the queue. `unread` are items whose bytes the cache no
+/// longer gives.
+#[derive(Default)]
+struct Front {
+    ops: Vec<Op>,
+    done: usize,
+    partial: u64,
+    was: Vec<(Ino, Ino)>,
+    of: Vec<usize>,
+    unread: Vec<usize>,
+}
+
+/// What the server left out of a `CommitEach`, by place, and the files that miss bytes now.
+struct Sorted {
+    refused: Vec<(u32, Errno)>,
+    short: Vec<Ino>,
 }
 
 /// Why a commit did not go through.
@@ -308,6 +319,24 @@ impl Drop for Held<'_> {
     }
 }
 
+/// True for a refusal that would be the same the next time. The others pass: the server has no room,
+/// the disk is frozen or closing, another mount has to give something up, or this one lost its place.
+fn is_final(code: Errno) -> bool {
+    const PASSING: [Errno; 9] = [
+        libc::EAGAIN,
+        libc::EBUSY,
+        libc::EIO,
+        libc::EKEYEXPIRED,
+        libc::ENOMEM,
+        libc::ENOSPC,
+        libc::EPROTO,
+        libc::EROFS,
+        libc::ESTALE,
+    ];
+
+    !PASSING.contains(&code)
+}
+
 /// What is left when the last ship fails.
 struct Unshipped {
     bytes: u64,
@@ -338,17 +367,18 @@ impl Shared {
                 items: VecDeque::new(),
                 mending: false,
                 ahead_after: false,
-                most: COMMIT_OPS,
+                short: HashSet::new(),
                 next_id: 1,
                 refused: Vec::new(),
                 refused_why: 0,
+                cause: 0,
                 releasing: Vec::new(),
             }),
             behind: AtomicBool::new(false),
             armed: Mutex::new(HashMap::new()),
             cache_dir: cache_dir,
             closing: closing,
-            next_handle: AtomicU64::new(1),
+            mends: AtomicU64::new(0),
             in_flight_bytes: AtomicU64::new(0),
             held: Mutex::new(HashMap::new()),
             frozen: AtomicBool::new(frozen),
@@ -416,7 +446,7 @@ impl Shared {
     ) -> Result<Found, Errno> {
         let local = |table: &Table| table.may_create(parent);
         let ahead = |table: &mut Table| table.create(parent, name, new, None);
-        let mut backlog = match self.turn(&[parent], local, ahead) {
+        let mut backlog = match self.turn(&[(parent, name)], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -584,7 +614,7 @@ impl Shared {
         self.table().attr(ino)?;
         let local = |table: &Table| table.owns(parent) && table.owns(ino);
         let ahead = |table: &mut Table| table.link(ino, parent, name, true);
-        let mut backlog = match self.turn(&[parent], local, ahead) {
+        let mut backlog = match self.turn(&[(parent, name)], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -1093,7 +1123,7 @@ impl Shared {
         };
         let table = lock(&self.table);
         let queued = backlog.iter().flat_map(|backlog| &backlog.items);
-        let queued = queued.filter_map(|item| table.subject(item));
+        let queued = queued.flat_map(|item| table.subjects(item));
         let mut files = Vec::new();
         for file in queued.chain(table.unsent()) {
             if files.len() == TOLD_LINES {
@@ -1147,7 +1177,7 @@ impl Shared {
     /// The handle of the next open file or directory: the kernel names it in each later call on
     /// that open file, and in its release.
     pub fn handle(&self) -> u64 {
-        self.next_handle.fetch_add(1, Ordering::SeqCst)
+        self.table().handle()
     }
 
     /// True when the disk is nearly full.
@@ -1157,8 +1187,7 @@ impl Shared {
 
     /// Notes that a write the kernel answered already could not be taken: it is told as a loss.
     pub fn refuse_answered(&self, ino: Ino, code: Errno) {
-        let before = self.next_handle.load(Ordering::SeqCst);
-        self.table().refuse_answered(ino, code, before);
+        self.table().refuse_answered(ino, code);
     }
 
     /// True for a read-only mount and after the lease was lost.
@@ -1176,7 +1205,7 @@ impl Shared {
     ) -> Result<(), Errno> {
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
         let ahead = |table: &mut Table| table.swap(parent, name, new_parent, new_name, true);
-        let mut backlog = match self.turn(&[parent, new_parent], local, ahead) {
+        let mut backlog = match self.turn(&[(parent, name), (new_parent, new_name)], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -1205,7 +1234,6 @@ impl Shared {
     ) -> Result<(), Errno> {
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
         let ahead = |table: &mut Table| {
-            table.may_replace((parent, name), (new_parent, new_name))?;
             table.rename(parent, name, new_parent, new_name, no_replace, true)?;
             if let Some(new) = whiteout {
                 let found = table.create(parent, name, new, None)?;
@@ -1214,7 +1242,7 @@ impl Shared {
 
             Ok(())
         };
-        let mut backlog = match self.turn(&[parent, new_parent], local, ahead) {
+        let mut backlog = match self.turn(&[(parent, name), (new_parent, new_name)], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -1285,7 +1313,7 @@ impl Shared {
         };
         let whole = || {
             self.table()
-                .may_replace((parent, name), (new_parent, new_name))
+                .may_replace((parent, name), (new_parent, new_name), false)
         };
         let replaced = self.replace_shipped(&mut backlog, &[parent, new_parent], whole, request);
         if replaced.is_ok() {
@@ -1510,7 +1538,7 @@ impl Shared {
     pub fn unlink(&self, parent: Ino, name: &[u8], dir: bool) -> Result<(), Errno> {
         let local = |table: &Table| table.owns(parent);
         let ahead = |table: &mut Table| table.unlink(parent, name, dir, true);
-        let mut backlog = match self.turn(&[parent], local, ahead) {
+        let mut backlog = match self.turn(&[(parent, name)], local, ahead) {
             Ok(backlog) => backlog,
             Err(done) => return done,
         };
@@ -1560,21 +1588,30 @@ impl Shared {
         result
     }
 
-    /// Builds one commit from the front of the backlog. Returns the ops, how many items they
-    /// cover whole, and how far into the next data item they reach.
-    fn build_commit(&self, backlog: &Backlog) -> (Vec<Op>, usize, u64) {
-        let mut ops = Vec::new();
+    /// Builds one commit from the front of the backlog. While it is sorted out, the bytes of files
+    /// that miss some already are left out, up to where a file is emptied.
+    fn build_commit(&self, backlog: &Backlog) -> anyhow::Result<Front> {
+        let mut front = Front::default();
         let mut bytes = 0;
-        let mut done = 0;
-        for item in backlog.items.iter().take(backlog.most) {
-            if bytes >= COMMIT_BYTES || ops.len() >= COMMIT_OPS {
+        let mut short = backlog.short.clone();
+        for (at, item) in backlog.items.iter().enumerate() {
+            if bytes >= COMMIT_BYTES || front.ops.len() >= COMMIT_OPS {
                 break;
             }
             match item {
-                Item::Meta(op) | Item::Over { op, .. } => {
+                Item::Meta(op, was) => {
+                    if let Op::SetAttr {
+                        ino, size: Some(0), ..
+                    } = op
+                    {
+                        short.remove(ino);
+                    }
                     bytes += META_BYTES;
-                    ops.push(op.clone());
+                    front.ops.push(op.clone());
+                    front.was.push(*was);
+                    front.of.push(at);
                 }
+                Item::Data { ino, .. } if short.contains(ino) => {}
                 Item::Data {
                     ino,
                     slab,
@@ -1583,7 +1620,10 @@ impl Shared {
                     append,
                     ..
                 } => {
-                    if *append && !ops.is_empty() && bytes + (end - start) as usize > COMMIT_BYTES {
+                    if *append
+                        && !front.ops.is_empty()
+                        && bytes + (end - start) as usize > COMMIT_BYTES
+                    {
                         break;
                     }
                     let path = if slab.is_some() {
@@ -1592,38 +1632,53 @@ impl Shared {
                         cache_path(&self.cache_dir, *ino)
                     };
                     let shift = slab.unwrap_or(0);
-                    let Ok(file) = File::open(path) else {
-                        done += 1;
-                        continue;
+                    let file = match File::open(path) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            front.unread.push(at);
+                            front.done += 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error).context("reading the mount's cache"),
                     };
                     let mut cursor = *start;
                     while cursor < *end && (bytes < COMMIT_BYTES || *append) {
                         let stop = (*end).min(cursor + WRITE_OP_BYTES);
-                        let data = read_range(&file, shift + cursor, shift + stop);
+                        let Ok(data) = read_range(&file, shift + cursor, shift + stop) else {
+                            front.unread.push(at);
+                            cursor = *end;
+                            break;
+                        };
                         bytes += data.len();
-                        match (data.is_empty(), *append) {
-                            (true, _) => {}
-                            (false, true) => ops.push(Op::Append {
+                        let op = match (data.is_empty(), *append) {
+                            (true, _) => None,
+                            (false, true) => Some(Op::Append {
                                 ino: *ino,
                                 data: data,
                             }),
-                            (false, false) => ops.push(Op::Write {
+                            (false, false) => Some(Op::Write {
                                 ino: *ino,
                                 offset: cursor,
                                 data: data,
                             }),
+                        };
+                        if let Some(op) = op {
+                            front.ops.push(op);
+                            front.was.push((0, 0));
+                            front.of.push(at);
                         }
                         cursor = stop;
                     }
                     if cursor < *end {
-                        return (ops, done, cursor);
+                        front.partial = cursor;
+                        return Ok(front);
                     }
                 }
             }
-            done += 1;
+            front.done += 1;
         }
 
-        (ops, done, 0)
+        Ok(front)
     }
 
     /// Pulls now when a change this mount just made showed that others committed before it,
@@ -1681,7 +1736,7 @@ impl Shared {
         backlog.items.retain(|item| {
             let ino = match item {
                 Item::Data { ino, .. } => Some(*ino),
-                Item::Meta(op) | Item::Over { op, .. } => named_ino(op),
+                Item::Meta(op, _) => named_ino(op),
             };
             let keep = ino.is_none_or(|ino| !replaced.contains(&ino));
             if let (
@@ -1709,6 +1764,17 @@ impl Shared {
     /// One commit round trip. Ok holds the inode numbers the server picked. Asks for a pull
     /// when the answer shows that other clients committed in between.
     fn exchange(&self, request: &Request, deadline: Option<Instant>) -> Result<Vec<Ino>, Failed> {
+        self.exchange_each(request, deadline, &mut None)
+    }
+
+    /// `exchange`, also for a `CommitEach`: `each` then gets what was refused and the files that miss
+    /// bytes.
+    fn exchange_each(
+        &self,
+        request: &Request,
+        deadline: Option<Instant>,
+        each: &mut Option<Sorted>,
+    ) -> Result<Vec<Ino>, Failed> {
         while self.readers_waiting.load(Ordering::Relaxed) > 0 {
             std::thread::sleep(Duration::from_micros(200));
         }
@@ -1740,6 +1806,25 @@ impl Shared {
                 }
 
                 Ok(created)
+            }
+            Ok(Response::CommittedEach {
+                seq,
+                refused,
+                short,
+                lost,
+            }) => {
+                if !lost.is_empty() {
+                    self.edited_away(&lost);
+                }
+                if !link.follow(seq) {
+                    self.pull_soon();
+                }
+                *each = Some(Sorted {
+                    refused: refused,
+                    short: short,
+                });
+
+                Ok(Vec::new())
             }
             Ok(Response::Error { code, message }) => {
                 if code == libc::ESTALE {
@@ -1890,22 +1975,22 @@ impl Shared {
             backlog.items.extend(items);
             backlog
                 .items
-                .retain(|item| !matches!(item, Item::Meta(Op::Accessed { .. })));
+                .retain(|item| !matches!(item, Item::Meta(Op::Accessed { .. }, _)));
             table.set_shared(true);
             table.forget_delegations();
             self.works_ahead.store(false, Ordering::Relaxed);
             let lost = backlog.items.iter().map(|item| table.describe(item));
             let lost = lost.collect();
             let dropped = backlog.items.iter().filter_map(|item| match item {
-                Item::Data { ino, .. } | Item::Meta(Op::Create { ino, .. }) => Some(*ino),
-                Item::Meta(op) | Item::Over { op, .. } => named_ino(op),
+                Item::Data { ino, .. } | Item::Meta(Op::Create { ino, .. }, _) => Some(*ino),
+                Item::Meta(op, _) => named_ino(op),
             });
             table.note_dropped(dropped);
             let made: Vec<Ino> = backlog
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    Item::Meta(Op::Create { ino, .. }) => Some(*ino),
+                    Item::Meta(Op::Create { ino, .. }, _) => Some(*ino),
                     _ => None,
                 })
                 .collect();
@@ -2253,13 +2338,16 @@ impl Shared {
     fn settle(&self, backlog: &mut Backlog, changes: Vec<Op>) -> Result<Vec<Ino>, Errno> {
         let give_up = Instant::now() + RECALL_TIMEOUT;
         let mut nap = RECALL_FIRST_NAP;
+        let named = |table: &Table| changes.iter().map(|op| table.named_by(op)).collect();
+        let meant: Vec<(Ino, Ino)> = named(&self.table());
+        let meant = (meant.as_slice(), self.mends.load(Ordering::SeqCst));
         let settled = loop {
-            match self.settle_once(backlog, &changes) {
+            match self.settle_once(backlog, &changes, meant) {
                 Err(libc::ESTALE) if self.pull(backlog, false) => {
                     let named = changes.first().and_then(named_ino);
                     match named.map(|ino| self.table().attr(ino)) {
                         Some(Err(code)) => break Err(code),
-                        _ => break self.settle_once(backlog, &changes),
+                        _ => break self.settle_once(backlog, &changes, meant),
                     }
                 }
                 Err(libc::EAGAIN) if Instant::now() < give_up => {
@@ -2280,33 +2368,59 @@ impl Shared {
     /// One try of `settle`. What the backlog holds goes in the same commit, before the change,
     /// when it fits in one and makes no inode: the server applies a commit in order, all or
     /// nothing. When the server refuses that commit, the backlog goes alone and then the
-    /// change, so the caller gets the errno of the change. When the connection breaks, the
+    /// change, so the caller gets the errno of the change. When something in the backlog was refused
+    /// for good meanwhile, the change goes only while its names lead where they did (`meant`, at
+    /// `mends`), and no file that misses bytes takes another's place. When the connection breaks, the
     /// backlog is sent again under the same commit id without the change, which the server
     /// applies only if it did not have that id yet.
-    fn settle_once(&self, backlog: &mut Backlog, changes: &[Op]) -> Result<Vec<Ino>, Errno> {
-        if let Some(Op::Rename {
-            parent,
-            name,
-            new_parent,
-            new_name,
-        }) = changes.first()
-            && let Err(code @ (libc::EDQUOT | libc::EIO)) = self
-                .table()
-                .may_replace((*parent, name), (*new_parent, new_name))
-        {
-            return Err(code);
-        }
-        let (mut ops, mut done, partial) = self.build_commit(backlog);
+    fn settle_once(
+        &self,
+        backlog: &mut Backlog,
+        changes: &[Op],
+        (meant, mends): (&[(Ino, Ino)], u64),
+    ) -> Result<Vec<Ino>, Errno> {
+        let mut front = self.build_commit(backlog).map_err(|_| libc::EIO)?;
         let fits = backlog.built.is_none()
-            && done == backlog.items.len()
-            && partial == 0
-            && !ops.iter().any(|op| matches!(op, Op::Create { .. }));
+            && !backlog.mending
+            && front.unread.is_empty()
+            && front.done == backlog.items.len()
+            && front.partial == 0
+            && !front.ops.iter().any(|op| matches!(op, Op::Create { .. }));
         if !fits {
             if self.ship_backlog(backlog, false).is_err() {
                 return Err(self.no_answer());
             }
-            (ops, done) = (Vec::new(), 0);
+            front = Front::default();
         }
+        {
+            let table = self.table();
+            let moved = |(op, was): (&Op, &(Ino, Ino))| table.named_by(op) != *was;
+            if self.mends.load(Ordering::SeqCst) != mends && changes.iter().zip(meant).any(moved) {
+                return Err(libc::EDQUOT);
+            }
+            match changes.first() {
+                Some(Op::Rename {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                }) => table.may_replace((*parent, name), (*new_parent, new_name), false)?,
+                Some(Op::Exchange {
+                    parent,
+                    name,
+                    new_parent,
+                    new_name,
+                }) => table.may_replace((*parent, name), (*new_parent, new_name), true)?,
+                _ => {}
+            }
+        }
+        let Front {
+            mut ops,
+            done,
+            was,
+            of,
+            ..
+        } = front;
         let id = backlog.next_id;
         ops.extend(changes.iter().cloned());
         let request = Request::Commit {
@@ -2328,7 +2442,7 @@ impl Shared {
                 Ok(created)
             }
             Err(Failed::Refused(..)) if done > 0 => match self.ship_backlog(backlog, false) {
-                Ok(()) => self.settle_once(backlog, changes),
+                Ok(()) => self.settle_once(backlog, changes, (meant, mends)),
                 Err(_) => Err(self.no_answer()),
             },
             Err(Failed::Refused(code, _)) => {
@@ -2342,6 +2456,8 @@ impl Shared {
                         id: id,
                         ops: ops,
                         partial: 0,
+                        was: was,
+                        of: of,
                     });
                 }
                 eprintln!("byeol: a change did not reach the server: {error:#}");
@@ -2386,209 +2502,104 @@ impl Shared {
             let path = self.table().path(ino);
             backlog.refuse(path, code);
         }
-        let shipped = self.ship_backlog(backlog, durable);
-        if !backlog.mending {
-            self.tell_refused(backlog);
-        }
+        self.tell_refused(backlog);
 
-        shipped
+        self.ship_backlog(backlog, durable)
     }
 
-    /// Takes note that the server refused a commit of the first `items` of the queue for good, with
-    /// `code`. Of more than one item half as many go into the next, until a refused one is alone.
-    /// That one is dropped, and with it whatever only makes sense after it, see `drop_files`. The
-    /// first refusal makes the table stop working ahead: it shows what the server will not have.
-    fn shed(&self, backlog: &mut Backlog, items: usize, code: Errno) {
-        if !backlog.mending {
-            backlog.mending = true;
-            backlog.ahead_after = self.works_ahead();
-            let mut table = self.table();
-            let held = table.delegations();
-            table.undelegate(&held);
-            let (items, bytes) = table.take();
-            table.set_shared(true);
-            self.works_ahead.store(false, Ordering::Relaxed);
-            drop(table);
-            self.in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
-            backlog.items.extend(items);
-            for dir in held {
-                if !backlog.releasing.contains(&dir) {
-                    backlog.releasing.push(dir);
-                }
-            }
-        }
-        if items > 1 {
-            backlog.most = items / 2;
-            return;
-        }
-        let over = code == libc::EDQUOT;
-        let file = match backlog.items.front() {
-            Some(Item::Data { ino, .. } | Item::Meta(Op::Create { ino, .. })) => Some(*ino),
-            Some(Item::Meta(Op::SetAttr {
-                ino, size: Some(_), ..
-            })) if over => Some(*ino),
-            _ => None,
-        };
-        if let Some(ino) = file {
-            let mut files = match over {
-                true => self.beyond_room(backlog),
-                false => HashSet::new(),
-            };
-            files.insert(ino);
-            return self.drop_files(backlog, &files, code);
-        }
-        let Some(item) = backlog.items.pop_front() else {
-            return;
-        };
-        // Of a file that is gone these are no loss: it went with a create that was named, or was
-        // to go.
-        let moot = matches!(
-            item,
-            Item::Meta(Op::SetAttr { .. } | Op::Accessed { .. } | Op::Unlink { .. })
-        );
-        if let Some(subject) = self.table().subject(&item).filter(|_| !moot) {
-            backlog.refuse(subject, code);
-        }
-    }
-
-    /// The files of the queue that the server will refuse as well, as far as it can be told without
-    /// asking for each: what it says there is room for goes to the first ones. It ends at a change
-    /// that may make room.
-    fn beyond_room(&self, backlog: &Backlog) -> HashSet<Ino> {
-        let mut beyond = HashSet::new();
-        let written: HashSet<Ino> = backlog
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Data { ino, .. } => Some(*ino),
-                _ => None,
-            })
-            .collect();
-        let written: Vec<(Ino, bool)> = written.into_iter().map(|ino| (ino, false)).collect();
-        let mut link = lock(&self.link);
-        let Some((_, _, nodes)) = fetch_nodes(&mut link, &written) else {
-            return beyond;
-        };
-        let deadline = Some(Instant::now() + USAGE_TIMEOUT);
-        let Ok(Response::Usage(usage)) = link.call(&Request::Usage, deadline) else {
-            return beyond;
-        };
-        drop(link);
-        let room =
-            |max: Option<u64>, held: u64| max.map_or(u64::MAX, |max| max.saturating_sub(held));
-        let mut bytes = room(usage.max_bytes, usage.bytes);
-        let mut inodes = room(usage.max_inodes, usage.inodes);
-        let nodes = nodes.into_iter().flatten();
-        let mut sizes: HashMap<Ino, u64> =
-            nodes.map(|node| (node.attr.ino, node.attr.size)).collect();
-        for item in &backlog.items {
-            match item {
-                Item::Meta(Op::Create { ino, parent, .. }) => {
-                    if inodes == 0 || beyond.contains(parent) {
-                        beyond.insert(*ino);
-                    } else {
-                        inodes -= 1;
-                    }
-                }
-                Item::Data {
-                    ino,
-                    start,
-                    end,
-                    append,
-                    ..
-                } if !beyond.contains(ino) => {
-                    let size = sizes.entry(*ino).or_insert(0);
-                    let after = match append {
-                        true => *size + (end - start),
-                        false => (*end).max(*size),
-                    };
-                    if after - *size > bytes {
-                        beyond.insert(*ino);
-                    } else {
-                        bytes -= after - *size;
-                        *size = after;
-                    }
-                }
-                Item::Data { .. }
-                | Item::Meta(
-                    Op::SetAttr { size: None, .. }
-                    | Op::Accessed { .. }
-                    | Op::Link { .. }
-                    | Op::SetXattr { .. }
-                    | Op::RemoveXattr { .. },
-                ) => {}
-                Item::Meta(Op::SetAttr {
-                    ino,
-                    size: Some(size),
-                    ..
-                }) if sizes.get(ino) == Some(size) => {}
-                _ => break,
-            }
-        }
-
-        beyond
-    }
-
-    /// Drops the data of `files` from the queue, and what depends on it: a create, a size to grow
-    /// to, which would show zeros where the data was, and a rename that would put the file in the
-    /// place of a whole one. Up to where a file was emptied: what was written after that is whole.
-    fn drop_files(&self, backlog: &mut Backlog, files: &HashSet<Ino>, code: Errno) {
-        let code = match code {
-            libc::EACCES => libc::EACCES,
-            _ => libc::EDQUOT,
-        };
-        let before = self.next_handle.load(Ordering::SeqCst);
-        let mut files = files.clone();
-        let mut dropped = 0;
+    /// Begins to sort out the queue after the server refused one of its changes for good: from now on
+    /// each change goes out with what it was made on (`CommitEach`), and the server takes every one
+    /// that still stands. The table shows what the server will not have, so it stops working ahead.
+    fn sort_out(&self, backlog: &mut Backlog) {
+        backlog.mending = true;
+        backlog.ahead_after = self.works_ahead();
         let mut table = self.table();
-        for ino in &files {
-            table.note_refused(*ino, code, before);
+        let held = table.delegations();
+        table.undelegate(&held);
+        let (items, bytes) = table.take();
+        table.set_shared(true);
+        self.works_ahead.store(false, Ordering::Relaxed);
+        drop(table);
+        self.in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
+        backlog.items.extend(items);
+        for dir in held {
+            if !backlog.releasing.contains(&dir) {
+                backlog.releasing.push(dir);
+            }
         }
-        for mut item in std::mem::take(&mut backlog.items) {
-            let subject = match &mut item {
-                Item::Meta(Op::Create { ino, .. }) | Item::Over { ino, .. } => {
-                    files.contains(ino).then(|| table.subject(&item))
-                }
-                Item::Data {
-                    id,
-                    ino,
-                    start,
-                    end,
-                    ..
-                } if files.contains(ino) => {
-                    dropped += *end - *start;
-                    table.sent(*ino, *id, *end);
-                    Some(table.subject(&item))
-                }
-                Item::Meta(Op::SetAttr {
-                    ino,
-                    size: size @ Some(_),
-                    ..
-                }) if files.contains(ino) => {
-                    if *size == Some(0) {
-                        files.remove(ino);
-                    } else {
-                        *size = None;
-                        let path = table.subject(&item);
-                        backlog.refused.extend(path);
-                    }
-                    None
-                }
-                _ => None,
+    }
+
+    /// Notes which changes of commit `built` were refused, and why, before the queue lets go of them:
+    /// the files are named at once, their handles and those of the directories get an error, and
+    /// nothing more is written to them. So does the file that a name still leads to because a rename
+    /// was refused: who saved it that way asks it, and not the directory, whether it is safe.
+    fn note_refusals(&self, backlog: &mut Backlog, of: &[usize], refused: &[(u32, Errno)]) {
+        let mut table = self.table();
+        for (index, raw) in refused {
+            let item = of
+                .get(*index as usize)
+                .and_then(|at| backlog.items.get(*at));
+            let Some(item) = item else {
+                continue;
             };
-            match subject {
-                Some(subject) => backlog.refused.extend(subject),
-                None => backlog.items.push_back(item),
+            // What only builds on a refused change is refused for the same reason.
+            let follows = [libc::ECANCELED, libc::ENOENT].contains(raw) && backlog.cause != 0;
+            let code = if follows { backlog.cause } else { *raw };
+            if code != UNKNOWN {
+                backlog.cause = code;
+            }
+            match item {
+                Item::Data { ino, .. }
+                | Item::Meta(
+                    Op::SetAttr {
+                        ino, size: Some(_), ..
+                    },
+                    _,
+                ) => table.note_refused(*ino, code, Left::Short),
+                Item::Meta(Op::Create { ino, parent, .. }, _) => {
+                    let left = match *raw {
+                        UNKNOWN => Left::Whole,
+                        _ => Left::Gone,
+                    };
+                    table.note_refused(*ino, code, left);
+                    table.note_refused(*parent, code, Left::Whole);
+                }
+                Item::Meta(Op::SetXattr { ino, .. } | Op::RemoveXattr { ino, .. }, _) => {
+                    table.note_refused(*ino, code, Left::Whole);
+                }
+                Item::Meta(op, (first, second)) => {
+                    let dirs = match op {
+                        Op::Link { parent, .. } | Op::Unlink { parent, .. } => [*parent, 0],
+                        Op::Rename {
+                            parent, new_parent, ..
+                        }
+                        | Op::Exchange {
+                            parent, new_parent, ..
+                        } => [*parent, *new_parent],
+                        _ => [0, 0],
+                    };
+                    let touched = dirs.into_iter().chain([*first, *second]);
+                    for ino in touched.filter(|ino| *ino != 0) {
+                        table.note_refused(ino, code, Left::Whole);
+                    }
+                }
+            }
+            // The program deleted what was never made: both agree.
+            let moot = *raw == libc::ENOENT && matches!(item, Item::Meta(Op::Unlink { .. }, _));
+            for file in table.subjects(item).into_iter().filter(|_| !moot) {
+                backlog.refuse(file, code);
             }
         }
         drop(table);
-        backlog.refused_why = code;
-        self.in_flight_bytes.fetch_sub(dropped, Ordering::Relaxed);
+        self.tell_refused(backlog);
     }
 
-    /// Ends what `shed` began, once the queue is empty: the table takes the server's word for
+    /// Ends what `sort_out` began, once the queue is empty: the table takes the server's word for
     /// everything it holds, and goes back to working ahead when it did before.
     fn mend(&self, backlog: &mut Backlog) -> anyhow::Result<()> {
+        if crate::server::fault("die-in-mend") {
+            std::process::abort();
+        }
         self.reload(backlog);
         if self.reload_wanted.load(Ordering::Relaxed) {
             bail!("the server did not say how the disk stands after it refused a change");
@@ -2606,7 +2617,7 @@ impl Shared {
             .store(backlog.ahead_after, Ordering::Relaxed);
         drop(table);
         backlog.settled();
-        self.tell_refused(backlog);
+        self.mends.fetch_add(1, Ordering::SeqCst);
 
         Ok(())
     }
@@ -2622,7 +2633,9 @@ impl Shared {
         }
         let why = match backlog.refused_why {
             libc::EDQUOT => "the workspace is full, the disk is over its limit".to_string(),
-            libc::EACCES => "a folder belongs to another disk".to_string(),
+            libc::EACCES => "the server does not allow them".to_string(),
+            UNKNOWN => "the connection broke while the workspace was full, and nobody knows whether they were saved".to_string(),
+            libc::ECANCELED => "another mount changed the same names meanwhile".to_string(),
             libc::ENOSPC => "the mount's cache is full".to_string(),
             code => format!("the mount could not keep them (errno {code})"),
         };
@@ -2647,23 +2660,31 @@ impl Shared {
     fn ship_backlog(&self, backlog: &mut Backlog, durable: bool) -> anyhow::Result<()> {
         loop {
             if backlog.built.is_none() {
-                let (ops, done, partial) = self.build_commit(backlog);
-                if ops.is_empty() && (done > 0 || partial > 0) {
-                    self.confirm(backlog, done, partial);
+                let front = self.build_commit(backlog)?;
+                if !front.unread.is_empty() {
+                    let of = &front.unread;
+                    let refused: Vec<(u32, Errno)> =
+                        (0..of.len() as u32).map(|at| (at, libc::EIO)).collect();
+                    self.note_refusals(backlog, of, &refused);
+                }
+                if front.ops.is_empty() && (front.done > 0 || front.partial > 0) {
+                    self.confirm(backlog, front.done, front.partial);
                     continue;
                 }
-                if ops.is_empty() && backlog.mending {
+                if front.ops.is_empty() && backlog.mending {
                     self.mend(backlog)?;
                     continue;
                 }
-                if ops.is_empty() && (!durable || backlog.durable) {
+                if front.ops.is_empty() && (!durable || backlog.durable) {
                     break;
                 }
                 backlog.built = Some(Built {
-                    done: done,
+                    done: front.done,
                     id: backlog.next_id,
-                    ops: ops,
-                    partial: partial,
+                    ops: front.ops,
+                    partial: front.partial,
+                    was: front.was,
+                    of: front.of,
                 });
                 backlog.next_id += 1;
             }
@@ -2671,15 +2692,26 @@ impl Shared {
                 break;
             };
             let last = built.done == backlog.items.len();
-            let request = Request::Commit {
-                id: built.id,
-                seen: lock(&self.link).seen(),
-                ops: built.ops,
-                durable: durable && last,
+            let seen = lock(&self.link).seen();
+            let request = match backlog.mending {
+                true => Request::CommitEach {
+                    id: built.id,
+                    seen: seen,
+                    ops: built.ops,
+                    was: built.was.clone(),
+                    short: backlog.short.iter().copied().collect(),
+                },
+                false => Request::Commit {
+                    id: built.id,
+                    seen: seen,
+                    ops: built.ops,
+                    durable: durable && last,
+                },
             };
             let reconnects = self.stats.reconnects.load(Ordering::Relaxed);
-            let result = self.exchange(&request, None);
-            let Request::Commit { ops, .. } = request else {
+            let mut each = None;
+            let result = self.exchange_each(&request, None, &mut each);
+            let (Request::Commit { ops, .. } | Request::CommitEach { ops, .. }) = request else {
                 break;
             };
             match result {
@@ -2688,8 +2720,8 @@ impl Shared {
                     backlog.built = Some(Built { ops: ops, ..built });
                     return Err(error);
                 }
-                Err(Failed::Refused(code, _)) if backlog.sheds(code) => {
-                    self.shed(backlog, built.done + usize::from(built.partial > 0), code);
+                Err(Failed::Refused(code, _)) if !backlog.mending && is_final(code) => {
+                    self.sort_out(backlog);
                     continue;
                 }
                 Err(Failed::Refused(code, message)) => {
@@ -2701,7 +2733,7 @@ impl Shared {
                 }
             }
             let resent = self.stats.reconnects.load(Ordering::Relaxed) != reconnects;
-            backlog.durable = durable && last && !resent;
+            backlog.durable = durable && last && !resent && !backlog.mending;
             let shipped: usize = ops
                 .iter()
                 .map(|op| match op {
@@ -2712,8 +2744,14 @@ impl Shared {
             self.stats
                 .bytes_shipped
                 .fetch_add(shipped as u64, Ordering::Relaxed);
+            if shipped > 0 && crate::server::fault("die-after-data") {
+                std::process::abort();
+            }
+            if let Some(sorted) = each {
+                backlog.short = sorted.short.into_iter().collect();
+                self.note_refusals(backlog, &built.of, &sorted.refused);
+            }
             self.confirm(backlog, built.done, built.partial);
-            backlog.most = (backlog.most * 2).min(COMMIT_OPS);
         }
 
         Ok(())
@@ -2916,7 +2954,7 @@ impl Shared {
         self.closing.load(Ordering::Relaxed)
     }
 
-    /// Decides who makes a namespace change, once the directories in `dirs` are listed. Under
+    /// Decides who makes a change of `names`, once their directories are listed. Under
     /// the whole lease, and in shared mode where `local` says the change stays inside this
     /// mount's delegations, the table does, with `ahead`, and Err holds the result. Otherwise
     /// Ok holds the backlog, with everything kept back in it: the caller sends the change to
@@ -2924,14 +2962,20 @@ impl Shared {
     /// in the order they were made. A directory `ahead` stops at is listed and it runs again.
     fn turn<T>(
         &self,
-        dirs: &[Ino],
+        names: &[(Ino, &[u8])],
         local: impl Fn(&Table) -> bool,
         ahead: impl Fn(&mut Table) -> Result<T, Errno>,
     ) -> Result<MutexGuard<'_, Backlog>, Result<T, Errno>> {
         self.takes_changes().map_err(Err)?;
-        for dir in dirs {
+        for (dir, _) in names {
             self.list(*dir).map_err(Err)?;
         }
+        let led = |table: &Table| -> Vec<Ino> {
+            let names = names.iter();
+            names.map(|(dir, name)| table.leads(*dir, name)).collect()
+        };
+        let mends = self.mends.load(Ordering::SeqCst);
+        let meant = led(&self.table());
         let here = |table: &mut Table| (!table.is_shared() || local(table)).then(|| ahead(table));
         loop {
             let first = here(&mut self.table());
@@ -2939,6 +2983,10 @@ impl Shared {
                 Some(done) => done,
                 None => {
                     let mut backlog = lock(&self.backlog);
+                    // Changes were refused while this call waited, and its names are other files' now.
+                    if self.mends.load(Ordering::SeqCst) != mends && led(&self.table()) != meant {
+                        return Err(Err(libc::EDQUOT));
+                    }
                     let second = here(&mut self.table());
                     let Some(done) = second else {
                         self.gather(&mut backlog);
@@ -3108,18 +3156,18 @@ fn read_listing(link: &mut Link, dir: Ino, give_up: Instant) -> Result<Listing, 
 }
 
 /// Reads `start..end` of a cache file. Shorter when the file was cut since; a hole reads as zeros.
-fn read_range(file: &File, start: u64, end: u64) -> Vec<u8> {
+fn read_range(file: &File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
     let mut data = vec![0u8; (end - start) as usize];
     let mut filled = 0;
     while filled < data.len() {
-        match file.read_at(&mut data[filled..], start + filled as u64) {
-            Ok(count) if count > 0 => filled += count,
-            _ => break,
+        match file.read_at(&mut data[filled..], start + filled as u64)? {
+            0 => break,
+            count => filled += count,
         }
     }
     data.truncate(filled);
 
-    data
+    Ok(data)
 }
 
 #[cfg(test)]

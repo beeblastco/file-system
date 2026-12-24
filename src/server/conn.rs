@@ -11,6 +11,7 @@ use super::budget::{Pace, Pool, Room};
 use super::disk::{
     ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation, unsettled,
 };
+use super::each::{self, Taken};
 use super::locks::Held;
 use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Limits, Server, is_disk_id};
@@ -41,6 +42,7 @@ use tokio_rustls::TlsAcceptor;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// How `Incoming::Commit` starts: its variant, then id, seen and the number of ops.
 const COMMIT: u32 = 3;
+const COMMIT_EACH: u32 = 16;
 const COMMIT_START: usize = 28;
 const HELLO_BYTES: usize = 64 << 10;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -151,11 +153,19 @@ enum Incoming<'a> {
         ino: Ino,
         flush: u64,
     },
+    CommitEach {
+        id: u64,
+        seen: u64,
+        #[serde(borrow)]
+        ops: Vec<IncomingOp<'a>>,
+        was: Vec<(Ino, Ino)>,
+        short: Vec<Ino>,
+    },
 }
 
 /// `proto::Op` as it is read off the wire, in the same order, with borrowed write data.
-#[derive(Deserialize)]
-enum IncomingOp<'a> {
+#[derive(Clone, Deserialize)]
+pub(super) enum IncomingOp<'a> {
     Create {
         parent: Ino,
         name: Vec<u8>,
@@ -715,10 +725,14 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
         _ if session.reader && !matches!(request, Incoming::Read { .. }) => {
             Err(Refusal::new(libc::EPROTO, "a reader connection only reads"))
         }
-        Incoming::Commit { id: 0, .. } | Incoming::Replace { id: 0, .. } => {
+        Incoming::Commit { id: 0, .. }
+        | Incoming::CommitEach { id: 0, .. }
+        | Incoming::Replace { id: 0, .. } => {
             Err(Refusal::new(libc::EINVAL, "commit ids start at 1"))
         }
-        Incoming::Commit { .. } | Incoming::Replace { .. } if !session.write => {
+        Incoming::Commit { .. } | Incoming::CommitEach { .. } | Incoming::Replace { .. }
+            if !session.write =>
+        {
             Err(Refusal::new(libc::EROFS, "this mount is read-only"))
         }
         Incoming::Commit {
@@ -758,6 +772,46 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 created: out(committed.created),
                 delegated: out(committed.delegated),
                 inos: committed.inos,
+                lost: lost,
+            })
+        }
+        Incoming::CommitEach {
+            id,
+            seen,
+            ops,
+            was,
+            short,
+        } => {
+            let origin = (session.client_id.as_str(), id);
+            let root = session.root;
+            let short = short.into_iter().map(|ino| inbound(root, ino)).collect();
+            let mut taken = Taken::default();
+            let mut lost = Vec::new();
+            let committed = block_in_place(|| {
+                session
+                    .disk
+                    .commit_each(origin, seen, |leases, table, room| {
+                        if !leases.writes(&session.client_id, session.connection) {
+                            return Err(lost_place());
+                        }
+                        let shared = leases.whole() != Some(session.client_id.as_str());
+                        lost = edited_away(&ops, |ino| {
+                            let ino = inbound(root, ino);
+                            !table.inodes.contains_key(&ino)
+                                && leases.edited_without(ino, &session.client_id)
+                        });
+                        taken = each::take(ops, &was, short, table, room, (root, shared));
+                        let (ops, data) = log_ops(std::mem::take(&mut taken.ops), table, shared);
+
+                        Ok(Change::Ops(ops, data))
+                    })
+            })?;
+            let short = taken.short.into_iter();
+
+            Ok(Response::CommittedEach {
+                seq: committed.seq,
+                refused: taken.refused,
+                short: short.map(|ino| session.outbound(ino)).collect(),
                 lost: lost,
             })
         }
@@ -1043,7 +1097,7 @@ fn decode<'a>(frame: &'a [u8]) -> io::Result<Incoming<'a>> {
 /// number of its ops says it for a commit, and anything else is lists of numbers.
 fn decoded_bytes(length: usize, start: &[u8]) -> usize {
     match bincode::deserialize::<(u32, u64, u64, u64)>(start) {
-        Ok((COMMIT, _, _, ops)) => (ops as usize)
+        Ok((COMMIT | COMMIT_EACH, _, _, ops)) => (ops as usize)
             .saturating_mul(OP_BYTES)
             .saturating_add(length),
         _ => 2 * length,
@@ -1254,7 +1308,7 @@ fn deprecated(server: &Server, version: Option<&str>) -> Option<String> {
 /// reaches outside `root`: a directory changed must be inside, and so must a file written,
 /// linked or changed. An inode made earlier in the commit, or one that does not exist, which
 /// the commit then cannot change, passes. `..` at the root names the root itself, on the mount.
-fn confine(root: Ino, table: &Table, ops: &mut [IncomingOp<'_>]) -> Result<(), Refusal> {
+pub(super) fn confine(root: Ino, table: &Table, ops: &mut [IncomingOp<'_>]) -> Result<(), Refusal> {
     let mut made = HashSet::new();
     for op in ops.iter_mut() {
         let named: Vec<&mut Ino> = match op {
@@ -1315,7 +1369,7 @@ fn confined_root(disk: &Disk, claims: &Claims) -> Result<Option<Ino>, Refusal> {
 }
 
 /// The inode a mount confined to `root` means by `ino`: its root inode is `root`.
-fn inbound(root: Option<Ino>, ino: Ino) -> Ino {
+pub(super) fn inbound(root: Option<Ino>, ino: Ino) -> Ino {
     match root {
         Some(root) if ino == ROOT_INO => root,
         _ => ino,
@@ -1336,7 +1390,7 @@ fn outside() -> Refusal {
 /// table when the commit comes from a shared writer: data and file times it kept back for an
 /// inode that another client has deleted meanwhile are dropped, not refused. An inode the
 /// commit itself makes, inside a delegation, is not gone.
-fn log_ops<'a>(
+pub(super) fn log_ops<'a>(
     ops: Vec<IncomingOp<'a>>,
     table: &Table,
     shared: bool,
@@ -1708,7 +1762,12 @@ async fn talk(
                 io.requests.fetch_add(1, Ordering::Relaxed);
                 io.bytes_in
                     .fetch_add(frame.len() as u64 + 4, Ordering::Relaxed);
-                let commit = matches!(request, Incoming::Commit { .. } | Incoming::Replace { .. });
+                let commit = matches!(
+                    request,
+                    Incoming::Commit { .. }
+                        | Incoming::CommitEach { .. }
+                        | Incoming::Replace { .. }
+                );
                 let asked = Instant::now();
                 let sends = session.answer_bytes(&request);
                 let sending = session.room(&server.budget.answers, sends, || {});
@@ -1721,7 +1780,12 @@ async fn talk(
                     break;
                 };
                 let response = answer(&session, request).await.unwrap_or_else(refused);
-                if commit && matches!(response, Response::Committed { .. }) {
+                if commit
+                    && matches!(
+                        response,
+                        Response::Committed { .. } | Response::CommittedEach { .. }
+                    )
+                {
                     io.commits.fetch_add(1, Ordering::Relaxed);
                 }
                 // What it says may be of a disk made since under the same id.
@@ -2232,6 +2296,23 @@ mod tests {
             Incoming::Replace { id: 1, seen: 2, parent: 3, name, new_parent: 4, new_name, ino: 5, ctime_ns: 6 }
                 if name == b"a" && new_name == b"b"
         ));
+        let each = bincode::serialize(&Request::CommitEach {
+            id: 1,
+            seen: 2,
+            ops: vec![Op::Unlink {
+                parent: 3,
+                name: b"a".to_vec(),
+            }],
+            was: vec![(4, 0)],
+            short: vec![5],
+        })
+        .unwrap();
+        assert_eq!(each[..4], COMMIT_EACH.to_le_bytes());
+        assert!(matches!(
+            decode(&each).unwrap(),
+            Incoming::CommitEach { id: 1, seen: 2, ops, was, short }
+                if ops.len() == 1 && was == [(4, 0)] && short == [5]
+        ));
         let version = bincode::serialize(&Request::Version { ino: 7, flush: 8 }).unwrap();
         assert!(matches!(
             decode(&version).unwrap(),
@@ -2271,7 +2352,8 @@ mod tests {
                 | Request::Xattrs { .. }
                 | Request::Lock { .. }
                 | Request::Replace { .. }
-                | Request::Version { .. } => {}
+                | Request::Version { .. }
+                | Request::CommitEach { .. } => {}
             }
         }
     }

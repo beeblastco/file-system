@@ -9,6 +9,7 @@ mod cache;
 mod changes;
 mod conn;
 mod disk;
+mod each;
 pub(crate) mod exclude;
 mod extent;
 mod grep;
@@ -23,7 +24,7 @@ mod plain;
 mod s3;
 mod segment;
 mod store;
-mod table;
+pub(crate) mod table;
 
 use crate::proto::{MIN_SECRET_BYTES, parse_version};
 use anyhow::{Context, bail};

@@ -27,6 +27,8 @@ const SAYS_NO: Duration = Duration::from_secs(20);
 struct Proxy {
     address: String,
     cut: Arc<AtomicBool>,
+    /// How long each piece waits before it goes on.
+    delay: Arc<Mutex<Duration>>,
     streams: Arc<Mutex<Vec<TcpStream>>>,
 }
 
@@ -34,6 +36,8 @@ struct Proxy {
 /// keeps the kernel's writeback cache. Dropping it kills the mount, so nothing stays hung.
 struct Bay<'a> {
     dir: tempfile::TempDir,
+    /// A test hook that the mount of `byeol session` starts with.
+    fault: Option<&'static str>,
     foreground: Option<Child>,
     proxy: Proxy,
     server: &'a Server,
@@ -45,9 +49,11 @@ impl Proxy {
         let proxy = Proxy {
             address: listener.local_addr().unwrap().to_string(),
             cut: Arc::default(),
+            delay: Arc::default(),
             streams: Arc::default(),
         };
         let (cut, streams) = (Arc::clone(&proxy.cut), Arc::clone(&proxy.streams));
+        let delay = Arc::clone(&proxy.delay);
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let mut open = streams.lock().unwrap();
@@ -59,8 +65,15 @@ impl Proxy {
                 server.set_nodelay(true).unwrap();
                 for (from, to) in [(&client, &server), (&server, &client)] {
                     let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    let delay = Arc::clone(&delay);
                     std::thread::spawn(move || {
-                        let _ = std::io::copy(&mut from, &mut to);
+                        let mut piece = vec![0u8; 1 << 20];
+                        while let Ok(read @ 1..) = std::io::Read::read(&mut from, &mut piece) {
+                            std::thread::sleep(*delay.lock().unwrap());
+                            if to.write_all(&piece[..read]).is_err() {
+                                break;
+                            }
+                        }
                         let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
                     });
                 }
@@ -82,6 +95,10 @@ impl Proxy {
     fn join(&self) {
         self.cut.store(false, Ordering::SeqCst);
     }
+
+    fn slow(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
+    }
 }
 
 impl<'a> Bay<'a> {
@@ -95,26 +112,60 @@ impl<'a> Bay<'a> {
     }
 
     fn foreground(server: &'a Server) -> Bay<'a> {
+        Bay::foreground_with(server, &[])
+    }
+
+    fn foreground_with(server: &'a Server, extra: &[&str]) -> Bay<'a> {
         let mut made = Bay::new(server);
-        fs::create_dir(made.point()).unwrap();
-        let log = File::create(made.log()).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_byeol"))
-            .args(["mount", "--server", &made.proxy.address, "--cache-dir"])
-            .arg(made.dir.path().join("cache"))
-            .arg(made.point())
-            .env("BYEOL_TOKEN", server.token_for("one", far()))
-            .stderr(log)
-            .spawn();
-        made.foreground = Some(child.unwrap());
-        wait("the mount", || made.said().contains("byeol: mounted"));
-        made.list();
+        made.mount(extra, None);
 
         made
+    }
+
+    /// In the foreground without the writeback cache, and none of its files may pass `bytes`.
+    fn capped(server: &'a Server, bytes: u64) -> Bay<'a> {
+        let mut made = Bay::new(server);
+        made.mount(&["--no-writeback-cache"], Some(bytes));
+
+        made
+    }
+
+    fn mount(&mut self, extra: &[&str], cap: Option<u64>) {
+        fs::create_dir(self.point()).unwrap();
+        let log = File::create(self.log()).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        command
+            .args(["mount", "--server", &self.proxy.address, "--cache-dir"])
+            .arg(self.dir.path().join("cache"))
+            .args(extra)
+            .arg(self.point())
+            .stderr(log);
+        if !extra.contains(&"--token-file") {
+            command.env("BYEOL_TOKEN", self.server.token_for("one", far()));
+        }
+        if let Some(cap) = cap {
+            let limit = libc::rlimit {
+                rlim_cur: cap,
+                rlim_max: cap,
+            };
+            let cap = move || {
+                unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+                match unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) } {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            };
+            unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, cap) };
+        }
+        self.foreground = Some(command.spawn().unwrap());
+        wait("the mount", || self.said().contains("byeol: mounted"));
+        self.list();
     }
 
     fn new(server: &'a Server) -> Bay<'a> {
         Bay {
             dir: tempfile::tempdir().unwrap(),
+            fault: None,
             foreground: None,
             proxy: Proxy::start(server.mounts.clone()),
             server: server,
@@ -149,6 +200,7 @@ impl<'a> Bay<'a> {
         if command == "up" {
             run.args(["--server", &self.proxy.address]);
             run.env("BYEOL_TOKEN", self.server.token_for("one", far()));
+            run.envs(self.fault.map(|fault| ("BYEOL_FAULT", fault)));
         }
         let output = run.args(extra).arg(self.point()).output().unwrap();
         let printed = String::from_utf8_lossy(&output.stdout);
@@ -264,7 +316,23 @@ fn errno<T: std::fmt::Debug>(result: std::io::Result<T>) -> i32 {
 
 fn limit(server: &Server, limits: Value) {
     let body = json!({ "limits": limits });
-    assert!(server.send_json("PUT", "/v1/disks/main", &body).is_some());
+    main_disk(server, "PUT", &body.to_string());
+}
+
+/// Asks from this process: a new one would close its copy of every open file first, and a close of
+/// one with unsent data waits for a server that is away.
+fn main_disk(server: &Server, method: &str, body: &str) -> Value {
+    let url = format!("http://{}/v1/disks/main", server.admin);
+    let secret = format!("Bearer {}", support::ADMIN_SECRET);
+    let request = ureq::request(method, &url).set("Authorization", &secret);
+    let answer = match body {
+        "" => request.call(),
+        body => request
+            .set("Content-Type", "application/json")
+            .send_string(body),
+    };
+
+    serde_json::from_reader(answer.unwrap().into_reader()).unwrap()
 }
 
 /// A server whose disk holds the 1,500,000 bytes of `/a.bin`, with room for 500,000 more.
@@ -851,4 +919,465 @@ fn a_change_made_as_the_disk_froze_is_saved_after_the_thaw() {
         server.read("/held").as_deref() == Some(b"held")
     });
     assert_eq!(mount.flush_is(DONE)["notice"], Value::Null);
+}
+
+/// Two bytes of room are left, and the disk holds what `files` say.
+fn full_with(files: &[(&str, &[u8])]) -> Server {
+    let server = Server::start(false);
+    for (name, bytes) in files {
+        assert!(server.put(name, bytes));
+    }
+
+    server
+}
+
+/// Lets nothing more in than is there and `room`.
+fn fill_up(server: &Server, room: u64) {
+    let held = main_disk(server, "GET", "")["bytes"].as_u64().unwrap();
+    limit(server, json!({ "bytes": held + room }));
+}
+
+/// Swaps two names, as `mv --exchange` does.
+fn exchange(a: &Path, b: &Path) {
+    let name = |path: &Path| std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let (a, b) = (name(a), name(b));
+    let done =
+        unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), 2) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Y1: what came after a rename that was refused acts on the files it was meant for, or not at all.
+#[test]
+fn y1_a_change_after_a_refused_one_hits_no_other_file() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/victim", b"whole"), ("/temp", b"")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    fs::write(mount.at("temp"), vec![1u8; 300_000]).unwrap();
+    fs::rename(mount.at("temp"), mount.at("victim")).unwrap();
+    fs::hard_link(mount.at("victim"), mount.at("keep")).unwrap();
+    fs::remove_file(mount.at("victim")).unwrap();
+    fill_up(&server, 2);
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    let text = told["notice"]["text"].as_str().unwrap();
+    assert_eq!(
+        server.read("/victim").as_deref(),
+        Some(&b"whole"[..]),
+        "{text}"
+    );
+    assert!(text.contains("/keep") && text.contains("/victim"), "{text}");
+}
+
+/// Z2: two saves by rename in one interval, near the limit: the old file or a new one is there.
+#[test]
+fn z2_two_saves_near_the_limit_leave_one_version() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/state", b"version 0")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    for version in 1..3 {
+        fs::write(mount.at("tmp"), vec![b'0' + version; 200_000]).unwrap();
+        fs::rename(mount.at("tmp"), mount.at("state")).unwrap();
+    }
+    fill_up(&server, 2);
+    mount.proxy.join();
+    mount.flush_is(LOST);
+    assert_eq!(server.read("/state").as_deref(), Some(&b"version 0"[..]));
+}
+
+/// Z2 without a full disk: killed after any commit, an atomic save leaves the old or a new version.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn z2_a_kill_between_commits_leaves_one_version() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/state", b"version 0"), ("/pad", b"")]);
+    let mut mount = Bay::new(&server);
+    mount.fault = Some("die-after-data");
+    let (code, answer) = mount.run("up", &[]);
+    assert_eq!(code, DONE, "{answer}");
+    mount.list();
+    mount.proxy.cut();
+    let save = |bytes: &[u8]| {
+        fs::write(mount.at("tmp"), bytes).unwrap();
+        fs::rename(mount.at("tmp"), mount.at("state")).unwrap();
+    };
+    save(b"version 1");
+    // More than one commit holds.
+    save(&b"version 2".repeat(20 << 17));
+    mount.proxy.join();
+    wait("the mount to die", || {
+        mount.run("status", &[]).1["state"] == "dead"
+    });
+    let state = server.read("/state").unwrap();
+    assert!(state.starts_with(b"version"), "{} bytes", state.len());
+}
+
+/// Z1: beside another mount a rename goes to the server at once, after what was kept back: refused
+/// data stops it there too.
+#[test]
+fn z1_a_shared_mount_replaces_nothing_with_a_file_that_misses_data() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/config", b"the old one")]);
+    let (mount, _other) = (Bay::session(&server), Bay::session(&server));
+    wait("two writers", || mount.status()["lease"] == "shared");
+    for round in 0..8 {
+        let mut file = File::create(mount.at("new")).unwrap();
+        limit(&server, json!({}));
+        // The mount hears of it with its next pull.
+        std::thread::sleep(Duration::from_millis(1200));
+        mount.proxy.cut();
+        // More than one commit holds, so the rename goes out as one of its own.
+        file.write_all(&vec![1u8; 18 << 20]).unwrap();
+        fill_up(&server, 2);
+        let (from, to) = (mount.at("new"), mount.at("config"));
+        let moved = std::thread::spawn(move || fs::rename(from, to));
+        std::thread::sleep(Duration::from_millis(round * 150));
+        mount.proxy.join();
+        let moved = moved.join().unwrap();
+        let config = server.read("/config").unwrap();
+        assert!(
+            config == b"the old one",
+            "{} bytes, {moved:?}",
+            config.len()
+        );
+        assert!(moved.is_err());
+        drop(file);
+        let _ = fs::remove_file(mount.at("new"));
+    }
+}
+
+/// W2: a file that misses data takes no other's place however often it is asked, until it was
+/// written anew.
+#[test]
+fn w2_a_file_that_misses_data_never_replaces_another() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/config", b"the old one")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    let mut file = File::create(mount.at("new")).unwrap();
+    file.write_all(&vec![1u8; 300_000]).unwrap();
+    fill_up(&server, 100);
+    mount.proxy.join();
+    let (synced, file) = in_time("an fsync", move || (file.sync_all(), file));
+    assert_eq!(errno(synced), libc::EDQUOT);
+    drop(file);
+    for _ in 0..3 {
+        assert_eq!(
+            errno(fs::rename(mount.at("new"), mount.at("config"))),
+            libc::EDQUOT
+        );
+    }
+    assert_eq!(server.read("/config").as_deref(), Some(&b"the old one"[..]));
+    fs::write(mount.at("new"), "a new one").unwrap();
+    fs::rename(mount.at("new"), mount.at("config")).unwrap();
+    let told = mount.flush_is(LOST);
+    mount.read_notice(&told);
+    assert_eq!(server.read("/config").as_deref(), Some(&b"a new one"[..]));
+}
+
+/// Y5: emptying the file through one descriptor does not take back what another one is owed.
+#[test]
+fn y5_a_truncate_elsewhere_clears_no_error() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    let mut a = File::create(mount.at("file")).unwrap();
+    a.write_all(&vec![1u8; 300_000]).unwrap();
+    fill_up(&server, 100);
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    mount.read_notice(&told);
+    fs::write(mount.at("file"), "short").unwrap();
+    let (synced, a) = in_time("an fsync", move || (a.sync_all(), a));
+    assert_eq!(errno(synced), libc::EDQUOT);
+    drop(a);
+    mount.flush_is(DONE);
+    assert_eq!(server.read("/file").as_deref(), Some(&b"short"[..]));
+}
+
+/// Z8: a truncate that takes no room is saved, also behind data that was refused.
+#[test]
+fn z8_a_cut_behind_refused_data_is_saved() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"0123456789")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(mount.at("file"))
+        .unwrap();
+    file.write_all(&vec![1u8; 300_000]).unwrap();
+    // On its way as a change of its own.
+    std::thread::sleep(Duration::from_millis(1500));
+    file.set_len(5).unwrap();
+    fill_up(&server, 2);
+    mount.proxy.join();
+    let (code, answer) = mount.run("flush", &[]);
+    assert!([DONE, LOST].contains(&code), "{answer}");
+    assert_eq!(server.read("/file").as_deref(), Some(&b"01234"[..]));
+}
+
+/// Z9: swapped with a file that could not be saved, and the other one deleted: the old one is kept.
+#[test]
+fn z9_an_exchange_with_a_refused_file_harms_nothing() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/state", b"the old one")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    fs::write(mount.at("tmp"), vec![1u8; 300_000]).unwrap();
+    exchange(&mount.at("tmp"), &mount.at("state"));
+    fs::remove_file(mount.at("tmp")).unwrap();
+    fill_up(&server, 2);
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    let old = |name: &str| server.read(name).as_deref() == Some(b"the old one");
+    assert!(old("/state") || old("/tmp"), "{told}");
+}
+
+/// Z10, Z11 and W9: a file whose create was refused is no file: its handle takes no write, its
+/// directory's fsync fails once, and a file that gets its number is another one.
+#[test]
+fn z10_w9_a_handle_of_a_refused_file_writes_nowhere() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/kept", b"1")]);
+    let mount = Bay::session(&server);
+    let dir = File::open(mount.point()).unwrap();
+    mount.proxy.cut();
+    let mut mine = File::create(mount.at("mine")).unwrap();
+    let ino = std::os::unix::fs::MetadataExt::ino(&mine.metadata().unwrap());
+    limit(&server, json!({ "inodes": 2 }));
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    mount.read_notice(&told);
+    let synced = in_time("an fsync of the folder", move || dir.sync_all());
+    limit(&server, json!({}));
+    // The next numbers go to other files.
+    for file in 0..5 {
+        assert!(server.put(&format!("/other-{file}"), b"of someone else"));
+    }
+    let same = |name: &str| {
+        let files = server
+            .api("GET", "/v1/disks/main/files", Some("/"))
+            .unwrap();
+        let files: Value = serde_json::from_slice(&files).unwrap();
+        let mut files = files["files"].as_array().unwrap().iter();
+
+        files.any(|file| file["name"] == name && file["ino"] == ino)
+    };
+    println!(
+        "the number {ino} is of: {:?}",
+        (0..5).find(|file| same(&format!("other-{file}")))
+    );
+    wait("the other files", || {
+        fs::read_dir(mount.point()).unwrap().count() == 6
+    });
+    let written = in_time("a write", move || {
+        let written = mine.write_all(b"MINE");
+        (written, mine.set_len(1), mine.sync_all())
+    });
+    let _ = mount.run("flush", &[]);
+    for file in 0..5 {
+        let name = format!("/other-{file}");
+        assert_eq!(
+            server.read(&name).as_deref(),
+            Some(&b"of someone else"[..]),
+            "{name}"
+        );
+    }
+    assert!(written.0.is_err(), "the write says ok");
+    assert!(written.1.is_err() && written.2.is_err());
+    assert_eq!(errno(synced), libc::EDQUOT);
+}
+
+/// Z4: attributes over the server's limit are refused when they are set, and hold nothing up.
+#[test]
+fn z4_too_many_attributes_hold_nothing_up() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"1")]);
+    let mount = Bay::foreground_with(&server, &["--xattrs"]);
+    let path = std::ffi::CString::new(mount.at("file").to_str().unwrap()).unwrap();
+    let set = |name: &str, bytes: usize| {
+        let (name, value) = (std::ffi::CString::new(name).unwrap(), vec![1u8; bytes]);
+        let set = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                bytes,
+                0,
+            )
+        };
+
+        (set == 0)
+            .then_some(())
+            .ok_or_else(std::io::Error::last_os_error)
+    };
+    set("user.a", 40_000).unwrap();
+    let second = set("user.b", 40_000);
+    fs::write(mount.at("after"), "x").unwrap();
+    wait("the next file", || size(&server, "/after") == Some(1));
+    assert_eq!(errno(second), libc::ENOSPC);
+}
+
+/// Z5: a write held back because too much is unsent gets an answer when the workspace is deleted.
+#[test]
+fn z5_a_parked_write_hears_of_the_delete() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"1")]);
+    let mount = Bay::foreground_with(
+        &server,
+        &["--max-dirty-bytes", "100000", "--no-writeback-cache"],
+    );
+    mount.proxy.cut();
+    let file = mount.at("big");
+    let (done, written) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(fs::write(file, vec![1u8; 300_000])));
+    assert!(written.recv_timeout(Duration::from_secs(1)).is_err());
+    assert!(server.api("DELETE", "/v1/disks/main", None).is_some());
+    mount.proxy.join();
+    let answer = written.recv_timeout(SAYS_NO).expect("the write hangs");
+    assert!(answer.is_err());
+}
+
+/// W3: killed right after the refusal, before the mount has sorted itself out: the files are named.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn w3_a_kill_after_the_refusal_still_names_the_files() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"1")]);
+    let mut mount = Bay::new(&server);
+    mount.fault = Some("die-in-mend");
+    let (code, answer) = mount.run("up", &[]);
+    assert_eq!(code, DONE, "{answer}");
+    mount.list();
+    mount.proxy.cut();
+    fs::write(mount.at("big.bin"), vec![1u8; 300_000]).unwrap();
+    fill_up(&server, 2);
+    mount.proxy.join();
+    wait("the mount to die", || {
+        mount.run("status", &[]).1["state"] == "dead"
+    });
+    let told = mount.run("status", &[]).1["notice"].to_string();
+    assert!(told.contains("/big.bin"), "{told}");
+}
+
+/// W5: many saves behind a refusal, 20 ms from the server, are sorted out in seconds.
+#[test]
+fn w5_a_long_queue_is_sorted_out_soon() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/f0", b"old")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    for file in 0..300 {
+        fs::write(mount.at("tmp"), vec![1u8; 10_000]).unwrap();
+        fs::rename(mount.at("tmp"), mount.at(&format!("f{file}"))).unwrap();
+    }
+    fill_up(&server, 100_000);
+    mount.proxy.slow(Duration::from_millis(10));
+    mount.proxy.join();
+    let began = Instant::now();
+    let (code, answer) = mount.run("flush", &["--timeout", "60"]);
+    assert_eq!(code, LOST, "{answer}");
+    assert!(
+        began.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        server
+            .read("/f0")
+            .is_some_and(|f0| f0 == b"old" || f0.len() == 10_000)
+    );
+}
+
+/// Y7: a write that fails half-way in a full cache leaves what was answered before as it was.
+#[test]
+fn y7_a_full_cache_overwrites_nothing_it_answered() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"")]);
+    // Stands in for a full cache: no file of the mount may grow past 300,000 bytes.
+    let mount = Bay::capped(&server, 300_000);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(mount.at("file"))
+        .unwrap();
+    file.write_all(&vec![1u8; 250_000]).unwrap();
+    mount.proxy.cut();
+    std::os::unix::fs::FileExt::write_all_at(&file, &vec![2u8; 250_000], 0).unwrap();
+    let over = std::os::unix::fs::FileExt::write_all_at(&file, &vec![3u8; 131_072], 196_608);
+    assert!(over.is_err());
+    let read = fs::read(mount.at("file")).unwrap();
+    mount.proxy.join();
+    wait("the file", || {
+        server
+            .read("/file")
+            .is_some_and(|file| file.first() == Some(&2))
+    });
+    let _ = in_time("an fsync", move || file.sync_all());
+    let saved = server.read("/file").unwrap();
+    assert!(
+        saved == vec![2u8; 250_000],
+        "{:?}",
+        saved.iter().filter(|b| **b == 3).count()
+    );
+    assert!(read == vec![2u8; 250_000]);
+}
+
+/// W12: a mount asked to end while a program uses it goes on for a new token.
+#[test]
+fn w12_an_expired_token_ends_no_mount_that_still_holds_changes() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"1")]);
+    let token = |exp: u64| server.token_for("one", exp);
+    let mut mount = Bay::new(&server);
+    let file = mount.dir.path().join("token");
+    fs::write(&file, token(far())).unwrap();
+    mount.mount(&["--token-file", file.to_str().unwrap()], None);
+    let mut open = File::create(mount.at("held")).unwrap();
+    open.sync_all().unwrap();
+    mount.proxy.cut();
+    open.write_all(b"held").unwrap();
+    fs::write(&file, token(byeol::proto::unix_now() - 1)).unwrap();
+    let mut child = mount.foreground.take().unwrap();
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    mount.proxy.join();
+    // An expired token stands as a no after 30 s.
+    std::thread::sleep(Duration::from_secs(34));
+    assert!(child.try_wait().unwrap().is_none(), "{}", mount.said());
+    fs::write(&file, token(far())).unwrap();
+    wait("the change", || size(&server, "/held") == Some(4));
+    drop(open);
+    in_time("the end", move || child.wait().unwrap());
 }

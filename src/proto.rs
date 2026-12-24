@@ -21,6 +21,8 @@ pub const MAX_COMMIT_BYTES: usize = 64 << 20;
 pub const MAX_READ_BYTES: u32 = 4 << 20;
 pub const MAX_FRAME_BYTES: usize = 256 << 20;
 pub const ROOT_INO: Ino = 1;
+/// In `Request::CommitEach`, for a name that may lead anywhere.
+pub const ANY_INO: Ino = Ino::MAX;
 
 pub type Ino = u64;
 
@@ -305,6 +307,18 @@ pub enum Request {
         ino: Ino,
         flush: u64,
     },
+    /// A commit like `Commit` that takes each change alone, for a mount one of whose changes was
+    /// refused for good: what cannot be taken is left out, and named in the answer. `was` holds for
+    /// each change the inodes its one or two names led to when it was made, 0 for none: it is taken
+    /// only while they still do. `short` are the files that miss bytes refused before: they take no
+    /// more and no other file's place until they are emptied. Answered with `CommittedEach`.
+    CommitEach {
+        id: u64,
+        seen: u64,
+        ops: Vec<Op>,
+        was: Vec<(Ino, Ino)>,
+        short: Vec<Ino>,
+    },
 }
 
 /// A byte range lock: `start` to `end` inclusive, `typ` `F_RDLCK`, `F_WRLCK` or `F_UNLCK`, and
@@ -431,6 +445,14 @@ pub enum Response {
     /// Other writers have not committed what they held yet: ask `Version` again with `flush`.
     Flushing {
         flush: u64,
+    },
+    /// The answer to `CommitEach`: the changes that were left out by their place in it, each with a
+    /// Linux errno, and every file that misses bytes now. `lost` is as in `Committed`.
+    CommittedEach {
+        seq: u64,
+        refused: Vec<(u32, i32)>,
+        short: Vec<Ino>,
+        lost: Vec<Ino>,
     },
 }
 
