@@ -13,7 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::Server;
 
@@ -23,10 +23,6 @@ const IN_USE: i32 = 4;
 const RETRY: i32 = 5;
 const NEEDS_ROOT: i32 = 6;
 const FAILED: i32 = 7;
-/// Held by a test that freezes a mount and by one whose `--all` waits for every mount of this user,
-/// also a frozen one, which it keeps from the first test's commands meanwhile.
-static FROZEN: Mutex<()> = Mutex::new(());
-
 fn far() -> u64 {
     byeol::proto::unix_now() + 3600
 }
@@ -349,7 +345,6 @@ fn every_state_times_every_command() {
     if no_fuse() {
         return;
     }
-    let _alone = FROZEN.lock().unwrap_or_else(PoisonError::into_inner);
     let commands = ["status", "flush", "up", "down", "discard"];
     type Cell = (i32, &'static str);
     let table: [(&str, [Cell; 5], bool); 21] = [
@@ -883,7 +878,8 @@ fn a_revoked_mount_that_holds_nothing_is_replaced() {
         (code, &answer["state"], &answer["lost"]),
         (RETRY, &"cut off".into(), &false.into())
     );
-    assert_eq!(sandbox.run("flush", &[]).0, DONE);
+    let (code, answer) = sandbox.run("flush", &[]);
+    assert_eq!(code, DONE, "{answer}");
     let (code, answer) = sandbox.run("up", &["--timeout", "20"]);
     assert_eq!(
         (code, &answer["notice"]),
@@ -1128,10 +1124,10 @@ fn all_leaves_other_mounts_alone() {
 /// folder it may not enter, and needs no root.
 #[test]
 fn all_finds_every_mount_and_is_not_stopped_by_a_closed_folder() {
-    if no_fuse() {
+    // See `clear_leaves_nothing_behind`: it keeps other tests' commands from their mounts.
+    if no_fuse() || std::env::var_os("BYEOL_TEST_ALONE").is_none() {
         return;
     }
-    let _alone = FROZEN.lock().unwrap_or_else(PoisonError::into_inner);
     let server = Server::start(false);
     let (outside, inside) = (Sandbox::new(&server), bring("restarted", &server, "a"));
     outside.up();
@@ -1326,7 +1322,6 @@ fn discard_saves_what_it_can() {
     if no_fuse() {
         return;
     }
-    let _alone = FROZEN.lock().unwrap_or_else(PoisonError::into_inner);
     let server = Server::start(false);
     let sandbox = bring("busy", &server, "busy.txt");
     fs::write(sandbox.point().join("last.txt"), "x").unwrap();

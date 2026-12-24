@@ -40,8 +40,8 @@ jobs:
       # FUSE tests skip themselves when /dev/fuse is missing.
       - run: sudo apt-get update && sudo apt-get install -y fuse3 strace
       - run: cargo test --release --features faults
-      # `byeol session --all` takes every mount of the user on the machine, so its test runs alone.
-      - run: BYEOL_TEST_ALONE=1 cargo test --release --features faults --test session clear_leaves -- --test-threads 1
+      # `byeol session --all` takes every mount of the user on the machine, so its tests run alone.
+      - run: BYEOL_TEST_ALONE=1 cargo test --release --features faults --test session -- --test-threads 1 clear_leaves all_
 
   # POSIX and application conformance on a real FUSE mount: docs/posix.md has the latest list.
   posix:
