@@ -7,6 +7,11 @@
 //! `pull` takes in what other clients did. Inside a directory this mount delegates, the table
 //! works ahead again: a change there is shipped like one made under the whole lease, and
 //! when another mount wants the directory, `give_up` ships everything and releases it.
+//!
+//! A commit over the disk's limit is refused whole. Then `shed` sends the queue in smaller pieces,
+//! in order, and drops what is still refused alone, with what depends on it: the rest is saved.
+//! Meanwhile the table does not work ahead, and `mend` loads it from the server once the queue is
+//! empty and names what was dropped.
 
 use crate::client::link::{Link, Stats, Target};
 use crate::client::record::Record;
@@ -27,7 +32,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Chunks one read-ahead exchange brings, so reads that miss meanwhile wait for little.
@@ -39,8 +44,13 @@ const COMMIT_BYTES: usize = 16 << 20;
 const COMMIT_OPS: usize = 20_000;
 /// How many lost changes a mount that lost its lease lists one by one.
 const LOST_LINES: usize = 200;
-/// How many of them `byeol session` tells.
+/// How many of them `byeol session` and `byeol status` tell.
 const TOLD_LINES: usize = 20;
+/// How long `byeol status` waits for a ship to let go of the changes it names.
+const NAMES_WAIT: Duration = Duration::from_millis(100);
+/// With less room than this on the disk, a file opened only to write goes past the kernel's
+/// writeback cache, so its writes hear that the disk is full.
+const TIGHT_BYTES: i64 = 64 << 20;
 const META_BYTES: usize = 96;
 /// Inodes asked for in one `Nodes` request; the server takes up to 50,000.
 const NODES_PER_REQUEST: usize = 20_000;
@@ -93,11 +103,15 @@ pub struct Shared {
     cache_dir: PathBuf,
     /// Set when the mount is going away.
     closing: Arc<AtomicBool>,
+    /// The handle the next open file or directory gets.
+    next_handle: AtomicU64,
     /// Dirty bytes taken from the table that the server has not confirmed yet.
     in_flight_bytes: AtomicU64,
     /// Files another writer is replacing on a condition, each until when at the latest: writes
     /// to them are answered once that is over (`Response::Pulled`). Changed under the table.
     held: Mutex<HashMap<Ino, Instant>>,
+    /// Set while the disk is immutable, for a mount that may write otherwise, see `freeze`.
+    frozen: AtomicBool,
     /// Set with the kernel's writeback cache, see `write_back_first`.
     kernel: OnceLock<KernelCache>,
     link: Mutex<Link>,
@@ -112,6 +126,10 @@ pub struct Shared {
     checked: AtomicU64,
     /// Set when the lease was lost while changes had not reached the server.
     lost: AtomicBool,
+    /// The latest files that were not saved while the mount went on, and how many there were.
+    not_saved: Mutex<(VecDeque<String>, usize)>,
+    /// Why the latest ship failed, empty when it did not.
+    ship_error: Mutex<String>,
     max_dirty_bytes: u64,
     /// What the kernel must forget. A thread of its own tells the kernel, because the kernel
     /// may make that wait for a request this mount has to answer first.
@@ -169,9 +187,17 @@ struct Backlog {
     /// The latest flush the server asked for that this mount has answered.
     flushed: u64,
     items: VecDeque<Item>,
-    last_error: String,
+    /// Set from a refusal over the disk's limit until `mend`.
+    mending: bool,
+    /// The table worked ahead when that began, and nothing since ended it.
+    ahead_after: bool,
+    /// How many items one commit holds at most: fewer while it looks for what is refused.
+    most: usize,
     /// Commit ids count up from 1 for one mount.
     next_id: u64,
+    /// The files that were dropped and not told yet, and why the first one was.
+    refused: Vec<String>,
+    refused_why: Errno,
     /// Delegations given up in the table whose release the server has not heard yet. The
     /// release goes with the first pull after everything in `items` is confirmed.
     releasing: Vec<Ino>,
@@ -182,14 +208,45 @@ impl Backlog {
     fn has_unshipped(&self) -> bool {
         let built = self.built.iter().flat_map(|built| &built.ops);
         let queued = self.items.iter().map(|item| match item {
-            Item::Meta(op) => Some(op),
+            Item::Meta(op) | Item::Over { op, .. } => Some(op),
             Item::Data { .. } => None,
         });
-
-        built
+        let holds = built
             .map(Some)
             .chain(queued)
-            .any(|op| !matches!(op, Some(Op::Accessed { .. })))
+            .any(|op| !matches!(op, Some(Op::Accessed { .. })));
+
+        holds || self.mending || !self.refused.is_empty()
+    }
+
+    /// True for a refusal that would be the same the next time: the disk is over its limit, the path
+    /// is not this disk's (which a mount knows itself, unless that is brand-new), or, once
+    /// something was dropped for that, a change that builds on what was dropped.
+    fn sheds(&self, code: Errno) -> bool {
+        const MISSING: [Errno; 6] = [
+            libc::ENOENT,
+            libc::EEXIST,
+            libc::ENOTDIR,
+            libc::EISDIR,
+            libc::ENOTEMPTY,
+            libc::EINVAL,
+        ];
+
+        [libc::EDQUOT, libc::EACCES].contains(&code) || (self.mending && MISSING.contains(&code))
+    }
+
+    fn refuse(&mut self, file: String, why: Errno) {
+        if self.refused.is_empty() {
+            self.refused_why = why;
+        }
+        self.refused.push(file);
+    }
+
+    /// Nothing is left to find out about a refusal.
+    fn settled(&mut self) {
+        self.mending = false;
+        self.ahead_after = false;
+        self.most = COMMIT_OPS;
     }
 }
 
@@ -252,9 +309,9 @@ impl Drop for Held<'_> {
 }
 
 /// What is left when the last ship fails.
-pub struct Unshipped {
-    pub bytes: u64,
-    pub ops: usize,
+struct Unshipped {
+    bytes: u64,
+    ops: usize,
 }
 
 impl Shared {
@@ -267,6 +324,7 @@ impl Shared {
         cache_dir: PathBuf,
         max_dirty_bytes: u64,
         read_only: Option<String>,
+        frozen: bool,
         notices: Sender<Stale>,
     ) -> Shared {
         let works_ahead = !table.is_shared();
@@ -278,16 +336,22 @@ impl Shared {
                 durable: true,
                 flushed: 0,
                 items: VecDeque::new(),
-                last_error: String::new(),
+                mending: false,
+                ahead_after: false,
+                most: COMMIT_OPS,
                 next_id: 1,
+                refused: Vec::new(),
+                refused_why: 0,
                 releasing: Vec::new(),
             }),
             behind: AtomicBool::new(false),
             armed: Mutex::new(HashMap::new()),
             cache_dir: cache_dir,
             closing: closing,
+            next_handle: AtomicU64::new(1),
             in_flight_bytes: AtomicU64::new(0),
             held: Mutex::new(HashMap::new()),
+            frozen: AtomicBool::new(frozen),
             kernel: OnceLock::new(),
             link: Mutex::new(link),
             locked: Mutex::new(HashMap::new()),
@@ -295,6 +359,8 @@ impl Shared {
             checks: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             lost: AtomicBool::new(false),
+            not_saved: Mutex::default(),
+            ship_error: Mutex::default(),
             max_dirty_bytes: max_dirty_bytes,
             notices: notices,
             parked: Mutex::new(Vec::new()),
@@ -549,7 +615,8 @@ impl Shared {
                 self.fill(&mut link, missing);
                 return Ok(());
             }
-            match read_listing(&mut link, dir, give_up)? {
+            let listing = read_listing(&mut link, dir, give_up);
+            match listing.map_err(|code| code.unwrap_or_else(|| self.no_answer()))? {
                 Listing::Agreed(listing) => {
                     let stale = self.table().take_listing(dir, listing)?;
                     drop(link);
@@ -731,7 +798,7 @@ impl Shared {
         test: bool,
     ) -> Result<Option<FileLock>, Errno> {
         if !test && range.typ != libc::F_WRLCK {
-            self.ship(false).map_err(|_| libc::EIO)?;
+            self.ship(false).map_err(|_| self.no_answer())?;
         }
         let request = Request::Lock {
             ino: ino,
@@ -745,13 +812,13 @@ impl Shared {
             code: libc::ENOENT, ..
         }) = answer
         {
-            self.ship(false).map_err(|_| libc::EIO)?;
+            self.ship(false).map_err(|_| self.no_answer())?;
             answer = ask();
         }
         let (head_seq, conflict) = match answer {
             Ok(Response::Lock { head_seq, conflict }) => (head_seq, conflict),
             Ok(Response::Error { code, .. }) => return Err(code),
-            _ => return Err(libc::EIO),
+            _ => return Err(self.no_answer()),
         };
         let whole = range.start == 0 && range.end >= i64::MAX as u64;
         match range.typ {
@@ -868,7 +935,7 @@ impl Shared {
         let xattrs: Xattrs = match answer {
             Ok(Response::Xattrs { xattrs }) => xattrs.into_iter().collect(),
             Ok(Response::Error { code, .. }) => return Err(code),
-            _ => return Err(libc::EIO),
+            _ => return Err(self.no_answer()),
         };
         self.table().load_xattrs(ino, xattrs.clone());
 
@@ -890,6 +957,9 @@ impl Shared {
             (false, false) => Lease::Shared,
         };
         let (seen, target) = &self.shown;
+        let refused = target.refused().map(|(_, why)| why);
+        let (not_saved, _) = lock(&self.not_saved).clone();
+        let unsaved = self.unsaved();
         let (loaded, unshipped, delegations) = {
             let table = self.table();
             (
@@ -905,9 +975,14 @@ impl Shared {
             "lease": lease_name(lease),
             "read_only": read_only,
             "read_only_reason": reason,
+            "frozen": self.frozen(),
             "lost": lost,
             "checked": checked,
             "ended": target.ended(),
+            "refused": refused,
+            "ship_error": Some(lock(&self.ship_error).clone()).filter(|error| !error.is_empty()),
+            "unsaved": unsaved,
+            "not_saved": not_saved,
             "token_refused": target.refused_token(),
             "seen_seq": seen.load(Ordering::Relaxed),
             "delegations": delegations,
@@ -962,6 +1037,120 @@ impl Shared {
         Ok(())
     }
 
+    /// What a program gets for a change this mount does not take now: it may only read, or the
+    /// server refuses it, so that nothing is answered that may never be saved. A token that only
+    /// expired is no reason: whoever gave it gives the next one.
+    pub fn takes_changes(&self) -> Result<(), Errno> {
+        if self.read_only() || self.frozen() {
+            return Err(libc::EROFS);
+        }
+        match self.shown.1.refused() {
+            Some((code, _)) if !self.shown.1.expired() => Err(code),
+            _ => Ok(()),
+        }
+    }
+
+    /// True while the disk is immutable and this mount could write otherwise.
+    fn frozen(&self) -> bool {
+        self.frozen.load(Ordering::Relaxed)
+    }
+
+    /// Why the server does not take this mount now.
+    pub fn refused(&self) -> Option<String> {
+        self.shown.1.refused().map(|(_, why)| why)
+    }
+
+    /// What a program gets when the server did not do what it needs: why it refuses this mount or
+    /// every change, else EIO.
+    pub fn no_answer(&self) -> Errno {
+        match self.shown.1.refused() {
+            Some((code, _)) => code,
+            None if self.frozen() => libc::EROFS,
+            None => libc::EIO,
+        }
+    }
+
+    /// The first files with changes the server does not have, for a message.
+    fn unsaved(&self) -> Vec<String> {
+        let give_up = Instant::now() + NAMES_WAIT;
+        let backlog = loop {
+            match self.backlog.try_lock() {
+                Ok(backlog) => break Some(backlog),
+                Err(_) if Instant::now() >= give_up => break None,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let table = lock(&self.table);
+        let queued = backlog.iter().flat_map(|backlog| &backlog.items);
+        let queued = queued.filter_map(|item| table.subject(item));
+        let mut files = Vec::new();
+        for file in queued.chain(table.unsent()) {
+            if files.len() == TOLD_LINES {
+                break;
+            }
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+
+        files
+    }
+
+    /// The last word of a mount that ends: names what the server does not have, in the log and in a
+    /// notice, and fails when that or an earlier refusal lost anything. Call after the last `ship`,
+    /// with what it came to.
+    pub fn account(&self, shipped: anyhow::Result<()>) -> anyhow::Result<()> {
+        let holds = lock(&self.backlog).has_unshipped() || lock(&self.table).has_unshipped();
+        if let Err(error) = shipped.as_ref().map_err(|error| format!("{error:#}"))
+            && holds
+        {
+            let files = self.unsaved();
+            for file in &files {
+                eprintln!("byeol: not saved: {file}");
+            }
+            if let Some(record) = self.record.get() {
+                record.lost(&format!(
+                    "the mount ended and could not save what it held ({error}):
+{}",
+                    names(&files)
+                ));
+                record.settle();
+            }
+            let left = self.unshipped();
+            bail!(
+                "NOT SHIPPED: {} bytes of file data and {} metadata changes were lost: {error}",
+                left.bytes,
+                left.ops
+            );
+        }
+        if let Some(why) = self.shown.1.ended() {
+            bail!("the mount lost its workspace: {why}");
+        }
+        let not_saved = lock(&self.not_saved).1;
+        if not_saved > 0 {
+            bail!("the last changes of {not_saved} files were not saved; they are listed above");
+        }
+
+        Ok(())
+    }
+
+    /// The handle of the next open file or directory: the kernel names it in each later call on
+    /// that open file, and in its release.
+    pub fn handle(&self) -> u64 {
+        self.next_handle.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// True when the disk is nearly full.
+    pub fn tight(&self) -> bool {
+        self.table().tight(TIGHT_BYTES)
+    }
+
+    /// Notes that a write the kernel answered already could not be taken: it is told as a loss.
+    pub fn refuse_answered(&self, ino: Ino, code: Errno) {
+        let before = self.next_handle.load(Ordering::SeqCst);
+        self.table().refuse_answered(ino, code, before);
+    }
+
     /// True for a read-only mount and after the lease was lost.
     pub fn read_only(&self) -> bool {
         self.read_only.load(Ordering::Relaxed)
@@ -1006,6 +1195,7 @@ impl Shared {
     ) -> Result<(), Errno> {
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
         let ahead = |table: &mut Table| {
+            table.may_replace((parent, name), (new_parent, new_name))?;
             table.rename(parent, name, new_parent, new_name, no_replace, true)?;
             if let Some(new) = whiteout {
                 let found = table.create(parent, name, new, None)?;
@@ -1083,7 +1273,11 @@ impl Shared {
             ino: ino,
             ctime_ns: ctime_ns,
         };
-        let replaced = self.replace_shipped(&mut backlog, &[parent, new_parent], request);
+        let whole = || {
+            self.table()
+                .may_replace((parent, name), (new_parent, new_name))
+        };
+        let replaced = self.replace_shipped(&mut backlog, &[parent, new_parent], whole, request);
         if replaced.is_ok() {
             let mut table = self.table();
             let _ = self.applied(table.rename(parent, name, new_parent, new_name, false, false));
@@ -1105,7 +1299,8 @@ impl Shared {
     pub fn version(&self, ino: Ino) -> Result<i64, Errno> {
         let mut backlog = lock(&self.backlog);
         if !self.read_only() {
-            self.ship_all(&mut backlog, false).map_err(|_| libc::EIO)?;
+            self.ship_all(&mut backlog, false)
+                .map_err(|_| self.no_answer())?;
         }
         let mut give_up = Instant::now() + RECALL_TIMEOUT;
         let mut nap = RECALL_FIRST_NAP;
@@ -1117,7 +1312,7 @@ impl Shared {
             };
             let deadline = Some(Instant::now() + READ_TIMEOUT);
             let asked = lock(&self.link).call(&request, deadline);
-            let (head_seq, nodes) = match asked.map_err(|_| libc::EIO)? {
+            let (head_seq, nodes) = match asked.map_err(|_| self.no_answer())? {
                 Response::Nodes {
                     head_seq, nodes, ..
                 } => (head_seq, nodes),
@@ -1233,7 +1428,8 @@ impl Shared {
             && change.uid.is_none()
             && change.gid.is_none()
             && change.size.is_none();
-        if kept_back && !self.read_only() {
+        if kept_back {
+            self.takes_changes()?;
             return self.table().set_attr(ino, &change, false);
         }
         change.mtime_ns = change.mtime_ns.or(change.size.map(|_| now_ns()));
@@ -1271,13 +1467,15 @@ impl Shared {
         if self.read_only() {
             return Ok(());
         }
+        if self.frozen() && !backlog.has_unshipped() && !self.table().has_unshipped() {
+            return Ok(());
+        }
         let result = self.ship_all(&mut backlog, durable);
-        if let Err(error) = &result {
-            let message = format!("{error:#}");
-            if backlog.last_error != message {
-                eprintln!("byeol: ship failed, will retry: {message}");
-                backlog.last_error = message;
-            }
+        let message = result.as_ref().err().map(|error| format!("{error:#}"));
+        let message = message.unwrap_or_default();
+        let before = std::mem::replace(&mut *lock(&self.ship_error), message.clone());
+        if !message.is_empty() && before != message {
+            eprintln!("byeol: ship failed, will retry: {message}");
         }
         drop(backlog);
         self.release_parked();
@@ -1321,12 +1519,12 @@ impl Shared {
     }
 
     /// What the server never confirmed. Call after the last `ship`.
-    pub fn unshipped(&self) -> Unshipped {
+    fn unshipped(&self) -> Unshipped {
         let backlog = lock(&self.backlog);
         let queued = backlog
             .items
             .iter()
-            .filter(|item| matches!(item, Item::Meta(_)))
+            .filter(|item| !matches!(item, Item::Data { .. }))
             .count();
         let built = backlog.built.as_ref().map_or(0, |built| built.ops.len());
         let ops = queued.max(built);
@@ -1358,12 +1556,12 @@ impl Shared {
         let mut ops = Vec::new();
         let mut bytes = 0;
         let mut done = 0;
-        for item in &backlog.items {
+        for item in backlog.items.iter().take(backlog.most) {
             if bytes >= COMMIT_BYTES || ops.len() >= COMMIT_OPS {
                 break;
             }
             match item {
-                Item::Meta(op) => {
+                Item::Meta(op) | Item::Over { op, .. } => {
                     bytes += META_BYTES;
                     ops.push(op.clone());
                 }
@@ -1473,7 +1671,7 @@ impl Shared {
         backlog.items.retain(|item| {
             let ino = match item {
                 Item::Data { ino, .. } => Some(*ino),
-                Item::Meta(op) => named_ino(op),
+                Item::Meta(op) | Item::Over { op, .. } => named_ino(op),
             };
             let keep = ino.is_none_or(|ino| !replaced.contains(&ino));
             if let (
@@ -1584,7 +1782,9 @@ impl Shared {
         let mine = lock(&self.link).lease();
         match (mine, lease) {
             (Lease::Whole | Lease::Shared, Lease::Whole) if recall => self.share(backlog),
-            (Lease::Shared, Lease::Whole) if !self.reload_wanted.load(Ordering::Relaxed) => {
+            (Lease::Shared, Lease::Whole)
+                if !self.reload_wanted.load(Ordering::Relaxed) && !backlog.mending =>
+            {
                 self.work_ahead(backlog, next_ino);
             }
             _ => {}
@@ -1596,6 +1796,33 @@ impl Shared {
         let (items, bytes) = self.table().take();
         self.in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
         backlog.items.extend(items);
+    }
+
+    /// Acts on a `Pulled` of a disk that is `frozen`, or no longer is. While it is, every change is
+    /// refused when it is made. A change answered just before stays queued with the place it was
+    /// made under, for when the disk thaws: then the mount joins again and either gets that place
+    /// back or loses the change as anyone who was away does. One that holds nothing follows the disk
+    /// meanwhile. False when the rest of the answer is not for this table.
+    fn freeze(&self, backlog: &mut Backlog, link: &mut Link, frozen: bool) -> bool {
+        self.frozen.store(frozen, Ordering::Relaxed);
+        if !frozen {
+            link.rejoin();
+            self.pull_soon();
+            return false;
+        }
+        let mut table = self.table();
+        if backlog.has_unshipped() || table.has_unshipped() {
+            return false;
+        }
+        backlog.items.clear();
+        backlog.built = None;
+        table.set_shared(true);
+        table.forget_delegations();
+        self.works_ahead.store(false, Ordering::Relaxed);
+        link.set_delegated(Vec::new());
+        link.set_lease(Lease::Shared);
+
+        true
     }
 
     /// Gives up the delegations on `dirs`: a change inside goes to the server from now on,
@@ -1661,7 +1888,7 @@ impl Shared {
             let lost = lost.collect();
             let dropped = backlog.items.iter().filter_map(|item| match item {
                 Item::Data { ino, .. } | Item::Meta(Op::Create { ino, .. }) => Some(*ino),
-                Item::Meta(op) => named_ino(op),
+                Item::Meta(op) | Item::Over { op, .. } => named_ino(op),
             });
             table.note_dropped(dropped);
             let made: Vec<Ino> = backlog
@@ -1673,6 +1900,7 @@ impl Shared {
                 })
                 .collect();
             table.disown(&made);
+            table.mend();
             for item in &backlog.items {
                 if let Item::Data { id, ino, end, .. } = item {
                     table.sent(*ino, *id, *end);
@@ -1685,6 +1913,8 @@ impl Shared {
         backlog.built = None;
         backlog.durable = true;
         backlog.releasing.clear();
+        backlog.settled();
+        self.tell_refused(backlog);
         self.in_flight_bytes.store(0, Ordering::Relaxed);
         let ended = self.shown.1.ended();
         let why = ended.unwrap_or_else(|| "another writer took over".to_string());
@@ -1776,6 +2006,7 @@ impl Shared {
             flushed: backlog.flushed,
             released: released.clone(),
             holding: holding,
+            rules: link.rules().to_vec(),
         };
         let response = link.call(&request, Some(Instant::now() + PULL_TIMEOUT));
         if response.is_ok() && !released.is_empty() {
@@ -1795,6 +2026,9 @@ impl Shared {
             flush,
             recalled,
             held,
+            usage,
+            frozen,
+            rules,
         }) = response
         else {
             drop(link);
@@ -1805,10 +2039,19 @@ impl Shared {
             }
             if self.shown.1.replaced() {
                 self.end(backlog);
+            } else if self.shown.1.ended().is_some() && self.record.get().is_none() {
+                leave_foreground();
             }
             return restored;
         };
+        if !self.read_only() && (frozen || self.frozen()) {
+            self.checked.fetch_max(check, Ordering::SeqCst);
+            if !self.freeze(backlog, &mut link, frozen) {
+                return restored;
+            }
+        }
         let lost = !self.read_only()
+            && !frozen
             && matches!(
                 (link.lease(), lease),
                 (_, Lease::ReadOnly) | (Lease::Whole, Lease::Shared)
@@ -1820,6 +2063,12 @@ impl Shared {
             return restored;
         }
         self.checked.fetch_max(check, Ordering::SeqCst);
+        let sent = backlog.items.is_empty() && backlog.built.is_none();
+        self.table().note_usage(usage, sent);
+        if link.rules() != rules {
+            self.table().set_rules(&rules);
+            link.set_rules(rules);
+        }
         match changes {
             Some(changes) => {
                 let (stale, missing) = self.table().adopt(changes);
@@ -1829,7 +2078,7 @@ impl Shared {
                 self.relist(&mut link);
                 drop(link);
             }
-            None if self.works_ahead() => {
+            None if self.works_ahead() || backlog.mending => {
                 link.saw(head_seq);
                 drop(link);
             }
@@ -1839,7 +2088,7 @@ impl Shared {
             }
         }
         self.hold(held);
-        if !release {
+        if !release && !frozen {
             self.follow_lease(backlog, lease, recall, next_ino);
         }
         if let Some(flush) = flush.filter(|flush| *flush > backlog.flushed)
@@ -2025,6 +2274,18 @@ impl Shared {
     /// backlog is sent again under the same commit id without the change, which the server
     /// applies only if it did not have that id yet.
     fn settle_once(&self, backlog: &mut Backlog, changes: &[Op]) -> Result<Vec<Ino>, Errno> {
+        if let Some(Op::Rename {
+            parent,
+            name,
+            new_parent,
+            new_name,
+        }) = changes.first()
+            && let Err(code @ (libc::EDQUOT | libc::EIO)) = self
+                .table()
+                .may_replace((*parent, name), (*new_parent, new_name))
+        {
+            return Err(code);
+        }
         let (mut ops, mut done, partial) = self.build_commit(backlog);
         let fits = backlog.built.is_none()
             && done == backlog.items.len()
@@ -2032,7 +2293,7 @@ impl Shared {
             && !ops.iter().any(|op| matches!(op, Op::Create { .. }));
         if !fits {
             if self.ship_backlog(backlog, false).is_err() {
-                return Err(libc::EIO);
+                return Err(self.no_answer());
             }
             (ops, done) = (Vec::new(), 0);
         }
@@ -2058,7 +2319,7 @@ impl Shared {
             }
             Err(Failed::Refused(..)) if done > 0 => match self.ship_backlog(backlog, false) {
                 Ok(()) => self.settle_once(backlog, changes),
-                Err(_) => Err(libc::EIO),
+                Err(_) => Err(self.no_answer()),
             },
             Err(Failed::Refused(code, _)) => {
                 self.pull_soon();
@@ -2075,7 +2336,7 @@ impl Shared {
                 }
                 eprintln!("byeol: a change did not reach the server: {error:#}");
                 self.reload_soon();
-                Err(libc::EIO)
+                Err(self.no_answer())
             }
         }
     }
@@ -2084,6 +2345,7 @@ impl Shared {
     /// shared mode, ships everything that was kept back, then tells the server.
     fn share(&self, backlog: &mut Backlog) {
         let started = Instant::now();
+        backlog.ahead_after = false;
         {
             let mut table = self.table();
             let (items, bytes) = table.take();
@@ -2108,8 +2370,268 @@ impl Shared {
     /// Takes everything that changed from the table and ships it with what is queued.
     fn ship_all(&self, backlog: &mut Backlog, durable: bool) -> anyhow::Result<()> {
         self.gather(backlog);
+        let (refused, stale) = self.table().take_refused();
+        self.notice(stale);
+        for (ino, code) in refused {
+            let path = self.table().path(ino);
+            backlog.refuse(path, code);
+        }
+        let shipped = self.ship_backlog(backlog, durable);
+        if !backlog.mending {
+            self.tell_refused(backlog);
+        }
 
-        self.ship_backlog(backlog, durable)
+        shipped
+    }
+
+    /// Takes note that the server refused a commit of the first `items` of the queue for good, with
+    /// `code`. Of more than one item half as many go into the next, until a refused one is alone.
+    /// That one is dropped, and with it whatever only makes sense after it, see `drop_files`. The
+    /// first refusal makes the table stop working ahead: it shows what the server will not have.
+    fn shed(&self, backlog: &mut Backlog, items: usize, code: Errno) {
+        if !backlog.mending {
+            backlog.mending = true;
+            backlog.ahead_after = self.works_ahead();
+            let mut table = self.table();
+            let held = table.delegations();
+            table.undelegate(&held);
+            let (items, bytes) = table.take();
+            table.set_shared(true);
+            self.works_ahead.store(false, Ordering::Relaxed);
+            drop(table);
+            self.in_flight_bytes.fetch_add(bytes, Ordering::Relaxed);
+            backlog.items.extend(items);
+            for dir in held {
+                if !backlog.releasing.contains(&dir) {
+                    backlog.releasing.push(dir);
+                }
+            }
+        }
+        if items > 1 {
+            backlog.most = items / 2;
+            return;
+        }
+        let over = code == libc::EDQUOT;
+        let file = match backlog.items.front() {
+            Some(Item::Data { ino, .. } | Item::Meta(Op::Create { ino, .. })) => Some(*ino),
+            Some(Item::Meta(Op::SetAttr {
+                ino, size: Some(_), ..
+            })) if over => Some(*ino),
+            _ => None,
+        };
+        if let Some(ino) = file {
+            let mut files = match over {
+                true => self.beyond_room(backlog),
+                false => HashSet::new(),
+            };
+            files.insert(ino);
+            return self.drop_files(backlog, &files, code);
+        }
+        let Some(item) = backlog.items.pop_front() else {
+            return;
+        };
+        // Of a file that is gone these are no loss: it went with a create that was named, or was
+        // to go.
+        let moot = matches!(
+            item,
+            Item::Meta(Op::SetAttr { .. } | Op::Accessed { .. } | Op::Unlink { .. })
+        );
+        if let Some(subject) = self.table().subject(&item).filter(|_| !moot) {
+            backlog.refuse(subject, code);
+        }
+    }
+
+    /// The files of the queue that the server will refuse as well, as far as it can be told without
+    /// asking for each: what it says there is room for goes to the first ones. It ends at a change
+    /// that may make room.
+    fn beyond_room(&self, backlog: &Backlog) -> HashSet<Ino> {
+        let mut beyond = HashSet::new();
+        let written: HashSet<Ino> = backlog
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Data { ino, .. } => Some(*ino),
+                _ => None,
+            })
+            .collect();
+        let written: Vec<(Ino, bool)> = written.into_iter().map(|ino| (ino, false)).collect();
+        let mut link = lock(&self.link);
+        let Some((_, _, nodes)) = fetch_nodes(&mut link, &written) else {
+            return beyond;
+        };
+        let deadline = Some(Instant::now() + USAGE_TIMEOUT);
+        let Ok(Response::Usage(usage)) = link.call(&Request::Usage, deadline) else {
+            return beyond;
+        };
+        drop(link);
+        let room =
+            |max: Option<u64>, held: u64| max.map_or(u64::MAX, |max| max.saturating_sub(held));
+        let mut bytes = room(usage.max_bytes, usage.bytes);
+        let mut inodes = room(usage.max_inodes, usage.inodes);
+        let nodes = nodes.into_iter().flatten();
+        let mut sizes: HashMap<Ino, u64> =
+            nodes.map(|node| (node.attr.ino, node.attr.size)).collect();
+        for item in &backlog.items {
+            match item {
+                Item::Meta(Op::Create { ino, parent, .. }) => {
+                    if inodes == 0 || beyond.contains(parent) {
+                        beyond.insert(*ino);
+                    } else {
+                        inodes -= 1;
+                    }
+                }
+                Item::Data {
+                    ino,
+                    start,
+                    end,
+                    append,
+                    ..
+                } if !beyond.contains(ino) => {
+                    let size = sizes.entry(*ino).or_insert(0);
+                    let after = match append {
+                        true => *size + (end - start),
+                        false => (*end).max(*size),
+                    };
+                    if after - *size > bytes {
+                        beyond.insert(*ino);
+                    } else {
+                        bytes -= after - *size;
+                        *size = after;
+                    }
+                }
+                Item::Data { .. }
+                | Item::Meta(
+                    Op::SetAttr { size: None, .. }
+                    | Op::Accessed { .. }
+                    | Op::Link { .. }
+                    | Op::SetXattr { .. }
+                    | Op::RemoveXattr { .. },
+                ) => {}
+                Item::Meta(Op::SetAttr {
+                    ino,
+                    size: Some(size),
+                    ..
+                }) if sizes.get(ino) == Some(size) => {}
+                _ => break,
+            }
+        }
+
+        beyond
+    }
+
+    /// Drops the data of `files` from the queue, and what depends on it: a create, a size to grow
+    /// to, which would show zeros where the data was, and a rename that would put the file in the
+    /// place of a whole one. Up to where a file was emptied: what was written after that is whole.
+    fn drop_files(&self, backlog: &mut Backlog, files: &HashSet<Ino>, code: Errno) {
+        let code = match code {
+            libc::EACCES => libc::EACCES,
+            _ => libc::EDQUOT,
+        };
+        let before = self.next_handle.load(Ordering::SeqCst);
+        let mut files = files.clone();
+        let mut dropped = 0;
+        let mut table = self.table();
+        for ino in &files {
+            table.note_refused(*ino, code, before);
+        }
+        for mut item in std::mem::take(&mut backlog.items) {
+            let subject = match &mut item {
+                Item::Meta(Op::Create { ino, .. }) | Item::Over { ino, .. } => {
+                    files.contains(ino).then(|| table.subject(&item))
+                }
+                Item::Data {
+                    id,
+                    ino,
+                    start,
+                    end,
+                    ..
+                } if files.contains(ino) => {
+                    dropped += *end - *start;
+                    table.sent(*ino, *id, *end);
+                    Some(table.subject(&item))
+                }
+                Item::Meta(Op::SetAttr {
+                    ino,
+                    size: size @ Some(_),
+                    ..
+                }) if files.contains(ino) => {
+                    if *size == Some(0) {
+                        files.remove(ino);
+                    } else {
+                        *size = None;
+                        let path = table.subject(&item);
+                        backlog.refused.extend(path);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            match subject {
+                Some(subject) => backlog.refused.extend(subject),
+                None => backlog.items.push_back(item),
+            }
+        }
+        drop(table);
+        backlog.refused_why = code;
+        self.in_flight_bytes.fetch_sub(dropped, Ordering::Relaxed);
+    }
+
+    /// Ends what `shed` began, once the queue is empty: the table takes the server's word for
+    /// everything it holds, and goes back to working ahead when it did before.
+    fn mend(&self, backlog: &mut Backlog) -> anyhow::Result<()> {
+        self.reload(backlog);
+        if self.reload_wanted.load(Ordering::Relaxed) {
+            bail!("the server did not say how the disk stands after it refused a change");
+        }
+        let mut link = lock(&self.link);
+        let usage = link.call(&Request::Usage, Some(Instant::now() + USAGE_TIMEOUT));
+        drop(link);
+        let mut table = self.table();
+        if let Ok(Response::Usage(usage)) = usage {
+            table.note_usage(usage, true);
+        }
+        table.mend();
+        table.set_shared(!backlog.ahead_after);
+        self.works_ahead
+            .store(backlog.ahead_after, Ordering::Relaxed);
+        drop(table);
+        backlog.settled();
+        self.tell_refused(backlog);
+
+        Ok(())
+    }
+
+    /// Names the files that were dropped: in the log, in `byeol status` and, for `byeol session`, in
+    /// a notice.
+    fn tell_refused(&self, backlog: &mut Backlog) {
+        let mut files = std::mem::take(&mut backlog.refused);
+        files.sort();
+        files.dedup();
+        if files.is_empty() {
+            return;
+        }
+        let why = match backlog.refused_why {
+            libc::EDQUOT => "the workspace is full, the disk is over its limit".to_string(),
+            libc::EACCES => "a folder belongs to another disk".to_string(),
+            libc::ENOSPC => "the mount's cache is full".to_string(),
+            code => format!("the mount could not keep them (errno {code})"),
+        };
+        let what = format!(
+            "{why}: the last changes of {} files were not saved",
+            files.len()
+        );
+        eprintln!("byeol: {what}:");
+        for file in files.iter().take(LOST_LINES) {
+            eprintln!("byeol: not saved: {file}");
+        }
+        if let Some(record) = self.record.get() {
+            record.lost(&format!("{what}:\n{}", names(&files)));
+        }
+        let mut not_saved = lock(&self.not_saved);
+        not_saved.1 += files.len();
+        not_saved.0.extend(files);
+        let old = not_saved.0.len().saturating_sub(TOLD_LINES);
+        not_saved.0.drain(..old);
     }
 
     fn ship_backlog(&self, backlog: &mut Backlog, durable: bool) -> anyhow::Result<()> {
@@ -2118,6 +2640,10 @@ impl Shared {
                 let (ops, done, partial) = self.build_commit(backlog);
                 if ops.is_empty() && (done > 0 || partial > 0) {
                     self.confirm(backlog, done, partial);
+                    continue;
+                }
+                if ops.is_empty() && backlog.mending {
+                    self.mend(backlog)?;
                     continue;
                 }
                 if ops.is_empty() && (!durable || backlog.durable) {
@@ -2152,6 +2678,10 @@ impl Shared {
                     backlog.built = Some(Built { ops: ops, ..built });
                     return Err(error);
                 }
+                Err(Failed::Refused(code, _)) if backlog.sheds(code) => {
+                    self.shed(backlog, built.done + usize::from(built.partial > 0), code);
+                    continue;
+                }
                 Err(Failed::Refused(code, message)) => {
                     backlog.built = Some(Built { ops: ops, ..built });
                     if code == libc::ESTALE && self.pull(backlog, false) {
@@ -2173,24 +2703,26 @@ impl Shared {
                 .bytes_shipped
                 .fetch_add(shipped as u64, Ordering::Relaxed);
             self.confirm(backlog, built.done, built.partial);
+            backlog.most = (backlog.most * 2).min(COMMIT_OPS);
         }
-        backlog.last_error.clear();
 
         Ok(())
     }
 
     /// Ships the backlog and sends `request` (its commit id and the seq the table stands at)
-    /// after it, once no delegation of this mount covers `dirs`, again while another mount
-    /// gives up one that does. The table stops working ahead for it, which a pull in between
+    /// after it, once `whole` lets it and no delegation of this mount covers `dirs`, again while
+    /// another mount gives up one that does. The table stops working ahead for it, which a pull in between
     /// may have started; the caller, who holds the backlog, lets it go on.
     fn replace_shipped(
         &self,
         backlog: &mut Backlog,
         dirs: &[Ino],
+        whole: impl Fn() -> Result<(), Errno>,
         request: impl Fn(u64, u64) -> Request,
     ) -> Result<(), Errno> {
         let give_up = Instant::now() + RECALL_TIMEOUT;
         let mut nap = RECALL_FIRST_NAP;
+        backlog.ahead_after = false;
         loop {
             {
                 let mut table = self.table();
@@ -2206,11 +2738,13 @@ impl Shared {
             };
             if !owned.is_empty() {
                 if !self.give_up(backlog, &owned) {
-                    return Err(libc::EIO);
+                    return Err(self.no_answer());
                 }
                 continue;
             }
-            self.ship_all(backlog, false).map_err(|_| libc::EIO)?;
+            self.ship_all(backlog, false)
+                .map_err(|_| self.no_answer())?;
+            whole()?;
             let id = backlog.next_id;
             backlog.next_id += 1;
             backlog.durable = false;
@@ -2236,7 +2770,7 @@ impl Shared {
                 Err(Failed::Broken(error)) => {
                     eprintln!("byeol: nobody knows whether a replace went through: {error:#}");
                     self.reload_soon();
-                    return Err(libc::EIO);
+                    return Err(self.no_answer());
                 }
             }
         }
@@ -2302,7 +2836,7 @@ impl Shared {
         drop(link);
         let responses = responses.map_err(|error| {
             eprintln!("byeol: read of inode {} failed: {error:#}", keep.0);
-            libc::EIO
+            self.no_answer()
         })?;
         for (index, ((wanted, start, length), response)) in
             plan.into_iter().zip(responses).enumerate()
@@ -2384,9 +2918,7 @@ impl Shared {
         local: impl Fn(&Table) -> bool,
         ahead: impl Fn(&mut Table) -> Result<T, Errno>,
     ) -> Result<MutexGuard<'_, Backlog>, Result<T, Errno>> {
-        if self.read_only() {
-            return Err(Err(libc::EROFS));
-        }
+        self.takes_changes().map_err(Err)?;
         for dir in dirs {
             self.list(*dir).map_err(Err)?;
         }
@@ -2477,6 +3009,24 @@ pub fn fetch_nodes(
     Some((head_seq, restored, nodes))
 }
 
+/// Has this process unmount and end as Ctrl-C does, for `byeol mount` in the foreground.
+fn leave_foreground() {
+    static LEAVING: Once = Once::new();
+    LEAVING.call_once(|| unsafe {
+        libc::kill(libc::getpid(), libc::SIGTERM);
+    });
+}
+
+/// The first `TOLD_LINES` of `files`, a line each, and how many more there are.
+fn names(files: &[String]) -> String {
+    let mut lines = files[..files.len().min(TOLD_LINES)].join("\n");
+    if files.len() > TOLD_LINES {
+        lines += &format!("\nand {} more", files.len() - TOLD_LINES);
+    }
+
+    lines
+}
+
 /// How `byeol status` and the mount line name a lease.
 pub fn lease_name(lease: Lease) -> &'static str {
     match lease {
@@ -2506,8 +3056,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Reads every page of directory `dir` for `Shared::list`, while the caller holds the
-/// connection, until a page shows the directory changed or the server behind the table.
-fn read_listing(link: &mut Link, dir: Ino, give_up: Instant) -> Result<Listing, Errno> {
+/// connection, until a page shows the directory changed or the server behind the table. Fails with
+/// None when the server did not answer.
+fn read_listing(link: &mut Link, dir: Ino, give_up: Instant) -> Result<Listing, Option<Errno>> {
     let seen = link.seen();
     let mut listing = Vec::new();
     let mut version = None;
@@ -2519,7 +3070,7 @@ fn read_listing(link: &mut Link, dir: Ino, give_up: Instant) -> Result<Listing, 
         };
         let response = link.call(&request, Some(give_up)).map_err(|error| {
             eprintln!("byeol: listing inode {dir} failed: {error:#}");
-            libc::EIO
+            None
         })?;
         let (head_seq, restored, attr, entries, next) = match response {
             Response::Listed {
@@ -2529,8 +3080,8 @@ fn read_listing(link: &mut Link, dir: Ino, give_up: Instant) -> Result<Listing, 
                 entries,
                 next,
             } => (head_seq, restored, dir, entries, next),
-            Response::Error { code, .. } => return Err(code),
-            _ => return Err(libc::EIO),
+            Response::Error { code, .. } => return Err(Some(code)),
+            _ => return Err(None),
         };
         if head_seq < seen || restored.is_some_and(|restored| restored.seq > seen) {
             return Ok(Listing::Behind);
@@ -2570,6 +3121,13 @@ mod tests {
     };
     use std::net::TcpListener;
 
+    const USAGE: Usage = Usage {
+        bytes: 0,
+        inodes: 1,
+        max_bytes: None,
+        max_inodes: None,
+    };
+
     /// A server that hands out the whole lease, then says at the first pull that it was lost.
     fn losing_server() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2585,6 +3143,9 @@ mod tests {
                         next_ino: 2,
                         head_seq: 0,
                         last_commit: 0,
+                        usage: USAGE,
+                        frozen: false,
+                        rules: Vec::new(),
                     },
                     Request::Pull { .. } => Response::Pulled {
                         head_seq: 1,
@@ -2595,6 +3156,9 @@ mod tests {
                         flush: None,
                         held: Vec::new(),
                         recalled: Vec::new(),
+                        usage: USAGE,
+                        frozen: false,
+                        rules: Vec::new(),
                     },
                     Request::Nodes { inos } => Response::Nodes {
                         head_seq: 1,
@@ -2675,6 +3239,7 @@ mod tests {
             cache.path().to_path_buf(),
             1 << 20,
             None,
+            false,
             notices,
         );
         let file = NewInode {

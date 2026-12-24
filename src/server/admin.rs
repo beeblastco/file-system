@@ -171,13 +171,18 @@ struct CreateRequest {
     ack: Option<disk::Ack>,
 }
 
-/// A change of a plain disk's exclude list: `add` goes in, then `remove` comes out.
+/// A change of what a plain disk excludes: `add` goes in, then `remove` comes out, and the same of
+/// its patterns.
 #[derive(Deserialize)]
 struct ExcludeChange {
     #[serde(default)]
     add: Vec<String>,
     #[serde(default)]
     remove: Vec<String>,
+    #[serde(default)]
+    add_patterns: Vec<String>,
+    #[serde(default)]
+    remove_patterns: Vec<String>,
 }
 
 /// New keys for a plain disk with the store, region and endpoint they are for, which must be
@@ -1167,14 +1172,14 @@ async fn list_disks(
     Json(answer)
 }
 
-/// Adds and removes key prefixes of a plain disk's exclude list in one change, which never
-/// interleaves with another, under the rules of a full replace. Answers the list in force.
+/// Adds and removes key prefixes and patterns that a plain disk excludes in one change, which never
+/// interleaves with another, under the rules of a full replace. Answers the lists in force.
 async fn change_exclude(
     State(server): App,
     Path(id): Path<String>,
     Json(body): Json<ExcludeChange>,
 ) -> Api<Json<serde_json::Value>> {
-    plain::check_exclude(&body.add)?;
+    plain::check_exclude(&body.add, &body.add_patterns)?;
     let disk = existing(&server, &id).await?;
     if disk.plain.is_none() {
         return Err(refuse(
@@ -1182,19 +1187,26 @@ async fn change_exclude(
             "the disk is not in a bucket of its own",
         ));
     }
-    let exclude = disk
-        .change_exclude(|current| {
-            let mut changed: BTreeSet<String> = current.iter().cloned().collect();
-            changed.extend(body.add);
-            for prefix in &body.remove {
-                changed.remove(prefix);
-            }
-
-            changed.into_iter().collect()
+    let change = |list: &mut Vec<String>, add: Vec<String>, remove: &[String]| {
+        let mut changed: BTreeSet<String> = list.drain(..).collect();
+        changed.extend(add);
+        changed.retain(|entry| !remove.contains(entry));
+        list.extend(changed);
+    };
+    let config = disk
+        .change_exclude(|config| {
+            change(&mut config.exclude, body.add, &body.remove);
+            change(
+                &mut config.exclude_patterns,
+                body.add_patterns,
+                &body.remove_patterns,
+            );
         })
         .await?;
 
-    Ok(Json(json!({ "exclude": exclude })))
+    Ok(Json(
+        json!({ "exclude": config.exclude, "exclude_patterns": config.exclude_patterns }),
+    ))
 }
 
 /// The mounts connected to a disk now: session, address, when they connected, the lease they
@@ -1911,7 +1923,7 @@ fn byte_range(header: &str, size: u64) -> Option<Option<(u64, u64)>> {
 fn check_create(request: &CreateRequest) -> Api<()> {
     let buckets = [&request.plain, &request.import];
     for asked in buckets.into_iter().flatten() {
-        plain::check_exclude(&asked.config.exclude)?;
+        plain::check_exclude(&asked.config.exclude, &asked.config.exclude_patterns)?;
     }
     if request.import.is_some() && request.plain.is_some() {
         return Err(refuse(
@@ -2209,7 +2221,7 @@ async fn make_disk(
         }
         let store = server.shared.store.as_ref();
         import
-            .list(&disk, store, &asked.config.exclude)
+            .list(&disk, store, &asked.config)
             .await
             .map_err(bad_bucket)?;
     }
@@ -2275,9 +2287,18 @@ async fn settled(server: &Server, id: &str, request: &CreateRequest) -> Api<Opti
             if let Some(credentials) = &asked.credentials {
                 plain.set_credentials(credentials).map_err(bad_bucket)?;
             }
-            if plain.config().exclude != asked.config.exclude {
-                let exclude = asked.config.exclude.clone();
-                disk.change_exclude(|_| exclude).await?;
+            // A create that names no pattern is of a caller that knows of none: the rule stays.
+            let (now, asked) = (plain.config(), &asked.config);
+            let patterns = match asked.exclude_patterns.is_empty() {
+                true => &now.exclude_patterns,
+                false => &asked.exclude_patterns,
+            };
+            if (&now.exclude, &now.exclude_patterns) != (&asked.exclude, patterns) {
+                disk.change_exclude(|config| {
+                    config.exclude = asked.exclude.clone();
+                    config.exclude_patterns = patterns.clone();
+                })
+                .await?;
             }
         }
         _ => return Err(conflict("disk already exists with another store")),

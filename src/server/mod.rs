@@ -9,7 +9,7 @@ mod cache;
 mod changes;
 mod conn;
 mod disk;
-mod exclude;
+pub(crate) mod exclude;
 mod extent;
 mod grep;
 mod identity;

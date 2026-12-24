@@ -3,8 +3,9 @@
 
 use crate::identity;
 use crate::proto::{
-    DISK_GONE, DISK_REPLACED, Ino, Lease, REVOKED_FOR_GOOD, Request, Response, VERSION, WriteMode,
-    read_claims, read_frame, read_frame_and, read_response, unix_now, write_frame,
+    DISK_GONE, DISK_REPLACED, DISK_TRASHED, Ino, Lease, REVOKED_FOR_GOOD, Request, Response, Usage,
+    VERSION, WriteMode, read_claims, read_frame, read_frame_and, read_response, unix_now,
+    write_frame,
 };
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
@@ -13,7 +14,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long `bye` waits for the server to close the connection.
@@ -24,8 +25,25 @@ const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// How long a request keeps retrying once the mount is going away.
 const CLOSING_RETRY: Duration = Duration::from_secs(15);
-/// How long the server has to say that the disk is gone before the mount gives up its changes.
-const GONE_FOR_GOOD: Duration = Duration::from_secs(5);
+/// How long the server has to say no before what needs it fails, and that the disk is gone before
+/// the mount gives up its changes: a new token may be on its way, and a server that has just started
+/// may not know the disk yet.
+const NO_FOR_GOOD: Duration = Duration::from_secs(5);
+/// The same for a token that expired: whoever replaces it may be waking up with this machine.
+const EXPIRED_FOR_GOOD: Duration = Duration::from_secs(30);
+/// How often a mount whose server says no asks again.
+const ASK_AGAIN: Duration = Duration::from_millis(900);
+/// The answers to a `Hello` that stay until someone changes something. Any other, such as a server
+/// with too many connections, passes by itself.
+const NO: [i32; 7] = [
+    DISK_GONE,
+    DISK_REPLACED,
+    DISK_TRASHED,
+    REVOKED_FOR_GOOD,
+    libc::EACCES,
+    libc::ENOENT,
+    libc::EPROTO,
+];
 /// How long before its token expires a mount starts to look for a new one in the token file.
 const RENEW_BEFORE: Duration = Duration::from_secs(60);
 /// How often it looks once it has started.
@@ -72,11 +90,47 @@ pub struct Session {
     token: Option<String>,
     /// Why the token the source holds now is not used, for the log and `byeol status`.
     refused: Option<String>,
-    /// Set while the server says that this session may never write to this disk again, or, with
-    /// true, that the disk is another one now.
-    ended: Option<(String, bool)>,
-    /// Since when the server says that the disk is gone, and nothing else.
-    gone_since: Option<Instant>,
+    /// Set while the server refuses the mount, or there is no token to ask it with.
+    no: Option<No>,
+}
+
+/// The server's no as long as it says nothing else, see `NO`; `EKEYEXPIRED` for an expired token.
+struct No {
+    asked: Instant,
+    code: i32,
+    message: String,
+    since: Instant,
+    /// It was printed that the mount counts on it.
+    told: bool,
+}
+
+impl No {
+    /// True once no later answer can be another.
+    fn is_final(&self) -> bool {
+        match self.code {
+            DISK_REPLACED | REVOKED_FOR_GOOD => true,
+            DISK_GONE => self.stands(),
+            _ => false,
+        }
+    }
+
+    /// True once it stood long enough for programs to hear it.
+    fn stands(&self) -> bool {
+        self.since.elapsed()
+            >= match self.code {
+                DISK_REPLACED | REVOKED_FOR_GOOD => Duration::ZERO,
+                libc::EKEYEXPIRED => EXPIRED_FOR_GOOD,
+                _ => NO_FOR_GOOD,
+            }
+    }
+
+    /// What a program gets for what needs the server.
+    fn errno(&self) -> i32 {
+        match self.code {
+            DISK_GONE | DISK_REPLACED | DISK_TRASHED | libc::ENOENT => libc::ENODEV,
+            _ => libc::EACCES,
+        }
+    }
 }
 
 /// A mount that did not start because no server answered it. Another try may go better.
@@ -136,6 +190,10 @@ pub struct Welcome {
     pub last_commit: u64,
     pub lease: Lease,
     pub next_ino: Ino,
+    pub usage: Usage,
+    /// The disk is immutable now.
+    pub frozen: bool,
+    pub rules: Vec<String>,
     /// What the server said besides, such as why a writable mount got no write lease.
     pub warning: Option<String>,
 }
@@ -157,6 +215,8 @@ pub struct Link {
     lease: Lease,
     /// When to look in the token file for a token that replaces `token`. None for a fixed token.
     renew_at: Option<Instant>,
+    /// The patterns the table keeps to. A reconnect says them.
+    rules: Vec<String>,
     /// The seq of the disk that the table of this mount stands at.
     seen: Arc<AtomicU64>,
     stats: Arc<Stats>,
@@ -202,7 +262,17 @@ impl Link {
         let token = target.read_token()?;
         let greeted = open(&target).and_then(|mut stream| {
             let mode = target.mode;
-            let welcome = hello(&mut stream, &target, &token, None, None, &[], reader, mode)?;
+            let welcome = hello(
+                &mut stream,
+                &target,
+                &token,
+                None,
+                None,
+                &[],
+                reader,
+                mode,
+                &[],
+            )?;
 
             Ok((stream, welcome))
         });
@@ -219,6 +289,7 @@ impl Link {
             reader: reader,
             lease: welcome.lease,
             renew_at: target.renew_at(&token),
+            rules: welcome.rules.clone(),
             seen: Arc::default(),
             stats: stats,
             stream: Some(stream),
@@ -331,6 +402,7 @@ impl Link {
             .given
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(token);
+        self.target.session().no = None;
         self.renew_at = None;
     }
 
@@ -358,8 +430,22 @@ impl Link {
         self.delegated = delegated;
     }
 
+    pub fn rules(&self) -> &[String] {
+        &self.rules
+    }
+
+    /// Notes the patterns the table keeps to from now on.
+    pub fn set_rules(&mut self, rules: Vec<String>) {
+        self.rules = rules;
+    }
+
     pub fn set_lease(&mut self, lease: Lease) {
         self.lease = lease;
+    }
+
+    /// The token the connection was opened with.
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     pub fn welcome(&self) -> &Welcome {
@@ -404,15 +490,30 @@ impl Link {
     }
 
     /// Connects again with what the token source holds now. A fixed token that has expired
-    /// stops the call: nothing can replace it, and the server would refuse it.
+    /// stops the call: nothing can replace it, and the server would refuse it. So does a server
+    /// that keeps saying no, which is asked again every `ASK_AGAIN`. One that does not answer is
+    /// tried again for as long as the caller waits.
     fn reconnect(&mut self) -> Result<Box<dyn Stream>, Failure> {
-        let token = self
-            .target
-            .read_token()
-            .map_err(|error| match self.target.renewable() {
-                true => Failure::Retry(error),
-                false => Failure::Stop(error),
-            })?;
+        if let Some(refused) = self.target.just_refused() {
+            return Err(Failure::Stop(refused.into()));
+        }
+        let closing = self.closing.load(Ordering::Relaxed);
+        let token = self.target.read_token().map_err(|error| {
+            if !self.target.renewable() {
+                return Failure::Stop(error);
+            }
+            let refused = Refused {
+                code: libc::EKEYEXPIRED,
+                message: format!("{error:#}"),
+            };
+            let error = refused.into();
+            self.target.heard(Some(&error));
+            self.target.stop_or_retry(error, closing)
+        })?;
+        self.target
+            .session()
+            .no
+            .take_if(|no| no.code == libc::EKEYEXPIRED);
         let mut stream = open(&self.target).map_err(Failure::Retry)?;
         let held = self.lease == Lease::Whole || !self.delegated.is_empty();
         let resume_at = held.then_some(self.seen());
@@ -429,12 +530,10 @@ impl Link {
                 (_, WriteMode::Force) => WriteMode::Exclusive,
                 (_, mode) => mode,
             },
+            &self.rules,
         );
         self.target.heard(welcome.as_ref().err());
-        let welcome = welcome.map_err(|error| match self.target.ended() {
-            Some(_) => Failure::Stop(error),
-            None => Failure::Retry(error),
-        })?;
+        let welcome = welcome.map_err(|error| self.target.stop_or_retry(error, closing))?;
         if welcome.disk != self.welcome.disk {
             return Err(Failure::Stop(anyhow!(
                 "the server now offers disk {}, this mount had {}",
@@ -442,8 +541,10 @@ impl Link {
                 self.welcome.disk
             )));
         }
-        if welcome.lease == Lease::ReadOnly
-            || (self.lease == Lease::Whole && welcome.lease != Lease::Whole)
+        // Nobody writes a frozen disk: the mount asks for its place again when it thaws.
+        if !welcome.frozen
+            && (welcome.lease == Lease::ReadOnly
+                || (self.lease == Lease::Whole && welcome.lease != Lease::Whole))
         {
             self.lease = Lease::ReadOnly;
         }
@@ -487,7 +588,7 @@ impl Drop for Link {
 impl Target {
     /// Refuses a token for another disk or session than the one this mount works under.
     pub fn check_session(&self, token: &str) -> anyhow::Result<()> {
-        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self.session();
         let Some(current) = &session.token else {
             return Ok(());
         };
@@ -513,52 +614,109 @@ impl Target {
         Ok(())
     }
 
+    fn session(&self) -> MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Why the token the source holds is not used: it is for another disk or session.
     pub fn refused_token(&self) -> Option<String> {
-        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-
-        session.refused.clone()
+        self.session().refused.clone()
     }
 
     /// Why this session may never write to this disk again, while the server says so.
     pub fn ended(&self) -> Option<String> {
-        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self.session();
+        let no = session.no.as_ref().filter(|no| no.is_final());
 
-        session.ended.as_ref().map(|(why, _)| why.clone())
+        no.map(|no| no.message.clone())
+    }
+
+    /// Why the server does not take this mount now, and what a program gets for it. None while it
+    /// takes it, does not answer, or has only just said no.
+    pub fn refused(&self) -> Option<(i32, String)> {
+        let session = self.session();
+        let no = session.no.as_ref().filter(|no| no.stands());
+
+        no.map(|no| (no.errno(), no.message.clone()))
+    }
+
+    /// True while there is only no token to ask the server with: changes are still taken.
+    pub fn expired(&self) -> bool {
+        let session = self.session();
+
+        session
+            .no
+            .as_ref()
+            .is_some_and(|no| no.code == libc::EKEYEXPIRED)
     }
 
     /// True when the disk of this id is not the one this mount had.
     pub fn replaced(&self) -> bool {
-        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self.session();
 
         session
-            .ended
+            .no
             .as_ref()
-            .is_some_and(|(_, replaced)| *replaced)
+            .is_some_and(|no| no.code == DISK_REPLACED)
+    }
+
+    /// The no that stands and that the server said a moment ago, so it is not asked again yet.
+    fn just_refused(&self) -> Option<Refused> {
+        let session = self.session();
+        let no = session.no.as_ref()?;
+
+        (no.stands() && no.asked.elapsed() < ASK_AGAIN).then(|| Refused {
+            code: no.code,
+            message: no.message.clone(),
+        })
+    }
+
+    /// After a try that failed with `error`: stop when the server's no stands. A mount that is
+    /// `closing` waits for no other answer, unless the server may only not know the disk yet.
+    fn stop_or_retry(&self, error: anyhow::Error, closing: bool) -> Failure {
+        let session = self.session();
+        let stops = |no: &No| no.stands() || (closing && no.code != DISK_GONE);
+        match error.is::<Refused>() && session.no.as_ref().is_some_and(stops) {
+            true => Failure::Stop(error),
+            false => Failure::Retry(error),
+        }
     }
 
     /// Notes what the server made of a `Hello`. A connection that broke says nothing new.
     fn heard(&self, error: Option<&anyhow::Error>) {
-        let refused = error.map(|error| error.downcast_ref::<Refused>());
-        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        let gone = matches!(refused, Some(Some(refused)) if refused.code == DISK_GONE);
-        if refused.is_none_or(|refused| refused.is_some()) {
-            let since = session.gone_since.unwrap_or_else(Instant::now);
-            session.gone_since = gone.then_some(since);
-        }
-        // A server that has just started, or lost its data dir, may not know the disk yet.
-        let since = session.gone_since.map(|since| since.elapsed());
-        let doubt = gone && since.is_some_and(|since| since < GONE_FOR_GOOD);
-        session.ended = match refused {
+        let refused = match error.map(|error| error.downcast_ref::<Refused>()) {
             Some(None) => return,
-            _ if doubt => None,
-            Some(Some(refused))
-                if [DISK_GONE, DISK_REPLACED, REVOKED_FOR_GOOD].contains(&refused.code) =>
-            {
-                Some((refused.message.clone(), refused.code == DISK_REPLACED))
-            }
-            _ => None,
+            refused => refused.flatten(),
         };
+        let mut session = self.session();
+        let before = session.no.take();
+        let Some(refused) =
+            refused.filter(|no| no.code == libc::EKEYEXPIRED || NO.contains(&no.code))
+        else {
+            if before.is_some_and(|no| no.told) && error.is_none() {
+                eprintln!("byeol: the server takes this mount again");
+            }
+            return;
+        };
+        let same = before.as_ref().filter(|no| no.code == refused.code);
+        let mut no = No {
+            asked: Instant::now(),
+            code: refused.code,
+            message: refused.message.clone(),
+            since: same.map_or_else(Instant::now, |no| no.since),
+            told: same.is_some_and(|no| no.told),
+        };
+        if no.stands() && !no.told {
+            no.told = true;
+            match no.is_final() {
+                true => eprintln!("byeol: this mount has lost its workspace: {}", no.message),
+                false => eprintln!(
+                    "byeol: the server refuses this mount, changes not saved yet are kept and tried again: {}",
+                    no.message
+                ),
+            }
+        }
+        session.no = Some(no);
     }
 
     /// The token to say `Hello` with. One for another disk or session than the mount's is not
@@ -566,7 +724,7 @@ impl Target {
     pub fn read_token(&self) -> anyhow::Result<String> {
         let token = self.offered_token()?;
         let checked = self.check_session(&token);
-        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut session = self.session();
         let Err(error) = checked else {
             session.refused = None;
             session.token = Some(token.clone());
@@ -676,7 +834,7 @@ pub fn revoke_self(target: &Target) -> anyhow::Result<Option<String>> {
     match exchange(&mut stream, &[request])?.pop() {
         Some(Response::Revoked { sub }) => Ok(Some(sub)),
         Some(Response::Error {
-            code: libc::ENOENT | DISK_GONE,
+            code: libc::ENOENT | DISK_GONE | DISK_TRASHED,
             ..
         }) => Ok(None),
         Some(Response::Error { code, message }) => bail!("refused: {message} (errno {code})"),
@@ -746,7 +904,7 @@ fn exchange(stream: &mut Box<dyn Stream>, requests: &[Request]) -> anyhow::Resul
 }
 
 /// Says `Hello`, or `Reader` with `reader`. `resume_at` asks for the whole lease, or the delegations in `delegated`,
-/// back after a lost connection. `mode` is how it asks to write.
+/// back after a lost connection. `mode` is how it asks to write, `rules` what the mount keeps to.
 fn hello(
     stream: &mut Box<dyn Stream>,
     target: &Target,
@@ -756,6 +914,7 @@ fn hello(
     delegated: &[Ino],
     reader: bool,
     mode: WriteMode,
+    rules: &[String],
 ) -> anyhow::Result<Welcome> {
     let request = match reader {
         true => Request::Reader {
@@ -770,6 +929,7 @@ fn hello(
             resume_at: resume_at,
             delegated: delegated.to_vec(),
             mode: mode,
+            rules: rules.to_vec(),
         },
     };
     write_frame(stream, &(&request, VERSION))?;
@@ -784,6 +944,9 @@ fn hello(
             lease,
             next_ino,
             last_commit,
+            usage,
+            frozen,
+            rules,
             ..
         } => Ok(Welcome {
             disk: disk,
@@ -791,6 +954,9 @@ fn hello(
             last_commit: last_commit,
             lease: lease,
             next_ino: next_ino,
+            usage: usage,
+            frozen: frozen,
+            rules: rules,
             warning: warning,
         }),
         Response::Error { code, message } => bail!(Refused { code, message }),
@@ -919,17 +1085,20 @@ mod tests {
         })
     }
 
-    /// One "no such disk" is not believed: only when the server has said it for `GONE_FOR_GOOD`
-    /// with nothing else in between. A revoked session is believed at once.
+    /// One "no such disk" is not believed: only when the server has said it for `NO_FOR_GOOD`
+    /// with nothing else in between. A revoked session is believed at once. A disk in the trash is
+    /// refused after a while too, and never for good.
     #[test]
     fn a_disk_is_gone_only_when_the_server_keeps_saying_so() {
         let target = target();
         let long_ago = |target: &Target| {
             let mut session = target.session.lock().unwrap();
-            session.gone_since = session.gone_since.map(|since| since - GONE_FOR_GOOD);
+            let no = session.no.as_mut().unwrap();
+            no.since -= NO_FOR_GOOD;
         };
         target.heard(Some(&refused(DISK_GONE)));
         assert_eq!(target.ended(), None);
+        assert_eq!(target.refused(), None);
         long_ago(&target);
         // A broken connection says nothing, an admission takes it back.
         target.heard(Some(&anyhow!("broken pipe")));
@@ -944,5 +1113,15 @@ mod tests {
         let target = self::target();
         target.heard(Some(&refused(REVOKED_FOR_GOOD)));
         assert!(target.ended().is_some());
+
+        let target = self::target();
+        target.heard(Some(&refused(DISK_TRASHED)));
+        assert_eq!(target.refused(), None);
+        long_ago(&target);
+        target.heard(Some(&anyhow!("broken pipe")));
+        assert_eq!(target.refused(), Some((libc::ENODEV, "no".to_string())));
+        assert_eq!(target.ended(), None);
+        target.heard(Some(&refused(libc::EBUSY)));
+        assert_eq!(target.refused(), None, "a busy server refuses nobody");
     }
 }

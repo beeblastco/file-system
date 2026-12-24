@@ -10,7 +10,7 @@
 
 use super::disk::{self, Disk, Shared};
 use super::extent::Extent;
-use super::plain::{self, Bucket, Config, Credentials, Plain, Skipped};
+use super::plain::{self, Bucket, Config, Credentials, Hidden, Plain, Skipped};
 use super::table::{Refusal, Source};
 use crate::proto::unix_now;
 use bytes::Bytes;
@@ -83,6 +83,8 @@ pub struct Status {
     /// The key prefixes the import left out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_patterns: Vec<String>,
     pub credentials: &'static str,
     pub state: &'static str,
     pub files: u64,
@@ -93,6 +95,8 @@ pub struct Status {
     pub error_count: usize,
     pub not_imported: Vec<Skipped>,
     pub not_imported_count: usize,
+    #[serde(flatten)]
+    pub hidden: Hidden,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,6 +129,8 @@ struct Record {
     verified_at: Option<u64>,
     deleting: bool,
     source_deleted: Option<u64>,
+    #[serde(default)]
+    hidden: Hidden,
 }
 
 /// The SHA-256 of a copy as it came from the bucket, at `import/sum/<copy name>`.
@@ -174,18 +180,20 @@ impl Import {
     }
 
     /// Lists the bucket and commits what it holds into `disk`, for the create, without the key
-    /// prefixes in `exclude`. Answers once the listing is kept in the store; the copier starts
+    /// prefixes `asked` excludes. Answers once the listing is kept in the store; the copier starts
     /// then. When it fails before `unusable`, it may be called again.
     pub async fn list(
         &self,
         disk: &Disk,
         store: &dyn ObjectStore,
-        exclude: &[String],
+        asked: &plain::Config,
     ) -> anyhow::Result<()> {
-        self.source.exclude_from_import(exclude);
+        self.source.exclude_from_import(asked);
         let listed = self.source.import_listing(disk).await?;
         let mut record = lock(&self.record).clone();
-        record.source.exclude = exclude.to_vec();
+        record.source.exclude = asked.exclude.clone();
+        record.source.exclude_patterns = asked.exclude_patterns.clone();
+        record.hidden = self.source.hidden();
         record.committing = true;
         self.save(store, record).await?;
         let files = match self.source.import_commit(disk, listed).await {
@@ -274,6 +282,7 @@ impl Import {
             region: record.source.region,
             endpoint: record.source.endpoint,
             exclude: record.source.exclude,
+            exclude_patterns: record.source.exclude_patterns,
             credentials: self.source.credentials(),
             state: state,
             files: record.files,
@@ -289,6 +298,7 @@ impl Import {
             error_count: progress.failed.len(),
             not_imported: not_imported,
             not_imported_count: not_imported_count,
+            hidden: record.hidden,
             verified_at: record.verified_at,
             source_deleted: record.source_deleted,
         }
@@ -553,6 +563,7 @@ pub async fn prepare(
         verified_at: None,
         deleting: false,
         source_deleted: None,
+        hidden: Hidden::default(),
     };
 
     put_record(shared.store.as_ref(), id, &record).await

@@ -27,6 +27,7 @@ fn hello_resuming(
         resume_at: Some(resume_at),
         delegated: delegated,
         mode: byeol::proto::WriteMode::Auto,
+        rules: Vec::new(),
     };
     write_frame(&mut stream, &hello).unwrap();
     match read_frame(&mut stream).unwrap() {

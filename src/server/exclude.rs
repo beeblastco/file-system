@@ -1,11 +1,17 @@
 //! The key prefixes a plain disk keeps out of, as a trie of names, and where the trie's
 //! directories sit in the disk's tree. A key, or one op of a commit, is checked in time that
 //! grows with its depth, not with how many prefixes there are: a disk may exclude thousands.
+//! A pattern is a prefix whose names may be `*` or a regular expression, so it also hides what
+//! nobody knows of yet. One directory may then stand for several nodes of the trie.
 
 use super::table::{LogOp, Refusal, Table};
 use crate::proto::{Ino, Kind, Op, ROOT_INO};
+use regex::bytes::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// The most memory one name of a pattern may take once compiled.
+const NAME_PROGRAM_BYTES: usize = 64 << 10;
 
 /// The excluded prefixes. Node 0 is the root; `terminal` marks a prefix's own directory.
 #[derive(Debug, Default)]
@@ -13,24 +19,87 @@ pub struct Prefixes {
     nodes: Vec<Node>,
 }
 
-/// Where the directories of `prefixes` are in one table: `at` by inode, `ino_of` by node.
-/// The maps are persistent, so a commit's trial copy is cheap.
+/// Where the directories of `prefixes` are in one table: the nodes each stands for, by inode.
+/// The map is persistent, so a commit's trial copy is cheap.
 #[derive(Clone, Debug)]
 pub struct Placed {
     prefixes: Arc<Prefixes>,
-    at: imbl::HashMap<Ino, usize>,
-    ino_of: imbl::HashMap<usize, Ino>,
+    at: imbl::HashMap<Ino, Vec<usize>>,
 }
 
 #[derive(Debug, Default)]
 struct Node {
     children: BTreeMap<Vec<u8>, usize>,
+    /// Children by what their name looks like.
+    like: Vec<(Name, usize)>,
     terminal: bool,
+    /// Made for a pattern.
+    ruled: bool,
+}
+
+/// One name of a pattern.
+#[derive(Debug)]
+enum Name {
+    Any,
+    Like(Regex),
+}
+
+impl Name {
+    /// `*` is any name, everything else a regular expression that has to match the whole name.
+    fn parse(name: &str) -> Option<Name> {
+        if name == "*" {
+            return Some(Name::Any);
+        }
+        let whole = RegexBuilder::new(&format!("^(?:{name})$"))
+            .size_limit(NAME_PROGRAM_BYTES)
+            .build();
+
+        whole.ok().filter(|_| !name.is_empty()).map(Name::Like)
+    }
+
+    fn matches(&self, name: &[u8]) -> bool {
+        match self {
+            Name::Any => true,
+            Name::Like(regex) => regex.is_match(name),
+        }
+    }
+}
+
+/// True for a pattern `Prefixes::new` can take: names such as `*` and `tmp-[0-9]+`, each followed by
+/// a `/`.
+pub fn is_pattern(pattern: &str) -> bool {
+    let names = pattern.strip_suffix('/');
+
+    names.is_some_and(|names| names.split('/').all(|name| Name::parse(name).is_some()))
+}
+
+/// What `patterns` say below the directory at `names`, for a mount that has it as its root.
+pub fn below(patterns: &[String], names: &[&str]) -> Vec<String> {
+    let rest = |pattern: &String| {
+        let mut like = pattern.trim_end_matches('/').split('/');
+        for name in names {
+            match like.next().map(Name::parse) {
+                Some(Some(like)) if like.matches(name.as_bytes()) => {}
+                // It ends above: all of this directory is hidden.
+                None => return Some("*/".to_string()),
+                Some(_) => return None,
+            }
+        }
+        let rest: Vec<&str> = like.collect();
+
+        Some(match rest.is_empty() {
+            true => "*/".to_string(),
+            false => format!("{}/", rest.join("/")),
+        })
+    };
+
+    patterns.iter().filter_map(rest).collect()
 }
 
 impl Prefixes {
-    /// The trie of `exclude`, each entry a key prefix such as `a/` or `chat/k1/`.
-    pub fn new(exclude: &[String]) -> Prefixes {
+    /// The trie of `exclude`, each entry a key prefix such as `a/` or `chat/k1/`, and of
+    /// `patterns`, which `is_pattern` took.
+    pub fn new(exclude: &[String], patterns: &[String]) -> Prefixes {
         let mut prefixes = Prefixes {
             nodes: vec![Node::default()],
         };
@@ -40,8 +109,7 @@ impl Prefixes {
                 node = match prefixes.nodes[node].children.get(name.as_bytes()) {
                     Some(child) => *child,
                     None => {
-                        prefixes.nodes.push(Node::default());
-                        let child = prefixes.nodes.len() - 1;
+                        let child = prefixes.grow();
                         prefixes.nodes[node]
                             .children
                             .insert(name.as_bytes().to_vec(), child);
@@ -51,28 +119,107 @@ impl Prefixes {
             }
             prefixes.nodes[node].terminal = true;
         }
+        for pattern in patterns {
+            let mut node = 0;
+            for name in pattern.trim_end_matches('/').split('/') {
+                let Some(name) = Name::parse(name) else {
+                    break;
+                };
+                let child = prefixes.grow();
+                prefixes.nodes[child].ruled = true;
+                prefixes.nodes[node].like.push((name, child));
+                node = child;
+            }
+            prefixes.nodes[node].terminal = true;
+        }
 
         prefixes
     }
 
     /// True when `key` is a prefix's own directory key or lies below one.
     pub fn hides(&self, key: &str) -> bool {
-        let mut node = 0;
+        self.hidden(key).is_some()
+    }
+
+    /// The outermost directory that hides `key`, when it is hidden, and whether that takes a
+    /// pattern: no prefix names the directory.
+    pub fn hidden<'a>(&self, key: &'a str) -> Option<(&'a str, bool)> {
+        let mut nodes = vec![0];
+        let mut end = 0;
         for name in key.split('/') {
-            if self.nodes[node].terminal {
-                return true;
+            nodes = self.step(&nodes, name.as_bytes());
+            end += name.len();
+            if self.ends(&nodes) {
+                let named = |node: &usize| self.nodes[*node].terminal && !self.nodes[*node].ruled;
+                return Some((&key[..end], !nodes.iter().any(named)));
             }
-            match self.nodes[node].children.get(name.as_bytes()) {
-                Some(child) => node = *child,
-                None => return false,
+            if nodes.is_empty() {
+                return None;
             }
+            end += 1;
         }
 
-        self.nodes[node].terminal
+        None
     }
 
     pub fn is_empty(&self) -> bool {
         self.nodes.len() == 1
+    }
+
+    /// True when one of `nodes` is a prefix's own directory.
+    pub fn ends(&self, nodes: &[usize]) -> bool {
+        nodes.iter().any(|node| self.nodes[*node].terminal)
+    }
+
+    fn grow(&mut self) -> usize {
+        self.nodes.push(Node::default());
+
+        self.nodes.len() - 1
+    }
+
+    /// The nodes that the entry `name` of a directory at `nodes` stands for. The root is at node 0.
+    pub fn step(&self, nodes: &[usize], name: &[u8]) -> Vec<usize> {
+        let nodes = nodes.iter().map(|node| &self.nodes[*node]);
+
+        nodes
+            .flat_map(|node| {
+                let like = node.like.iter().filter(|(like, _)| like.matches(name));
+                node.children
+                    .get(name)
+                    .into_iter()
+                    .chain(like.map(|(_, child)| child))
+            })
+            .copied()
+            .collect()
+    }
+
+    /// The entries of directory `dir`, which is at `nodes`, that stand for a node, each with its
+    /// nodes. Only a pattern needs a look at every entry.
+    fn below<'a>(
+        &self,
+        nodes: &[usize],
+        table: &'a Table,
+        dir: Ino,
+    ) -> Vec<(&'a [u8], Ino, Vec<usize>)> {
+        let Ok(entries) = table.dir(dir) else {
+            return Vec::new();
+        };
+        let found = |(name, ino): (&'a Vec<u8>, &Ino)| {
+            let nodes = self.step(nodes, name);
+
+            (!nodes.is_empty()).then_some((name.as_slice(), *ino, nodes))
+        };
+        if nodes.iter().any(|node| !self.nodes[*node].like.is_empty()) {
+            return entries.iter().filter_map(found).collect();
+        }
+        let names = nodes
+            .iter()
+            .flat_map(|node| self.nodes[*node].children.keys());
+
+        names
+            .filter_map(|name| entries.get_key_value(name))
+            .filter_map(found)
+            .collect()
     }
 }
 
@@ -82,9 +229,8 @@ impl Placed {
         let mut placed = Placed {
             prefixes: prefixes,
             at: imbl::HashMap::new(),
-            ino_of: imbl::HashMap::new(),
         };
-        placed.bind(0, ROOT_INO, table, &mut Vec::new());
+        placed.bind(vec![0], ROOT_INO, table, &mut Vec::new());
 
         placed
     }
@@ -95,18 +241,13 @@ impl Placed {
         for (parent, name, empty_dir) in names_changed(op).0 {
             let mut at = Some(parent);
             while let Some(dir) = at {
-                if self
-                    .node_at(dir)
-                    .is_some_and(|node| self.prefixes.nodes[node].terminal)
-                {
+                if self.prefixes.ends(self.nodes_at(dir)) {
                     return Err(refused());
                 }
                 at = table.parent(dir);
             }
-            let child = self
-                .node_at(parent)
-                .and_then(|node| self.prefixes.nodes[node].children.get(name).copied());
-            if child.is_some_and(|child| self.prefixes.nodes[child].terminal) && !empty_dir {
+            let nodes = self.prefixes.step(self.nodes_at(parent), name);
+            if self.prefixes.ends(&nodes) && !empty_dir {
                 return Err(refused());
             }
         }
@@ -114,40 +255,45 @@ impl Placed {
         Ok(())
     }
 
-    /// Moves the placement along with `op`, `after` being the table the op left. Refuses an op
+    /// True for an op that may move a prefix's directory, so that `follow` has to see it.
+    pub fn moves(&self, op: &LogOp) -> bool {
+        let mut changed = names_changed(op).1.into_iter();
+
+        changed.any(|(dir, name)| !self.prefixes.step(self.nodes_at(dir), name).is_empty())
+    }
+
+    /// Moves the placement along with `op`, which turned `before` into `after`. Refuses an op
     /// that put a directory with entries, or anything but a directory, in a prefix's place, as a
     /// rename of a directory above it can.
-    pub fn follow(&mut self, op: &LogOp, after: &Table) -> Result<(), Refusal> {
-        for (dir, name) in names_changed(op).1 {
-            let Some(child) = self
-                .node_at(dir)
-                .and_then(|node| self.prefixes.nodes[node].children.get(name).copied())
-            else {
-                continue;
-            };
-            let mut old = Vec::new();
-            self.unbind(child, &mut old);
-            let mut new = Vec::new();
-            if let Some(ino) = dir_entry(after, dir, name) {
-                self.bind(child, ino, after, &mut new);
+    pub fn follow(&mut self, op: &LogOp, before: &Table, after: &Table) -> Result<(), Refusal> {
+        let changed = names_changed(op).1.into_iter();
+        let changed: Vec<(Ino, &[u8], Vec<usize>)> = changed
+            .map(|(dir, name)| (dir, name, self.prefixes.step(self.nodes_at(dir), name)))
+            .filter(|(.., nodes)| !nodes.is_empty())
+            .collect();
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for (dir, name, _) in &changed {
+            if let Some(ino) = dir_entry(before, *dir, name) {
+                self.unbind(ino, before, &mut old);
             }
-            let filled = new.iter().any(|(node, ino)| {
-                self.prefixes.nodes[*node].terminal
-                    && !old.contains(&(*node, *ino))
-                    && after.dir(*ino).is_ok_and(|entries| !entries.is_empty())
-            });
-            let blocked = new.iter().any(|(node, ino)| {
-                let children = &self.prefixes.nodes[*node].children;
-                !old.contains(&(*node, *ino))
-                    && children.iter().any(|(name, child)| {
-                        self.prefixes.nodes[*child].terminal
-                            && after
-                                .dir(*ino)
-                                .is_ok_and(|entries| entries.contains_key(name))
-                            && dir_entry(after, *ino, name).is_none()
-                    })
-            });
-            if filled || blocked {
+        }
+        for (dir, name, nodes) in changed {
+            if let Some(ino) = dir_entry(after, dir, name) {
+                self.bind(nodes, ino, after, &mut new);
+            }
+        }
+        let prefixes = &self.prefixes;
+        let moved = new.iter().filter(|bound| !old.contains(bound));
+        for (ino, nodes) in moved {
+            let filled =
+                prefixes.ends(nodes) && after.dir(*ino).is_ok_and(|entries| !entries.is_empty());
+            let blocked = || {
+                let mut below = prefixes.below(nodes, after, *ino).into_iter();
+                below.any(|(name, _, nodes)| {
+                    prefixes.ends(&nodes) && dir_entry(after, *ino, name).is_none()
+                })
+            };
+            if filled || blocked() {
                 return Err(refused());
             }
         }
@@ -160,36 +306,37 @@ impl Placed {
         Arc::ptr_eq(&self.prefixes, prefixes)
     }
 
-    /// Places `node` at directory `ino` and its children below it, noting each binding.
-    fn bind(&mut self, node: usize, ino: Ino, table: &Table, bound: &mut Vec<(usize, Ino)>) {
-        self.at.insert(ino, node);
-        self.ino_of.insert(node, ino);
-        bound.push((node, ino));
-        let prefixes = self.prefixes.clone();
-        for (name, child) in &prefixes.nodes[node].children {
-            if let Some(below) = dir_entry(table, ino, name) {
-                self.bind(*child, below, table, bound);
+    /// Places directory `ino` at `nodes` and the directories below it, noting each binding.
+    fn bind(
+        &mut self,
+        nodes: Vec<usize>,
+        ino: Ino,
+        table: &Table,
+        bound: &mut Vec<(Ino, Vec<usize>)>,
+    ) {
+        for (_, below, nodes) in self.prefixes.clone().below(&nodes, table, ino) {
+            if table.dir(below).is_ok() {
+                self.bind(nodes, below, table, bound);
             }
         }
+        self.at.insert(ino, nodes.clone());
+        bound.push((ino, nodes));
     }
 
-    fn node_at(&self, ino: Ino) -> Option<usize> {
-        self.at.get(&ino).copied()
+    fn nodes_at(&self, ino: Ino) -> &[usize] {
+        self.at.get(&ino).map_or(&[], Vec::as_slice)
     }
 
-    /// Takes `node` and everything below it out of the placement, noting each binding.
-    fn unbind(&mut self, node: usize, unbound: &mut Vec<(usize, Ino)>) {
-        let Some(ino) = self.ino_of.remove(&node) else {
+    /// Takes directory `ino` of `table` and everything below it out of the placement, noting each
+    /// binding.
+    fn unbind(&mut self, ino: Ino, table: &Table, unbound: &mut Vec<(Ino, Vec<usize>)>) {
+        let Some(nodes) = self.at.remove(&ino) else {
             return;
         };
-        if self.at.get(&ino) == Some(&node) {
-            self.at.remove(&ino);
+        for (_, below, _) in self.prefixes.clone().below(&nodes, table, ino) {
+            self.unbind(below, table, unbound);
         }
-        unbound.push((node, ino));
-        let prefixes = self.prefixes.clone();
-        for child in prefixes.nodes[node].children.values() {
-            self.unbind(*child, unbound);
-        }
+        unbound.push((ino, nodes));
     }
 }
 
@@ -269,7 +416,7 @@ mod tests {
             .iter()
             .map(|prefix| prefix.to_string())
             .collect();
-        let prefixes = Prefixes::new(&exclude);
+        let prefixes = Prefixes::new(&exclude, &[]);
         let names = ["a", "b", "chat", "k1", "k10", "k2", "x", "y", "z", "", "k"];
         let mut keys = vec![String::new()];
         for _ in 0..3 {
@@ -287,5 +434,44 @@ mod tests {
         for key in keys {
             assert_eq!(prefixes.hides(&key), scan(&exclude, &key), "{key:?}");
         }
+    }
+
+    /// A pattern hides every name that looks like it at its depth, and all below, and nothing else.
+    #[test]
+    fn a_pattern_hides_by_name() {
+        let patterns = ["*/tmp-[0-9a-f]{4}/".to_string()];
+        let prefixes = Prefixes::new(&["own/".to_string()], &patterns);
+        for hidden in [
+            "a/tmp-0a1f",
+            "b/tmp-0a1f/x",
+            "a/tmp-ffff/b/tmp-0000/y",
+            "own/z",
+            "own",
+        ] {
+            assert!(prefixes.hides(hidden), "{hidden}");
+        }
+        let shown = [
+            "a",
+            "tmp-0a1f",
+            "tmp-0a1f/x",
+            "a/tmp-0a1",
+            "a/tmp-0a1f0",
+            "a/tmp-0A1F",
+            "a/b/tmp-0a1f",
+            "a/xtmp-0a1f/x",
+            "",
+        ];
+        for shown in shown {
+            assert!(!prefixes.hides(shown), "{shown}");
+        }
+        assert_eq!(prefixes.hidden("a/tmp-ffff/b"), Some(("a/tmp-ffff", true)));
+        assert_eq!(prefixes.hidden("own/tmp-ffff/b"), Some(("own", false)));
+        assert_eq!(below(&patterns, &["a"]), ["tmp-[0-9a-f]{4}/"]);
+        assert_eq!(below(&patterns, &["a", "tmp-ffff", "b"]), ["*/"]);
+        assert_eq!(below(&patterns, &["a", "b"]), [""; 0]);
+        for bad in ["", "/", "a", "*//", "a/(/", "x{9999999}/", "/a/"] {
+            assert!(!is_pattern(bad), "{bad}");
+        }
+        assert!(is_pattern("*/tmp-[0-9a-f]{4}/") && is_pattern("a|b/"));
     }
 }

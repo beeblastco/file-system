@@ -7,7 +7,7 @@
 mod common;
 mod support;
 
-use byeol::proto::{Kind, Lease, Node, ROOT_INO, Request, Response, unix_now};
+use byeol::proto::{Kind, Lease, Node, Op, ROOT_INO, Request, Response, unix_now};
 use common::s3::FakeS3;
 use common::{Harness, create};
 use serde_json::json;
@@ -1574,7 +1574,10 @@ fn exclude_changes_add_and_remove_in_one_step() {
     );
     assert_eq!(
         removed,
-        (200, json!({ "exclude": ["chat/b/", "deep/x/y/"] }))
+        (
+            200,
+            json!({ "exclude": ["chat/b/", "deep/x/y/"], "exclude_patterns": [] })
+        )
     );
     let put = |path: &str| {
         server
@@ -1625,6 +1628,284 @@ fn exclude_changes_add_and_remove_in_one_step() {
         status["plain"]["exclude"].as_array().map(Vec::len),
         Some(3002)
     );
+}
+
+/// The paths of every file and directory of `disk`, in order.
+fn paths(server: &Harness, disk: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut dirs = vec![String::new()];
+    while let Some(dir) = dirs.pop() {
+        let listing = format!("/v1/disks/{disk}/files?path={dir}/");
+        let listing = server.json("GET", &listing, None).1;
+        for file in listing["files"].as_array().unwrap() {
+            let path = format!("{dir}/{}", file["name"].as_str().unwrap());
+            if file["kind"] == "dir" {
+                dirs.push(path.clone());
+            }
+            found.push(path);
+        }
+    }
+    found.sort();
+
+    found
+}
+
+const PRIVATE: &str = "*/own-[0-9a-f]{4}/";
+
+/// A disk made with a rule by name never shows what it hides: not at the first listing, not when
+/// it comes later, not after a kill, and nothing goes there. The bucket keeps it all, and a disk of
+/// its own on such a folder sees it, less what the rule hides below that one: a directory with
+/// nothing else in it does not show either.
+#[test]
+fn a_disk_keeps_out_of_folders_by_name() {
+    let bucket = Bucket::new();
+    bucket.write("top.txt", b"shared");
+    bucket.write("bob/open.txt", b"shared");
+    bucket.write("bob/own-0a1f/mine.txt", b"private");
+    bucket.write("bob/own-0a1f/kid/own-ffff/deep.txt", b"nested");
+    let mut server = Harness::start(&FAST);
+    let plain = json!({ "store": bucket.url(), "exclude_patterns": [PRIVATE] });
+    let made = create_plain(&server, "base", plain);
+    assert_eq!(made["plain"]["exclude_patterns"], json!([PRIVATE]));
+    let hidden = |server: &Harness, disk: &str| {
+        let status = server.json("GET", &format!("/v1/disks/{disk}"), None).1;
+        let plain = &status["plain"];
+
+        (plain["hidden"].clone(), plain["hidden_count"].clone())
+    };
+    assert_eq!(made["plain"]["hidden"], json!(["bob/own-0a1f/"]));
+    let shown = ["/bob", "/bob/open.txt", "/top.txt"];
+    assert_eq!(paths(&server, "base"), shown);
+    server.kill();
+    server.restart();
+    assert_eq!(paths(&server, "base"), shown);
+    assert_eq!(
+        server.json("GET", "/v1/disks/base", None).1["plain"]["exclude_patterns"],
+        json!([PRIVATE])
+    );
+
+    bucket.write("eve/own-1111/late.txt", b"private");
+    bucket.write("eve/seen.txt", b"shared");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !paths(&server, "base").contains(&"/eve/seen.txt".to_string()) {
+        assert!(Instant::now() < deadline, "the bucket was not listed again");
+    }
+    let shown = ["/bob", "/bob/open.txt", "/eve", "/eve/seen.txt", "/top.txt"];
+    assert_eq!(paths(&server, "base"), shown);
+    assert_eq!(read_file(&server, "base", "/bob/own-0a1f/mine.txt").0, 404);
+
+    let put = |path: &str| {
+        let path = format!("/v1/disks/base/file?path={path}");
+        server.http("PUT", &path, Some(b"no"), &[]).0
+    };
+    assert_eq!((put("/bob/own-0a1f/x"), put("/new/own-2222/x")), (403, 403));
+    assert_eq!((put("/bob/own-0a1/x"), put("/own-0a1f/x")), (200, 200));
+    let both = (json!(["bob/own-0a1f/", "eve/own-1111/"]), json!(2));
+    assert_eq!(hidden(&server, "base"), both);
+    let mut mount = server.connect(&server.token("base", true), "m").unwrap();
+    assert_eq!(
+        mount.lease,
+        Lease::Whole,
+        "a rule does not make every writer wait"
+    );
+    let (bob, eve) = (listed_ino(&server, "base", "/", "bob"), "eve");
+    let refused = vec![create(bob, "own-3333", 0, Kind::File)];
+    assert_eq!(mount.commit_error(refused), libc::EACCES);
+    // A directory with files in it cannot be moved into such a place, nor one that holds it.
+    let dir = mount.commit_create(ROOT_INO, "dir", Kind::Dir);
+    let sub = mount.commit_create(dir, "sub", Kind::Dir);
+    mount.commit_create(sub, "file", Kind::File);
+    let rename = |parent, name: &str, new_parent, new_name: &str| Op::Rename {
+        parent: parent,
+        name: name.as_bytes().to_vec(),
+        new_parent: new_parent,
+        new_name: new_name.as_bytes().to_vec(),
+    };
+    let into = vec![rename(dir, "sub", bob, "own-4444")];
+    assert_eq!(mount.commit_error(into), libc::EACCES);
+    let deep = mount.commit_create(sub, "own-5555", Kind::Dir);
+    mount.commit_create(deep, "file", Kind::File);
+    let up = vec![rename(dir, "sub", ROOT_INO, "sub")];
+    assert_eq!(mount.commit_error(up), libc::EACCES);
+    mount.commit(vec![rename(ROOT_INO, eve, ROOT_INO, "adam")], false);
+    let adam = listed_ino(&server, "base", "/", "adam");
+    let refused = vec![create(adam, "own-1111", 0, Kind::File)];
+    assert_eq!(mount.commit_error(refused), libc::EACCES);
+    mount.bye();
+    eventually("the rename in the bucket", Duration::from_secs(15), || {
+        bucket.object("adam/seen.txt").is_some() && bucket.object("eve/seen.txt").is_none()
+    });
+    let kept = [
+        "bob/own-0a1f/mine.txt",
+        "bob/own-0a1f/kid/own-ffff/deep.txt",
+        "eve/own-1111/late.txt",
+    ];
+    assert!(kept.iter().all(|key| bucket.object(key).is_some()));
+    assert_eq!(pending(&server, "base"), 0);
+
+    let store = format!("{}/bob/own-0a1f", bucket.url());
+    let own = json!({ "store": store, "exclude_patterns": [PRIVATE] });
+    create_plain(&server, "own", own);
+    assert_eq!(paths(&server, "own"), ["/mine.txt"]);
+    assert_eq!(read_file(&server, "own", "/mine.txt").1, b"private");
+    let create = "/v1/disks/x";
+    for bad in ["(", "a", "a//"] {
+        let plain = json!({ "plain": { "store": bucket.url(), "exclude_patterns": [bad] } });
+        assert_eq!(server.json("PUT", create, Some(plain)).0, 400, "{bad}");
+    }
+}
+
+/// A rule given to a disk that has such folders: they are gone when the answer comes, the bucket
+/// keeps them, a change that is not in the bucket yet is not hidden before it is, and the
+/// same create without the rule leaves it. Taken back, they show again.
+#[test]
+fn a_disk_gets_a_rule_by_name_later() {
+    let bucket = Bucket::new();
+    bucket.write("bob/own-0a1f/mine.txt", b"private");
+    bucket.write("bob/own-0a1f/dir/more.txt", b"private");
+    bucket.write("bob/open.txt", b"shared");
+    let server = Harness::start(&ONE_LISTING);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    put_file(&server, "d", "/bob/own-0a1f/new.txt", b"not up yet");
+    let rule = |body: serde_json::Value| server.json("POST", "/v1/disks/d/exclude", Some(body));
+    let add = json!({ "add_patterns": [PRIVATE] });
+    assert_eq!(rule(add.clone()).0, 503);
+    assert!(paths(&server, "d").contains(&"/bob/own-0a1f/new.txt".to_string()));
+    let mut answer = (503, json!(null));
+    eventually("the rule", Duration::from_secs(15), || {
+        answer = rule(add.clone());
+        answer.0 == 200
+    });
+    assert_eq!(
+        answer.1,
+        json!({ "exclude": [], "exclude_patterns": [PRIVATE] })
+    );
+    assert_eq!(paths(&server, "d"), ["/bob", "/bob/open.txt"]);
+    assert_eq!(
+        bucket.object("bob/own-0a1f/new.txt").unwrap(),
+        b"not up yet"
+    );
+    let again = json!({ "plain": { "store": bucket.url() } });
+    let again = server.json("PUT", "/v1/disks/d", Some(again)).1;
+    assert_eq!(again["plain"]["exclude_patterns"], json!([PRIVATE]));
+    assert_eq!(rule(json!({ "remove_patterns": [PRIVATE] })).0, 200);
+    eventually("the folder", Duration::from_secs(15), || {
+        read_file(&server, "d", "/bob/own-0a1f/mine.txt").1 == b"private"
+    });
+    assert_eq!(bucket.objects().len(), 4);
+}
+
+/// An import leaves out what a rule by name hides: it is not in the disk, not counted, and stays
+/// when the source is deleted. The status names it, after a restart too.
+#[test]
+fn an_import_leaves_folders_out_by_name() {
+    let bucket = Bucket::new();
+    bucket.write("bob/open.txt", b"shared");
+    bucket.write("bob/own-0a1f/mine.txt", b"private");
+    let mut server = Harness::start(&FAST);
+    let import = json!({ "store": bucket.url(), "exclude_patterns": [PRIVATE] });
+    let made = server.json("PUT", "/v1/disks/i", Some(json!({ "import": import })));
+    assert_eq!(made.0, 201, "{}", made.1);
+    let named = |status: &serde_json::Value| {
+        let import = &status["import"];
+        assert_eq!(import["exclude_patterns"], json!([PRIVATE]), "{import}");
+        assert_eq!(import["hidden"], json!(["bob/own-0a1f/"]));
+        assert_eq!(
+            (&import["hidden_count"], &import["files"]),
+            (&json!(1), &json!(1))
+        );
+    };
+    named(&made.1);
+    assert_eq!(paths(&server, "i"), ["/bob", "/bob/open.txt"]);
+    eventually("the copy", Duration::from_secs(20), || {
+        let status = server.json("GET", "/v1/disks/i", None).1;
+        status["import"]["state"] == "complete"
+    });
+    let deleted = server.json("POST", "/v1/disks/i/import/delete-source", None);
+    assert_eq!(
+        (deleted.0, &deleted.1["deleted"]),
+        (200, &json!(1)),
+        "{}",
+        deleted.1
+    );
+    assert_eq!(bucket.objects(), ["bob/own-0a1f/mine.txt=private"]);
+    server.kill();
+    server.restart();
+    named(&server.json("GET", "/v1/disks/i", None).1);
+}
+
+/// A mount on a disk with a rule by name works ahead and refuses what the rule hides itself, also
+/// below a root of its own and for a directory moved with what lies in it. A rule that comes later
+/// takes the lease first, and nobody works ahead again before every writer knows it.
+#[test]
+fn a_mount_keeps_out_of_folders_by_name() {
+    let bucket = Bucket::new();
+    bucket.write("bob/open.txt", b"shared");
+    bucket.write("far/sub/own-7777/late.txt", b"seen");
+    let server = Harness::start(&ONE_LISTING);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    let address = server.mounts_address();
+    let start = |token: String| Mount::start(&address, &token, &["--no-writeback-cache"]);
+    let Some(mount) = start(server.token("d", true)) else {
+        return;
+    };
+    let at = |name: &str| mount.path().join(name);
+    let lease = || {
+        let status = Command::new(env!("CARGO_BIN_EXE_byeol"))
+            .arg("status")
+            .arg(mount.path())
+            .output()
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+
+        status["lease"].as_str().unwrap().to_string()
+    };
+    assert_eq!(lease(), "whole");
+    fs::create_dir_all(at("eve/dir/own-2222")).unwrap();
+    fs::write(at("eve/early.txt"), b"held back").unwrap();
+    let rule = json!({ "add_patterns": [PRIVATE] });
+    assert_eq!(
+        server.json("POST", "/v1/disks/d/exclude", Some(rule)).0,
+        200
+    );
+    let no = |result: std::io::Result<()>| result.unwrap_err().raw_os_error() == Some(libc::EACCES);
+    let mut leases = Vec::new();
+    for round in 0..2 {
+        leases.push(lease());
+        assert!(no(fs::create_dir_all(at("bob/own-0a1f/x"))));
+        assert!(no(fs::write(at("bob/own-0a1f/x"), b"x")));
+        assert!(no(fs::write(at("bob/own-1111"), b"x")));
+        assert!(no(fs::rename(at("bob/open.txt"), at("bob/own-1111"))));
+        assert!(no(fs::hard_link(at("bob/open.txt"), at("bob/own-1111"))));
+        // What lies below decides, listed by this mount or not.
+        assert!(no(fs::rename(at("far/sub"), at("sub"))));
+        fs::rename(at("eve/dir"), at("moved")).unwrap();
+        assert!(no(fs::write(at("moved/own-2222/x"), b"x")));
+        fs::rename(at("moved"), at("eve/dir")).unwrap();
+        fs::write(at("eve/dir/own-2222/y"), b"deep enough").unwrap();
+        assert!(no(fs::rename(at("eve/dir"), at("moved"))));
+        fs::remove_file(at("eve/dir/own-2222/y")).unwrap();
+        fs::write(at(&format!("bob/fine-{round}")), b"fine").unwrap();
+        fs::File::open(at("bob")).unwrap().sync_all().unwrap();
+        assert_eq!(
+            read_file(&server, "d", &format!("/bob/fine-{round}")).1,
+            b"fine"
+        );
+        // The last writer left alone gets the whole lease back after 10 s.
+        eventually("the lease", Duration::from_secs(20), || lease() == "whole");
+    }
+    assert_eq!(leases[1], "whole");
+    assert_eq!(read_file(&server, "d", "/eve/early.txt").1, b"held back");
+    assert!(mount.stop().0);
+
+    let Some(inside) = start(server.token_at("d", "/bob")) else {
+        return;
+    };
+    assert!(no(fs::write(inside.path().join("own-3333"), b"x")));
+    fs::write(inside.path().join("fine"), b"fine").unwrap();
+    fs::create_dir_all(inside.path().join("deep/own-3333/x")).unwrap();
+    assert!(inside.stop().0);
+    assert_eq!(read_file(&server, "d", "/bob/fine").1, b"fine");
 }
 
 /// The inode of the entry `name` in directory `dir` of disk `disk`.

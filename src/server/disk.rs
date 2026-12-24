@@ -16,7 +16,7 @@
 use super::cache::SegCache;
 use super::changes::{Changes, Entry};
 use super::conn::TOKEN_GRACE;
-use super::exclude::Placed;
+use super::exclude::{Placed, below};
 use super::extent::{BUCKET, Extent, ExtentMap, Piece};
 use super::lease::{Join, LeaseTable, Resume, Settling};
 use super::locks::{Denied, Held, Locks};
@@ -721,6 +721,9 @@ struct State {
     listed: HashMap<String, HashSet<Ino>>,
     /// Where a plain disk's excluded prefixes sit in the head's tree, once a commit asked.
     placed: Option<Placed>,
+    /// After a change of a plain disk's patterns, the writers that said they keep to the new ones:
+    /// nobody works ahead until all have. None once they did.
+    ruled: Option<HashSet<String>>,
     sealed: VecDeque<Sealed>,
     snapshots: BTreeMap<String, Snapshot>,
     unpublished: Option<Seed>,
@@ -1355,6 +1358,7 @@ impl Disk {
         resume_at: Option<u64>,
         delegated: &[Ino],
         mode: WriteMode,
+        (root, rules): (Option<Ino>, &[String]),
     ) -> Result<Lease, Refusal> {
         let resume = match (resume_at, delegated.is_empty()) {
             (None, _) => Resume::Nothing,
@@ -1376,6 +1380,7 @@ impl Disk {
                     .iter()
                     .any(|ino| state.head.table.dir(*ino).is_err());
                 let stale = not_dirs
+                    || (resume_at.is_some() && self.rules(&state.head.table, root) != rules)
                     || resume_at.is_some_and(|seq| state.head.writers.stale(seq, client_id))
                     || state.leases.nests(client_id, delegated, &state.head.table);
                 match state
@@ -1688,6 +1693,7 @@ impl Disk {
                 connected: HashMap::new(),
                 listed: HashMap::new(),
                 placed: None,
+                ruled: None,
                 sealed: sealed,
                 snapshots: recovered.snapshots,
                 unpublished: seed,
@@ -1723,7 +1729,8 @@ impl Disk {
     /// Answers `Request::Pull`: what other clients changed after `since`, as the inodes are
     /// now, and the lease of the asking connection. With `release` the caller gives up the
     /// whole lease first, and the delegations in `released`; `flushed` is the latest flush it
-    /// answered; `holding` lists the removed files its kernel still holds. The last writer
+    /// answered; `holding` lists the removed files its kernel still holds, and `rules` the patterns
+    /// it keeps to below its `root`. The last writer
     /// left gets the whole lease back here, in the same answer that brings it up to date. A
     /// lazy client gets the entries of the directories it listed, while they fit the answer.
     pub fn pull(
@@ -1735,9 +1742,17 @@ impl Disk {
         flushed: u64,
         released: &[Ino],
         holding: &[Ino],
+        (root, rules): (Option<Ino>, &[String]),
     ) -> Response {
         let mut state = self.lock();
         let now = Instant::now();
+        let in_force = self.rules(&state.head.table, root);
+        if in_force == rules
+            && let Some(ruled) = &mut state.ruled
+        {
+            ruled.insert(client_id.to_string());
+            self.guard(&mut state);
+        }
         if state.orphans.pulled(client_id, since, holding, now) {
             self.orphans_released();
         }
@@ -1787,6 +1802,9 @@ impl Disk {
             flush: flush,
             recalled: state.leases.recalled(client_id),
             held: held,
+            usage: self.room(&state),
+            frozen: self.immutable(),
+            rules: in_force,
         }
     }
 
@@ -2144,7 +2162,7 @@ impl Disk {
     }
 
     /// Makes the disk immutable, or mutable again. Before it turns immutable every writer
-    /// ships what it holds; then each loses its lease and joins again read-only, and every
+    /// ships what it holds; then each loses its lease until the disk is mutable again, and every
     /// change, from a mount, the file API or S3, is refused with EROFS.
     pub async fn set_immutable(&self, immutable: bool) -> Result<(), Refusal> {
         if immutable && !self.access.borrow().immutable {
@@ -2188,35 +2206,91 @@ impl Disk {
         Ok(())
     }
 
+    /// True for a disk over a bucket nobody can write to.
+    pub fn keyless(&self) -> bool {
+        self.plain.as_ref().is_some_and(Plain::keyless)
+    }
+
     /// True while the disk refuses every change.
     pub fn immutable(&self) -> bool {
         self.access.borrow().immutable
     }
 
-    /// Changes the key prefixes a plain disk keeps out of to what `change` makes of the list in
-    /// force, and returns the new list. Changes run one at a time, so two never lose each
+    /// Changes what a plain disk keeps out of to what `change` makes of the config in force, and
+    /// returns the new one. Changes run one at a time, so two never lose each
     /// other's entries. While any prefix is set no writer works ahead, so a change into one
     /// is refused before its caller is answered: the whole lease and every delegation are
-    /// recalled first, and a mirror round in flight finishes before the list changes.
+    /// recalled first, and a mirror round in flight finishes before the list changes. Patterns are
+    /// few, so writers know them and refuse such a change themselves: they work ahead again once
+    /// each has said that it knows the new ones.
     pub async fn change_exclude(
         &self,
-        change: impl FnOnce(&[String]) -> Vec<String>,
-    ) -> Result<Vec<String>, Refusal> {
+        change: impl FnOnce(&mut plain::Config),
+    ) -> Result<plain::Config, Refusal> {
         let plain = self
             .plain
             .as_ref()
             .ok_or_else(|| Refusal::new(libc::EINVAL, "not a plain disk"))?;
         let _changing = plain.exclude_lock().await;
-        let exclude = change(&plain.config().exclude);
-        plain::check_exclude(&exclude)?;
-        self.lock().leases.set_guarded(!exclude.is_empty());
+        let mut config = plain.config();
+        change(&mut config);
+        plain::check_exclude(&config.exclude, &config.exclude_patterns)?;
+        let ruled = {
+            let mut state = self.lock();
+            state.leases.set_guarded(true);
+            state.ruled.take()
+        };
+        let changed = self.exclude(plain, config).await;
+        let mut state = self.lock();
+        state.ruled = match &changed {
+            Ok(_) => Some(HashSet::new()),
+            Err(_) => ruled,
+        };
+        self.guard(&mut state);
+
+        changed
+    }
+
+    /// The patterns nothing may be made at or below, for a mount whose root is `root`.
+    pub fn rules(&self, table: &Table, root: Option<Ino>) -> Vec<String> {
+        let patterns = self
+            .plain
+            .as_ref()
+            .map(|plain| plain.config().exclude_patterns);
+        let patterns = patterns.unwrap_or_default();
+        match root.and_then(|root| table.path_of(root)) {
+            Some((path, _)) if !patterns.is_empty() => {
+                let names = path.split('/').filter(|name| !name.is_empty());
+                below(&patterns, &names.collect::<Vec<&str>>())
+            }
+            _ => patterns,
+        }
+    }
+
+    /// Lets writers work ahead unless a prefix is excluded or one of them does not know the patterns
+    /// in force yet.
+    fn guard(&self, state: &mut State) {
+        let writers = state.leases.writer_list();
+        let knows = |ruled: &HashSet<String>| writers.iter().all(|(id, _)| ruled.contains(id));
+        if state.ruled.as_ref().is_some_and(knows) {
+            state.ruled = None;
+        }
+        let excludes = self
+            .plain
+            .as_ref()
+            .is_some_and(|plain| !plain.config().exclude.is_empty());
+        state.leases.set_guarded(excludes || state.ruled.is_some());
+    }
+
+    /// Puts `config` in force for `change_exclude`, once nobody works ahead.
+    async fn exclude(
+        &self,
+        plain: &Plain,
+        config: plain::Config,
+    ) -> Result<plain::Config, Refusal> {
         let give_up = Instant::now() + JOIN_TIMEOUT;
         loop {
-            if let Err(refusal) = self.share().await {
-                let kept = !plain.config().exclude.is_empty();
-                self.lock().leases.set_guarded(kept);
-                return Err(refusal);
-            }
+            self.share().await?;
             let changed = self.lease_kick.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -2225,8 +2299,6 @@ impl Disk {
             }
             self.watchers.send_replace(());
             if Instant::now() >= give_up {
-                let kept = !plain.config().exclude.is_empty();
-                self.lock().leases.set_guarded(kept);
                 return Err(Refusal::new(
                     libc::EAGAIN,
                     "a mount is still giving up a directory it changes alone, try again",
@@ -2237,9 +2309,9 @@ impl Disk {
                 _ = tokio::time::sleep(RECALL_POLL) => {}
             }
         }
-        plain.set_exclude(exclude.clone()).await.map_err(storage)?;
+        plain.set_exclude(self, config.clone()).await?;
 
-        Ok(exclude)
+        Ok(config)
     }
 
     /// An unlinked file in the disk's data dir, for bytes kept only while this process runs.
@@ -2374,11 +2446,20 @@ impl Disk {
         }
     }
 
-    /// The sum of all file sizes and the number of inodes in the head's tree.
-    pub fn usage(&self) -> (u64, u64) {
-        let state = self.lock();
+    /// The sum of all file sizes and the number of inodes in the head's tree, with the limits.
+    pub fn usage(&self) -> crate::proto::Usage {
+        self.room(&self.lock())
+    }
 
-        (state.usage.bytes, state.head.table.inodes.len() as u64)
+    fn room(&self, state: &State) -> crate::proto::Usage {
+        let limits = self.limits();
+
+        crate::proto::Usage {
+            bytes: state.usage.bytes,
+            inodes: state.head.table.inodes.len() as u64,
+            max_bytes: limits.bytes,
+            max_inodes: limits.inodes,
+        }
     }
 
     /// Notes that `client_id` loads its table lazily and asked for the entries of `dirs`.

@@ -45,6 +45,7 @@ fn reader(server: &Harness, disk: &str, client_id: &str) -> TcpStream {
         resume_at: None,
         delegated: Vec::new(),
         mode: byeol::proto::WriteMode::Auto,
+        rules: Vec::new(),
     };
     write_frame(&mut stream, &hello).unwrap();
     let welcome = read_frame::<Response>(&mut stream).unwrap();

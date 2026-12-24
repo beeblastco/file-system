@@ -104,6 +104,7 @@ impl Client {
             flushed: 0,
             released: Vec::new(),
             holding: Vec::new(),
+            rules: Vec::new(),
         }) {
             Response::Pulled {
                 head_seq,
@@ -128,6 +129,7 @@ impl Client {
             flushed: flushed,
             released: Vec::new(),
             holding: Vec::new(),
+            rules: Vec::new(),
         };
         loop {
             match self.request(&pull(0)) {
@@ -152,6 +154,7 @@ impl Client {
             flushed: 0,
             released: released,
             holding: Vec::new(),
+            rules: Vec::new(),
         };
         loop {
             match self.request(&pull(self.head_seq, Vec::new())) {
@@ -289,6 +292,7 @@ impl Harness {
                 resume_at: resume_at,
                 delegated: Vec::new(),
                 mode: byeol::proto::WriteMode::Auto,
+                rules: Vec::new(),
             },
         )
         .unwrap();
@@ -502,6 +506,15 @@ impl Harness {
     }
 
     pub fn token(&self, disk: &str, write: bool) -> String {
+        self.mint(disk, write, None)
+    }
+
+    /// A token that may write, confined to the directory `root` of the disk.
+    pub fn token_at(&self, disk: &str, root: &str) -> String {
+        self.mint(disk, true, Some(root.to_string()))
+    }
+
+    fn mint(&self, disk: &str, write: bool, root: Option<String>) -> String {
         mint_token(
             TOKEN_SECRET.as_bytes(),
             &Claims {
@@ -511,7 +524,7 @@ impl Harness {
                 iat: unix_now(),
                 write: write,
                 sub: None,
-                root: None,
+                root: root,
                 once: false,
                 anywhere: false,
             },

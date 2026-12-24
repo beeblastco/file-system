@@ -131,6 +131,8 @@ struct Session {
     fresh: bool,
     deadline: Instant,
     nap: Duration,
+    /// The state of the mount when it last said that it cannot save, and why.
+    heard: Option<(&'static str, String)>,
     _lock: File,
 }
 
@@ -341,6 +343,7 @@ impl Session {
                     fresh: false,
                     deadline: deadline,
                     nap: FIRST_NAP,
+                    heard: None,
                     _lock: lock,
                 }));
             }
@@ -411,7 +414,7 @@ impl Session {
                 }
                 return Ok("up");
             } else {
-                self.wait("cut off", CUT_OFF)?;
+                self.wait("cut off", &cut_off(&status))?;
             }
         };
         self.bury()?;
@@ -526,7 +529,7 @@ impl Session {
                 Err(Stop(Outcome::Lost, "lost", why.to_string()))
             }
             Some(status) if status["checked"] == true => Ok("up"),
-            Some(_) => retry("cut off", CUT_OFF),
+            Some(status) => retry("cut off", &cut_off(&status)),
             None if up => retry("silent", SILENT),
             None => retry("sending", SENDING),
         }
@@ -553,9 +556,20 @@ impl Session {
             Some(answer) if answer["lost"] == true => self.quit()?,
             Some(answer) => {
                 let why = answer["error"].as_str().unwrap_or("no reason given");
-                self.wait("up", &format!("could not be saved yet: {why}"))?;
+                let state = match answer["refused"].is_null() {
+                    true => "up",
+                    false => "cut off",
+                };
+                let why = format!("could not be saved yet: {why}");
+                self.heard = Some((state, why.clone()));
+                self.wait(state, &why)?;
             }
-            None => self.wait("silent", "the mount did not save in time")?,
+            // Asked again with no time left it says nothing new.
+            None => {
+                let silent = ("silent", "the mount did not save in time".to_string());
+                let (state, why) = self.heard.clone().unwrap_or(silent);
+                self.wait(state, &why)?;
+            }
         }
 
         Ok(false)
@@ -814,6 +828,15 @@ fn answer(point: &Path, folder: Option<&Path>, done: Result<&'static str, Stop>)
         error: error,
         outcome: outcome,
     }
+}
+
+/// Why a live mount cannot save now, from its `status`.
+fn cut_off(status: &serde_json::Value) -> String {
+    let refused = status["refused"].as_str();
+
+    refused.map_or(CUT_OFF.to_string(), |why| {
+        format!("the server refuses the mount: {why}")
+    })
 }
 
 /// Where `--clear` moves a state folder before it removes it.

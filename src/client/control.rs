@@ -257,7 +257,9 @@ fn answer(stream: &UnixStream, shared: &Shared, mounted: &Mounted) -> serde_json
         (command, _) => Err(anyhow::anyhow!("unknown command {command}")),
     };
 
-    done.unwrap_or_else(|error| serde_json::json!({ "error": format!("{error:#}") }))
+    done.unwrap_or_else(
+        |error| serde_json::json!({ "error": format!("{error:#}"), "refused": shared.refused() }),
+    )
 }
 
 /// Answers that the mount ends, and ends it.

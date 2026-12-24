@@ -122,8 +122,6 @@ pub struct ByeolFs {
     banner: Banner,
     dir_handles: DirHandles,
     jobs: Sender<Job>,
-    /// The handle the next open file or directory gets.
-    next_handle: u64,
     ops: Arc<OpStats>,
     shared: Arc<Shared>,
     /// Ask the kernel for its writeback cache. Only a mount that starts as the lone writer
@@ -149,6 +147,7 @@ enum Job {
     },
     Sync {
         durable: bool,
+        handle: u64,
         ino: Ino,
         reply: ReplyEmpty,
     },
@@ -235,7 +234,6 @@ impl ByeolFs {
             banner: banner,
             dir_handles: Arc::default(),
             jobs: jobs,
-            next_handle: 1,
             ops: ops,
             shared: shared,
             writeback: writeback,
@@ -291,12 +289,21 @@ impl ByeolFs {
         );
     }
 
-    /// A new handle for an open file or directory: the kernel names it in each later call on
-    /// that open file, and in its release.
-    fn handle(&mut self) -> u64 {
-        self.next_handle += 1;
-
-        self.next_handle - 1
+    /// How the kernel handles a file opened with `flags`. Through its page cache it hands one write
+    /// over in pieces, cut at a page boundary, and another mount's append can land in between, so a
+    /// file opened with O_APPEND goes past that cache: a write of up to about 1 MiB is one request.
+    /// With the writeback cache it turns appends into plain writes anyway, and answers a write
+    /// before the mount sees it. So on a nearly full disk a file goes past that cache too when it is
+    /// opened only to write: nobody can map such a file.
+    fn open_flags(&self, flags: i32) -> u32 {
+        let direct = match self.writeback {
+            true => flags & libc::O_ACCMODE == libc::O_WRONLY && self.shared.tight(),
+            false => flags & libc::O_APPEND != 0,
+        };
+        match direct {
+            true => FOPEN_DIRECT_IO,
+            false => FOPEN_KEEP_CACHE,
+        }
     }
 
     /// Runs `run` on a worker thread.
@@ -369,11 +376,12 @@ impl ByeolFs {
     }
 
     /// Answers an fsync of `ino`, or a close that waits for the ship, once the server has
-    /// everything, with EIO when what was written to the file was dropped.
+    /// everything, with an error when what was written to the file was dropped.
     /// After a lost lease dropped changes it answers EIO, until the disk is mounted again.
-    fn sync(&self, ino: Ino, durable: bool, reply: ReplyEmpty) {
+    fn sync(&self, (ino, handle): (Ino, u64), durable: bool, reply: ReplyEmpty) {
         let job = Job::Sync {
             durable: durable,
+            handle: handle,
             ino: ino,
             reply: reply,
         };
@@ -472,8 +480,8 @@ impl Filesystem for ByeolFs {
     ) {
         let _timed = self.ops.time(0);
         let (uid, gid, xattrs) = (request.uid(), request.gid(), self.xattrs);
-        let handle = self.handle();
-        let opened = open_flags(flags, self.writeback) & FOPEN_DIRECT_IO;
+        let handle = self.shared.handle();
+        let opened = self.open_flags(flags) & FOPEN_DIRECT_IO;
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
         self.change(&[parent], local, move |shared| {
@@ -561,7 +569,7 @@ impl Filesystem for ByeolFs {
         &mut self,
         _request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         lock_owner: u64,
         reply: ReplyEmpty,
     ) {
@@ -575,21 +583,18 @@ impl Filesystem for ByeolFs {
             });
             return;
         }
-        if self.shared.works_ahead() {
-            reply.ok();
-            return;
-        }
+        let ahead = self.shared.works_ahead();
         let (attr, dropped, waits) = {
-            let table = self.shared.table();
+            let mut table = self.shared.table();
             let waits = !table.owns(ino) && (table.unshipped(ino) || self.shared.sending());
 
-            (table.attr(ino), table.dropped(ino), waits)
+            (table.attr(ino), table.dropped(ino, handle), waits)
         };
-        match attr {
-            Err(code) => reply.error(code),
-            Ok(_) if dropped => reply.error(libc::EIO),
-            Ok(_) if waits => self.sync(ino, false, reply),
-            Ok(_) => reply.ok(),
+        match (attr, dropped) {
+            (_, Some(code)) => reply.error(code),
+            (Err(code), _) if !ahead => reply.error(code),
+            (Ok(_), _) if waits && !ahead => self.sync((ino, handle), false, reply),
+            _ => reply.ok(),
         }
     }
 
@@ -602,14 +607,14 @@ impl Filesystem for ByeolFs {
         &mut self,
         _request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(3);
         let attr = self.shared.table().attr(ino);
         match attr {
-            Ok(_) => self.sync(ino, true, reply),
+            Ok(_) => self.sync((ino, handle), true, reply),
             Err(code) => reply.error(code),
         }
     }
@@ -618,12 +623,12 @@ impl Filesystem for ByeolFs {
         &mut self,
         _request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
         let _timed = self.ops.time(4);
-        self.sync(ino, true, reply);
+        self.sync((ino, handle), true, reply);
     }
 
     fn getattr(&mut self, _request: &Request, ino: u64, _handle: Option<u64>, reply: ReplyAttr) {
@@ -813,7 +818,7 @@ impl Filesystem for ByeolFs {
         let stale = self.shared.table().open_is_stale(ino, request.pid());
         match stale {
             true => reply.error(libc::ESTALE),
-            false => reply.opened(self.handle(), open_flags(flags, self.writeback)),
+            false => reply.opened(self.shared.handle(), self.open_flags(flags)),
         }
     }
 
@@ -823,7 +828,7 @@ impl Filesystem for ByeolFs {
         if cfg!(feature = "faults") && own() && crate::server::fault("hang-opendir") {
             std::thread::sleep(Duration::from_secs(12));
         }
-        let handle = self.handle();
+        let handle = self.shared.handle();
         let entries = self.shared.table().entries(ino);
         match entries {
             Err(NOT_LISTED) => {
@@ -858,7 +863,7 @@ impl Filesystem for ByeolFs {
         reply: ReplyData,
     ) {
         let _timed = self.ops.time(12);
-        let writable = !self.shared.read_only();
+        let writable = self.shared.takes_changes().is_ok();
         let (located, epoch, ahead) = {
             let mut table = self.shared.table();
             if writable {
@@ -908,7 +913,7 @@ impl Filesystem for ByeolFs {
         mut reply: ReplyDirectory,
     ) {
         let _timed = self.ops.time(13);
-        if offset == 0 && !self.shared.read_only() {
+        if offset == 0 && self.shared.takes_changes().is_ok() {
             self.shared.table().note_read(ino);
         }
         let handles = lock(&self.dir_handles);
@@ -1221,26 +1226,39 @@ impl Filesystem for ByeolFs {
         reply: ReplyWrite,
     ) {
         let _timed = self.ops.time(22);
-        if self.shared.read_only() {
-            reply.error(libc::EROFS);
-            return;
-        }
-        let mut table = self.shared.table();
         let from_cache = write_flags & fuser::consts::FUSE_WRITE_CACHE != 0;
-        let append = flags & libc::O_APPEND != 0 && !from_cache;
-        let written = match (append, table.is_shared()) {
+        let mut table = self.shared.table();
+        // With the kernel's writeback cache only the kernel knows where the file ends.
+        let append = flags & libc::O_APPEND != 0 && !self.writeback;
+        // What the kernel answered already is kept while it may still be saved.
+        let taken = match from_cache {
+            true if self.shared.read_only() => Err(libc::EROFS),
+            true => Ok(()),
+            false => self.shared.takes_changes(),
+        };
+        let written = taken.and_then(|()| match (append, table.is_shared()) {
             (true, true) => table.append(ino, data),
             // The kernel's offset is the size it last knew, before what another writer appended.
             (true, false) => table
                 .attr(ino)
                 .and_then(|attr| table.write(ino, attr.size, data)),
             (false, _) => table.write(ino, offset as u64, data),
-        };
+        });
         match written {
             Ok(()) => {
+                if self.writeback && !from_cache {
+                    table.touch(ino);
+                }
                 let file = (!from_cache).then_some(ino);
                 self.shared
                     .finish_write(table, file, reply, data.len() as u32)
+            }
+            // The program was told that this is written: its fsync or close fails instead, and the
+            // file is named as not saved.
+            Err(code) if from_cache && !self.shared.read_only() && table.attr(ino).is_ok() => {
+                drop(table);
+                self.shared.refuse_answered(ino, code);
+                reply.written(data.len() as u32);
             }
             Err(code) => reply.error(code),
         }
@@ -1267,17 +1285,6 @@ fn file_attr(attr: &Attr) -> FileAttr {
         rdev: 0,
         blksize: BLOCK_BYTES,
         flags: 0,
-    }
-}
-
-/// How the kernel handles a file opened with `flags`. Through its page cache it hands one write
-/// over in pieces, cut at a page boundary, and another mount's append can land in between, so a
-/// file opened with O_APPEND goes past that cache: a write of up to about 1 MiB is one request.
-/// With the writeback cache it turns appends into plain writes anyway.
-fn open_flags(flags: i32, writeback: bool) -> u32 {
-    match flags & libc::O_APPEND != 0 && !writeback {
-        true => FOPEN_DIRECT_IO,
-        false => FOPEN_KEEP_CACHE,
     }
 }
 
@@ -1484,12 +1491,22 @@ fn work(shared: &Shared, queue: &Mutex<Receiver<Job>>) {
             },
             Ok(Job::Sync {
                 durable,
+                handle,
                 ino,
                 reply,
-            }) => match shared.ship(durable) {
-                Ok(()) if !shared.table().dropped(ino) => reply.ok(),
-                _ => reply.error(libc::EIO),
-            },
+            }) => {
+                let shipped = shared.ship(durable);
+                let dropped = match durable {
+                    true => shared.table().dropped_unheard(ino, handle),
+                    false => shared.table().dropped(ino, handle),
+                };
+                match (shipped, dropped) {
+                    (_, Some(code)) => reply.error(code),
+                    (Ok(()), None) => reply.ok(),
+                    (Err(_), None) if shared.lost() => reply.error(libc::EIO),
+                    (Err(_), None) => reply.error(shared.no_answer()),
+                }
+            }
             Err(_) => return,
         }
     }

@@ -152,6 +152,7 @@ fn mount_and_admin_over_tls() {
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
+            rules: Vec::new(),
         },
     )
     .unwrap();
@@ -237,6 +238,7 @@ fn mount_and_admin_over_tls() {
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
+            rules: Vec::new(),
         },
     )
     .unwrap();

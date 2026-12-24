@@ -16,11 +16,12 @@ use super::table::{Body, Inode, LogOp, Refusal};
 use super::{Limits, Server, is_disk_id};
 use crate::identity::Credential;
 use crate::proto::{
-    Audience, Changed, Claims, DISK_GONE, DISK_REPLACED, FileLock, Ino, Kind, Lease,
+    Audience, Changed, Claims, DISK_GONE, DISK_REPLACED, DISK_TRASHED, FileLock, Ino, Kind, Lease,
     MAX_COMMIT_BYTES, MAX_FRAME_BYTES, MAX_READ_BYTES, Node, Op, REVOKED_FOR_GOOD, ROOT_INO,
-    Response, Usage, WriteMode, data_header, is_sub, parse_version, unix_now, verify_token,
+    Response, WriteMode, data_header, is_sub, parse_version, unix_now, verify_token,
 };
 use crate::server::identity;
+use crate::server::plain::KEYLESS;
 use crate::server::table::Table;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -83,6 +84,7 @@ enum Incoming<'a> {
         resume_at: Option<u64>,
         delegated: Vec<Ino>,
         mode: WriteMode,
+        rules: Vec<String>,
     },
     Tree,
     Read {
@@ -103,6 +105,7 @@ enum Incoming<'a> {
         flushed: u64,
         released: Vec<Ino>,
         holding: Vec<Ino>,
+        rules: Vec<String>,
     },
     Bye,
     Watch {
@@ -263,6 +266,9 @@ impl Session {
             flush,
             recalled,
             held,
+            usage,
+            frozen,
+            rules,
         } = pulled
         else {
             return pulled;
@@ -293,6 +299,9 @@ impl Session {
                 .into_iter()
                 .filter(|ino| table.inside(*ino, root))
                 .collect(),
+            usage: usage,
+            frozen: frozen,
+            rules: rules,
         }
     }
 
@@ -524,7 +533,7 @@ pub(super) fn cut_stuck(stream: &TcpStream, limits: &Limits) {
 /// Checks the token and client id of a new connection from `peer` and finds the disk it names.
 /// Only a mount token issued after the disk's latest revocation, that lives no longer than
 /// `--max-token-life`, from an address the disk allows, gets in; a one-use token only for the
-/// mount that used it first. On an immutable disk the token is read-only. `identity` is the disk
+/// mount that used it first. On a disk nobody may change the token is read-only. `identity` is the disk
 /// a mount that comes back had.
 async fn admit(
     server: &Server,
@@ -569,7 +578,7 @@ async fn admit(
             .ok_or_else(|| Refusal::new(libc::EINVAL, "a one-use token needs a session (sub)"))?;
         disk.consume(sub, client_id, claims.exp).await?;
     }
-    claims.write &= !access.immutable;
+    claims.write &= !access.immutable && !disk.keyless();
 
     Ok((disk, claims))
 }
@@ -647,9 +656,17 @@ async fn verify(
     }
     let Some(disk) = server.disk(&claims.disk).await? else {
         // Looked for once more, as an undelete may have come between the two looks.
-        let gone = !server.trashed(&claims.disk) && server.open_disk(&claims.disk).await?.is_none();
-        let code = if gone { DISK_GONE } else { libc::ENOENT };
-        return Err(Refusal::new(code, "no such disk"));
+        let trashed = server.trashed(&claims.disk);
+        return Err(match trashed {
+            true => Refusal::new(
+                DISK_TRASHED,
+                "the workspace was deleted and is in the trash",
+            ),
+            false if server.open_disk(&claims.disk).await?.is_none() => {
+                Refusal::new(DISK_GONE, "no such disk")
+            }
+            false => Refusal::new(libc::EAGAIN, "the disk was just undeleted, try again"),
+        });
     };
 
     Ok((disk, claims))
@@ -750,6 +767,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             flushed,
             released,
             holding,
+            rules,
         } => Ok(block_in_place(|| {
             let (client_id, connection) = (&session.client_id, session.connection);
             let disk = &session.disk;
@@ -758,7 +776,14 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             };
             let (released, holding) = (into(released), into(holding));
             let pulled = disk.pull(
-                client_id, connection, since, release, flushed, &released, &holding,
+                client_id,
+                connection,
+                since,
+                release,
+                flushed,
+                &released,
+                &holding,
+                (session.root, &rules),
             );
 
             session.confine_pulled(pulled)
@@ -1006,17 +1031,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 nodes: vec![node.map(|node| session.node_out(node))],
             })
         }
-        Incoming::Usage => {
-            let (bytes, inodes) = session.disk.usage();
-            let limits = session.disk.limits();
-
-            Ok(Response::Usage(Usage {
-                bytes: bytes,
-                inodes: inodes,
-                max_bytes: limits.bytes,
-                max_inodes: limits.inodes,
-            }))
-        }
+        Incoming::Usage => Ok(Response::Usage(session.disk.usage())),
     }
 }
 
@@ -1068,7 +1083,7 @@ async fn greet(
     peer: IpAddr,
 ) -> Result<Session, Refusal> {
     check_version(server, version)?;
-    let (token, client_id, identity, resume_at, delegated, mode) = match hello {
+    let (token, client_id, identity, resume_at, delegated, mode, rules) = match hello {
         Incoming::Hello {
             token,
             client_id,
@@ -1076,7 +1091,10 @@ async fn greet(
             resume_at,
             delegated,
             mode,
-        } => (token, client_id, identity, resume_at, delegated, mode),
+            rules,
+        } => (
+            token, client_id, identity, resume_at, delegated, mode, rules,
+        ),
         Incoming::Reader {
             token,
             client_id,
@@ -1113,15 +1131,26 @@ async fn greet(
     let (lease, client_id) = match claims.write {
         true => {
             let lease = disk
-                .join(&client_id, connection, resume_at, &delegated, mode)
+                .join(
+                    &client_id,
+                    connection,
+                    resume_at,
+                    &delegated,
+                    mode,
+                    (root, &rules),
+                )
                 .await?;
             (lease, client_id)
         }
         false => (Lease::ReadOnly, format!("ro:{client_id}")),
     };
     disk.arrive(&client_id);
-    let note = (claims.write && lease == Lease::ReadOnly && disk.exclusive().is_some())
-        .then(|| "another mount holds this disk exclusively: this mount is read-only".to_string());
+    let note = match disk.keyless() {
+        true if mode != WriteMode::ReadOnly => Some(KEYLESS.to_string()),
+        _ => (claims.write && lease == Lease::ReadOnly && disk.exclusive().is_some()).then(|| {
+            "another mount holds this disk exclusively: this mount is read-only".to_string()
+        }),
+    };
 
     Ok(Session {
         _slot: slot,
@@ -1591,6 +1620,9 @@ async fn talk(
         next_ino: table.next_ino,
         head_seq: head_seq,
         last_commit: session.disk.last_commit(&session.client_id),
+        usage: session.disk.usage(),
+        frozen: session.disk.immutable(),
+        rules: session.disk.rules(&table, session.root),
     };
     let warnings = [
         session.note.clone(),
@@ -2069,12 +2101,13 @@ mod tests {
             resume_at: Some(9),
             delegated: vec![3, 4],
             mode: WriteMode::Auto,
+            rules: Vec::new(),
         })
         .unwrap();
         assert!(matches!(
             decode(&hello).unwrap(),
-            Incoming::Hello { token, client_id, identity: Some(identity), resume_at: Some(9), delegated, mode: WriteMode::Auto }
-                if token == "t" && client_id == "c" && identity == "i" && delegated == [3, 4]
+            Incoming::Hello { token, client_id, identity: Some(identity), resume_at: Some(9), delegated, mode: WriteMode::Auto, rules }
+                if token == "t" && client_id == "c" && identity == "i" && delegated == [3, 4] && rules.is_empty()
         ));
         let pull = bincode::serialize(&Request::Pull {
             since: 7,
@@ -2082,6 +2115,7 @@ mod tests {
             flushed: 8,
             released: vec![5],
             holding: vec![6],
+            rules: vec!["*/".to_string()],
         })
         .unwrap();
         assert!(matches!(
@@ -2092,7 +2126,8 @@ mod tests {
                 flushed: 8,
                 released,
                 holding,
-            } if released == [5] && holding == [6]
+                rules,
+            } if released == [5] && holding == [6] && rules == ["*/"]
         ));
         let read = bincode::serialize(&Request::Read {
             ino: 4,
@@ -2215,6 +2250,7 @@ mod tests {
                 resume_at: None,
                 delegated: Vec::new(),
                 mode: WriteMode::Auto,
+                rules: Vec::new(),
             },
             Request::Tree,
             Request::Bye,

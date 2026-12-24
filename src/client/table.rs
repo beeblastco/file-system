@@ -9,8 +9,11 @@
 //! there "ahead" is kept back and shipped later, as under the whole lease.
 
 use crate::client::ranges::Ranges;
-use crate::proto::{Attr, Changed, Ino, Kind, MAX_READ_BYTES, Node, Op, Overwrite, ROOT_INO};
-use std::cell::Cell;
+use crate::proto::{
+    Attr, Changed, Ino, Kind, MAX_READ_BYTES, Node, Op, Overwrite, ROOT_INO, Usage,
+};
+use crate::server::exclude::Prefixes;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -65,6 +68,24 @@ pub enum Item {
         append: bool,
     },
     Meta(Op),
+    /// A rename that puts file `ino` in the place of another. The data of `ino` goes before it, and
+    /// without that data it must not happen: the file it replaces would be lost for nothing.
+    Over {
+        ino: Ino,
+        op: Op,
+    },
+}
+
+/// Why a file misses what was written to it, for its fsync and close.
+struct Dropped {
+    errno: Errno,
+    /// Open files with a handle below this one had it open then.
+    before: u64,
+    /// Someone heard of it: a file opened since is as good as any.
+    told: bool,
+    /// The table shows the file as the server has it again. Until then nothing is written to it, as
+    /// that would leave a hole where the dropped bytes were.
+    mended: bool,
 }
 
 /// A name that was looked up or made: the inode behind it and the generation the kernel must
@@ -154,8 +175,8 @@ pub struct Table {
     delegations: HashSet<Ino>,
     /// Inodes whose attributes or data changed since the last `take`.
     dirty: BTreeSet<Ino>,
-    /// Files whose unshipped changes a lost lease dropped, while the kernel holds them.
-    dropped: HashSet<Ino>,
+    /// Files whose changes the server does not have and never will, while the kernel holds them.
+    dropped: HashMap<Ino, Dropped>,
     /// Inodes made since the last `take`.
     fresh: Vec<Ino>,
     inodes: HashMap<Ino, Inode>,
@@ -174,9 +195,20 @@ pub struct Table {
     slab: Option<Arc<File>>,
     slab_end: u64,
     /// Namespace ops since the last `take`, in the order they happened. `None` was cancelled.
-    pending: Vec<Option<Op>>,
+    pending: Vec<Option<Item>>,
     /// Inode numbers `[next, end)` set aside for what this mount makes inside its delegations.
     pool: (Ino, Ino),
+    /// Files the kernel answered a write to that this table then had no room for, until told.
+    refused: BTreeMap<Ino, Errno>,
+    /// Directories nothing may be made at or below, and where the directories of this table are in
+    /// them, as far as it was asked: see `admits`.
+    rules: Option<Prefixes>,
+    ruled: RefCell<HashMap<Ino, Vec<usize>>>,
+    /// What the disk holds with every change of this mount, and the most it may hold. Only good to
+    /// refuse a change early: the server decides.
+    room: Usage,
+    /// The part of `room` that `take` has not handed over: bytes and inodes.
+    grown: (i64, i64),
     /// True in shared mode and on read-only mounts: the server is the truth.
     shared: bool,
     /// Inodes without a name that the kernel still holds.
@@ -285,7 +317,7 @@ impl Table {
             data_epoch: 0,
             delegations: HashSet::new(),
             dirty: BTreeSet::new(),
-            dropped: HashSet::new(),
+            dropped: HashMap::new(),
             fresh: Vec::new(),
             inodes: HashMap::with_capacity(nodes.len()),
             kernel_keeps_times: false,
@@ -295,6 +327,16 @@ impl Table {
             outdated: HashMap::new(),
             pending: Vec::new(),
             pool: (0, 0),
+            refused: BTreeMap::new(),
+            rules: None,
+            ruled: RefCell::default(),
+            room: Usage {
+                bytes: 0,
+                inodes: 0,
+                max_bytes: None,
+                max_inodes: None,
+            },
+            grown: (0, 0),
             shared: shared,
             slab: None,
             slab_end: 0,
@@ -378,7 +420,11 @@ impl Table {
         match (self.dir(parent)?.get(name).copied(), ino) {
             (Some(_), None) => return Err(libc::EEXIST),
             (Some(outdated), Some(_)) => drop(self.drop_link(outdated, false)),
-            (None, _) => {}
+            (None, None) => {
+                self.admits(parent, name, None, new.kind == Kind::Dir)?;
+                self.fits(0, 1)?;
+            }
+            (None, Some(_)) => {}
         }
         let ino = match ino {
             Some(ino) => ino,
@@ -421,7 +467,7 @@ impl Table {
         let mut created_at = None;
         if ahead {
             created_at = (new.kind != Kind::Dir).then_some(self.pending.len());
-            self.pending.push(Some(Op::Create {
+            self.pending.push(Some(Item::Meta(Op::Create {
                 parent: parent,
                 name: name.to_vec(),
                 ino: ino,
@@ -431,9 +477,10 @@ impl Table {
                 gid: new.gid,
                 target: new.target.map(<[u8]>::to_vec),
                 mtime_ns: now,
-            }));
+            })));
             self.fresh.push(ino);
         }
+        self.grow(0, 1, ahead);
         self.inodes.insert(
             ino,
             Inode {
@@ -506,7 +553,17 @@ impl Table {
                 name,
                 new_parent,
                 new_name,
-            }) => format!(
+            })
+            | Item::Over {
+                op:
+                    Op::Rename {
+                        parent,
+                        name,
+                        new_parent,
+                        new_name,
+                    },
+                ..
+            } => format!(
                 "rename {} to {}",
                 under(parent, name),
                 under(new_parent, new_name)
@@ -534,7 +591,43 @@ impl Table {
                 let name = String::from_utf8_lossy(name);
                 format!("extended attribute {name} of {}", self.path(*ino))
             }
+            Item::Over { ino, .. } => format!("rename of {}", self.path(*ino)),
         }
+    }
+
+    /// The files with changes `take` has not handed over, for a message.
+    pub fn unsent(&self) -> impl Iterator<Item = String> + '_ {
+        let pending = self.pending.iter().flatten();
+        let dirty = self.dirty.iter().filter(|ino| {
+            let inode = self.inodes.get(ino);
+            inode.is_some_and(|inode| inode.attr.kind != Kind::Dir && inode.attr.nlink > 0)
+        });
+
+        pending
+            .filter_map(|item| self.subject(item))
+            .chain(dirty.map(|ino| self.path(*ino)))
+    }
+
+    /// The file an unsent change is about, for a message. None for one that is no loss to name: the
+    /// file is gone here too, or only a directory's times changed.
+    pub fn subject(&self, item: &Item) -> Option<String> {
+        let ino = match item {
+            Item::Data { ino, .. }
+            | Item::Over { ino, .. }
+            | Item::Meta(
+                Op::Create { ino, .. }
+                | Op::Link { ino, .. }
+                | Op::SetAttr { ino, .. }
+                | Op::SetXattr { ino, .. }
+                | Op::RemoveXattr { ino, .. },
+            ) => *ino,
+            Item::Meta(Op::Accessed { .. }) => return None,
+            Item::Meta(_) => return Some(self.describe(item)),
+        };
+        let attr = &self.inodes.get(&ino)?.attr;
+        let times = attr.kind == Kind::Dir && matches!(item, Item::Meta(Op::SetAttr { .. }));
+
+        (attr.nlink > 0 && !times).then(|| self.path(ino))
     }
 
     /// The inode `name` names in directory `dir`, without a kernel reference. `NOT_LISTED`
@@ -548,9 +641,36 @@ impl Table {
         self.data_epoch
     }
 
-    /// True for a file whose unshipped changes a lost lease dropped.
-    pub fn dropped(&self, ino: Ino) -> bool {
-        self.dropped.contains(&ino)
+    /// What the close of a file gets that was open when its changes were dropped.
+    pub fn dropped(&mut self, ino: Ino, handle: u64) -> Option<Errno> {
+        let dropped = self.dropped.get_mut(&ino)?;
+        let hears = handle < dropped.before;
+        dropped.told |= hears;
+
+        hears.then_some(dropped.errno)
+    }
+
+    /// The same for an fsync, which also the first one to open the file since hears it from.
+    pub fn dropped_unheard(&mut self, ino: Ino, handle: u64) -> Option<Errno> {
+        let dropped = self.dropped.get_mut(&ino)?;
+        let hears = handle < dropped.before || !dropped.told;
+        dropped.told = true;
+
+        hears.then_some(dropped.errno)
+    }
+
+    /// Fails once for a rename of `name` over another file when the file misses what was written to
+    /// it and nobody heard of that yet: the one it would replace is whole.
+    pub fn may_replace(
+        &mut self,
+        (parent, name): (Ino, &[u8]),
+        (new_parent, new_name): (Ino, &[u8]),
+    ) -> Result<(), Errno> {
+        let ino = self.child(parent, name)?;
+        match self.names(new_parent, new_name) {
+            true => self.dropped_unheard(ino, u64::MAX).map_or(Ok(()), Err),
+            false => Ok(()),
+        }
     }
 
     /// The entries of a directory with `.` and `..` first, for one `opendir`.
@@ -818,7 +938,7 @@ impl Table {
         };
         inode.attr.ctime_ns = now_ns();
         if ahead {
-            self.pending.push(Some(match value {
+            self.pending.push(Some(Item::Meta(match value {
                 Some(value) => Op::SetXattr {
                     ino: ino,
                     name: name.to_vec(),
@@ -829,7 +949,7 @@ impl Table {
                     ino: ino,
                     name: name.to_vec(),
                 },
-            }));
+            })));
         }
 
         Ok(())
@@ -875,6 +995,9 @@ impl Table {
         if ahead && self.dir(parent)?.contains_key(name) {
             return Err(libc::EEXIST);
         }
+        if ahead {
+            self.admits(parent, name, None, false)?;
+        }
         let inode = self.inodes.get_mut(&ino).ok_or(libc::ENOENT)?;
         if inode.attr.kind == Kind::Dir {
             return Err(libc::EPERM);
@@ -891,11 +1014,11 @@ impl Table {
         self.touch_dir(parent, 0, ahead);
         if ahead {
             self.dirty.insert(ino);
-            self.pending.push(Some(Op::Link {
+            self.pending.push(Some(Item::Meta(Op::Link {
                 parent: parent,
                 name: name.to_vec(),
                 ino: ino,
-            }));
+            })));
         }
 
         Ok(found)
@@ -973,9 +1096,193 @@ impl Table {
             .is_ok_and(|entries| entries.contains_key(name))
     }
 
-    /// Notes the files whose unshipped changes a lost lease dropped.
+    /// Notes files whose changes were dropped for good: every fsync and close of them fails.
     pub fn note_dropped(&mut self, inos: impl Iterator<Item = Ino>) {
-        self.dropped.extend(inos);
+        for ino in inos {
+            self.drop_changes(ino, libc::EIO, u64::MAX, true);
+        }
+    }
+
+    /// Notes that the server refused changes of file `ino` with `errno`, while open files up to
+    /// handle `before` were there. `mend` ends it.
+    pub fn note_refused(&mut self, ino: Ino, errno: Errno, before: u64) {
+        self.drop_changes(ino, errno, before, false);
+    }
+
+    /// The table shows every file as the server has it again.
+    pub fn mend(&mut self) {
+        for dropped in self.dropped.values_mut() {
+            dropped.mended = true;
+        }
+    }
+
+    /// Notes that the kernel answered a write to `ino` that this table refuses with `errno`. It is
+    /// told as a loss with the next `take_refused`.
+    pub fn refuse_answered(&mut self, ino: Ino, errno: Errno, before: u64) {
+        self.drop_changes(ino, errno, before, true);
+        self.refused.insert(ino, errno);
+    }
+
+    /// The files `refuse_answered` noted, and what the kernel must forget: it shows them with bytes
+    /// that are nowhere.
+    pub fn take_refused(&mut self) -> (Vec<(Ino, Errno)>, Vec<Stale>) {
+        let refused: Vec<(Ino, Errno)> = std::mem::take(&mut self.refused).into_iter().collect();
+        let mut stale = Vec::new();
+        for (ino, _) in &refused {
+            let names = self.names_of(*ino);
+            if let Some(inode) = self.inodes.get_mut(ino) {
+                inode.generation += 1;
+            }
+            stale.push(Stale::Data(*ino));
+            stale.extend(names.into_iter().map(|(dir, name)| Stale::Entry(dir, name)));
+        }
+
+        (refused, stale)
+    }
+
+    fn drop_changes(&mut self, ino: Ino, errno: Errno, before: u64, mended: bool) {
+        let dropped = Dropped {
+            errno: errno,
+            before: before,
+            told: false,
+            mended: mended,
+        };
+        self.dropped.insert(ino, dropped);
+    }
+
+    /// Takes in what the server says the disk holds. `sent` says that it has everything `take`
+    /// handed over; the size is not taken otherwise, as it would count part of that twice.
+    pub fn note_usage(&mut self, usage: Usage, sent: bool) {
+        let (bytes, inodes) = match sent {
+            true => (
+                usage.bytes.saturating_add_signed(self.grown.0),
+                usage.inodes.saturating_add_signed(self.grown.1),
+            ),
+            false => (self.room.bytes, self.room.inodes),
+        };
+        self.room = Usage {
+            bytes: bytes,
+            inodes: inodes,
+            ..usage
+        };
+    }
+
+    /// Sets the patterns of directories that belong to another disk: the server refuses a change
+    /// there, so a table that works ahead does too.
+    pub fn set_rules(&mut self, patterns: &[String]) {
+        self.rules = (!patterns.is_empty()).then(|| Prefixes::new(&[], patterns));
+        self.ruled.borrow_mut().clear();
+    }
+
+    /// Refuses with EACCES the name `name` in directory `parent` at or below a directory of the
+    /// rules, as `Placed` does on the server: an empty directory may be made there, and `moved`, which
+    /// gets the name, may bring none with entries into such a place.
+    fn admits(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        moved: Option<Ino>,
+        empty_dir: bool,
+    ) -> Result<(), Errno> {
+        let Some(rules) = &self.rules else {
+            return Ok(());
+        };
+        let nodes = self.ruled_at(rules, parent)?;
+        if rules.ends(&nodes) {
+            return Err(libc::EACCES);
+        }
+        let nodes = rules.step(&nodes, name);
+        if rules.ends(&nodes) && !empty_dir {
+            return Err(libc::EACCES);
+        }
+        let brought = moved.filter(|_| !nodes.is_empty());
+
+        brought.map_or(Ok(()), |ino| self.admits_below(rules, ino, &nodes))
+    }
+
+    /// The part of `admits` for what lies in `ino` once it is at `nodes`.
+    fn admits_below(&self, rules: &Prefixes, ino: Ino, nodes: &[usize]) -> Result<(), Errno> {
+        let entries = match self.dir(ino) {
+            Err(libc::ENOTDIR) => return Ok(()),
+            entries => entries?,
+        };
+        for (name, child) in entries {
+            let nodes = rules.step(nodes, name);
+            if nodes.is_empty() {
+                continue;
+            }
+            if !self.inodes.contains_key(child) {
+                self.lacking.set(Some(ino));
+                return Err(NOT_LISTED);
+            }
+            if rules.ends(&nodes) {
+                match self.dir(*child) {
+                    Ok(entries) if entries.is_empty() => {}
+                    Err(NOT_LISTED) => return Err(NOT_LISTED),
+                    _ => return Err(libc::EACCES),
+                }
+            } else {
+                self.admits_below(rules, *child, &nodes)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Where directory `dir` is in the rules. At one that ends a rule, or below, all are the same.
+    fn ruled_at(&self, rules: &Prefixes, dir: Ino) -> Result<Vec<usize>, Errno> {
+        if dir == ROOT_INO {
+            return Ok(vec![0]);
+        }
+        if let Some(nodes) = self.ruled.borrow().get(&dir) {
+            return Ok(nodes.clone());
+        }
+        let up = match self.inodes.get(&dir).map(|inode| &inode.body) {
+            Some(Body::Dir { parent, .. }) => *parent,
+            _ => return Err(libc::ENOTDIR),
+        };
+        let above = self.ruled_at(rules, up)?;
+        let nodes = match above.is_empty() || rules.ends(&above) {
+            true => above,
+            false => {
+                let mut entries = self.dir(up)?.iter();
+                let named = entries.find(|(_, child)| **child == dir);
+                let (name, _) = named.ok_or(libc::ENOENT)?;
+                rules.step(&above, name)
+            }
+        };
+        self.ruled.borrow_mut().insert(dir, nodes.clone());
+
+        Ok(nodes)
+    }
+
+    /// Fails when the disk has no room for `bytes` and `inodes` more, as far as this table knows.
+    /// What takes no more room always fits.
+    fn fits(&self, bytes: i64, inodes: i64) -> Result<(), Errno> {
+        let over = |held: u64, more: i64, max: Option<u64>| {
+            more > 0 && max.is_some_and(|max| held.saturating_add_signed(more) > max)
+        };
+        match over(self.room.bytes, bytes, self.room.max_bytes)
+            || over(self.room.inodes, inodes, self.room.max_inodes)
+        {
+            true => Err(libc::EDQUOT),
+            false => Ok(()),
+        }
+    }
+
+    /// Counts a change of this mount. `ahead` says that the server has not heard of it.
+    fn grow(&mut self, bytes: i64, inodes: i64, ahead: bool) {
+        self.room.bytes = self.room.bytes.saturating_add_signed(bytes);
+        self.room.inodes = self.room.inodes.saturating_add_signed(inodes);
+        if ahead {
+            self.grown.0 += bytes;
+            self.grown.1 += inodes;
+        }
+    }
+
+    /// True when the disk has less than `bytes` left.
+    pub fn tight(&self, bytes: i64) -> bool {
+        self.fits(bytes, 0).is_err()
     }
 
     /// True when this mount alone changes the names of `ino`: a directory inside one of its
@@ -1222,6 +1529,10 @@ impl Table {
         check_name(new_name)?;
         let ino = *self.dir(parent)?.get(name).ok_or(libc::ENOENT)?;
         let is_dir = self.inodes.get(&ino).ok_or(libc::ENOENT)?.attr.kind == Kind::Dir;
+        if ahead {
+            self.admits(new_parent, new_name, Some(ino), false)?;
+        }
+        let replaces = self.names(new_parent, new_name);
         if let Some(&replaced) = self.dir(new_parent)?.get(new_name) {
             if no_replace {
                 return Err(libc::EEXIST);
@@ -1245,12 +1556,17 @@ impl Table {
         self.touch_dir(parent, if is_dir { -1 } else { 0 }, ahead);
         self.touch_dir(new_parent, if is_dir { 1 } else { 0 }, ahead);
         self.moved(ino, new_parent);
+        self.ruled.borrow_mut().clear();
         if ahead {
-            self.pending.push(Some(Op::Rename {
+            let op = Op::Rename {
                 parent: parent,
                 name: name.to_vec(),
                 new_parent: new_parent,
                 new_name: new_name.to_vec(),
+            };
+            self.pending.push(Some(match replaces && !is_dir {
+                true => Item::Over { ino: ino, op: op },
+                false => Item::Meta(op),
             }));
         }
 
@@ -1271,6 +1587,11 @@ impl Table {
         if first == second {
             return Ok(());
         }
+        if ahead {
+            self.admits(parent, name, Some(second), false)?;
+            self.admits(new_parent, new_name, Some(first), false)?;
+        }
+        self.ruled.borrow_mut().clear();
         let is_dir = |table: &Table, ino: Ino| {
             table
                 .inodes
@@ -1285,12 +1606,12 @@ impl Table {
         self.moved(first, new_parent);
         self.moved(second, parent);
         if ahead {
-            self.pending.push(Some(Op::Exchange {
+            self.pending.push(Some(Item::Meta(Op::Exchange {
                 parent: parent,
                 name: name.to_vec(),
                 new_parent: new_parent,
                 new_name: new_name.to_vec(),
-            }));
+            })));
         }
 
         Ok(())
@@ -1337,10 +1658,18 @@ impl Table {
 
     /// Hands over everything that changed since the last call, in an order the server can
     /// apply, and how many data bytes that is. In shared mode that is file data and file times
-    /// only: everything else of an inode is the server's to say.
+    /// only: everything else of an inode is the server's to say. The data of a file goes before a
+    /// rename that puts it in the place of another, and after every other change of a name.
     pub fn take(&mut self) -> (Vec<Item>, u64) {
-        let whole = !self.shared;
-        let mut items: Vec<Item> = self.pending.drain(..).flatten().map(Item::Meta).collect();
+        let mut items = Vec::with_capacity(self.pending.len());
+        for item in std::mem::take(&mut self.pending).into_iter().flatten() {
+            if let Item::Over { ino, .. } = &item
+                && self.dirty.remove(ino)
+            {
+                self.take_changed(*ino, &mut items);
+            }
+            items.push(item);
+        }
         for ino in self.fresh.drain(..) {
             if let Some(inode) = self.inodes.get_mut(&ino) {
                 inode.created_at = None;
@@ -1356,56 +1685,64 @@ impl Table {
             }
         }
         for ino in std::mem::take(&mut self.dirty) {
-            let Some(inode) = self.inodes.get_mut(&ino) else {
-                continue;
-            };
-            if inode.attr.nlink == 0 {
-                continue;
-            }
-            let mut size = None;
-            if let Body::File(file) = &mut inode.body {
-                size = Some(inode.attr.size);
-                if let Some(cut) = file.truncated_to.take() {
-                    items.push(Item::Meta(set_size(ino, cut)));
-                }
-                for (start, end) in file.appends.drain(..) {
-                    file.dirty.remove(start, end);
-                    self.last_item += 1;
-                    file.sending.push((self.last_item, start, end));
-                    items.push(Item::Data {
-                        id: self.last_item,
-                        ino: ino,
-                        slab: None,
-                        start: start,
-                        end: end,
-                        append: true,
-                    });
-                }
-                for (start, end) in file.dirty.take() {
-                    self.last_item += 1;
-                    file.sending.push((self.last_item, start, end));
-                    items.push(Item::Data {
-                        id: self.last_item,
-                        ino: ino,
-                        slab: file.slab_at,
-                        start: start,
-                        end: end,
-                        append: false,
-                    });
-                }
-            }
-            items.push(Item::Meta(Op::SetAttr {
-                ino: ino,
-                mode: whole.then_some(inode.attr.mode),
-                uid: whole.then_some(inode.attr.uid),
-                gid: whole.then_some(inode.attr.gid),
-                size: size.filter(|_| whole),
-                atime_ns: Some(inode.attr.atime_ns),
-                mtime_ns: Some(inode.attr.mtime_ns),
-            }));
+            self.take_changed(ino, &mut items);
         }
+        self.grown = (0, 0);
 
         (items, std::mem::take(&mut self.unshipped_bytes))
+    }
+
+    /// Hands over the data and attributes of one inode.
+    fn take_changed(&mut self, ino: Ino, items: &mut Vec<Item>) {
+        let whole = !self.shared;
+        let Some(inode) = self
+            .inodes
+            .get_mut(&ino)
+            .filter(|inode| inode.attr.nlink > 0)
+        else {
+            return;
+        };
+        let mut size = None;
+        if let Body::File(file) = &mut inode.body {
+            size = Some(inode.attr.size);
+            if let Some(cut) = file.truncated_to.take() {
+                items.push(Item::Meta(set_size(ino, cut)));
+            }
+            for (start, end) in file.appends.drain(..) {
+                file.dirty.remove(start, end);
+                self.last_item += 1;
+                file.sending.push((self.last_item, start, end));
+                items.push(Item::Data {
+                    id: self.last_item,
+                    ino: ino,
+                    slab: None,
+                    start: start,
+                    end: end,
+                    append: true,
+                });
+            }
+            for (start, end) in file.dirty.take() {
+                self.last_item += 1;
+                file.sending.push((self.last_item, start, end));
+                items.push(Item::Data {
+                    id: self.last_item,
+                    ino: ino,
+                    slab: file.slab_at,
+                    start: start,
+                    end: end,
+                    append: false,
+                });
+            }
+        }
+        items.push(Item::Meta(Op::SetAttr {
+            ino: ino,
+            mode: whole.then_some(inode.attr.mode),
+            uid: whole.then_some(inode.attr.uid),
+            gid: whole.then_some(inode.attr.gid),
+            size: size.filter(|_| whole),
+            atime_ns: Some(inode.attr.atime_ns),
+            mtime_ns: Some(inode.attr.mtime_ns),
+        }));
     }
 
     /// The server has the bytes of item `id` of file `ino` up to `end`, or the item was dropped:
@@ -1519,10 +1856,10 @@ impl Table {
         self.dir_mut(parent)?.remove(name);
         self.touch_dir(parent, if dir { -1 } else { 0 }, ahead);
         if !self.drop_link(ino, ahead) && ahead {
-            self.pending.push(Some(Op::Unlink {
+            self.pending.push(Some(Item::Meta(Op::Unlink {
                 parent: parent,
                 name: name.to_vec(),
-            }));
+            })));
         }
 
         Ok(())
@@ -1540,7 +1877,7 @@ impl Table {
 
     /// True when the next `take` hands over more than access times.
     pub fn has_unshipped(&self) -> bool {
-        !self.dirty.is_empty() || !self.pending.is_empty()
+        !self.dirty.is_empty() || !self.pending.is_empty() || !self.refused.is_empty()
     }
 
     pub fn unshipped_bytes(&self) -> u64 {
@@ -1587,9 +1924,25 @@ impl Table {
         vec![Stale::Data(ino)]
     }
 
+    /// Notes that file `ino` was written now, for a write that went past the kernel's cache.
+    pub fn touch(&mut self, ino: Ino) {
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.attr.mtime_ns = now_ns();
+            inode.attr.ctime_ns = inode.attr.mtime_ns;
+        }
+    }
+
     pub fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let end = offset + data.len() as u64;
-        let size = self.live(ino)?.attr.size;
+        let Attr { size, nlink, .. } = self.live(ino)?.attr;
+        if let Some(dropped) = self.dropped.get(&ino).filter(|dropped| !dropped.mended) {
+            return Err(dropped.errno);
+        }
+        let more = match nlink {
+            0 => 0,
+            _ => end.saturating_sub(size) as i64,
+        };
+        self.fits(more, 0)?;
         let file = self.file(ino)?;
         let untouched = size == 0 && offset == 0 && !file.has_cache_file && file.slab_at.is_none();
         if untouched && data.len() <= SLAB_MAX_BYTES && self.slab_end < SLAB_LIMIT_BYTES {
@@ -1611,7 +1964,7 @@ impl Table {
             inode.attr.mtime_ns = now;
             inode.attr.ctime_ns = now;
         }
-        let nlink = inode.attr.nlink;
+        self.grow(more, 0, true);
         let file = self.file(ino)?;
         let added = file.present.insert(size.min(offset), end);
         self.cached += added;
@@ -1633,6 +1986,7 @@ impl Table {
             Err(_) => return true,
         };
         let mut complete = true;
+        self.ruled.borrow_mut().clear();
         for child in children {
             match self.inodes.get_mut(&child).map(|inode| &mut inode.body) {
                 Some(Body::Dir { parent, .. }) => *parent = dir,
@@ -1873,12 +2227,17 @@ impl Table {
         }
         let cancelled = inode.created_at.take();
         let lookups = inode.lookups;
+        let held = match inode.attr.kind {
+            Kind::File => inode.attr.size as i64,
+            _ => 0,
+        };
         if let Body::File(file) = &mut inode.body {
             self.unshipped_bytes -= file.dirty.total();
             file.dirty.clear();
             file.truncated_to = None;
         }
         self.dirty.remove(&ino);
+        self.grow(-held, -1, ahead);
         if let Some(index) = cancelled {
             self.pending[index] = None;
         }
@@ -1901,7 +2260,7 @@ impl Table {
 
     /// Copies a file out of the slab into its own cache file, before it is changed in place.
     fn leave_slab(&mut self, ino: Ino) -> Result<(), Errno> {
-        let Some(at) = self.file(ino)?.slab_at.take() else {
+        let Some(at) = self.file(ino)?.slab_at else {
             return Ok(());
         };
         let size = self.inodes.get(&ino).ok_or(libc::ENOENT)?.attr.size;
@@ -1912,7 +2271,13 @@ impl Table {
             .read_exact_at(&mut data, at)
             .map_err(errno)?;
 
-        self.cache_file(ino)?.write_all_at(&data, 0).map_err(errno)
+        // Only a whole copy takes its place: the cache may be full.
+        self.cache_file(ino)?
+            .write_all_at(&data, 0)
+            .map_err(errno)?;
+        self.file(ino)?.slab_at = None;
+
+        Ok(())
     }
 
     /// The inode a kernel request names. ESTALE while the kernel's inode for this number is
@@ -2066,8 +2431,25 @@ impl Table {
 
     /// Sets the size of a file. With `ahead` a cut is kept back to be shipped.
     fn resize(&mut self, ino: Ino, size: u64, ahead: bool) -> Result<(), Errno> {
-        let old = self.inodes.get(&ino).ok_or(libc::ENOENT)?.attr.size;
+        let Attr {
+            size: old, nlink, ..
+        } = self.inodes.get(&ino).ok_or(libc::ENOENT)?.attr;
+        let more = match nlink {
+            0 => 0,
+            _ => size as i64 - old as i64,
+        };
+        if ahead {
+            self.fits(more, 0)?;
+        }
         if size == 0 {
+            // What is written from here on is a whole file again.
+            if self
+                .dropped
+                .get(&ino)
+                .is_some_and(|dropped| dropped.mended && dropped.errno != libc::EIO)
+            {
+                self.dropped.remove(&ino);
+            }
             self.file(ino)?.slab_at = None;
         } else if size != old {
             self.leave_slab(ino)?;
@@ -2094,6 +2476,7 @@ impl Table {
         if let Some(inode) = self.inodes.get_mut(&ino) {
             inode.attr.size = size;
         }
+        self.grow(more, 0, ahead);
 
         Ok(())
     }
@@ -2270,7 +2653,7 @@ mod tests {
         items
             .iter()
             .filter_map(|item| match item {
-                Item::Meta(op) => Some(op),
+                Item::Meta(op) | Item::Over { op, .. } => Some(op),
                 Item::Data { .. } => None,
             })
             .collect()
@@ -2547,10 +2930,119 @@ mod tests {
                 Item::Data {
                     start, end, append, ..
                 } => Some((*start, *end, *append)),
-                Item::Meta(_) => None,
+                Item::Meta(_) | Item::Over { .. } => None,
             })
             .collect();
         assert_eq!(data, vec![(0, 100, false)]);
+        std::fs::remove_dir_all(&table.cache_dir).unwrap();
+    }
+
+    /// The data of a file goes before the rename that puts it over another one, in one hand-over and
+    /// across two, so a refusal of the data can stop the rename.
+    #[test]
+    fn data_goes_before_the_rename_over_another_file() {
+        let mut table = table("over");
+        let old = table.create(ROOT_INO, b"f", &file(), None).unwrap().attr;
+        let new = table.create(ROOT_INO, b"f.new", &file(), None).unwrap();
+        let (new, other) = (new.attr.ino, table.create(ROOT_INO, b"o", &file(), None));
+        table.write(new, 0, &[1u8; 10]).unwrap();
+        table.write(other.unwrap().attr.ino, 0, &[1u8; 10]).unwrap();
+        let rename = |table: &mut Table| table.rename(1, b"f.new", 1, b"f", false, true);
+        rename(&mut table).unwrap();
+        let (items, _) = table.take();
+        let data = items
+            .iter()
+            .position(|item| matches!(item, Item::Data { ino, .. } if *ino == new));
+        let over = items
+            .iter()
+            .position(|item| matches!(item, Item::Over { ino, .. } if *ino == new));
+        assert!(data.unwrap() < over.unwrap(), "{items:?}");
+        assert!(table.attr(old.ino).unwrap().nlink == 0);
+        std::fs::remove_dir_all(&table.cache_dir).unwrap();
+    }
+
+    /// The table refuses what does not fit, counts its own changes and what the server says once,
+    /// and lets everything pass that takes no more room.
+    #[test]
+    fn a_full_disk_is_known_ahead() {
+        let mut table = table("room");
+        let usage = |bytes, inodes| Usage {
+            bytes: bytes,
+            inodes: inodes,
+            max_bytes: Some(100),
+            max_inodes: Some(3),
+        };
+        table.note_usage(usage(40, 1), true);
+        let a = table
+            .create(ROOT_INO, b"a", &file(), None)
+            .unwrap()
+            .attr
+            .ino;
+        table.write(a, 0, &[1u8; 60]).unwrap();
+        assert_eq!(table.write(a, 60, &[1u8; 1]), Err(libc::EDQUOT));
+        table.write(a, 10, &[2u8; 50]).unwrap();
+        // Handed over and not counted by the server yet, then counted by it.
+        table.note_usage(usage(40, 1), true);
+        assert_eq!(table.write(a, 60, &[1u8; 1]), Err(libc::EDQUOT));
+        table.take();
+        assert_eq!(table.write(a, 60, &[1u8; 1]), Err(libc::EDQUOT));
+        table.note_usage(usage(100, 2), true);
+        let cut = Change {
+            size: Some(20),
+            ..Change::default()
+        };
+        table.set_attr(a, &cut, false).unwrap();
+        table.write(a, 20, &[1u8; 40]).unwrap();
+        assert_eq!(table.write(a, 60, &[1u8; 1]), Err(libc::EDQUOT));
+        let b = table
+            .create(ROOT_INO, b"b", &file(), None)
+            .unwrap()
+            .attr
+            .ino;
+        assert_eq!(
+            table.create(ROOT_INO, b"c", &file(), None),
+            Err(libc::EDQUOT)
+        );
+        table.unlink(ROOT_INO, b"a", false, true).unwrap();
+        table.create(ROOT_INO, b"c", &file(), None).unwrap();
+        table.write(b, 0, &[1u8; 60]).unwrap();
+        // An open file without a name takes no room.
+        table.write(a, 0, &[1u8; 90]).unwrap();
+        // A limit that goes down below what is there refuses only more.
+        table.take();
+        table.note_usage(
+            Usage {
+                max_bytes: Some(50),
+                ..usage(100, 3)
+            },
+            true,
+        );
+        assert_eq!(table.write(b, 60, &[1u8; 1]), Err(libc::EDQUOT));
+        table.write(b, 0, &[2u8; 60]).unwrap();
+        std::fs::remove_dir_all(&table.cache_dir).unwrap();
+    }
+
+    /// A small file whose copy out of the slab fails, as in a full cache, keeps its bytes.
+    #[test]
+    fn a_failed_copy_out_of_the_slab_keeps_the_bytes() {
+        let mut table = table("slab-copy");
+        let ino = table
+            .create(ROOT_INO, b"a", &file(), None)
+            .unwrap()
+            .attr
+            .ino;
+        table.write(ino, 0, b"answered").unwrap();
+        // Stands in for a full cache: the file of its own cannot be made.
+        let bucket = table.cache_path(ino).parent().unwrap().to_path_buf();
+        std::fs::remove_dir(&bucket).unwrap();
+        assert!(table.write(ino, 8, b" more").is_err());
+        assert_eq!(table.read_local(ino, 0, 8).unwrap().unwrap(), b"answered");
+        std::fs::create_dir(&bucket).unwrap();
+        table.write(ino, 8, b" more").unwrap();
+        assert_eq!(
+            table.read_local(ino, 0, 13).unwrap().unwrap(),
+            b"answered more"
+        );
         std::fs::remove_dir_all(&table.cache_dir).unwrap();
     }
 
@@ -2584,7 +3076,7 @@ mod tests {
             let new = data(table.take().0);
             let sent = |table: &mut Table, item: &Item| match item {
                 Item::Data { id, end, .. } => table.sent(ino, *id, *end),
-                Item::Meta(_) => panic!("no data"),
+                _ => panic!("no data"),
             };
             sent(&mut table, &old);
             table.forget_cached();
@@ -2869,6 +3361,7 @@ mod tests {
         assert!(items.iter().all(|item| match item {
             Item::Data { ino, .. } => *ino == kept,
             Item::Meta(op) => matches!(op, Op::SetAttr { ino, .. } if *ino == kept),
+            Item::Over { .. } => false,
         }));
         assert!(!items.is_empty());
         std::fs::remove_dir_all(&table.cache_dir).unwrap();

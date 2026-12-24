@@ -188,7 +188,8 @@ pub enum Request {
     /// `resume_at` is sent by a client that reconnects while it holds the whole lease, or the
     /// delegations in `delegated`: the seq its copy of the disk stands at. It gets back what it
     /// held when the server still knows it as that writer or nobody else changed the disk since,
-    /// and `Lease::ReadOnly` otherwise. `mode` is how it asks to write.
+    /// and `Lease::ReadOnly` otherwise. `mode` is how it asks to write. `rules` are the ones its
+    /// `Welcome` or latest `Pulled` told: a mount that worked ahead by others gets nothing back.
     Hello {
         token: String,
         client_id: String,
@@ -198,6 +199,7 @@ pub enum Request {
         resume_at: Option<u64>,
         delegated: Vec<Ino>,
         mode: WriteMode,
+        rules: Vec<String>,
     },
     /// Full metadata of the disk.
     Tree,
@@ -223,13 +225,15 @@ pub enum Request {
     /// flush the caller answered: everything it had before it was asked is committed.
     /// `released` gives up delegations, after everything made inside them is committed.
     /// `holding` lists the removed files the caller's kernel still holds open or mapped: the
-    /// server keeps them readable until no mount holds them.
+    /// server keeps them readable until no mount holds them. `rules` are the ones the caller keeps
+    /// to: nobody works ahead of the server while a writer has yet to say the ones in force.
     Pull {
         since: u64,
         release: bool,
         flushed: u64,
         released: Vec<Ino>,
         holding: Vec<Ino>,
+        rules: Vec<String>,
     },
     Bye,
     /// Opens a notification connection instead of `Hello`, with the same token and client id
@@ -316,7 +320,8 @@ pub struct FileLock {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Response {
     /// `last_commit` is the highest commit id the server applied for this `client_id`, 0 for none.
-    /// `identity` tells the disk from every other that has or had its id.
+    /// `identity` tells the disk from every other that has or had its id. `usage`, `frozen` and
+    /// `rules` are as in `Pulled`.
     Welcome {
         disk: String,
         identity: String,
@@ -324,6 +329,9 @@ pub enum Response {
         next_ino: Ino,
         head_seq: u64,
         last_commit: u64,
+        usage: Usage,
+        frozen: bool,
+        rules: Vec<String>,
     },
     /// `head_seq` is the seq the nodes were read at. A client whose tree stood before the
     /// `restored` one takes the nodes in as a restore.
@@ -357,7 +365,11 @@ pub enum Response {
     /// snapshot waits for it. `recalled` lists delegations of the caller that someone else
     /// waits for: it commits what it made inside them and releases them. `held` lists the files
     /// another writer is replacing on a condition: until a later answer leaves one out, and for
-    /// at most `HOLD`, the caller answers no write to it, before it ships for `flush`.
+    /// at most `HOLD`, the caller answers no write to it, before it ships for `flush`. `usage` is
+    /// what the disk holds at `head_seq`, so a mount can refuse a write that would not fit. While
+    /// the disk is `frozen` (immutable) nobody has a lease; a writer joins again once it is not.
+    /// `rules` are patterns of directories nothing may be made at or below (`exclude_patterns`), from
+    /// the mount's root: one that works ahead refuses such a change itself.
     Pulled {
         head_seq: u64,
         lease: Lease,
@@ -367,6 +379,9 @@ pub enum Response {
         flush: Option<u64>,
         recalled: Vec<Ino>,
         held: Vec<Ino>,
+        usage: Usage,
+        frozen: bool,
+        rules: Vec<String>,
     },
     /// `code` is a Linux errno. `EKEYEXPIRED` may come unasked: the token of the connection
     /// expired, and the server closes it.
@@ -475,6 +490,8 @@ pub struct Claims {
 /// where a server that does not look for it ignores it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The answer to a `Hello` with a good token for a disk that is in the trash.
+pub const DISK_TRASHED: i32 = libc::ENOMEDIUM;
 /// Answers to a `Hello` with a good token that no later one changes: its disk is not in the
 /// store, nor in the trash, or its session is revoked.
 pub const DISK_GONE: i32 = libc::EIDRM;

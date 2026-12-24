@@ -22,7 +22,7 @@
 //! server's own upload for a newer edit than the ones made since.
 
 use super::disk::{self, Change, Disk, FileView, Shared};
-use super::exclude::{Placed, Prefixes};
+use super::exclude::{Placed, Prefixes, is_pattern};
 use super::extent::{BUCKET, Extent, ExtentMap};
 use super::store;
 use super::table::{self, Body, LogOp, Owner, Place, PlainOp, Refusal, Source, Stored, Table};
@@ -47,7 +47,7 @@ use object_store::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
 use std::io::Write;
@@ -92,6 +92,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The smallest part of a multipart upload; larger files get larger parts, see `part_bytes`.
 const PART_BYTES: usize = 16 << 20;
 const PROBES_AT_ONCE: usize = 32;
+const MAX_EXCLUDE_PATTERNS: usize = 16;
+/// Why a disk whose bucket has no credentials takes no change.
+pub const KEYLESS: &str = "the bucket was given without credentials: the disk is read-only";
 /// After a change the mirror waits this long, so that a burst of commits makes one round.
 const SETTLE: Duration = Duration::from_secs(1);
 const SINGLE_PUT_BYTES: u64 = 64 << 20;
@@ -102,7 +105,8 @@ const UPLOAD_BUFFER_BYTES: u64 = 64 << 20;
 /// Where a plain disk's bucket is: `store` is `s3://bucket/prefix`, `gs://bucket/prefix`,
 /// `az://account/container/prefix`, or `file:///abs/path` for tests. Kept in the disk's data
 /// dir; credentials never are. `exclude` holds key prefixes below `store`, each ending in `/`,
-/// that belong to someone else: the disk neither sees nor writes keys there. `anonymous` reads
+/// that belong to someone else: the disk neither sees nor writes keys there. `exclude_patterns`
+/// says the same by name, for prefixes that are not known yet (`exclude.rs`). `anonymous` reads
 /// a public bucket with no credentials and refuses every change. `bucket_region` is the region
 /// an `s3://` bucket answered at create when `region` was left out.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -112,10 +116,19 @@ pub struct Config {
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_patterns: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anonymous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_region: Option<String>,
+}
+
+impl Config {
+    /// What the disk keeps out of.
+    fn prefixes(&self) -> Prefixes {
+        Prefixes::new(&self.exclude, &self.exclude_patterns)
+    }
 }
 
 /// Keys for a plain disk's bucket as Broods sends them. `s3://` takes an access key, as a rule
@@ -165,6 +178,8 @@ pub struct Plain {
     skipped: Mutex<HashSet<String>>,
     /// Keys the latest listing found that the tree cannot take, with why.
     not_imported: Mutex<BTreeMap<String, String>>,
+    /// The directories with keys that only a pattern hid from the latest listing.
+    hidden: Mutex<Hidden>,
     /// The source of a managed disk's import (`import.rs`), not a plain disk's own bucket.
     import: bool,
 }
@@ -251,6 +266,13 @@ pub struct Reach {
     pub private: bool,
 }
 
+/// Directories a pattern hides, each ending in `/`: the first `MAX_LISTED` and how many there are.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Hidden {
+    pub hidden: Vec<String>,
+    pub hidden_count: usize,
+}
+
 /// What a disk's status says about its bucket. `credentials` is `valid`, `expired`, `missing` or,
 /// when the bucket answered 401 or 403 to its latest request, `rejected`; `pending` counts the objects that are behind the tree. `not_mirrored` are names
 /// on the disk that cannot be object keys, which stay on the disk only; `not_imported` are keys
@@ -262,6 +284,7 @@ pub struct Status {
     pub region: Option<String>,
     pub endpoint: Option<String>,
     pub exclude: Vec<String>,
+    pub exclude_patterns: Vec<String>,
     pub anonymous: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bucket_region: Option<String>,
@@ -271,6 +294,8 @@ pub struct Status {
     pub not_mirrored_count: usize,
     pub not_imported: Vec<Skipped>,
     pub not_imported_count: usize,
+    #[serde(flatten)]
+    pub hidden: Hidden,
 }
 
 /// A key that cannot go between the tree and the bucket, and why. A name that is not UTF-8
@@ -441,8 +466,11 @@ impl Plain {
         let mut trial = table.clone();
         for op in ops {
             placed.check(&trial, op)?;
+            let before = placed.moves(op).then(|| trial.clone());
             trial.apply(op, &place)?;
-            placed.follow(op, &trial)?;
+            if let Some(before) = before {
+                placed.follow(op, &before, &trial)?;
+            }
         }
 
         Ok(Some(placed))
@@ -490,10 +518,12 @@ impl Plain {
         Plain::build(shared, config, PathBuf::new(), true)
     }
 
-    /// Leaves the key prefixes in `exclude` out of an import that has not listed its bucket yet.
-    pub fn exclude_from_import(&self, exclude: &[String]) {
-        *lock(&self.prefixes) = Arc::new(Prefixes::new(exclude));
-        lock(&self.config).exclude = exclude.to_vec();
+    /// Leaves what `asked` excludes out of an import that has not listed its bucket yet.
+    pub fn exclude_from_import(&self, asked: &Config) {
+        *lock(&self.prefixes) = Arc::new(asked.prefixes());
+        let mut config = lock(&self.config);
+        config.exclude = asked.exclude.clone();
+        config.exclude_patterns = asked.exclude_patterns.clone();
     }
 
     /// Lists the bucket once for an import into `disk`, and changes nothing. A file without an
@@ -584,6 +614,11 @@ impl Plain {
         (listed.collect(), not_imported.len())
     }
 
+    /// The directories with keys that only a pattern hid from the latest listing.
+    pub fn hidden(&self) -> Hidden {
+        lock(&self.hidden).clone()
+    }
+
     /// Bytes of a bucket extent, from the object `source` names. Refused with EIO when the
     /// credentials are gone or the object changed since the disk saw it; a change also asks
     /// for a listing, which brings the new object in.
@@ -649,20 +684,36 @@ impl Plain {
         Ok(())
     }
 
-    /// Keeps the disk out of the key prefixes in `exclude` from now on, durably, and lists the
-    /// bucket again at the next round. The caller has stopped writers working ahead first. It
+    /// Keeps `disk` out of what `config` excludes from now on, durably. What that hides is gone from
+    /// the tree when this returns, and stays in the bucket; what it no longer hides comes with the
+    /// next listing. Refused while a change below a prefix that would be hidden is not in the bucket
+    /// yet, as it would be nowhere then. The caller has stopped writers working ahead first. It
     /// waits for a round in flight, which plans with the list it read at its start.
-    pub async fn set_exclude(&self, exclude: Vec<String>) -> anyhow::Result<()> {
+    pub async fn set_exclude(&self, disk: &Disk, config: Config) -> Result<(), Refusal> {
         let _gate = self.gate.lock().await;
-        let mut config = self.config();
-        config.exclude = exclude;
-        block_in_place(|| write_config(&self.config_path, &config))?;
-        *lock(&self.prefixes) = Arc::new(Prefixes::new(&config.exclude));
+        let prefixes = Arc::new(config.prefixes());
+        let (table, _) = disk.head();
+        let (wants, _) = desired(&table, self.markers(), &self.prefixes());
+        let unsent =
+            |(key, want): (&String, &Want)| prefixes.hides(key) && behind(&table, key, want);
+        if !self.read_only && wants.iter().any(unsent) {
+            self.hurry();
+            return Err(Refusal::new(
+                libc::EAGAIN,
+                "a change below that prefix is not in the bucket yet, try again",
+            ));
+        }
+        block_in_place(|| write_config(&self.config_path, &config))
+            .map_err(super::disk::storage)?;
+        *lock(&self.prefixes) = Arc::clone(&prefixes);
         *lock(&self.config) = config;
         self.relist.store(true, Ordering::SeqCst);
+        let hidden = table.objects.keys().filter(|key| prefixes.hides(key));
+        let hidden: Vec<Arrival> = hidden.map(|key| Arrival::Gone(key.clone())).collect();
+        let hid = self.take_in(disk, &hidden).await;
         self.kick.notify_one();
 
-        Ok(())
+        hid.map(|_| ()).map_err(super::disk::storage)
     }
 
     /// Refuses `bytes` more data while the bucket is `backlog_cap` behind, so one disk's
@@ -676,10 +727,7 @@ impl Plain {
             )
         });
         if self.read_only && changes {
-            return Err(Refusal::new(
-                libc::EROFS,
-                "the bucket was given without credentials: the disk is read-only",
-            ));
+            return Err(Refusal::new(libc::EROFS, KEYLESS));
         }
         if bytes > 0 && self.backlog.load(Ordering::SeqCst).saturating_add(bytes) > self.backlog_cap
         {
@@ -690,6 +738,11 @@ impl Plain {
         }
 
         Ok(())
+    }
+
+    /// True when the bucket was given without credentials, so nothing can be written to it.
+    pub fn keyless(&self) -> bool {
+        self.read_only
     }
 
     /// Notes `bytes` more data waiting for the bucket.
@@ -734,6 +787,7 @@ impl Plain {
             region: config.region,
             endpoint: config.endpoint,
             exclude: config.exclude,
+            exclude_patterns: config.exclude_patterns,
             anonymous: config.anonymous,
             bucket_region: config.bucket_region,
             credentials: self.credentials(),
@@ -742,6 +796,7 @@ impl Plain {
             not_mirrored_count: not_mirrored_count,
             not_imported: not_imported,
             not_imported_count: not_imported_count,
+            hidden: self.hidden(),
         }
     }
 
@@ -753,7 +808,7 @@ impl Plain {
         config_path: PathBuf,
         import: bool,
     ) -> anyhow::Result<Plain> {
-        let prefixes = Arc::new(Prefixes::new(&config.exclude));
+        let prefixes = Arc::new(config.prefixes());
         let bucket = match config.store.starts_with("file://") || config.anonymous {
             true => Some(connect(&config, None, shared.plain_reach)?),
             false => None,
@@ -780,6 +835,7 @@ impl Plain {
             read_only: read_only,
             skipped: Mutex::new(HashSet::new()),
             not_imported: Mutex::new(BTreeMap::new()),
+            hidden: Mutex::default(),
             import: import,
         })
     }
@@ -831,10 +887,14 @@ impl Plain {
         let mut probes = Vec::new();
         let mut empty = Vec::new();
         let mut new = 0;
+        let mut hidden = BTreeSet::new();
         let mut listing = bucket.store.list(None);
         while let Some(meta) = listing.try_next().await? {
             let key = meta.location.as_ref().to_string();
-            if prefixes.hides(&key) {
+            if let Some((dir, by_pattern)) = prefixes.hidden(&key) {
+                if by_pattern && hidden.len() < self.caps.objects {
+                    hidden.insert(format!("{dir}/"));
+                }
                 continue;
             }
             let known = table.objects.get(&key);
@@ -858,6 +918,10 @@ impl Plain {
                 false => arrived.push(Arrival::Arrived(key, found_file(&meta))),
             }
         }
+        *lock(&self.hidden) = Hidden {
+            hidden_count: hidden.len(),
+            hidden: hidden.into_iter().take(MAX_LISTED).collect(),
+        };
         let holds_more = parents_among(&empty, &seen);
         for meta in empty {
             let key = meta.location.as_ref().to_string();
@@ -917,6 +981,27 @@ impl Plain {
         })?;
         bucket.heard(None);
         *lock(&self.listed_at) = Some(Instant::now());
+        *lock(&self.not_imported) = self.take_in(disk, &arrivals).await?;
+        let settled: Vec<LogOp> = disk
+            .head()
+            .0
+            .uploads
+            .keys()
+            .map(|key| uploading(key, None))
+            .collect();
+        if !settled.is_empty() {
+            bookkeep(disk, settled)?;
+        }
+
+        Ok(())
+    }
+
+    /// Commits `arrivals`, as the writer `bucket`. Returns the keys that were left out, with why.
+    async fn take_in(
+        &self,
+        disk: &Disk,
+        arrivals: &[Arrival],
+    ) -> anyhow::Result<BTreeMap<String, String>> {
         let mut not_imported = BTreeMap::new();
         for batch in arrivals.chunks(IMPORT_BATCH) {
             let imported = import_ops(&disk.head().0, batch, now_ns());
@@ -941,19 +1026,8 @@ impl Plain {
                 );
             }
         }
-        *lock(&self.not_imported) = not_imported;
-        let settled: Vec<LogOp> = disk
-            .head()
-            .0
-            .uploads
-            .keys()
-            .map(|key| uploading(key, None))
-            .collect();
-        if !settled.is_empty() {
-            bookkeep(disk, settled)?;
-        }
 
-        Ok(())
+        Ok(not_imported)
     }
 
     /// One pass of the mirror: a listing when one is due, then the deletes and the writes of
@@ -1201,9 +1275,20 @@ pub async fn check_bucket(
     Ok(config)
 }
 
-/// Refuses an `exclude` list unless each entry is a key prefix below the store that ends in
-/// `/`, made of names a path may hold.
-pub fn check_exclude(exclude: &[String]) -> Result<(), Refusal> {
+/// Refuses `exclude` unless each entry is a key prefix below the store that ends in `/`, made of
+/// names a path may hold, and `patterns` unless there are few and `exclude::is_pattern` takes each.
+pub fn check_exclude(exclude: &[String], patterns: &[String]) -> Result<(), Refusal> {
+    let many = patterns.len() > MAX_EXCLUDE_PATTERNS;
+    if many
+        || !patterns
+            .iter()
+            .all(|pattern| pattern.len() <= MAX_KEY_BYTES && is_pattern(pattern))
+    {
+        return Err(Refusal::new(
+            libc::EINVAL,
+            "exclude_patterns holds up to 16 prefixes such as */tmp-[0-9]+/, each name * or a regular expression",
+        ));
+    }
     let bad = |prefix: &String| {
         let names = prefix.strip_suffix('/').map(key_names);
         prefix.len() > MAX_KEY_BYTES || !matches!(names, Some(Ok(_)))

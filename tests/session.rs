@@ -13,7 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use support::Server;
 
@@ -23,6 +23,10 @@ const IN_USE: i32 = 4;
 const RETRY: i32 = 5;
 const NEEDS_ROOT: i32 = 6;
 const FAILED: i32 = 7;
+/// Held by a test that freezes a mount and by one whose `--all` waits for every mount of this user,
+/// also a frozen one, which it keeps from the first test's commands meanwhile.
+static FROZEN: Mutex<()> = Mutex::new(());
+
 fn far() -> u64 {
     byeol::proto::unix_now() + 3600
 }
@@ -169,8 +173,15 @@ impl<'a> Sandbox<'a> {
     fn kill(&self) {
         let pid = self.pid();
         self.signal(libc::SIGKILL);
+        // Its command line goes before its files do, and with them the lock that says it lives.
         wait("the mount to die", || {
-            fs::read(format!("/proc/{pid}/cmdline")).map_or(true, |line| line.is_empty())
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat
+                .rsplit(") ")
+                .next()
+                .and_then(|rest| rest.chars().next());
+
+            state.is_none_or(|state| ['Z', 'X'].contains(&state))
         });
     }
 
@@ -278,6 +289,22 @@ fn bring<'a>(state: &str, server: &'a Server, name: &str) -> Sandbox<'a> {
             assert!(server.post_json(path, &revoke).is_some());
             sandbox.proxy.join();
         }
+        "in the trash" => {
+            assert!(server.api("DELETE", "/v1/disks/main", None).is_some());
+            sandbox.proxy.join();
+            wait("the mount to hear it", || {
+                let error = sandbox.run("status", &[]).1["error"].to_string();
+                error.contains("the workspace was deleted")
+            });
+        }
+        "full" => {
+            let limits = serde_json::json!({ "limits": { "bytes": 0 } });
+            assert!(server.send_json("PUT", "/v1/disks/main", &limits).is_some());
+            sandbox.proxy.join();
+            wait("the mount to hear it", || {
+                sandbox.run("status", &[]).1["lost"] == true
+            });
+        }
         "disk purged" => {
             wait("the purge", || {
                 let purge = "/v1/disks/main?purge=1";
@@ -322,9 +349,10 @@ fn every_state_times_every_command() {
     if no_fuse() {
         return;
     }
+    let _alone = FROZEN.lock().unwrap_or_else(PoisonError::into_inner);
     let commands = ["status", "flush", "up", "down", "discard"];
     type Cell = (i32, &'static str);
-    let table: [(&str, [Cell; 5], bool); 19] = [
+    let table: [(&str, [Cell; 5], bool); 21] = [
         (
             "never mounted",
             [
@@ -418,6 +446,28 @@ fn every_state_times_every_command() {
             [
                 (LOST, "lost"),
                 (LOST, "dead"),
+                (DONE, "up"),
+                (LOST, "down"),
+                (LOST, "down"),
+            ],
+            true,
+        ),
+        (
+            "in the trash, unsent",
+            [
+                (RETRY, "cut off"),
+                (RETRY, "cut off"),
+                (RETRY, "cut off"),
+                (RETRY, "cut off"),
+                (LOST, "down"),
+            ],
+            false,
+        ),
+        (
+            "full, unsent",
+            [
+                (LOST, "up"),
+                (LOST, "up"),
                 (DONE, "up"),
                 (LOST, "down"),
                 (LOST, "down"),
@@ -587,7 +637,7 @@ fn every_state_times_every_command() {
             }
             let gone = state == "never mounted" || state.starts_with("disk made again");
             let there = gone || sandbox.on_server(&name);
-            let kept = ["idle", "just wrote", "busy"].contains(&state);
+            let kept = ["idle", "just wrote", "busy", "full, unsent"].contains(&state);
             if answer["fresh"] != (command == "up" && got == DONE && !kept) {
                 wrong.push(format!("{state} | {command}: fresh is wrong in {answer}"));
             }
@@ -601,6 +651,13 @@ fn every_state_times_every_command() {
             // What a command could not save it left alone: it is saved once that is possible.
             if got == RETRY {
                 sandbox.proxy.join();
+                if state.starts_with("in the trash") {
+                    let undelete = "/v1/disks/main/undelete";
+                    assert!(server.api("POST", undelete, None).is_some());
+                    // The delete refuses every token until now.
+                    std::thread::sleep(Duration::from_millis(1100));
+                    sandbox.run("up", &["--timeout", "20"]);
+                }
                 if state.starts_with("frozen") {
                     sandbox.signal(libc::SIGCONT);
                 }
@@ -1074,6 +1131,7 @@ fn all_finds_every_mount_and_is_not_stopped_by_a_closed_folder() {
     if no_fuse() {
         return;
     }
+    let _alone = FROZEN.lock().unwrap_or_else(PoisonError::into_inner);
     let server = Server::start(false);
     let (outside, inside) = (Sandbox::new(&server), bring("restarted", &server, "a"));
     outside.up();
@@ -1268,6 +1326,7 @@ fn discard_saves_what_it_can() {
     if no_fuse() {
         return;
     }
+    let _alone = FROZEN.lock().unwrap_or_else(PoisonError::into_inner);
     let server = Server::start(false);
     let sandbox = bring("busy", &server, "busy.txt");
     fs::write(sandbox.point().join("last.txt"), "x").unwrap();

@@ -115,6 +115,7 @@ impl Trace {
             flushed: flushed.unwrap_or(0),
             released: Vec::new(),
             holding: Vec::new(),
+            rules: Vec::new(),
         };
         let Some(Response::Pulled { flush, held, .. }) = self.request(conn, &request) else {
             panic!("pull refused");
@@ -169,6 +170,7 @@ impl Trace {
                 resume_at: None,
                 delegated: Vec::new(),
                 mode: byeol::proto::WriteMode::Auto,
+                rules: Vec::new(),
             },
         )
         .unwrap();

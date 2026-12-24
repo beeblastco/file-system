@@ -51,7 +51,7 @@ pub mod session;
 mod shared;
 mod table;
 
-use crate::proto::{Lease, ROOT_INO, WriteMode};
+use crate::proto::{Lease, ROOT_INO, WriteMode, read_claims};
 use anyhow::{Context, bail};
 use fs::{Banner, ByeolFs, OpStats};
 use fuser::{MountOption, Notifier, Session};
@@ -66,16 +66,18 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use table::{DEFAULT_READ_AHEAD, Stale, Table};
 
 const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
 /// `statfs` type of ramfs, from linux/magic.h; libc does not name it.
 const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const MAX_CONNECTIONS: usize = 16;
+/// How often a mount that was detached looks whether the server refuses it.
+const DETACHED_POLL: Duration = Duration::from_millis(200);
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
                      [--read-only | --exclusive [--force]] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] [--xattrs] <mountpoint>\n\
                      or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect,\n\
@@ -172,8 +174,14 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     link.saw(head_seq);
     let disk = link.welcome().disk.clone();
     let lease = link.welcome().lease;
+    let writes = read_claims(link.token()).map_or(true, |claims| claims.write);
+    let frozen = link.welcome().frozen && writes && !options.read_only;
+    if frozen {
+        link.set_lease(Lease::Shared);
+    }
     let reason = match (options.read_only, lease) {
         (true, _) => Some("mounted with --read-only".to_string()),
+        _ if frozen => None,
         (false, Lease::ReadOnly) => Some(
             link.welcome()
                 .warning
@@ -196,6 +204,8 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         .max_cache_bytes
         .unwrap_or_else(|| default_cache_limit(&cache_dir));
     table.set_cache(cache_limit, options.read_ahead);
+    table.note_usage(link.welcome().usage, true);
+    table.set_rules(link.rules());
     let (notices, stale) = channel();
     let shared = Arc::new(Shared::new(
         table,
@@ -206,6 +216,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         cache_dir.clone(),
         options.max_dirty_bytes,
         reason,
+        frozen,
         notices,
     ));
 
@@ -248,12 +259,33 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         }
     };
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    let ending = Ending {
+        cache_dir: cache_dir,
+        closing: closing,
+        op_stats: options.op_stats.then(|| Arc::clone(&ops)),
+        shared: Arc::clone(&shared),
+    };
+    let detached = ending.clone();
     std::thread::spawn(move || {
         // Once detached the mount point may be someone else's: never unmount there again.
         for _ in signals.forever() {
             match session::unmount(&mountpoint, true) {
                 Ok(()) => break,
                 Err(error) => eprintln!("byeol: could not unmount, signal again: {error:#}"),
+            }
+        }
+        // A program with a file open on it keeps it alive, for a server that takes nothing from it.
+        loop {
+            std::thread::sleep(DETACHED_POLL);
+            if detached.shared.refused().is_some() {
+                let code = match detached.run() {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("byeol: {error:#}");
+                        1
+                    }
+                };
+                std::process::exit(code);
             }
         }
     });
@@ -270,7 +302,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         state_dir: options.state_dir.clone(),
     };
     let socket = control::serve(Arc::clone(&shared), control);
-    let (watcher, watch_closing) = (Arc::clone(&shared), Arc::clone(&closing));
+    let (watcher, watch_closing) = (Arc::clone(&shared), Arc::clone(&ending.closing));
     std::thread::spawn(move || {
         link::watch(&watch_target, &watch_closing, |head_seq, wanted| {
             watcher.notified(head_seq, wanted)
@@ -282,42 +314,61 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     if let Some(socket) = socket {
         let _ = std::fs::remove_file(socket);
     }
-    closing.store(true, Ordering::Relaxed);
+    ending.closing.store(true, Ordering::Relaxed);
     shared.kick();
     let _ = worker.join();
-    let shipped = shared.ship(true);
-    shared.note_sent();
-    shared.bye();
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    if options.op_stats {
-        eprintln!("byeol: fuse requests: {}", ops.report());
-    }
-    eprintln!(
-        "byeol: unmounted: {} round trips, {} bytes shipped, {} bytes fetched, {} ms waited on server, \
-         cache hits {} misses {}, {} commits not resent, {} reconnects",
-        stats.round_trips.load(Ordering::Relaxed),
-        stats.bytes_shipped.load(Ordering::Relaxed),
-        stats.bytes_fetched.load(Ordering::Relaxed),
-        stats.wait_micros.load(Ordering::Relaxed) / 1000,
-        stats.cache_hits.load(Ordering::Relaxed),
-        stats.cache_misses.load(Ordering::Relaxed),
-        stats.commits_not_resent.load(Ordering::Relaxed),
-        stats.reconnects.load(Ordering::Relaxed),
-    );
-    if shared.lost() {
-        bail!("the lease was lost while changes had not reached the server; they are listed above");
-    }
-    if let Err(error) = shipped {
-        let left = shared.unshipped();
-        bail!(
-            "NOT SHIPPED: {} bytes of file data and {} metadata changes were lost: {error:#}",
-            left.bytes,
-            left.ops
-        );
-    }
+    ending.run()?;
     served.context("the FUSE session failed")?;
 
     Ok(())
+}
+
+/// What is left to do for a mount that no longer serves. Whoever comes first does it, and the
+/// process ends after it.
+#[derive(Clone)]
+struct Ending {
+    cache_dir: PathBuf,
+    closing: Arc<AtomicBool>,
+    op_stats: Option<Arc<OpStats>>,
+    shared: Arc<Shared>,
+}
+
+impl Ending {
+    /// Ships what is left, says goodbye, and fails when anything was lost.
+    fn run(&self) -> anyhow::Result<()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        // Never let go of: the second one waits here for the end of the process.
+        std::mem::forget(ONE.lock().unwrap_or_else(PoisonError::into_inner));
+        self.closing.store(true, Ordering::Relaxed);
+        let (shared, stats) = (&self.shared, &self.shared.stats);
+        let shipped = shared.ship(true);
+        let whole = shared.account(shipped);
+        shared.note_sent();
+        shared.bye();
+        let _ = std::fs::remove_dir_all(&self.cache_dir);
+        if let Some(ops) = &self.op_stats {
+            eprintln!("byeol: fuse requests: {}", ops.report());
+        }
+        eprintln!(
+            "byeol: unmounted: {} round trips, {} bytes shipped, {} bytes fetched, {} ms waited on server, \
+         cache hits {} misses {}, {} commits not resent, {} reconnects",
+            stats.round_trips.load(Ordering::Relaxed),
+            stats.bytes_shipped.load(Ordering::Relaxed),
+            stats.bytes_fetched.load(Ordering::Relaxed),
+            stats.wait_micros.load(Ordering::Relaxed) / 1000,
+            stats.cache_hits.load(Ordering::Relaxed),
+            stats.cache_misses.load(Ordering::Relaxed),
+            stats.commits_not_resent.load(Ordering::Relaxed),
+            stats.reconnects.load(Ordering::Relaxed),
+        );
+        if shared.lost() {
+            bail!(
+                "the lease was lost while changes had not reached the server; they are listed above"
+            );
+        }
+
+        whole
+    }
 }
 
 /// How the kernel mounts the disk. `NoSuid` and `NoDev`: a file another writer of the disk made

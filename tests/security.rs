@@ -189,6 +189,7 @@ fn hello(
         resume_at: None,
         delegated: Vec::new(),
         mode: byeol::proto::WriteMode::Auto,
+        rules: Vec::new(),
     };
     byeol::proto::write_frame(&mut stream, &hello).unwrap();
     let answer = byeol::proto::read_frame(&mut stream).unwrap();

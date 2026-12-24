@@ -693,6 +693,7 @@ fn expired_token_ends_the_connection() {
         flushed: 0,
         released: Vec::new(),
         holding: Vec::new(),
+        rules: Vec::new(),
     };
     let writer_end = loop {
         match writer.try_request(&pull) {
@@ -844,6 +845,7 @@ fn hostile_clients_are_refused() {
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
+            rules: Vec::new(),
         }),
         Response::Error {
             code: libc::EPROTO,
@@ -904,6 +906,7 @@ fn hostile_clients_are_refused() {
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
+            rules: Vec::new(),
         },
     )
     .unwrap();
@@ -2156,6 +2159,7 @@ fn revoked_tokens_are_refused_and_their_connections_end() {
         flushed: 0,
         released: Vec::new(),
         holding: Vec::new(),
+        rules: Vec::new(),
     };
     let writer_end = loop {
         match writer.try_request(&pull) {
@@ -3566,6 +3570,7 @@ fn old_client_is_refused_with_upgrade_message() {
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
+            rules: Vec::new(),
         };
         match version {
             Some(version) => write_frame(&mut stream, &(&request, version)).unwrap(),
@@ -3601,6 +3606,7 @@ fn deprecated_client_is_warned() {
             resume_at: None,
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
+            rules: Vec::new(),
         };
         write_frame(&mut stream, &(&request, version)).unwrap();
         read_frame_and::<Response, String>(&mut stream).unwrap()
