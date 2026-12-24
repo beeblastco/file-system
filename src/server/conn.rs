@@ -583,6 +583,7 @@ async fn admit(
             "the disk does not allow mounts from this address",
         ));
     }
+    disk.ready()?;
     if claims.once {
         let sub = claims
             .sub

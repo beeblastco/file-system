@@ -130,9 +130,9 @@ impl Name {
         let name = Name { runs: runs };
         let least: usize = name.runs.iter().map(|run| length(run)).sum();
         let nothing = least == 0 && name.runs.len() == 1;
-        let dots = |dots: &&str| name.runs.len() == 1 && name.matches(dots.as_bytes());
+        let dots = |dots: &str| name.runs.len() == 1 && name.matches(dots.as_bytes());
 
-        (least <= NAME_BYTES && !nothing && ![".", ".."].iter().any(|name| dots(&name)))
+        (least <= NAME_BYTES && !nothing && ![".", ".."].iter().any(|name| dots(name)))
             .then_some(name)
     }
 

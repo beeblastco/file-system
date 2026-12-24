@@ -27,8 +27,8 @@ use super::segment::{self, Body, Header, Writer};
 use super::store;
 use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table, Usage};
 use crate::proto::{
-    Changed, HOLD, Ino, Lease, MAX_COMMIT_BYTES, MAX_IAT_AHEAD_SECS, Op, ROOT_INO, Response,
-    Restored, WriteMode, unix_now,
+    Changed, DISK_LISTING, HOLD, Ino, Lease, MAX_COMMIT_BYTES, MAX_IAT_AHEAD_SECS, Op, ROOT_INO,
+    Response, Restored, WriteMode, unix_now,
 };
 use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt};
@@ -80,6 +80,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_CLIENT_INO: u64 = 1 << 62;
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 /// How often an API write that waits for a recalled delegation asks again, at the latest.
+/// How every refusal of `Disk::ready` starts.
+const LISTING: &str = "the disk is still listing its bucket";
 const RECALL_POLL: Duration = Duration::from_millis(50);
 const ROLL_BYTES: u64 = 64 << 20;
 /// How far ahead of its records the active log is zeroed. A commit then overwrites zeros: an
@@ -446,6 +448,12 @@ pub struct Status {
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<DiskLimits>,
+    /// For a disk over a bucket, plain or an import: false until the bucket was listed once, and
+    /// why the latest try of that failed. Until then nothing but the disk's settings is served.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listing_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plain: Option<plain::Status>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2254,6 +2262,37 @@ impl Disk {
         Ok(())
     }
 
+    /// Refuses whatever needs the files of a disk over a bucket that has yet to list it for the first
+    /// time: the tree is empty or half there, and what is made in it would be in the way of the rest.
+    /// `DISK_LISTING`, with why the latest try failed.
+    pub fn ready(&self) -> Result<(), Refusal> {
+        match self.listed() {
+            Some(false) => {
+                let why = self.listing_error().map(|why| format!(": {why}"));
+                let message = format!("{LISTING}{}", why.unwrap_or_default());
+
+                Err(Refusal::new(DISK_LISTING, &message))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the bucket was listed once, for a disk over one.
+    fn listed(&self) -> Option<bool> {
+        match (&self.plain, &self.import) {
+            (Some(plain), _) => Some(!plain.unlisted()),
+            (_, Some(import)) => Some(import.listed()),
+            _ => None,
+        }
+    }
+
+    fn listing_error(&self) -> Option<String> {
+        let plain = self.plain.as_ref().map(Plain::listing_error);
+        let import = self.import.as_ref().map(|import| import.listing_error());
+
+        plain.or(import).flatten()
+    }
+
     /// True for a disk over a bucket nobody can write to.
     pub fn keyless(&self) -> bool {
         self.plain.as_ref().is_some_and(Plain::keyless)
@@ -2582,6 +2621,10 @@ impl Disk {
                 fenced: state.fenced.is_some(),
                 label: self.label(),
                 limits: Some(self.limits()).filter(|limits| *limits != DiskLimits::default()),
+                listed: self.listed(),
+                listing_error: self
+                    .listing_error()
+                    .filter(|_| self.listed() == Some(false)),
                 plain: None,
                 import: self.import.as_ref().map(|import| import.status()),
                 revoked: Some((**self.revoked.borrow()).clone()),

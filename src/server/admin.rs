@@ -8,10 +8,10 @@ use super::disk::{self, Change, Committed, Disk, FileView};
 use super::grep;
 use super::import;
 use super::patch;
-use super::plain::{self, Credentials};
+use super::plain::{self, Credentials, Plain};
 use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
-use crate::proto::{Attr, Ino, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO};
+use crate::proto::{Attr, DISK_LISTING, Ino, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO};
 use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, RawPathParams, Request, State};
 use axum::http::header::{
@@ -368,13 +368,20 @@ impl From<Refusal> for ApiError {
             libc::EACCES | libc::EROFS => StatusCode::FORBIDDEN,
             libc::EBUSY | libc::EEXIST | libc::ENOTEMPTY => StatusCode::CONFLICT,
             libc::E2BIG => StatusCode::PAYLOAD_TOO_LARGE,
-            libc::EAGAIN | libc::ESTALE | libc::ETIMEDOUT => StatusCode::SERVICE_UNAVAILABLE,
+            DISK_LISTING | libc::EAGAIN | libc::ESTALE | libc::ETIMEDOUT => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             libc::EIO => StatusCode::INTERNAL_SERVER_ERROR,
             libc::EDQUOT | libc::ENOSPC => StatusCode::INSUFFICIENT_STORAGE,
             _ => StatusCode::BAD_REQUEST,
         };
 
-        refuse(status, &refusal.message)
+        let mut error = refuse(status, &refusal.message);
+        if refusal.code == DISK_LISTING {
+            error.body["code"] = json!("listing");
+        }
+
+        error
     }
 }
 
@@ -668,7 +675,7 @@ async fn append_file(
         ));
     }
     check_mode(&owner)?;
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
     let create = flags.create == Some(1);
     let size = AtomicU64::new(0);
@@ -704,7 +711,7 @@ async fn archive_disk(
     Path(id): Path<String>,
     Query(query): Query<ArchiveQuery>,
 ) -> Api<Response> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let table = read_table(&disk, query.at.as_deref()).await?;
     let names = components(query.prefix.as_deref().unwrap_or("/"))?;
     let top = table.resolve(&names)?;
@@ -778,7 +785,7 @@ async fn chmod_file(
             "mode is required, in decimal, at most 4095 (07777)",
         )
     })?;
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
     let target = AtomicU64::new(0);
     let committed = commit_if(&disk, &names, &condition, |table| {
@@ -809,7 +816,7 @@ async fn create_branch(
     Path(id): Path<String>,
     Json(body): Json<BranchRequest>,
 ) -> Api<Response> {
-    let parent = existing(&server, &id).await?;
+    let parent = ready(&server, &id).await?;
     checkpoints(&parent)?;
     check_disk_id(&body.new_disk)?;
     if body.new_disk == id {
@@ -887,7 +894,7 @@ async fn create_snapshot(
     Path(id): Path<String>,
     Json(body): Json<SnapshotRequest>,
 ) -> Api<Response> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     checkpoints(&disk)?;
     if !is_snapshot_name(&body.name) {
         return Err(refuse(
@@ -1007,7 +1014,7 @@ async fn delete_snapshot(
     State(server): App,
     Path((id, name)): Path<(String, String)>,
 ) -> Api<StatusCode> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     checkpoints(&disk)?;
     if !is_snapshot_name(&name) {
         return Err(refuse(StatusCode::BAD_REQUEST, "bad snapshot name"));
@@ -1044,7 +1051,7 @@ async fn delete_file(
     Query(flags): Query<TreeQuery>,
     Query(condition): Query<VersionQuery>,
 ) -> Api<Json<serde_json::Value>> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
     if flags.recursive == Some(1) {
         if condition.if_version.is_some() {
@@ -1078,7 +1085,7 @@ async fn diff(
     Path(id): Path<String>,
     Query(query): Query<DiffQuery>,
 ) -> Api<Response> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     checkpoints(&disk)?;
     let patch = match query.format.as_deref() {
         None | Some("json") => false,
@@ -1217,7 +1224,7 @@ async fn grep_disk(
     Path(id): Path<String>,
     Json(request): Json<grep::GrepRequest>,
 ) -> Api<Json<grep::GrepAnswer>> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let (table, _) = disk.head();
     let dir = table.resolve(&components(&request.directory)?)?;
 
@@ -1233,7 +1240,7 @@ async fn prefetch(
     if request.ranges.len() > MAX_PREFETCH_RANGES {
         return Err(Refusal::new(libc::E2BIG, "at most 1000 ranges").into());
     }
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let (table, _) = disk.head();
     let warm = |range: PrefetchRange| {
         let (disk, table) = (&disk, &table);
@@ -1298,7 +1305,7 @@ async fn list_changes(
     if !(1..=10_000).contains(&limit) {
         return Err(refuse(StatusCode::BAD_REQUEST, "limit is 1 to 10000"));
     }
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     if query.since > disk.head().1 {
         return Err(refuse(StatusCode::BAD_REQUEST, "since is after the head"));
     }
@@ -1328,7 +1335,7 @@ async fn list_files(
     Path(id): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> Api<Json<serde_json::Value>> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
     if query.recursive != Some(1) {
         let table = read_table(&disk, query.at.as_deref()).await?;
@@ -1396,7 +1403,7 @@ async fn list_snapshots(
     State(server): App,
     Path(id): Path<String>,
 ) -> Api<Json<serde_json::Value>> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     checkpoints(&disk)?;
 
     Ok(Json(json!({ "snapshots": disk.snapshots() })))
@@ -1409,7 +1416,7 @@ async fn read_file(
     method: Method,
     headers: HeaderMap,
 ) -> Api<Response> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let table = read_table(&disk, query.at.as_deref()).await?;
     let names = components(&query.path)?;
     let view = FileView::of(&table, table.resolve(&names)?)?;
@@ -1530,7 +1537,7 @@ async fn rename_file(
     Query(condition): Query<VersionQuery>,
     Json(body): Json<RenameRequest>,
 ) -> Api<Json<serde_json::Value>> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let (from, to) = (components(&body.from)?, components(&body.to)?);
     let moved = AtomicU64::new(0);
     let committed = commit_if(&disk, &from, &condition, |table| {
@@ -1603,7 +1610,7 @@ async fn restore_snapshot(
     Path((id, name)): Path<(String, String)>,
     Query(query): Query<RestoreQuery>,
 ) -> Api<Json<serde_json::Value>> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     checkpoints(&disk)?;
     let mut names = std::iter::once(name.as_str()).chain(query.save_as.as_deref());
     if names.any(|name| !is_snapshot_name(name)) {
@@ -1802,7 +1809,7 @@ async fn set_network(
 
 /// Checks every file a complete import copied against its checksum and its bucket object.
 async fn verify_import(State(server): App, Path(id): Path<String>) -> Api<Json<import::Report>> {
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let report = importing(&disk)?.verify(&server.shared.store).await?;
 
     Ok(Json(report))
@@ -1819,7 +1826,7 @@ async fn write_file(
     body: Bytes,
 ) -> Api<Json<serde_json::Value>> {
     check_mode(&owner)?;
-    let disk = existing(&server, &id).await?;
+    let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
     let target = AtomicU64::new(0);
     let committed = commit_if(&disk, &names, &condition, |table| {
@@ -2079,6 +2086,15 @@ pub(super) async fn existing(server: &Server, id: &str) -> Api<Arc<Disk>> {
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))
 }
 
+/// `existing` for a call on the files or checkpoints of the disk: refused until it has listed its
+/// bucket once.
+async fn ready(server: &Server, id: &str) -> Api<Arc<Disk>> {
+    let disk = existing(server, id).await?;
+    disk.ready()?;
+
+    Ok(disk)
+}
+
 /// Where a page of a recursive listing ended, for the next one: opaque to callers.
 fn cursor(path: &[Vec<u8>]) -> String {
     URL_SAFE_NO_PAD.encode(path.join(&b'/'))
@@ -2177,7 +2193,29 @@ fn file_ops(
     Ok((ops, parent.next_ino, None))
 }
 
-/// Makes disk `id`, or lists the bucket of one whose import never got that far. The caller
+/// Puts the credentials and the lists of a create in force on a plain disk that is there.
+async fn follow(disk: &Disk, plain: &Plain, asked: &PlainRequest) -> Api<()> {
+    if let Some(credentials) = &asked.credentials {
+        plain.set_credentials(credentials).map_err(bad_bucket)?;
+    }
+    // A create that names no pattern is of a caller that knows of none: the rule stays.
+    let (now, asked) = (plain.config(), &asked.config);
+    let patterns = match asked.exclude_patterns.is_empty() {
+        true => &now.exclude_patterns,
+        false => &asked.exclude_patterns,
+    };
+    if (&now.exclude, &now.exclude_patterns) != (&asked.exclude, patterns) {
+        disk.change_exclude(|config| {
+            config.exclude = asked.exclude.clone();
+            config.exclude_patterns = patterns.clone();
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Makes disk `id`, or lists the bucket of one that never got that far. The caller
 /// holds its turn alone, and `settled` found no disk that is done.
 async fn make_disk(
     server: &Server,
@@ -2213,7 +2251,7 @@ async fn make_disk(
         if let Some(credentials) = &asked.credentials {
             plain.set_credentials(credentials).map_err(bad_bucket)?;
         }
-        plain.list(&disk).await.map_err(bad_bucket)?;
+        plain.list_first(&disk).await.map_err(bad_bucket)?;
     }
     if let (Some(import), Some(asked)) = (&disk.import, &request.import) {
         if let Some(credentials) = &asked.credentials {
@@ -2247,7 +2285,7 @@ async fn settle(server: &Server, disk: &Disk, request: &CreateRequest) -> Api<()
 }
 
 /// The disk a create asks for when it is there and done, with what the request sets in force.
-/// None when it has yet to be made, or its import has yet to list the bucket: only a caller
+/// None when it has yet to be made or to list its bucket for the first time: only a caller
 /// that holds the disk's turn alone may do that. 409 for one in the trash or over another
 /// bucket.
 async fn settled(server: &Server, id: &str, request: &CreateRequest) -> Api<Option<Arc<Disk>>> {
@@ -2269,11 +2307,6 @@ async fn settled(server: &Server, id: &str, request: &CreateRequest) -> Api<Opti
             .as_ref()
             .filter(|import| import.same_source(&asked.config))
             .ok_or_else(|| conflict("disk already exists with another store"))?;
-        if import.unusable() {
-            return Err(conflict(
-                "the import stopped while it took the bucket's listing in: delete the disk with ?purge=1 and create it again",
-            ));
-        }
         if !import.listed() {
             return Ok(None);
         }
@@ -2284,21 +2317,9 @@ async fn settled(server: &Server, id: &str, request: &CreateRequest) -> Api<Opti
     match (&disk.plain, &request.plain) {
         (_, None) => {}
         (Some(plain), Some(asked)) if same_bucket(&plain.config(), &asked.config) => {
-            if let Some(credentials) = &asked.credentials {
-                plain.set_credentials(credentials).map_err(bad_bucket)?;
-            }
-            // A create that names no pattern is of a caller that knows of none: the rule stays.
-            let (now, asked) = (plain.config(), &asked.config);
-            let patterns = match asked.exclude_patterns.is_empty() {
-                true => &now.exclude_patterns,
-                false => &asked.exclude_patterns,
-            };
-            if (&now.exclude, &now.exclude_patterns) != (&asked.exclude, patterns) {
-                disk.change_exclude(|config| {
-                    config.exclude = asked.exclude.clone();
-                    config.exclude_patterns = patterns.clone();
-                })
-                .await?;
+            follow(&disk, plain, asked).await?;
+            if plain.unlisted() {
+                return Ok(None);
             }
         }
         _ => return Err(conflict("disk already exists with another store")),
@@ -2332,7 +2353,7 @@ pub(super) fn now_ns() -> i64 {
 
 /// The entries at and below `entry` (its directory, name and inode), up to `DELETE_BATCH` of
 /// them, in an order they can be removed in: what is in a directory before the directory.
-fn leaves(table: &Table, entry: (Ino, &[u8], Ino), entries: &mut Vec<(Ino, Vec<u8>)>) {
+pub(super) fn leaves(table: &Table, entry: (Ino, &[u8], Ino), entries: &mut Vec<(Ino, Vec<u8>)>) {
     let mut stack = vec![(entry.0, entry.1.to_vec(), entry.2, false)];
     while let Some((parent, name, ino, opened)) = stack.pop() {
         if entries.len() == DELETE_BATCH {

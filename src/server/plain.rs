@@ -21,6 +21,7 @@
 //! so after a crash between an upload and its bookkeeping the next listing does not take the
 //! server's own upload for a newer edit than the ones made since.
 
+use super::admin::leaves;
 use super::disk::{self, Change, Disk, FileView, Shared};
 use super::exclude::{Placed, Prefixes, is_pattern};
 use super::extent::{BUCKET, Extent, ExtentMap};
@@ -109,7 +110,8 @@ const UPLOAD_BUFFER_BYTES: u64 = 64 << 20;
 /// that belong to someone else: the disk neither sees nor writes keys there. `exclude_patterns`
 /// says the same by name, for prefixes that are not known yet (`exclude.rs`). `anonymous` reads
 /// a public bucket with no credentials and refuses every change. `bucket_region` is the region
-/// an `s3://` bucket answered at create when `region` was left out.
+/// an `s3://` bucket answered at create when `region` was left out. `unlisted` until the first listing
+/// is all in the tree; whatever a request says of it counts for nothing.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Config {
     pub store: String,
@@ -123,6 +125,8 @@ pub struct Config {
     pub anonymous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_region: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
 }
 
 impl Config {
@@ -183,6 +187,10 @@ pub struct Plain {
     hidden: Mutex<Hidden>,
     /// The source of a managed disk's import (`import.rs`), not a plain disk's own bucket.
     import: bool,
+    /// As in the config.
+    unlisted: AtomicBool,
+    /// Why the latest try of the first listing failed.
+    first_error: Mutex<Option<String>>,
 }
 
 /// What one listing of a customer's bucket may take: `objects` the disk does not know yet, and
@@ -489,16 +497,55 @@ impl Plain {
         self.kick.notify_one();
     }
 
-    /// Lists the bucket now and brings the tree up to date with it. On a new disk this imports
-    /// what the prefix already holds.
+    /// Lists the bucket now and brings the tree up to date with it.
     pub async fn list(&self, disk: &Disk) -> anyhow::Result<()> {
+        let _gate = self.gate.lock().await;
+
+        self.list_gated(disk).await
+    }
+
+    /// Lists the bucket of a new disk, which imports what the prefix already holds, or waits for the
+    /// listing that is on its way.
+    pub async fn list_first(&self, disk: &Disk) -> anyhow::Result<()> {
+        let _gate = self.gate.lock().await;
+        match self.unlisted.load(Ordering::SeqCst) {
+            true => self.list_gated(disk).await,
+            false => Ok(()),
+        }
+    }
+
+    async fn list_gated(&self, disk: &Disk) -> anyhow::Result<()> {
         let bucket = self
             .bucket()
             .map_err(|why| anyhow::anyhow!("credentials are {why}"))?;
-        let _gate = self.gate.lock().await;
         let listed = within(self.caps.time, self.relist(disk, &bucket)).await;
+        if self.unlisted() {
+            // A listing that took too long could not say so itself.
+            self.note_first(listed.as_ref().err());
+        }
 
         listed.map_err(|error| bucket.scrubbed(error))
+    }
+
+    /// True until the first listing is all in the tree.
+    pub fn unlisted(&self) -> bool {
+        self.unlisted.load(Ordering::SeqCst)
+    }
+
+    /// Why the latest try of the first listing failed, or what it waits for. None while it runs.
+    pub fn listing_error(&self) -> Option<String> {
+        let failed = lock(&self.first_error).clone();
+
+        failed.or_else(|| Some(format!("credentials are {}", self.bucket().err()?)))
+    }
+
+    /// Notes how the first listing goes: None as it starts, then why it failed.
+    pub fn note_first(&self, error: Option<&anyhow::Error>) {
+        let error = error.map(|error| match self.bucket() {
+            Ok(bucket) => bucket.scrub(format!("{error:#}")),
+            Err(_) => format!("{error:#}"),
+        });
+        *lock(&self.first_error) = error;
     }
 
     /// The plain config of disk `id`, with the mirror settings of this server. None when the
@@ -556,6 +603,43 @@ impl Plain {
         })
     }
 
+    /// Empties `disk` of the part of a listing that got in before the server stopped. Refused when
+    /// anyone but the import changed it, as versions could that served a disk before it was listed.
+    pub async fn undo_import(&self, disk: &Disk) -> anyhow::Result<()> {
+        let _gate = self.gate.lock().await;
+        if disk.head().1 != disk.last_commit(BUCKET_WRITER) {
+            bail!(
+                "the disk holds changes that are not of its bucket: save them, delete it with ?purge=1 and create it again"
+            );
+        }
+        while disk
+            .head()
+            .0
+            .dir(ROOT_INO)
+            .is_ok_and(|entries| !entries.is_empty())
+        {
+            let id = disk.last_commit(BUCKET_WRITER) + 1;
+            disk.commit_shared(Some((BUCKET_WRITER, id)), |table| {
+                let mut entries = Vec::new();
+                for (name, ino) in table.dir(ROOT_INO)? {
+                    leaves(table, (ROOT_INO, name, *ino), &mut entries);
+                }
+                let unlinks = entries.into_iter().map(|(parent, name)| {
+                    LogOp::Change(Op::Unlink {
+                        parent: parent,
+                        name: name,
+                    })
+                });
+
+                Ok(Change::Ops(unlinks.collect(), Vec::new()))
+            })
+            .await
+            .map_err(refused)?;
+        }
+
+        Ok(())
+    }
+
     /// Commits a listing into `disk`, a managed disk, as the writer `bucket`: each file reads
     /// its bytes from its object, if it still has the etag listed. Returns each file taken as
     /// `(key, etag, size)`.
@@ -598,6 +682,9 @@ impl Plain {
             })
             .await
             .map_err(refused)?;
+            if super::fault("crash-in-listing") {
+                std::process::abort();
+            }
         }
         *lock(&self.not_imported) = not_imported;
 
@@ -693,8 +780,10 @@ impl Plain {
     /// hidden is not in the bucket yet, as it would be nowhere then, EBUSY for a file that can never be
     /// there. The caller holds every writer (`LeaseTable::hold_all`). It waits for a round in
     /// flight, which plans with the list it read at its start.
-    pub async fn set_exclude(&self, disk: &Disk, config: Config) -> Result<(), Refusal> {
+    pub async fn set_exclude(&self, disk: &Disk, mut config: Config) -> Result<(), Refusal> {
         let _gate = self.gate.lock().await;
+        // It may have been listed since `config` was read.
+        config.unlisted = self.unlisted();
         let (before, after) = (self.prefixes(), Arc::new(config.prefixes()));
         let table = disk.head().0;
         let keys = table.objects.keys().filter(|key| after.hides(key));
@@ -931,7 +1020,7 @@ impl Plain {
             true => Some(connect(&config, None, shared.plain_reach)?),
             false => None,
         };
-        let read_only = config.anonymous;
+        let (read_only, unlisted) = (config.anonymous, config.unlisted);
 
         Ok(Plain {
             caps: shared.listing,
@@ -954,6 +1043,8 @@ impl Plain {
             skipped: Mutex::new(HashSet::new()),
             not_imported: Mutex::new(BTreeMap::new()),
             hidden: Mutex::default(),
+            unlisted: AtomicBool::new(unlisted),
+            first_error: Mutex::default(),
             import: import,
         })
     }
@@ -999,6 +1090,9 @@ impl Plain {
     /// tell a file from a `dir/` object, which object_store lists under the same name: those
     /// wait for the end of the listing, which tells what lies below them.
     async fn arrivals(&self, bucket: &Bucket, table: &Table) -> anyhow::Result<Vec<Arrival>> {
+        if super::fault("slow-listing") {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         let (markers, prefixes) = (self.markers(), self.prefixes());
         let mut seen: HashSet<String> = HashSet::new();
         let mut arrived = Vec::new();
@@ -1091,6 +1185,27 @@ impl Plain {
     /// Lists the whole bucket and commits what changed there, as the writer `bucket`. Called
     /// under the gate.
     async fn relist(&self, disk: &Disk, bucket: &Bucket) -> anyhow::Result<()> {
+        if !self.unlisted() {
+            return self.take_listing(disk, bucket).await;
+        }
+        self.note_first(None);
+        let listed = self.take_listing(disk, bucket).await.and_then(|()| {
+            let mut config = self.config();
+            config.unlisted = false;
+            block_in_place(|| write_config(&self.config_path, &config))?;
+            *lock(&self.config) = config;
+
+            Ok(())
+        });
+        self.note_first(listed.as_ref().err());
+        listed?;
+        self.unlisted.store(false, Ordering::SeqCst);
+
+        Ok(())
+    }
+
+    /// Lists the bucket and commits what is new there.
+    async fn take_listing(&self, disk: &Disk, bucket: &Bucket) -> anyhow::Result<()> {
         let (table, _) = disk.head();
         self.relist.store(false, Ordering::SeqCst);
         let arrivals = self.arrivals(bucket, &table).await.inspect_err(|error| {
@@ -1137,6 +1252,9 @@ impl Plain {
             })
             .await
             .map_err(refused)?;
+            if super::fault("crash-in-listing") {
+                std::process::abort();
+            }
             for (key, aside) in imported.conflicts {
                 eprintln!(
                     "byeol: disk {}: {key} changed on the disk and in the bucket: the older change is kept as {aside}",
@@ -1346,7 +1464,8 @@ pub async fn create(
     credentials: Option<&Credentials>,
 ) -> anyhow::Result<()> {
     let check = check_bucket(shared, config, credentials);
-    let config = within(shared.listing.time, check).await?;
+    let mut config = within(shared.listing.time, check).await?;
+    config.unlisted = true;
 
     block_in_place(|| write_config(&config_path(shared, id), &config))
 }

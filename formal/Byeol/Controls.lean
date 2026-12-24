@@ -990,13 +990,14 @@ theorem U_was_one_lock_holds_up_every_disk :
 
 /-! ### Taking a listing in twice -/
 
-/-- A create that lists again after a server stopped halfway through the commits takes keys in
-twice; the code refuses that disk. -/
+/-- A create that lists again on top of what a server that stopped halfway had committed takes keys in
+twice; the code empties the disk first. Nobody is served the half, as anyone was before. -/
 theorem G_listing_over_a_partial_one_takes_keys_twice :
     let bucket := [nm "a", nm "b"]
     let half := (Listing.create [] bucket Listing.new (.stopsAfter 1)).1
     ((Listing.create [] bucket half .goesThrough true).1.taken = [nm "a", nm "a", nm "b"]) ∧
-      (Listing.create [] bucket half .goesThrough) = (half, false) := by
+      (Listing.create [] bucket half .goesThrough).1.taken = bucket ∧
+      half.taken = [nm "a"] ∧ Listing.served half = none := by
   decide
 
 /-! ### Locks without caps -/

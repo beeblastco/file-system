@@ -545,6 +545,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The answer to a `Hello` with a good token for a disk that is in the trash.
 pub const DISK_TRASHED: i32 = libc::ENOMEDIUM;
+/// The answer to a `Hello` with a good token for a disk that has yet to list its bucket for the first
+/// time: what it shows is not what the bucket has.
+pub const DISK_LISTING: i32 = libc::EINPROGRESS;
 /// Answers to a `Hello` with a good token that no later one changes: its disk is not in the
 /// store, nor in the trash, or its session is revoked.
 pub const DISK_GONE: i32 = libc::EIDRM;

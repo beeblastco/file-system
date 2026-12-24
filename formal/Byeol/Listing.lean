@@ -1,9 +1,11 @@
 import Byeol.Plain
 
 /-!
-The listing an import's create makes (`Import::list`, `make_disk`, `settled`): it lists the
-bucket under the time and object caps, notes that it commits (`committing`), commits the
-listing in batches, and notes that it is `listed`. A create asked again goes on from there.
+The first listing of a disk over a bucket (`Import::list`, `Plain::list_first`, `make_disk`,
+`settled`, `Disk::ready`): a create lists the bucket under the time and object caps, commits the
+listing in batches, and notes that the disk is `listed`. A create asked again goes on from there: an
+import empties what a listing cut short had left and starts over, a plain disk takes in what is
+missing. Until it is listed nobody sees or changes the files.
 
 A bucket is its keys. `Import.lean` has what happens to one file after this.
 -/
@@ -19,8 +21,8 @@ structure Disk where
 
 def new : Disk := { taken := [], committing := false, listed := false }
 
-/-- How one create goes: the listing fails or is over a cap; the server stops after `batches`
-keys were committed; or all of it goes through. -/
+/-- How one create goes: the listing fails or is over a cap; the server stops after `keys` keys were
+committed; or all of it goes through. -/
 inductive Try where
   | failsToList
   | stopsAfter (keys : Nat)
@@ -31,18 +33,21 @@ inductive Try where
 def wanted (exclude bucket : List Plain.Key) : List Plain.Key :=
   bucket.filter fun key => !Plain.hidden exclude key
 
-/-- A create, and whether it answered success. `anyway` is the fault that lists again over a
+/-- A create, and whether it answered success. `anyway` is the fault that lists again on top of a
 listing that was partly taken in. -/
 def create (exclude bucket : List Plain.Key) (d : Disk) (how : Try) (anyway : Bool := false) :
     Disk × Bool :=
+  let left := if anyway then d.taken else []
   if d.listed then (d, true)
-  else if d.committing && !anyway then (d, false)
   else match how with
-    | .failsToList => (d, false)
+    | .failsToList => ({ d with taken := left }, false)
     | .stopsAfter keys =>
-      ({ d with taken := d.taken ++ (wanted exclude bucket).take keys, committing := true }, false)
+      ({ d with taken := left ++ (wanted exclude bucket).take keys, committing := true }, false)
     | .goesThrough =>
-      ({ taken := d.taken ++ wanted exclude bucket, committing := true, listed := true }, true)
+      ({ taken := left ++ wanted exclude bucket, committing := true, listed := true }, true)
+
+/-- What a mount, a file call or a checkpoint gets of the disk. -/
+def served (d : Disk) : Option (List Plain.Key) := if d.listed then some d.taken else none
 
 /-- Creates one after another, each with the bucket as it is then. -/
 def creates (exclude : List Plain.Key) (d : Disk) (tries : List (List Plain.Key × Try)) : Disk :=
@@ -58,17 +63,22 @@ theorem create_good (exclude bucket : List Plain.Key) (d : Disk) (how : Try)
     (h : Good exclude d) : Good exclude (create exclude bucket d how).1 := by
   obtain ⟨empty, whole⟩ := h
   unfold create
-  split
-  · exact ⟨empty, whole⟩
-  · rename_i hl
-    split
-    · exact ⟨empty, whole⟩
-    · rename_i hc
-      have hc : d.committing = false := by simpa using hc
-      cases how with
-      | failsToList => exact ⟨empty, whole⟩
-      | stopsAfter keys => exact ⟨by simp, fun e => absurd e (by simpa using hl)⟩
-      | goesThrough => exact ⟨by simp, fun _ => ⟨bucket, by simp [(empty hc).1]⟩⟩
+  by_cases hl : d.listed = true
+  · simpa [hl] using ⟨empty, whole⟩
+  · cases how with
+    | failsToList => exact ⟨by simp [hl], by simp [hl]⟩
+    | stopsAfter keys => exact ⟨by simp [hl], by simp [hl]⟩
+    | goesThrough => exact ⟨by simp [hl], fun _ => ⟨bucket, by simp [hl]⟩⟩
+
+theorem creates_good (exclude : List Plain.Key) (tries : List (List Plain.Key × Try)) (d : Disk)
+    (h : Good exclude d) : Good exclude (creates exclude d tries) := by
+  unfold creates
+  induction tries generalizing d with
+  | nil => exact h
+  | cons t rest ih => exact ih _ (create_good exclude t.1 d t.2 h)
+
+theorem new_good (exclude : List Plain.Key) : Good exclude new :=
+  ⟨fun _ => ⟨rfl, rfl⟩, fun e => by simp [new] at e⟩
 
 /-- A disk whose create said it was made holds exactly what one listing of the bucket had below
 no excluded prefix, however many creates failed before. -/
@@ -76,34 +86,30 @@ theorem listed_is_whole (exclude : List Plain.Key) (tries : List (List Plain.Key
     (h : (creates exclude new tries).listed = true) :
     ∃ bucket, (creates exclude new tries).taken = wanted exclude bucket ∧
       ∀ key ∈ (creates exclude new tries).taken, Plain.hidden exclude key = false := by
-  have good : Good exclude (creates exclude new tries) := by
-    unfold creates
-    have base : Good exclude new := ⟨fun _ => ⟨rfl, rfl⟩, fun e => by simp [new] at e⟩
-    clear h
-    generalize new = d at base
-    induction tries generalizing d with
-    | nil => exact base
-    | cons t rest ih => exact ih _ (create_good exclude t.1 d t.2 base)
+  have good := creates_good exclude tries new (new_good exclude)
   obtain ⟨bucket, e⟩ := good.2 h
   refine ⟨bucket, e, ?_⟩
   intro key hk
   rw [e] at hk
   simpa using (List.mem_filter.1 hk).2
 
-/-- However often the listing failed, the next create that gets through makes the disk. -/
-theorem retry_goes_through (exclude bucket : List Plain.Key) (tries : List (List Plain.Key × Try))
-    (h : ∀ t ∈ tries, t.2 = .failsToList) :
+/-- Whatever anyone gets of a disk is one whole listing of its bucket: never nothing, never half. -/
+theorem served_is_whole (exclude : List Plain.Key) (tries : List (List Plain.Key × Try))
+    (seen : List Plain.Key) (h : served (creates exclude new tries) = some seen) :
+    ∃ bucket, seen = wanted exclude bucket := by
+  unfold served at h
+  split at h
+  · rename_i listed
+    obtain ⟨bucket, e, _⟩ := listed_is_whole exclude tries listed
+    exact ⟨bucket, by simpa [← e] using h.symm⟩
+  · simp at h
+
+/-- However often the listing failed or was cut short, the next create that gets through makes the
+disk. -/
+theorem retry_goes_through (exclude bucket : List Plain.Key)
+    (tries : List (List Plain.Key × Try)) :
     (create exclude bucket (creates exclude new tries) .goesThrough).2 = true := by
-  have : creates exclude new tries = new := by
-    unfold creates
-    induction tries with
-    | nil => rfl
-    | cons t rest ih =>
-      simp only [List.foldl_cons, h t List.mem_cons_self]
-      have : (create exclude t.1 new .failsToList).1 = new := by simp [create, new]
-      rw [this]
-      exact ih (fun u hu => h u (List.mem_cons_of_mem _ hu))
-  rw [this]
-  simp [create, new]
+  simp only [create]
+  by_cases h : (creates exclude new tries).listed = true <;> simp [h]
 
 end Byeol.Listing

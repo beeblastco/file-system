@@ -651,6 +651,34 @@ fn writes_meet_mounts_quotas_excludes_and_checkpoints() {
     assert_eq!(s3.put(&plain_key, "/p1/agent/x.txt", b"no").status, 403);
 }
 
+/// A disk over a bucket that was not listed yet answers 503 and why, not that a key is not there.
+#[test]
+fn a_disk_that_was_not_listed_serves_no_object() {
+    let s3 = S3::start_with(&["--max-listed-objects", "1"]);
+    let bucket = tempfile::tempdir().unwrap();
+    for file in ["one", "two"] {
+        std::fs::write(bucket.path().join(file), file).unwrap();
+    }
+    let body = json!({ "plain": { "store": format!("file://{}", bucket.path().display()) } });
+    let create = || s3.server.json("PUT", "/v1/disks/p1", Some(body.clone())).0;
+    assert_eq!(create(), 413);
+    let key = s3.key("p1", json!({}));
+    for answer in [s3.get(&key, "/p1/one"), s3.put(&key, "/p1/new", b"new")] {
+        assert_eq!(
+            (answer.status, answer.header("retry-after")),
+            (503, Some("1"))
+        );
+        let text = answer.text();
+        assert!(
+            text.contains("ServiceUnavailable") && text.contains("still listing its bucket"),
+            "{text}"
+        );
+    }
+    std::fs::remove_file(bucket.path().join("two")).unwrap();
+    assert_eq!(create(), 201);
+    assert_eq!(s3.get(&key, "/p1/one").text(), "one");
+}
+
 fn amz_date() -> String {
     let now = chrono::DateTime::from_timestamp(byeol::proto::unix_now() as i64, 0).unwrap();
 

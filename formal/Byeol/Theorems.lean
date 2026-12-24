@@ -753,10 +753,10 @@ theorem calls_on_one_disk_take_turns (inputs : List Turns.Input)
     (one : ∀ i ∈ inputs, Turns.OneCall i) : Turns.Apart (Turns.run [] inputs) :=
   Turns.run_apart inputs one [] (fun a ha => by cases ha)
 
-/-! ## The listing of an import (`Listing.lean`) -/
+/-! ## The first listing of a disk over a bucket (`Listing.lean`) -/
 
-/-- However many creates failed before, a disk said to be made holds what one listing of the
-bucket had, once, and nothing below an excluded prefix. -/
+/-- However many creates failed or were cut short before, a disk said to be made holds what one
+listing of the bucket had, once, and nothing below an excluded prefix. -/
 theorem import_takes_one_whole_listing (exclude : List Plain.Key)
     (tries : List (List Plain.Key × Listing.Try))
     (h : (Listing.creates exclude Listing.new tries).listed = true) :
@@ -764,11 +764,18 @@ theorem import_takes_one_whole_listing (exclude : List Plain.Key)
       ∀ key ∈ (Listing.creates exclude Listing.new tries).taken, Plain.hidden exclude key = false :=
   Listing.listed_is_whole exclude tries h
 
-/-- A create whose listings failed so far can be asked again. -/
+/-- Whatever a mount or a call gets of such a disk is one whole listing of its bucket. -/
+theorem nobody_sees_half_a_listing (exclude : List Plain.Key)
+    (tries : List (List Plain.Key × Listing.Try)) (seen : List Plain.Key)
+    (h : Listing.served (Listing.creates exclude Listing.new tries) = some seen) :
+    ∃ bucket, seen = Listing.wanted exclude bucket :=
+  Listing.served_is_whole exclude tries seen h
+
+/-- A create can always be asked again, whatever became of the ones before. -/
 theorem import_failed_listing_can_be_retried (exclude bucket : List Plain.Key)
-    (tries : List (List Plain.Key × Listing.Try)) (h : ∀ t ∈ tries, t.2 = .failsToList) :
+    (tries : List (List Plain.Key × Listing.Try)) :
     (Listing.create exclude bucket (Listing.creates exclude Listing.new tries) .goesThrough).2 = true :=
-  Listing.retry_goes_through exclude bucket tries h
+  Listing.retry_goes_through exclude bucket tries
 
 /-! ## What a mount may ask of the locks (`Locks.lean`) -/
 

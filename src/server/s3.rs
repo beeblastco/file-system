@@ -10,7 +10,7 @@ use super::conn::{Admission, cut_stuck};
 use super::disk::{Change, Disk, FileView, KEY_SESSION_PREFIX, Revocation};
 use super::table::{LogOp, Refusal, Table, check_name};
 use super::{Server, is_disk_id, random_id};
-use crate::proto::{Attr, Ino, Kind, Op, ROOT_INO, kid, unix_now};
+use crate::proto::{Attr, DISK_LISTING, Ino, Kind, Op, ROOT_INO, kid, unix_now};
 use anyhow::{Context, bail};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -1081,11 +1081,11 @@ impl S3 for Endpoint {
 impl Endpoint {
     /// The disk a bucket names, opened.
     async fn disk(&self, bucket: &str) -> S3Result<Arc<Disk>> {
-        self.server
-            .disk(bucket)
-            .await
-            .map_err(refused)?
-            .ok_or_else(|| s3_error!(NoSuchBucket))
+        let disk = self.server.disk(bucket).await.map_err(refused)?;
+        let disk = disk.ok_or_else(|| s3_error!(NoSuchBucket))?;
+        disk.ready().map_err(refused)?;
+
+        Ok(disk)
     }
 }
 
@@ -1724,6 +1724,7 @@ fn refused(refusal: Refusal) -> S3Error {
         libc::EEXIST | libc::ENOTEMPTY | libc::EISDIR | libc::ENOTDIR => {
             S3ErrorCode::InvalidRequest
         }
+        DISK_LISTING => S3ErrorCode::ServiceUnavailable,
         libc::EAGAIN | libc::EBUSY | libc::ETIMEDOUT => S3ErrorCode::SlowDown,
         libc::E2BIG => S3ErrorCode::EntityTooLarge,
         libc::ENAMETOOLONG => S3ErrorCode::KeyTooLongError,
@@ -1737,9 +1738,9 @@ fn refused(refusal: Refusal) -> S3Error {
         _ => S3ErrorCode::InternalError,
     };
 
-    let slow_down = code == S3ErrorCode::SlowDown;
+    let again = [S3ErrorCode::SlowDown, S3ErrorCode::ServiceUnavailable].contains(&code);
     let mut error = S3Error::with_message(code, refusal.message);
-    if slow_down {
+    if again {
         let soon = HeaderValue::from_static("1");
         error.set_headers(HeaderMap::from_iter([(RETRY_AFTER, soon)]));
     }

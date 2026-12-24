@@ -181,14 +181,31 @@ impl Import {
 
     /// Lists the bucket and commits what it holds into `disk`, for the create, without the key
     /// prefixes `asked` excludes. Answers once the listing is kept in the store; the copier starts
-    /// then. When it fails before `unusable`, it may be called again.
+    /// then. When it fails, or the server stops in the middle, it is called again and starts over:
+    /// until it is through nobody else sees or changes the disk (`Disk::ready`).
     pub async fn list(
         &self,
         disk: &Disk,
         store: &dyn ObjectStore,
         asked: &plain::Config,
     ) -> anyhow::Result<()> {
+        self.source.note_first(None);
+        let listed = self.take_listing(disk, store, asked).await;
+        self.source.note_first(listed.as_ref().err());
+
+        listed
+    }
+
+    async fn take_listing(
+        &self,
+        disk: &Disk,
+        store: &dyn ObjectStore,
+        asked: &plain::Config,
+    ) -> anyhow::Result<()> {
         self.source.exclude_from_import(asked);
+        if lock(&self.record).committing {
+            self.source.undo_import(disk).await?;
+        }
         let listed = self.source.import_listing(disk).await?;
         let mut record = lock(&self.record).clone();
         record.source.exclude = asked.exclude.clone();
@@ -196,17 +213,7 @@ impl Import {
         record.hidden = self.source.hidden();
         record.committing = true;
         self.save(store, record).await?;
-        let files = match self.source.import_commit(disk, listed).await {
-            Ok(files) => files,
-            Err(error) => {
-                if disk.last_commit(plain::BUCKET_WRITER) == 0 {
-                    let mut record = lock(&self.record).clone();
-                    record.committing = false;
-                    self.save(store, record).await?;
-                }
-                return Err(error);
-            }
-        };
+        let files = self.source.import_commit(disk, listed).await?;
         let listing: Vec<Listed> = files
             .into_iter()
             .map(|(key, etag, size)| Listed {
@@ -236,12 +243,9 @@ impl Import {
         lock(&self.record).listed
     }
 
-    /// True when the server stopped while it committed the listing: the disk holds part of the
-    /// bucket and the create cannot go on.
-    pub fn unusable(&self) -> bool {
-        let record = lock(&self.record);
-
-        record.committing && !record.listed
+    /// Why the latest try to list the bucket failed, or what it waits for.
+    pub fn listing_error(&self) -> Option<String> {
+        self.source.listing_error()
     }
 
     pub fn same_source(&self, config: &Config) -> bool {

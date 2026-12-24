@@ -3,9 +3,9 @@
 
 use crate::identity;
 use crate::proto::{
-    BAD_FRAME, DISK_GONE, DISK_REPLACED, DISK_TRASHED, Greeting, Ino, Lease, Op, REVOKED_FOR_GOOD,
-    Request, Response, Usage, VERSION, WriteMode, read_claims, read_frame, read_frame_and,
-    read_response, unix_now, write_frame,
+    BAD_FRAME, DISK_GONE, DISK_LISTING, DISK_REPLACED, DISK_TRASHED, Greeting, Ino, Lease, Op,
+    REVOKED_FOR_GOOD, Request, Response, Usage, VERSION, WriteMode, read_claims, read_frame,
+    read_frame_and, read_response, unix_now, write_frame,
 };
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
@@ -37,8 +37,9 @@ pub const UNKNOWN: i32 = libc::ECONNRESET;
 const ASK_AGAIN: Duration = Duration::from_millis(900);
 /// The answers to a `Hello` that stay until someone changes something. Any other, such as a server
 /// with too many connections, passes by itself.
-const NO: [i32; 7] = [
+const NO: [i32; 8] = [
     DISK_GONE,
+    DISK_LISTING,
     DISK_REPLACED,
     DISK_TRASHED,
     REVOKED_FOR_GOOD,
@@ -131,6 +132,7 @@ impl No {
     fn errno(&self) -> i32 {
         match self.code {
             DISK_GONE | DISK_REPLACED | DISK_TRASHED | libc::ENOENT => libc::ENODEV,
+            DISK_LISTING => libc::EBUSY,
             _ => libc::EACCES,
         }
     }
@@ -254,8 +256,8 @@ impl Stream for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
 }
 
 impl Link {
-    /// Connects and says `Hello`, or `Reader` for an extra connection that only reads, once. A
-    /// failure here ends the mount before it starts.
+    /// Connects and says `Hello`, or `Reader` for an extra connection that only reads, once, or for
+    /// `NO_FOR_GOOD` while the disk lists its bucket. A failure here ends the mount before it starts.
     pub fn connect(
         target: Target,
         stats: Arc<Stats>,
@@ -263,7 +265,8 @@ impl Link {
         reader: bool,
     ) -> anyhow::Result<Link> {
         let token = target.read_token()?;
-        let greeted = open(&target).and_then(|mut stream| {
+        let greet = || {
+            let mut stream = open(&target)?;
             let mode = target.mode;
             let welcome = hello(
                 &mut stream,
@@ -278,7 +281,20 @@ impl Link {
             )?;
 
             Ok((stream, welcome))
-        });
+        };
+        let began = Instant::now();
+        let greeted = loop {
+            let greeted: anyhow::Result<_> = greet();
+            let listing = |error: &anyhow::Error| {
+                let refused = error.downcast_ref::<Refused>();
+
+                refused.is_some_and(|refused| refused.code == DISK_LISTING)
+            };
+            if !greeted.as_ref().is_err_and(listing) || began.elapsed() >= NO_FOR_GOOD {
+                break greeted;
+            }
+            std::thread::sleep(FIRST_BACKOFF);
+        };
         let (stream, welcome) = greeted.map_err(|error| match error.is::<Refused>() {
             true => error,
             false => error.context(Unreachable),

@@ -1,4 +1,4 @@
-AUDIT PASSED: 5506 declarations, 2549 theorems, standard axioms only
+AUDIT PASSED: 5511 declarations, 2553 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -106,7 +106,8 @@ Byeol.Controls.G_listing_over_a_partial_one_takes_keys_twice
 have half := (Byeol.Listing.create [] bucket Byeol.Listing.new (Byeol.Listing.Try.stopsAfter 1)).fst;
 (Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough true).fst.taken =
     [Byeol.Controls.nm "a", Byeol.Controls.nm "a", Byeol.Controls.nm "b"] ∧
-  Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough = (half, false)
+  (Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough).fst.taken = bucket ∧
+    half.taken = [Byeol.Controls.nm "a"] ∧ Byeol.Listing.served half = none
 
 Byeol.Controls.H_sending_without_holding_back_loses_a_line
   have inputs :=
@@ -895,10 +896,9 @@ Byeol.Theorems.import_delete_only_when_verified
 
 Byeol.Theorems.import_failed_listing_can_be_retried
   ∀ (exclude bucket : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try)),
-  (∀ (t : List Byeol.Plain.Key × Byeol.Listing.Try), t ∈ tries → t.snd = Byeol.Listing.Try.failsToList) →
-    (Byeol.Listing.create exclude bucket (Byeol.Listing.creates exclude Byeol.Listing.new tries)
-          Byeol.Listing.Try.goesThrough).snd =
-      true
+  (Byeol.Listing.create exclude bucket (Byeol.Listing.creates exclude Byeol.Listing.new tries)
+        Byeol.Listing.Try.goesThrough).snd =
+    true
 
 Byeol.Theorems.import_read_never_mixes
   ∀ (orig : List Nat) (inputs : List Byeol.Import.Input),
@@ -970,6 +970,12 @@ Byeol.Theorems.locks_stay_capped_and_exclusive
         after.held.length ≤ maxDisk ∧
           (s.held.length < after.held.length → Byeol.Locks.countOf after l.client ≤ maxClient) ∧
             (l.write = true → Byeol.Locks.request maxClient maxDisk true s l false now = s)
+
+Byeol.Theorems.nobody_sees_half_a_listing
+  ∀ (exclude : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try))
+  (seen : List Byeol.Plain.Key),
+  Byeol.Listing.served (Byeol.Listing.creates exclude Byeol.Listing.new tries) = some seen →
+    ∃ bucket, seen = Byeol.Listing.wanted exclude bucket
 
 Byeol.Theorems.one_use_token_mounts_one_client
   ∀ (s0 : Byeol.Access.Server) (inputs : List Byeol.Access.Input) (sub a b : String),

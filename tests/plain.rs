@@ -1906,6 +1906,185 @@ fn a_mount_keeps_out_of_folders_by_name() {
     assert_eq!(read_file(&server, "d", "/bob/fine").1, b"fine");
 }
 
+/// The words every refusal of a disk that was not listed starts with.
+const LISTING: &str = "the disk is still listing its bucket";
+
+/// What a disk answers until its first listing is through: 503 with one code and text, whatever is
+/// asked of its files, and the same to a mount. Its status says so.
+fn is_listing(server: &Harness, why: &str) {
+    let status = server.json("GET", "/v1/disks/d", None);
+    assert_eq!(
+        (status.0, &status.1["listed"]),
+        (200, &json!(false)),
+        "{status:?}"
+    );
+    let calls: [(&str, &str, Option<serde_json::Value>); 7] = [
+        ("GET", "/file?path=/0", None),
+        ("PUT", "/file?path=/0", Some(json!("mine"))),
+        ("GET", "/files?path=/", None),
+        ("GET", "/changes?since=0", None),
+        ("GET", "/snapshots", None),
+        ("POST", "/snapshots", Some(json!({ "name": "one" }))),
+        (
+            "POST",
+            "/grep",
+            Some(json!({ "pattern": "x", "directory": "/" })),
+        ),
+    ];
+    for (method, path, body) in calls {
+        let (status, answer) = server.json(method, &format!("/v1/disks/d{path}"), body);
+        assert_eq!(
+            (status, &answer["code"]),
+            (503, &json!("listing")),
+            "{method} {path}: {answer}"
+        );
+        let text = answer["error"].as_str().unwrap();
+        assert!(text.starts_with(LISTING) && text.contains(why), "{text}");
+    }
+    let refused = server.connect(&server.token("d", true), "early").err();
+    assert_eq!(refused, Some(byeol::proto::DISK_LISTING));
+}
+
+/// A second caller while the first one's create still lists: it hears that the bucket is being
+/// listed, not that the disk is empty, and its own create waits for the same listing.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn nobody_sees_a_disk_before_its_first_listing() {
+    for kind in ["plain", "import"] {
+        let bucket = Bucket::new();
+        for file in 0..5 {
+            bucket.write(&file.to_string(), b"from the bucket");
+        }
+        let slow = [("BYEOL_FAULT", "slow-listing")];
+        let server = Harness::start_with_env(&ONE_LISTING, &slow);
+        let create = || {
+            let body = json!({ kind: { "store": bucket.url() } });
+            server.json("PUT", "/v1/disks/d?mode=511", Some(body))
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(create);
+            eventually("the disk", Duration::from_secs(10), || {
+                server.json("GET", "/v1/disks/d", None).0 == 200
+            });
+            is_listing(&server, "");
+            let second = create();
+            assert_eq!(
+                (second.0, &second.1["listed"]),
+                (200, &json!(true)),
+                "{second:?}"
+            );
+            assert_eq!(first.join().unwrap().0, 201);
+        });
+        assert_eq!(
+            paths(&server, "d"),
+            ["/0", "/1", "/2", "/3", "/4"],
+            "{kind}"
+        );
+        assert_eq!(
+            server.json("GET", "/v1/disks/d", None).1["listing_error"],
+            json!(null)
+        );
+        assert!(server.connect(&server.token("d", true), "late").is_ok());
+    }
+}
+
+/// Killed while the first listing goes into the tree: after the restart nobody sees the half of it,
+/// and the next create brings in all, each file once.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn a_kill_in_the_first_listing_shows_no_half() {
+    for kind in ["plain", "import"] {
+        let bucket = Bucket::new();
+        for file in 0..2_050 {
+            bucket.write(&file.to_string(), b"from the bucket");
+        }
+        let killed = [("BYEOL_FAULT", "crash-in-listing")];
+        let mut server = Harness::start_with_env(&ONE_LISTING, &killed);
+        let body = json!({ kind: { "store": bucket.url() } });
+        let put = |server: &Harness| server.json("PUT", "/v1/disks/d", Some(body.clone()));
+        let asked = std::panic::catch_unwind(|| put(&server));
+        assert!(asked.is_err(), "the server did not stop: {asked:?}");
+        // It lists anew by itself, as it needs no keys, but not before this has looked.
+        server.restart_with_env(&[("BYEOL_FAULT", "slow-listing")]);
+        is_listing(&server, "");
+        let again = put(&server);
+        assert_eq!(again.1["listed"], json!(true), "{again:?}");
+        let found = paths(&server, "d");
+        assert_eq!(found.len(), 2_050, "{kind}");
+        assert!(!found.iter().any(|path| path.contains("conflict")));
+        assert_eq!(read_file(&server, "d", "/2049").1, b"from the bucket");
+        server.restart_with_env(&[]);
+        assert_eq!(
+            paths(&server, "d").len(),
+            2_050,
+            "{kind}: listed once stays listed"
+        );
+    }
+}
+
+/// A first listing that fails says why until one goes through. After that the disk stays open when
+/// another one fails.
+#[test]
+fn a_failed_first_listing_says_why_until_one_goes_through() {
+    for kind in ["plain", "import"] {
+        let bucket = Bucket::new();
+        for file in 0..5 {
+            bucket.write(&file.to_string(), b"from the bucket");
+        }
+        let flags = [&ONE_LISTING[..], &["--max-listed-objects", "4"]].concat();
+        let mut server = Harness::start(&flags);
+        let put = |server: &Harness| {
+            let body = json!({ kind: { "store": bucket.url() } });
+            server.json("PUT", "/v1/disks/d", Some(body))
+        };
+        assert_eq!(put(&server).0, 413);
+        is_listing(&server, "more than 4");
+        let status = server.json("GET", "/v1/disks/d", None).1;
+        assert!(
+            status["listing_error"].to_string().contains("more than 4"),
+            "{status}"
+        );
+        assert_eq!(put(&server).0, 413);
+
+        let (mount, said) = (tempfile::tempdir().unwrap(), Instant::now());
+        fs::create_dir(mount.path().join("mnt")).unwrap();
+        let mounted = Command::new(env!("CARGO_BIN_EXE_byeol"))
+            .args(["mount", "--server", &server.mounts_address(), "--cache-dir"])
+            .arg(mount.path().join("cache"))
+            .arg(mount.path().join("mnt"))
+            .env("BYEOL_TOKEN", server.token("d", true))
+            .output()
+            .unwrap();
+        let text = String::from_utf8(mounted.stderr).unwrap();
+        assert!(
+            !mounted.status.success() && text.contains(LISTING),
+            "{text}"
+        );
+        let took = said.elapsed();
+        assert!(
+            took >= Duration::from_secs(4) && took < Duration::from_secs(15),
+            "{took:?}"
+        );
+
+        fs::remove_file(bucket.root().join("4")).unwrap();
+        assert_eq!(put(&server).1["listed"], json!(true));
+        assert_eq!(paths(&server, "d").len(), 4);
+        for file in 5..10 {
+            bucket.write(&file.to_string(), b"too many");
+        }
+        if kind == "plain" {
+            assert_eq!(server.json("POST", "/v1/disks/d/relist", None).0, 413);
+        }
+        server.wait_uploaded("d");
+        server.restart();
+        assert_eq!(paths(&server, "d").len(), 4, "{kind}");
+        assert_eq!(
+            server.json("GET", "/v1/disks/d", None).1["listed"],
+            json!(true)
+        );
+    }
+}
+
 /// Y2: a rule that comes while a program writes into a folder it hides: what the write was answered
 /// is in the bucket, or the program's next fsync says that it is not.
 #[test]
