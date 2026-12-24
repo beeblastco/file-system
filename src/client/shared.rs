@@ -48,7 +48,7 @@ const LOST_LINES: usize = 200;
 const TOLD_LINES: usize = 20;
 /// How long `byeol status` waits for a ship to let go of the changes it names.
 const NAMES_WAIT: Duration = Duration::from_millis(100);
-/// With less room than this on the disk, a file opened only to write goes past the kernel's
+/// With less room than this on the disk, an empty file opened only to write goes past the kernel's
 /// writeback cache, so its writes hear that the disk is full.
 const TIGHT_BYTES: i64 = 64 << 20;
 const META_BYTES: usize = 96;
@@ -607,6 +607,13 @@ impl Shared {
     /// all show the directory as it was at one seq not older than the table's: a pull later
     /// than that names every change the table has not taken in (Lean: `Byeol.Lazy`).
     pub fn list(&self, dir: Ino) -> Result<(), Errno> {
+        let whole = |table: Held| {
+            Ok::<bool, Errno>(table.is_listed(dir)? && table.missing_in(&[dir]).is_empty())
+        };
+        // Without the connection, which a ship holds for as long as the server is away.
+        if whole(self.table())? {
+            return Ok(());
+        }
         let give_up = Instant::now() + READ_TIMEOUT;
         loop {
             let mut link = lock(&self.link);
@@ -915,13 +922,17 @@ impl Shared {
         Ok(())
     }
 
-    /// What the disk holds and the most it may hold, for `statfs`. None when the server did
-    /// not answer in time.
-    pub fn usage(&self) -> Option<Usage> {
-        let mut link = lock(&self.link);
-        match link.call(&Request::Usage, Some(Instant::now() + USAGE_TIMEOUT)) {
-            Ok(Response::Usage(usage)) => Some(usage),
-            _ => None,
+    /// What the disk holds and the most it may hold, for `statfs`: from the server, or as far as this
+    /// mount knows while the connection is busy or the server does not answer.
+    pub fn usage(&self) -> Usage {
+        let asked = self.link.try_lock().ok().map(|mut link| {
+            let deadline = Some(Instant::now() + USAGE_TIMEOUT);
+
+            link.call(&Request::Usage, deadline)
+        });
+        match asked {
+            Some(Ok(Response::Usage(usage))) => usage,
+            _ => self.table().room(),
         }
     }
 
@@ -1110,8 +1121,7 @@ impl Shared {
             }
             if let Some(record) = self.record.get() {
                 record.lost(&format!(
-                    "the mount ended and could not save what it held ({error}):
-{}",
+                    "the mount ended and could not save what it held ({error}):\n{}",
                     names(&files)
                 ));
                 record.settle();

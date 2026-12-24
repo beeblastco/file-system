@@ -803,4 +803,52 @@ theorem a_disk_takes_only_its_own_writes (inputs : List Birth.Input) :
     ∀ w ∈ (Birth.run {} inputs).took, (Birth.run {} inputs).disk = some w :=
   (Birth.run_own inputs {} ⟨by simp, by simp⟩).2
 
+/-! ## A mount on a full disk (`Full.lean`) -/
+
+/-- Whatever a mount holds and however full the disk is: the queue ends empty, each change is on the
+server or its file is named, so a delete, which has no file to lose, is always saved; the disk is
+not larger than its limit or than it was; and no whole file was replaced by one that misses data. -/
+theorem a_full_disk_holds_nothing_up (limit used : Nat) (queue : List Full.Op) :
+    let after := Full.run limit queue.length { used := used, queue := queue }
+    after.queue = [] ∧
+      (∀ op ∈ queue, op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named) ∧
+      (∀ bytes, .free bytes ∈ queue → .free bytes ∈ after.saved) ∧
+      after.used ≤ max limit used ∧ after.harmed = false := by
+  intro after
+  have empty : after.queue = [] := Full.run_ends limit _ _ (Nat.le_refl _)
+  have known : ∀ op ∈ queue, op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named := by
+    intro op mem
+    rcases Full.run_known limit queue.length { used := used, queue := queue } op (.inl mem) with h | h
+    · exact absurd (show op ∈ after.queue from h) (by simp [empty])
+    · exact h
+  refine ⟨empty, known, fun bytes mem => ?_, Full.run_within limit _ _, ?_⟩
+  · rcases known _ mem with h | ⟨file, of, _⟩
+    · exact h
+    · simp [Full.Op.file] at of
+  · exact (Full.run_kept limit queue.length _ ⟨rfl, by simp⟩).1
+
+/-! ## A server that says no (`Refused.lean`) -/
+
+/-- A server that is away fails nobody. One that says no since `since`, with no yes in between,
+fails what needs it once the grace is over. Nothing held is lost before it says no for good. -/
+theorem a_no_is_heard_and_silence_waited_for (grace since : Nat) (inputs : List Refused.Input) :
+    ((∀ i ∈ inputs, i = .tick ∨ i = .silence ∨ i = .write) →
+        Refused.stands grace (Refused.run grace {} inputs) = false) ∧
+      (∀ s : Refused.State, s.since = some since →
+        (∀ i ∈ inputs, i = .tick ∨ i = .silence ∨ i = .no ∨ i = .write) →
+        since + grace ≤ (Refused.run grace s inputs).now →
+        Refused.stands grace (Refused.run grace s inputs) = true) ∧
+      (.noForGood ∉ inputs → (Refused.run grace {} inputs).lost = false) :=
+  ⟨fun away => Refused.silence_fails_nobody grace inputs away {} ⟨rfl, rfl⟩,
+    fun s h still late => Refused.a_no_is_heard grace since inputs still s h late,
+    fun open' => Refused.kept_until_final grace inputs open' {} rfl⟩
+
+/-! ## Folders left out by name (`Rules.lean`) -/
+
+/-- Whatever the order of changes, pulls and mounts that come and go: who works ahead of the server
+knows the rules in force. -/
+theorem who_works_ahead_knows_the_rules (inputs : List Rules.Input) :
+    ∀ m ∈ (Rules.run {} inputs).ahead, m ∈ (Rules.run {} inputs).knows :=
+  Rules.run_ahead_knows inputs {} (by simp)
+
 end Byeol.Theorems

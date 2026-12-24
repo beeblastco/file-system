@@ -1280,6 +1280,11 @@ impl Table {
         }
     }
 
+    /// What the disk holds, as far as this table knows.
+    pub fn room(&self) -> Usage {
+        self.room
+    }
+
     /// True when the disk has less than `bytes` left.
     pub fn tight(&self, bytes: i64) -> bool {
         self.fits(bytes, 0).is_err()

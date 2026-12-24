@@ -300,11 +300,15 @@ fn a_full_disk_refuses_the_write_itself() {
         assert_eq!(errno(write("big.bin", 900_000)), libc::EDQUOT);
         write("note.txt", 9).unwrap();
         wait("the note", || size(&server, "/note.txt") == Some(9));
-        let grown = OpenOptions::new().append(true).open(mount.at("a.bin"));
-        assert_eq!(
-            errno(grown.unwrap().write_all(&[3u8; 700_000])),
-            libc::EDQUOT
-        );
+        // The kernel may have answered this one before the mount saw it: then the fsync says no.
+        let mut grown = OpenOptions::new()
+            .append(true)
+            .open(mount.at("a.bin"))
+            .unwrap();
+        let written = grown.write_all(&[3u8; 700_000]);
+        assert_eq!(written.is_ok(), writeback);
+        assert_eq!(errno(written.and_then(|()| grown.sync_all())), libc::EDQUOT);
+        drop(grown);
         let shell = "head -c 900000 /dev/zero > more.bin";
         let (code, said) = sh(shell, &mount.point());
         assert!(code != 0 && said.contains("Disk quota exceeded"), "{said}");
@@ -314,7 +318,11 @@ fn a_full_disk_refuses_the_write_itself() {
             size(&server, "/again.bin") == Some(900_000) && size(&server, "/a.bin").is_none()
         });
         let status = mount.status();
-        assert_eq!(status["not_saved"], json!([]), "{status}");
+        let named = match writeback {
+            true => json!(["/a.bin"]),
+            false => json!([]),
+        };
+        assert_eq!(status["not_saved"], named, "{status}");
         if !writeback {
             assert_eq!(mount.flush_is(DONE)["notice"], Value::Null);
         }
@@ -716,6 +724,34 @@ fn a_refused_address_hangs_nobody_and_keeps_the_change() {
     allow(json!([]));
     wait("the change", || size(&server, "/held") == Some(4));
     in_time("an fsync", move || file.sync_all()).unwrap();
+}
+
+/// While the server is away a lone writer goes on in the directories it knows, also with a change on
+/// its way that waits for the server.
+#[test]
+fn a_lone_writer_goes_on_while_the_server_is_away() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let mount = Bay::session(&server);
+    fs::write(mount.at("first"), "x").unwrap();
+    mount.flush_is(DONE);
+    mount.proxy.cut();
+    fs::write(mount.at("held"), "held").unwrap();
+    // By now the mount tries to send it.
+    std::thread::sleep(Duration::from_secs(2));
+    let point = mount.point();
+    in_time("a create", move || {
+        fs::create_dir(point.join("dir")).unwrap();
+        fs::write(point.join("dir/new"), "new").unwrap();
+        fs::rename(point.join("dir/new"), point.join("first")).unwrap();
+        fs::remove_file(point.join("held")).unwrap();
+    });
+    mount.proxy.join();
+    mount.flush_is(DONE);
+    assert_eq!(server.read("/first").as_deref(), Some(&b"new"[..]));
+    assert!(size(&server, "/held").is_none());
 }
 
 /// A server that does not answer is no refusal: an fsync waits for it and then succeeds.

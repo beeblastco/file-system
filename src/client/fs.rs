@@ -9,7 +9,7 @@ use crate::client::shared::Shared;
 use crate::client::table::{
     Change, Errno, Found, Located, NOT_LISTED, NewInode, Table, Xattrs, now_ns,
 };
-use crate::proto::{Attr, FileLock, Ino, Kind, Usage};
+use crate::proto::{Attr, FileLock, Ino, Kind};
 use fuser::consts::{
     FOPEN_DIRECT_IO, FOPEN_KEEP_CACHE, FUSE_AUTO_INVAL_DATA, FUSE_CACHE_SYMLINKS, FUSE_FLOCK_LOCKS,
     FUSE_PARALLEL_DIROPS, FUSE_POSIX_ACL, FUSE_POSIX_LOCKS, FUSE_WRITEBACK_CACHE,
@@ -293,11 +293,13 @@ impl ByeolFs {
     /// over in pieces, cut at a page boundary, and another mount's append can land in between, so a
     /// file opened with O_APPEND goes past that cache: a write of up to about 1 MiB is one request.
     /// With the writeback cache it turns appends into plain writes anyway, and answers a write
-    /// before the mount sees it. So on a nearly full disk a file goes past that cache too when it is
-    /// opened only to write: nobody can map such a file.
-    fn open_flags(&self, flags: i32) -> u32 {
+    /// before the mount sees it. So on a nearly full disk an `empty` file goes past that cache too
+    /// when it is opened only to write: nobody can map such a file. One with bytes in it does not, as
+    /// the kernel would go on showing its old mtime.
+    fn open_flags(&self, flags: i32, empty: bool) -> u32 {
+        let writes = flags & libc::O_ACCMODE == libc::O_WRONLY;
         let direct = match self.writeback {
-            true => flags & libc::O_ACCMODE == libc::O_WRONLY && self.shared.tight(),
+            true => empty && writes && self.shared.tight(),
             false => flags & libc::O_APPEND != 0,
         };
         match direct {
@@ -481,7 +483,7 @@ impl Filesystem for ByeolFs {
         let _timed = self.ops.time(0);
         let (uid, gid, xattrs) = (request.uid(), request.gid(), self.xattrs);
         let handle = self.shared.handle();
-        let opened = self.open_flags(flags) & FOPEN_DIRECT_IO;
+        let opened = self.open_flags(flags, true) & FOPEN_DIRECT_IO;
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
         self.change(&[parent], local, move |shared| {
@@ -815,10 +817,15 @@ impl Filesystem for ByeolFs {
     /// then looks the path up again and opens what the name holds now.
     fn open(&mut self, request: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
         let _timed = self.ops.time(10);
-        let stale = self.shared.table().open_is_stale(ino, request.pid());
+        let (stale, empty) = {
+            let mut table = self.shared.table();
+            let empty = table.attr(ino).is_ok_and(|attr| attr.size == 0);
+
+            (table.open_is_stale(ino, request.pid()), empty)
+        };
         match stale {
             true => reply.error(libc::ESTALE),
-            false => reply.opened(self.shared.handle(), self.open_flags(flags)),
+            false => reply.opened(self.shared.handle(), self.open_flags(flags, empty)),
         }
     }
 
@@ -1159,15 +1166,10 @@ impl Filesystem for ByeolFs {
     }
 
     /// The disk's totals and limits as the server has them. A disk without a limit shows
-    /// `STATFS_BLOCKS` blocks and `u32::MAX` inodes free; without an answer, nothing used.
+    /// `STATFS_BLOCKS` blocks and `u32::MAX` inodes free.
     fn statfs(&mut self, _request: &Request, _ino: u64, reply: ReplyStatfs) {
         let _timed = self.ops.time(19);
-        let usage = self.shared.usage().unwrap_or(Usage {
-            bytes: 0,
-            inodes: 0,
-            max_bytes: None,
-            max_inodes: None,
-        });
+        let usage = self.shared.usage();
         let used = usage.bytes.div_ceil(BLOCK_BYTES as u64);
         let blocks = usage
             .max_bytes

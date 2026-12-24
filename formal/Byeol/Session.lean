@@ -26,6 +26,8 @@ inductive Input where
   | die
   /-- Another writer took over, or the server says it may never write again. -/
   | losePlace
+  /-- The disk is full: what the mount holds is refused, dropped and told, and it goes on. -/
+  | refuse
   /-- The mount ends itself when asked. -/
   | quit
   /-- Any command that finds the mount dead. -/
@@ -41,7 +43,7 @@ def step (s : State) : Input → State
   | .send => if s.alive then { s with held := false } else s
   | .noteSent => if s.alive && !s.held then { s with mark := false } else s
   | .die => { s with alive := false, held := false, gone := s.gone || s.held }
-  | .losePlace =>
+  | .losePlace | .refuse =>
     if s.alive && s.held then { s with held := false, notice := true, gone := true } else s
   | .quit => if s.alive && !s.held then { s with alive := false, mark := false } else s
   | .settle => if !s.alive && s.mark then { s with mark := false, notice := true } else s

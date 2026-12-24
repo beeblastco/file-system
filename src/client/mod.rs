@@ -35,6 +35,11 @@
 //! and the change sees all of it. A holder silent for 5 s by then loses its place, as the
 //! holder of the whole lease does.
 //!
+//! What does not fit on the disk fails with EDQUOT when it is made. What was answered and is refused
+//! later is dropped and named, everything else is saved. A server that refuses the mount fails what
+//! needs it after a few seconds; one that does not answer is waited for. README, "When the server
+//! says no", has the rules.
+//!
 //! A writer that lost its place with changes the server never had drops them, lists them in
 //! the log and turns read-only. From then on every fsync answers EIO, and so does the close of
 //! a file whose changes it dropped, until the disk is mounted again.

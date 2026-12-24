@@ -935,7 +935,7 @@ fn deleted_disks_go_to_the_trash() {
         matches!(
             refused,
             byeol::proto::Response::Error {
-                code: libc::ENOENT,
+                code: byeol::proto::DISK_TRASHED,
                 ..
             }
         ),

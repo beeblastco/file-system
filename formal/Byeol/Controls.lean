@@ -25,6 +25,9 @@ import Byeol.Hold
 import Byeol.Turns
 import Byeol.Session
 import Byeol.Birth
+import Byeol.Full
+import Byeol.Refused
+import Byeol.Rules
 import Byeol.Listing
 
 /-!
@@ -1035,6 +1038,65 @@ theorem N_by_id_alone_old_writes_land_on_the_new_disk :
     let inputs : List Birth.Input := [.create, .purge, .create, .comeBack 0]
     (inputs.foldl byId {}).took = [0] ∧ (inputs.foldl byId {}).disk = some 1 ∧
       (Birth.run {} inputs).took = [] := by
+  decide
+
+/-! ### A full disk, as it was -/
+
+/-- A refused change stays at the head of the queue. -/
+def stuck (limit : Nat) (s : Full.State) : Full.State :=
+  let next := Full.step limit s
+  if next.named = s.named then next else s
+
+/-- One file too large, a small one, and a delete that would make room: nothing after the first is
+ever saved and nothing is told. As it is now the delete and the small file are saved. -/
+theorem O_a_refused_change_at_the_head_stops_all :
+    let s : Full.State :=
+      { used := 15, queue := [.data 1 9, .over 1, .data 2 1, .free 15, .data 3 9] }
+    let was := (List.range 9).foldl (fun s _ => stuck 20 s) s
+    (was = s) ∧ (Full.run 20 9 s).queue = [] ∧ (Full.run 20 9 s).named = [1] ∧
+      (Full.run 20 9 s).saved = [.data 3 9, .free 15, .data 2 1] := by
+  decide
+
+/-- Dropping only the refused bytes, not the rename that needs them. -/
+def careless (limit : Nat) (s : Full.State) : Full.State :=
+  match s.queue with
+  | .data file _ :: rest =>
+    let next := Full.step limit s
+    if next.named = s.named then next else { s with queue := rest, named := file :: s.named }
+  | _ => Full.step limit s
+
+theorem O_a_rename_without_its_data_harms :
+    let s : Full.State := { used := 15, queue := [.data 1 9, .over 1] }
+    (careless 20 (careless 20 s)).harmed = true ∧ (Full.run 20 2 s).harmed = false := by
+  decide
+
+/-! ### A refusal taken for a server that is away -/
+
+/-- As it was for a disk in the trash: every no but the final one says nothing. -/
+def deaf (grace : Nat) (s : Refused.State) : Refused.Input → Refused.State
+  | .no => s
+  | i => Refused.step grace s i
+
+theorem P_a_no_taken_for_silence_hangs :
+    let inputs : List Refused.Input := [.write, .no, .tick, .tick, .no, .tick, .no]
+    Refused.stands 2 (inputs.foldl (deaf 2) {}) = false ∧
+      Refused.stands 2 (Refused.run 2 {} inputs) = true ∧
+      (Refused.run 2 {} inputs).held = true := by
+  decide
+
+/-! ### Rules that not every writer knows -/
+
+/-- A change after which writers work ahead again at once. -/
+def hasty (s : Rules.State) : Rules.Input → Rules.State
+  | .change => { Rules.step s .change with said := none }
+  | .grant m => { s with ahead := m :: s.ahead }
+  | i => Rules.step s i
+
+theorem Q_a_writer_works_ahead_by_old_rules :
+    let inputs : List Rules.Input := [.join 1, .join 2, .change, .told 1, .says 1, .grant 2]
+    (inputs.foldl hasty {}).ahead = [2] ∧ (inputs.foldl hasty {}).knows = [1] ∧
+      (Rules.run {} inputs).ahead = [] ∧
+      (Rules.run {} (inputs ++ [.told 2, .says 2, .grant 2])).ahead = [2] := by
   decide
 
 end Byeol.Controls
