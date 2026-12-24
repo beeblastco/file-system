@@ -1749,7 +1749,7 @@ fn a_disk_keeps_out_of_folders_by_name() {
     assert_eq!(paths(&server, "own"), ["/mine.txt"]);
     assert_eq!(read_file(&server, "own", "/mine.txt").1, b"private");
     let create = "/v1/disks/x";
-    for bad in ["(", "a", "a//"] {
+    for bad in ["(/", "a", "a//"] {
         let plain = json!({ "plain": { "store": bucket.url(), "exclude_patterns": [bad] } });
         assert_eq!(server.json("PUT", create, Some(plain)).0, 400, "{bad}");
     }
@@ -1769,8 +1769,6 @@ fn a_disk_gets_a_rule_by_name_later() {
     put_file(&server, "d", "/bob/own-0a1f/new.txt", b"not up yet");
     let rule = |body: serde_json::Value| server.json("POST", "/v1/disks/d/exclude", Some(body));
     let add = json!({ "add_patterns": [PRIVATE] });
-    assert_eq!(rule(add.clone()).0, 503);
-    assert!(paths(&server, "d").contains(&"/bob/own-0a1f/new.txt".to_string()));
     let mut answer = (503, json!(null));
     eventually("the rule", Duration::from_secs(15), || {
         answer = rule(add.clone());
@@ -1906,6 +1904,246 @@ fn a_mount_keeps_out_of_folders_by_name() {
     fs::create_dir_all(inside.path().join("deep/own-3333/x")).unwrap();
     assert!(inside.stop().0);
     assert_eq!(read_file(&server, "d", "/bob/fine").1, b"fine");
+}
+
+/// Y2: a rule that comes while a program writes into a folder it hides: what the write was answered
+/// is in the bucket, or the program's next fsync says that it is not.
+#[test]
+fn y2_a_rule_loses_no_write_unsaid() {
+    let bucket = Bucket::new();
+    bucket.write("bob/own-0a1f/log.txt", b"");
+    bucket.write("bob/open.txt", b"shared");
+    let server = Harness::start(&ONE_LISTING);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    let address = server.mounts_address();
+    let start = || {
+        let token = server.token("d", true);
+        Mount::start(&address, &token, &["--no-writeback-cache"])
+    };
+    let (Some(mount), Some(_other)) = (start(), start()) else {
+        return;
+    };
+    let rule = |body: serde_json::Value| server.json("POST", "/v1/disks/d/exclude", Some(body));
+    for round in 0..6 {
+        let path = mount.path().join("bob/own-0a1f/log.txt");
+        eventually("the folder", Duration::from_secs(15), || path.exists());
+        let kind = ["patterns", "exact"][round % 2];
+        let (add, remove, list) = match kind {
+            "patterns" => ("add_patterns", "remove_patterns", json!([PRIVATE])),
+            _ => ("add", "remove", json!(["bob/own-0a1f/"])),
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (written, synced) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                let mut written = Vec::new();
+                for line in 0.. {
+                    let line = format!("round {round} line {line}\n");
+                    let last = done.load(std::sync::atomic::Ordering::SeqCst);
+                    if log.write_all(line.as_bytes()).is_err() {
+                        return (written, false);
+                    }
+                    written.push(line);
+                    if last {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(round as u64));
+                }
+
+                (written, log.sync_all().is_ok())
+            });
+            std::thread::sleep(Duration::from_millis(150));
+            eventually("the rule", Duration::from_secs(20), || {
+                rule(json!({ add: list })).0 == 200
+            });
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+
+            writer.join().unwrap()
+        });
+        let object = bucket.object("bob/own-0a1f/log.txt").unwrap();
+        let object = String::from_utf8(object).unwrap();
+        let there = written.iter().filter(|line| object.contains(*line)).count();
+        assert!(
+            there == written.len() || !synced,
+            "round {round}, {kind}: {there} of {} lines and nobody said so",
+            written.len()
+        );
+        assert!(there > 0, "round {round}, {kind}: none");
+        assert_eq!(rule(json!({ remove: list })).0, 200);
+    }
+}
+
+/// Y3: killed in the middle of hiding, a disk that says it has the rule shows nothing of it.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn y3_a_kill_while_hiding_shows_nothing() {
+    let bucket = Bucket::new();
+    bucket.write("bob/own-0a1f/mine.txt", b"private");
+    bucket.write("bob/open.txt", b"shared");
+    let fault = [("BYEOL_FAULT", "crash-in-hide")];
+    let mut server = Harness::start_with_env(&ONE_LISTING, &fault);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    let asked = std::panic::catch_unwind(|| {
+        let rule = json!({ "add_patterns": [PRIVATE] });
+        server.json("POST", "/v1/disks/d/exclude", Some(rule))
+    });
+    assert!(asked.is_err(), "the server did not stop: {asked:?}");
+    server.restart_with_env(&[]);
+    let status = server.json("GET", "/v1/disks/d", None).1;
+    let ruled = status["plain"]["exclude_patterns"] == json!([PRIVATE]);
+    let shown = paths(&server, "d");
+    let hidden = shown.iter().any(|path| path.contains("own-0a1f"));
+    assert!(!(ruled && hidden), "{shown:?}");
+    eventually("the folder again", Duration::from_secs(15), || {
+        ruled || paths(&server, "d").contains(&"/bob/own-0a1f/mine.txt".to_string())
+    });
+    assert_eq!(bucket.object("bob/own-0a1f/mine.txt").unwrap(), b"private");
+}
+
+/// Z6: files put into a folder while it is hidden: none stays visible, and each that was taken is in
+/// the bucket.
+#[test]
+fn z6_nothing_lands_in_a_folder_while_it_is_hidden() {
+    let bucket = Bucket::new();
+    bucket.write("bob/own-0a1f/mine.txt", b"private");
+    for file in 0..400 {
+        bucket.write(&format!("bob/own-0a1f/many/{file}"), b"private");
+    }
+    let server = Harness::start(&FAST);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let taken = std::thread::scope(|scope| {
+        let putter = scope.spawn(|| {
+            let mut taken = Vec::new();
+            for file in 0.. {
+                if done.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                // With pauses, so the bucket catches up now and then.
+                if file % 5 == 0 {
+                    std::thread::sleep(Duration::from_millis(2_200));
+                }
+                let name = format!("bob/own-0a1f/new-{file}");
+                let path = format!("/v1/disks/d/file?path=/{name}");
+                if server.http("PUT", &path, Some(b"new"), &[]).0 < 300 {
+                    taken.push(name);
+                }
+            }
+
+            taken
+        });
+        eventually("the rule", Duration::from_secs(60), || {
+            let rule = json!({ "add_patterns": [PRIVATE] });
+            server.json("POST", "/v1/disks/d/exclude", Some(rule)).0 == 200
+        });
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        putter.join().unwrap()
+    });
+    assert_eq!(paths(&server, "d"), Vec::<String>::new());
+    for name in taken {
+        assert!(
+            bucket.object(&name).is_some(),
+            "{name} was taken and is nowhere"
+        );
+    }
+}
+
+/// Z7: what cannot be in the bucket is hidden as well: an empty folder, a pipe. A file that only the
+/// disk has is not thrown away for it: the rule is refused until it has another name.
+#[test]
+fn z7_a_rule_hides_what_no_bucket_holds() {
+    let bucket = Bucket::new();
+    bucket.write("bob/open.txt", b"shared");
+    let server = Harness::start(&FAST);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    let mut mount = server.connect(&server.token("d", true), "m").unwrap();
+    let bob = listed_ino(&server, "d", "/", "bob");
+    let own = mount.commit_create(bob, "own-0a1f", Kind::Dir);
+    mount.commit_create(own, "empty", Kind::Dir);
+    mount.commit_create(own, "pipe", Kind::Fifo);
+    mount.commit_create(own, "empty\u{1}too", Kind::Dir);
+    let odd = mount.commit_create(own, "odd\u{1}name", Kind::Dir);
+    let file = mount.commit_create(odd, "file", Kind::File);
+    mount.commit(vec![common::write(file, 0, b"only here")], true);
+    mount.bye();
+    let rule = || {
+        let rule = json!({ "add_patterns": [PRIVATE] });
+        server.json("POST", "/v1/disks/d/exclude", Some(rule))
+    };
+    let mut answer = (503, json!(null));
+    eventually("an answer", Duration::from_secs(20), || {
+        answer = rule();
+        answer.0 != 503
+    });
+    assert_eq!(answer.0, 409, "{}", answer.1);
+    assert!(answer.1.to_string().contains("own-0a1f"), "{}", answer.1);
+    assert!(paths(&server, "d").len() > 2);
+    let mut mount = server.connect(&server.token("d", true), "n").unwrap();
+    let gone = Op::Unlink {
+        parent: odd,
+        name: b"file".to_vec(),
+    };
+    mount.commit(vec![gone], true);
+    mount.bye();
+    eventually("the rule", Duration::from_secs(20), || rule().0 == 200);
+    assert_eq!(paths(&server, "d"), ["/bob", "/bob/open.txt"]);
+}
+
+/// Z15: a pattern that can match nothing, or would match more than its name, is refused.
+#[test]
+fn z15_only_patterns_that_mean_something() {
+    let bucket = Bucket::new();
+    let server = Harness::start(&FAST);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    let rule = |pattern: &str| {
+        let rule = json!({ "add_patterns": [pattern] });
+        server.json("POST", "/v1/disks/d/exclude", Some(rule)).0
+    };
+    let bad = [
+        "", "/", "a", "a//", "/a/", "a)|(b/", "a|b/", "^a/", "a$/", "a.+/", "[/", "[]/", "[z-a]/",
+        "[^a]/", "a{0}/", "a{999}/", "{3}/", "../", "./", "a\\d/", "a?/",
+    ];
+    for bad in bad {
+        assert_eq!(rule(bad), 400, "{bad}");
+    }
+    // A star stands for any run of characters, a dot for itself.
+    assert_eq!(rule("*/tmp-*/"), 200);
+    assert_eq!(rule("v1.[0-9]/"), 200);
+    let put = |path: &str| {
+        let path = format!("/v1/disks/d/file?path={path}");
+        server.http("PUT", &path, Some(b"x"), &[]).0
+    };
+    assert_eq!(
+        (put("/x/tmp-1/f"), put("/x/tmp-/f"), put("/v1.7/f")),
+        (403, 403, 403)
+    );
+    assert_eq!(
+        (put("/x/tmp/f"), put("/v1x7/f"), put("/x/y/tmp-1/f")),
+        (200, 200, 200)
+    );
+}
+
+/// W11: a private folder in a private folder: hidden with the outer one, and in the outer one's own
+/// disk by the same rule.
+#[test]
+fn w11_a_rule_counts_from_each_disks_root() {
+    let bucket = Bucket::new();
+    bucket.write("agent/own-0a1f/users/own-1111/deep.txt", b"of a user");
+    bucket.write("agent/own-0a1f/users/list.txt", b"of the agent");
+    let server = Harness::start(&FAST);
+    let plain = |store: String| json!({ "store": store, "exclude_patterns": [PRIVATE] });
+    create_plain(&server, "shared", plain(bucket.url()));
+    create_plain(
+        &server,
+        "agent",
+        plain(format!("{}/agent/own-0a1f", bucket.url())),
+    );
+    let inner = format!("{}/agent/own-0a1f/users/own-1111", bucket.url());
+    create_plain(&server, "user", plain(inner));
+    assert_eq!(paths(&server, "shared"), Vec::<String>::new());
+    assert_eq!(paths(&server, "agent"), ["/users", "/users/list.txt"]);
+    assert_eq!(paths(&server, "user"), ["/deep.txt"]);
 }
 
 /// The inode of the entry `name` in directory `dir` of disk `disk`.

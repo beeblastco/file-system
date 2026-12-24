@@ -293,6 +293,7 @@ impl Session {
                 ino: self.outbound(change.ino),
                 node: change.node.map(|node| self.node_out(node)),
                 data: change.data,
+                hidden: change.hidden,
             })
             .collect()
         });

@@ -11,7 +11,7 @@
 //! gone for the grace.
 
 use super::table::{LogOp, Table};
-use crate::proto::{HOLD, Ino, Kind, Lease, Op, WriteMode};
+use crate::proto::{HOLD, Ino, Kind, Lease, Op, ROOT_INO, WriteMode};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,8 @@ pub struct LeaseTable {
     /// Set when no writer may work ahead of the server: there is no whole lease and no
     /// delegation, so every namespace change reaches the server before it is answered.
     guarded: bool,
+    /// Files that a rule hid (`note_hidden`).
+    hidden: HashSet<Ino>,
     holds: Vec<Hold>,
     /// When a second writer or an API write was last seen.
     other_at: Option<Instant>,
@@ -449,25 +451,11 @@ impl LeaseTable {
     /// it all the same (`expire`).
     pub fn hold(&mut self, ino: Ino, holder: Option<&str>, now: Instant) -> Settling {
         self.expire(now);
-        self.holds.retain(|hold| now < hold.until);
         if self.others(holder).next().is_none() {
             self.note_edit(ino, HashSet::new());
             return Settling::Done;
         }
-        let mine = |hold: &&Hold| hold.ino == ino && hold.holder.as_deref() == holder;
-        let flush = match self.holds.iter().find(mine) {
-            Some(hold) => hold.flush,
-            None => {
-                self.flushes += 1;
-                self.holds.push(Hold {
-                    flush: self.flushes,
-                    holder: holder.map(str::to_string),
-                    ino: ino,
-                    until: now + HOLD,
-                });
-                self.flushes
-            }
-        };
+        let flush = self.held_since(ino, holder, now);
         let settling = self.settle(flush, holder, now);
         if settling == Settling::Done {
             let settled = self.others(holder).map(|(client, _)| client.clone());
@@ -476,6 +464,65 @@ impl LeaseTable {
         }
 
         settling
+    }
+
+    /// Holds every file, as `hold` does one, for a rule that hides some of them. True once each writer
+    /// has committed what it held. One that is silent is not waited for: what it still holds for a
+    /// file that was hidden is named to it as lost (`note_hidden`).
+    pub fn hold_all(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        let flush = self.held_since(ROOT_INO, None, now);
+        for writer in self.writers.values_mut() {
+            if writer.flushed < flush && now < writer.seen + GRACE {
+                writer.ask(flush, now);
+            }
+        }
+
+        self.holds_all(now)
+    }
+
+    /// True while `hold_all` is in force and every writer that is not silent has answered it.
+    pub fn holds_all(&self, now: Instant) -> bool {
+        let mut holds = self.holds.iter();
+        let hold = holds.find(|hold| hold.ino == ROOT_INO && now < hold.until);
+
+        self.whole.is_none()
+            && hold.is_some_and(|hold| {
+                let mut writers = self.writers.values();
+
+                writers.all(|writer| writer.flushed >= hold.flush || now >= writer.seen + GRACE)
+            })
+    }
+
+    /// Notes files that a rule is about to hide, or with `hidden` false that it did not: whatever is
+    /// written to a hidden file is lost.
+    pub fn note_hidden(&mut self, files: &HashSet<Ino>, hidden: bool) {
+        match hidden {
+            true => self.hidden.extend(files),
+            false => self.hidden.retain(|ino| !files.contains(ino)),
+        }
+    }
+
+    pub fn is_hidden(&self, ino: Ino) -> bool {
+        self.hidden.contains(&ino)
+    }
+
+    /// The flush that came with the hold of `holder` on `ino`, which is made when it is not there.
+    fn held_since(&mut self, ino: Ino, holder: Option<&str>, now: Instant) -> u64 {
+        self.holds.retain(|hold| now < hold.until);
+        let mine = |hold: &&Hold| hold.ino == ino && hold.holder.as_deref() == holder;
+        if let Some(hold) = self.holds.iter().find(mine) {
+            return hold.flush;
+        }
+        self.flushes += 1;
+        self.holds.push(Hold {
+            flush: self.flushes,
+            holder: holder.map(str::to_string),
+            ino: ino,
+            until: now + HOLD,
+        });
+
+        self.flushes
     }
 
     /// Asks every writer but `asker` to commit what it holds, with `flush` 0, or says how far
@@ -531,12 +578,14 @@ impl LeaseTable {
         held
     }
 
-    /// True for a file, gone since, that was edited on a condition while `client` was away: what
-    /// it kept back for the file was written before that and seen by nobody.
+    /// True for a file, gone since, that was hidden or edited on a condition while `client` was away:
+    /// what it kept back for the file was written before that and seen by nobody.
     pub fn edited_without(&self, ino: Ino, client: &str) -> bool {
-        self.edits
-            .iter()
-            .any(|(edit, settled)| *edit == ino && !settled.contains(client))
+        self.hidden.contains(&ino)
+            || self
+                .edits
+                .iter()
+                .any(|(edit, settled)| *edit == ino && !settled.contains(client))
     }
 
     /// The flush this connection still owes, for its `Pulled`.
@@ -1288,6 +1337,46 @@ mod tests {
         leases.touch("slow", 3, now + 2 * OWED_LIMIT);
         leases.tick(now + 2 * OWED_LIMIT);
         assert!(leases.writes("slow", 3), "nothing is owed any more");
+    }
+
+    /// A rule goes ahead once every writer committed what it held, but for a silent one, whose data for
+    /// a hidden file counts as lost whenever it comes.
+    #[test]
+    fn a_rule_waits_for_every_writer_that_answers() {
+        let start = Instant::now();
+        let mut leases = LeaseTable::default();
+        for (client, connection) in [("a", 1), ("b", 2)] {
+            leases.join(
+                client,
+                connection,
+                Resume::Nothing,
+                false,
+                WriteMode::Auto,
+                start,
+            );
+            leases.share("a", 1, start);
+        }
+        assert!(!leases.holds_all(start), "nobody asked yet");
+        assert!(!leases.hold_all(start));
+        assert_eq!(leases.held("a", 1, start), [ROOT_INO]);
+        leases.flushed("a", 1, 1, start);
+        assert!(!leases.hold_all(start), "b has yet to answer");
+        let later = start + GRACE - Duration::from_millis(1);
+        leases.touch("a", 1, later);
+        assert!(!leases.holds_all(later));
+        leases.flushed("b", 2, 1, later);
+        assert!(leases.holds_all(later));
+        assert!(!leases.holds_all(start + HOLD), "it ran out");
+
+        let silent = start + 3 * GRACE;
+        leases.touch("a", 1, silent);
+        assert!(!leases.hold_all(silent));
+        leases.flushed("a", 1, 2, silent);
+        assert!(leases.hold_all(silent), "b is not waited for");
+        leases.note_hidden(&HashSet::from([7, 8]), true);
+        leases.note_hidden(&HashSet::from([8]), false);
+        assert!(leases.edited_without(7, "a") && leases.edited_without(7, "b"));
+        assert!(!leases.edited_without(8, "b"));
     }
 
     /// An edit goes ahead once every other writer committed what it held and holds back its

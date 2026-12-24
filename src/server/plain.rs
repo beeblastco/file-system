@@ -24,6 +24,7 @@
 use super::disk::{self, Change, Disk, FileView, Shared};
 use super::exclude::{Placed, Prefixes, is_pattern};
 use super::extent::{BUCKET, Extent, ExtentMap};
+use super::lease::LeaseTable;
 use super::store;
 use super::table::{self, Body, LogOp, Owner, Place, PlainOp, Refusal, Source, Stored, Table};
 use crate::proto::{Ino, Kind, Op, ROOT_INO, unix_now};
@@ -509,6 +510,7 @@ impl Plain {
             Err(error) => return Err(error.into()),
         };
         let config: Config = serde_json::from_slice(&bytes).context("bad plain.json")?;
+        check_exclude(&config.exclude, &config.exclude_patterns).map_err(refused)?;
 
         Plain::build(shared, config, config_path(shared, id), false).map(Some)
     }
@@ -684,36 +686,152 @@ impl Plain {
         Ok(())
     }
 
-    /// Keeps `disk` out of what `config` excludes from now on, durably. What that hides is gone from
-    /// the tree when this returns, and stays in the bucket; what it no longer hides comes with the
-    /// next listing. Refused while a change below a prefix that would be hidden is not in the bucket
-    /// yet, as it would be nowhere then. The caller has stopped writers working ahead first. It
-    /// waits for a round in flight, which plans with the list it read at its start.
+    /// Keeps `disk` out of what `config` excludes from now on, durably. What that hides goes from the
+    /// tree in one commit and stays in the bucket; what it no longer hides comes with the next listing.
+    /// The commit goes before the list, so a disk that has the list shows nothing of it: after a
+    /// crash between the two a listing brings back what was hidden. EAGAIN while a change that would be
+    /// hidden is not in the bucket yet, as it would be nowhere then, EBUSY for a file that can never be
+    /// there. The caller holds every writer (`LeaseTable::hold_all`). It waits for a round in
+    /// flight, which plans with the list it read at its start.
     pub async fn set_exclude(&self, disk: &Disk, config: Config) -> Result<(), Refusal> {
         let _gate = self.gate.lock().await;
-        let prefixes = Arc::new(config.prefixes());
-        let (table, _) = disk.head();
-        let (wants, _) = desired(&table, self.markers(), &self.prefixes());
-        let unsent =
-            |(key, want): (&String, &Want)| prefixes.hides(key) && behind(&table, key, want);
-        if !self.read_only && wants.iter().any(unsent) {
-            self.hurry();
-            return Err(Refusal::new(
-                libc::EAGAIN,
-                "a change below that prefix is not in the bucket yet, try again",
-            ));
+        let (before, after) = (self.prefixes(), Arc::new(config.prefixes()));
+        let table = disk.head().0;
+        let keys = table.objects.keys().filter(|key| after.hides(key));
+        // Only this side of the gate changes what the bucket is known to hold.
+        let forgot: Vec<LogOp> = keys
+            .map(|key| LogOp::Plain(PlainOp::Forgot { key: key.clone() }))
+            .collect();
+        let hiding = |table: &Table| self.hidden_entries(table, &before, &after);
+        let hidden = hiding(&table).inspect_err(|_| self.hurry())?;
+        let in_force = |prefixes: &Arc<Prefixes>| *lock(&self.prefixes) = Arc::clone(prefixes);
+        let files: HashSet<Ino> = hidden.iter().map(|(_, _, ino)| *ino).collect();
+        disk.note_hidden(&files, true);
+        let nothing = hidden.is_empty() && forgot.is_empty();
+        let ops = |leases: &LeaseTable, table: &Table| {
+            if !leases.holds_all(Instant::now()) || hiding(table)? != hidden {
+                return Err(disk::unsettled());
+            }
+            let unlinks = hidden.iter().rev().map(|(parent, name, _)| {
+                LogOp::Change(Op::Unlink {
+                    parent: *parent,
+                    name: name.clone(),
+                })
+            });
+            in_force(&after);
+
+            Ok(forgot.into_iter().chain(unlinks).collect())
+        };
+        let id = disk.last_commit(BUCKET_WRITER) + 1;
+        let origin = Some((BUCKET_WRITER, id));
+        let back = |_: &Refusal| {
+            in_force(&before);
+            disk.note_hidden(&files, false);
+        };
+        block_in_place(|| match nothing {
+            true => disk.look(ops).map(drop),
+            false => {
+                let build = |leases: &LeaseTable, table: &Table| {
+                    Ok(Change::Ops(ops(leases, table)?, Vec::new()))
+                };
+
+                disk.commit(true, origin, None, build).map(drop)
+            }
+        })
+        .inspect_err(back)?;
+        if super::fault("crash-in-hide") {
+            std::process::abort();
         }
-        block_in_place(|| write_config(&self.config_path, &config))
-            .map_err(super::disk::storage)?;
-        *lock(&self.prefixes) = Arc::clone(&prefixes);
+        let stored = block_in_place(|| write_config(&self.config_path, &config));
+        if let Err(error) = stored {
+            let refusal = disk::storage(error);
+            back(&refusal);
+            // Brings back what is out of the tree already.
+            self.relist.store(true, Ordering::SeqCst);
+            self.kick.notify_one();
+            return Err(refusal);
+        }
         *lock(&self.config) = config;
         self.relist.store(true, Ordering::SeqCst);
-        let hidden = table.objects.keys().filter(|key| prefixes.hides(key));
-        let hidden: Vec<Arrival> = hidden.map(|key| Arrival::Gone(key.clone())).collect();
-        let hid = self.take_in(disk, &hidden).await;
         self.kick.notify_one();
 
-        hid.map(|_| ()).map_err(super::disk::storage)
+        Ok(())
+    }
+
+    /// Every entry of `table` that `after` hides and `before` did not, a directory before what is in it.
+    /// As after a listing, a directory left empty goes as well unless the bucket has it. An empty one
+    /// that `before` let be made as a mount point stays.
+    fn hidden_entries(
+        &self,
+        table: &Table,
+        before: &Prefixes,
+        after: &Prefixes,
+    ) -> Result<Vec<(Ino, Vec<u8>, Ino)>, Refusal> {
+        let mut above = vec![(ROOT_INO, vec![0], String::new())];
+        // For each directory on the way its own entry, and how many of its entries stay.
+        let mut dirs: HashMap<Ino, (Ino, Vec<u8>, String, usize)> = HashMap::new();
+        let mut below = Vec::new();
+        while let Some((dir, nodes, prefix)) = above.pop() {
+            for (name, ino, nodes) in after.below(&nodes, table, dir) {
+                let key = key_below(&prefix, name);
+                let held = table.dir(ino).map(|entries| entries.len());
+                match (after.ends(&nodes), held) {
+                    (true, Ok(0)) if before.hides(&key) => {}
+                    (true, _) => below.push((dir, name.to_vec(), ino, key, None)),
+                    (false, Ok(held)) => {
+                        dirs.insert(ino, (dir, name.to_vec(), key.clone(), held));
+                        above.push((ino, nodes, key));
+                    }
+                    (false, Err(_)) => {}
+                }
+            }
+        }
+        let mut emptied = Vec::new();
+        for (dir, ..) in &below {
+            let mut dir = *dir;
+            while let Some((parent, name, key, held)) = dirs.get_mut(&dir) {
+                *held -= 1;
+                if *held > 0 || table.objects.contains_key(&format!("{key}/")) {
+                    break;
+                }
+                emptied.push((*parent, name.clone(), dir));
+                dir = *parent;
+            }
+        }
+        let mut hidden: Vec<(Ino, Vec<u8>, Ino)> = emptied.into_iter().rev().collect();
+        while let Some((parent, name, ino, key, above)) = below.pop() {
+            // Nothing below a name that no key can hold is in the bucket either.
+            let unfit = above.or_else(|| unfit(&name, &key));
+            if let Ok(entries) = table.dir(ino) {
+                below.extend(entries.iter().map(|(name, child)| {
+                    (ino, name.clone(), *child, key_below(&key, name), unfit)
+                }));
+            }
+            let want = want_of(table, ino).filter(|want| match want {
+                Want::Marker { .. } => self.markers(),
+                _ => true,
+            });
+            if let Some(want) = want.filter(|_| !self.read_only) {
+                let empty = matches!(want, Want::Marker { .. });
+                if let Some(why) = unfit.filter(|_| !empty) {
+                    return Err(Refusal::new(
+                        libc::EBUSY,
+                        &format!(
+                            "{key:?} is only on this disk, as {why}: rename or remove it first"
+                        ),
+                    ));
+                }
+                if unfit.is_none() && behind(table, &key, &want) {
+                    return Err(Refusal::new(
+                        libc::EAGAIN,
+                        "a change below that prefix is not in the bucket yet, try again",
+                    ));
+                }
+            }
+            hidden.push((parent, name, ino));
+        }
+
+        Ok(hidden)
     }
 
     /// Refuses `bytes` more data while the bucket is `backlog_cap` behind, so one disk's
@@ -1286,7 +1404,7 @@ pub fn check_exclude(exclude: &[String], patterns: &[String]) -> Result<(), Refu
     {
         return Err(Refusal::new(
             libc::EINVAL,
-            "exclude_patterns holds up to 16 prefixes such as */tmp-[0-9]+/, each name * or a regular expression",
+            "exclude_patterns holds up to 16 prefixes such as */tmp-[0-9a-f]{8}/: in a name * stands for any characters, [a-f] for one of a set, {8} for eight of what is before it",
         ));
     }
     let bad = |prefix: &String| {
@@ -2023,20 +2141,8 @@ fn desired(
             wants.insert(format!("{prefix}/"), Want::Marker { ino: dir });
         }
         for (name, ino) in entries {
-            let shown = String::from_utf8_lossy(name);
-            let key = match prefix.is_empty() {
-                true => shown.to_string(),
-                false => format!("{prefix}/{shown}"),
-            };
-            let invalid = match () {
-                _ if std::str::from_utf8(name).is_err() => Some("the name is not UTF-8"),
-                _ if name.iter().any(u8::is_ascii_control) => {
-                    Some("the name holds a control character")
-                }
-                _ if key.len() > MAX_KEY_BYTES => Some("the key is longer than 1,024 bytes"),
-                _ => None,
-            };
-            if let Some(why) = invalid {
+            let key = key_below(&prefix, name);
+            if let Some(why) = unfit(name, &key) {
                 skipped.push((key, why.to_string()));
                 continue;
             }
@@ -2278,6 +2384,15 @@ async fn keep(disk: &Disk, bucket: &Bucket, ino: Ino, source: &Source) -> anyhow
     disk.keep_orphan(ino, source, Some(Arc::new(file)));
 
     Ok(())
+}
+
+/// The key of the entry `name` in the directory with key `prefix`, as it is shown.
+fn key_below(prefix: &str, name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(name);
+    match prefix.is_empty() {
+        true => name.to_string(),
+        false => format!("{prefix}/{name}"),
+    }
 }
 
 /// Splits a key into names, refusing keys that are no path: empty parts, `.`, `..`.
@@ -2871,6 +2986,16 @@ fn upload_outrun(table: &Table, key: &str, names: &[Vec<u8>], found: &Found) -> 
     };
 
     Some(moved.chain([LogOp::Plain(ours)]).collect())
+}
+
+/// Why the file `name` cannot be in a bucket under `key`.
+fn unfit(name: &[u8], key: &str) -> Option<&'static str> {
+    match () {
+        _ if std::str::from_utf8(name).is_err() => Some("the name is not UTF-8"),
+        _ if name.iter().any(u8::is_ascii_control) => Some("the name holds a control character"),
+        _ if key.len() > MAX_KEY_BYTES => Some("the key is longer than 1,024 bytes"),
+        _ => None,
+    }
 }
 
 /// The op that records an upload to `key` of content with `tag`, or with None that it is settled.

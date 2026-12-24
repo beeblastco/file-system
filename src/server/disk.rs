@@ -27,8 +27,8 @@ use super::segment::{self, Body, Header, Writer};
 use super::store;
 use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table, Usage};
 use crate::proto::{
-    Changed, Ino, Lease, MAX_COMMIT_BYTES, MAX_IAT_AHEAD_SECS, Op, ROOT_INO, Response, Restored,
-    WriteMode, unix_now,
+    Changed, HOLD, Ino, Lease, MAX_COMMIT_BYTES, MAX_IAT_AHEAD_SECS, Op, ROOT_INO, Response,
+    Restored, WriteMode, unix_now,
 };
 use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt};
@@ -880,6 +880,13 @@ impl Disk {
         })
     }
 
+    /// Looks at the disk as it stands, with no commit in between.
+    pub fn look<T>(&self, look: impl FnOnce(&LeaseTable, &Table) -> T) -> T {
+        let state = self.lock();
+
+        look(&state.leases, &state.head.table)
+    }
+
     /// Commits a change that does not come from a mount as one more shared writer: waits until
     /// no mount holds the whole lease or a delegation the change reaches into, and asks again
     /// when a mount took one between that wait and the commit.
@@ -1533,6 +1540,11 @@ impl Disk {
         }
     }
 
+    /// Notes files a rule is about to hide, or with `hidden` false that it did not.
+    pub fn note_hidden(&self, files: &HashSet<Ino>, hidden: bool) {
+        self.lock().leases.note_hidden(files, hidden);
+    }
+
     /// Lets the other writers write to `ino` again, after an edit that went through or not.
     pub fn unhold(&self, ino: Ino, holder: Option<&str>) {
         let mut state = self.lock();
@@ -1822,6 +1834,7 @@ impl Disk {
                     ino: ino,
                     node: table.node(ino, budget),
                     data: data,
+                    hidden: state.leases.is_hidden(ino),
                 }
             });
 
@@ -2288,17 +2301,16 @@ impl Disk {
 
     /// The patterns nothing may be made at or below, for a mount whose root is `root`.
     pub fn rules(&self, table: &Table, root: Option<Ino>) -> Vec<String> {
-        let patterns = self
-            .plain
+        let prefixes = self.plain.as_ref().map(Plain::prefixes);
+        let patterns = prefixes
             .as_ref()
-            .map(|plain| plain.config().exclude_patterns);
-        let patterns = patterns.unwrap_or_default();
+            .map_or(&[][..], |prefixes| prefixes.patterns());
         match root.and_then(|root| table.path_of(root)) {
             Some((path, _)) if !patterns.is_empty() => {
                 let names = path.split('/').filter(|name| !name.is_empty());
-                below(&patterns, &names.collect::<Vec<&str>>())
+                below(patterns, &names.collect::<Vec<&str>>())
             }
-            _ => patterns,
+            _ => patterns.to_vec(),
         }
     }
 
@@ -2344,9 +2356,33 @@ impl Disk {
                 _ = tokio::time::sleep(RECALL_POLL) => {}
             }
         }
-        plain.set_exclude(self, config.clone()).await?;
+        let give_up = Instant::now() + HOLD;
+        let changed = loop {
+            let changed = self.lease_kick.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let held = self.lock().leases.hold_all(Instant::now());
+            self.watchers.send_replace(());
+            let done = match held {
+                true => plain.set_exclude(self, config.clone()).await,
+                false => Err(unsettled()),
+            };
+            // Without credentials nothing gets into the bucket, however long this waits.
+            let moves = !held || plain.bucket().is_ok();
+            let again = |refusal: &Refusal| {
+                refusal.code == libc::EAGAIN && moves && Instant::now() < give_up
+            };
+            if !done.as_ref().is_err_and(again) {
+                break done;
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = tokio::time::sleep(RECALL_POLL) => {}
+            }
+        };
+        self.unhold(ROOT_INO, None);
 
-        Ok(config)
+        changed.map(|()| config)
     }
 
     /// An unlinked file in the disk's data dir, for bytes kept only while this process runs.

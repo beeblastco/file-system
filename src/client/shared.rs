@@ -2239,7 +2239,7 @@ impl Shared {
         let mut table = self.table();
         for ino in lost {
             let what = format!(
-                "{}: another writer replaced it while this mount was away, what was written before \
+                "{}: another writer replaced it or a rule hid it, what was written before \
                  that is dropped",
                 table.path(*ino)
             );
@@ -2269,7 +2269,10 @@ impl Shared {
     fn holds(&self, ino: Ino) -> bool {
         let held = lock(&self.held);
 
-        held.get(&ino).is_some_and(|until| Instant::now() < *until)
+        [ino, ROOT_INO]
+            .iter()
+            .filter_map(|ino| held.get(ino))
+            .any(|until| Instant::now() < *until)
     }
 
     /// True when the mount has what the kernel cached before the server asked for `flush`. Has
@@ -2509,8 +2512,7 @@ impl Shared {
         self.gather(backlog);
         let (refused, stale) = self.table().take_refused();
         self.notice(stale);
-        for (ino, code) in refused {
-            let path = self.table().path(ino);
+        for (path, code) in refused {
             backlog.refuse(path, code);
         }
         self.tell_refused(backlog);

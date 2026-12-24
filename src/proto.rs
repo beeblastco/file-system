@@ -74,12 +74,14 @@ pub struct Node {
 }
 
 /// One inode that other clients changed, in a `Pulled` answer. `node` is the inode as it is now,
-/// None when it is gone. `data` says which bytes of a file a cache must drop.
+/// None when it is gone. `data` says which bytes of a file a cache must drop. `hidden` for one that is
+/// gone because the disk keeps out of it now: no write to it counts any more.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Changed {
     pub ino: Ino,
     pub node: Option<Node>,
     pub data: Overwrite,
+    pub hidden: bool,
 }
 
 /// The bytes of a file that other clients wrote or cut away.

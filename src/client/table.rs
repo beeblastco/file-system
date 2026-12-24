@@ -216,7 +216,7 @@ pub struct Table {
     /// Inode numbers `[next, end)` set aside for what this mount makes inside its delegations.
     pool: (Ino, Ino),
     /// Files the kernel answered a write to that this table then had no room for, until told.
-    refused: BTreeMap<Ino, Errno>,
+    refused: BTreeMap<Ino, (String, Errno)>,
     /// Directories nothing may be made at or below, and where the directories of this table are in
     /// them, as far as it was asked: see `admits`.
     rules: Option<Prefixes>,
@@ -413,7 +413,16 @@ impl Table {
                     self.adopt_node(node, change.data, &mut stale);
                 }
                 Some(_) => {}
-                None => self.lose(change.ino, &mut stale),
+                None => {
+                    if change.hidden && self.dirty.contains(&change.ino) {
+                        let lost = (self.path(change.ino), libc::EACCES);
+                        self.refused.insert(change.ino, lost);
+                    }
+                    self.lose(change.ino, &mut stale);
+                    if change.hidden && self.inodes.contains_key(&change.ino) {
+                        self.note_refused(change.ino, libc::EACCES, Left::Gone);
+                    }
+                }
             }
         }
         let listed: Vec<Ino> = listed.into_iter().collect();
@@ -1271,7 +1280,7 @@ impl Table {
     /// told as a loss with the next `take_refused`.
     pub fn refuse_answered(&mut self, ino: Ino, errno: Errno) {
         self.note_refused(ino, errno, Left::Mended);
-        self.refused.insert(ino, errno);
+        self.refused.insert(ino, (self.path(ino), errno));
     }
 
     /// Forgets what was written to `ino` and not handed over.
@@ -1288,10 +1297,10 @@ impl Table {
 
     /// The files `refuse_answered` noted, and what the kernel must forget: it shows them with bytes
     /// that are nowhere.
-    pub fn take_refused(&mut self) -> (Vec<(Ino, Errno)>, Vec<Stale>) {
-        let refused: Vec<(Ino, Errno)> = std::mem::take(&mut self.refused).into_iter().collect();
+    pub fn take_refused(&mut self) -> (Vec<(String, Errno)>, Vec<Stale>) {
+        let refused = std::mem::take(&mut self.refused);
         let mut stale = Vec::new();
-        for (ino, _) in &refused {
+        for ino in refused.keys() {
             let names = self.names_of(*ino);
             if let Some(inode) = self.inodes.get_mut(ino) {
                 inode.generation += 1;
@@ -1300,7 +1309,7 @@ impl Table {
             stale.extend(names.into_iter().map(|(dir, name)| Stale::Entry(dir, name)));
         }
 
-        (refused, stale)
+        (refused.into_values().collect(), stale)
     }
 
     /// Takes in what the server says the disk holds. `sent` says that it has everything `take`
@@ -3000,6 +3009,7 @@ mod tests {
             ino: node.attr.ino,
             node: Some(node),
             data: data,
+            hidden: false,
         };
         let listed = Some(vec![("mine", mine.ino), ("theirs", 7)]);
         let (stale, missing) = table.adopt(vec![
@@ -3053,6 +3063,7 @@ mod tests {
             ino: mine.ino,
             node: None,
             data: Overwrite::Nothing,
+            hidden: false,
         };
         // Nothing of it is on its way any more.
         table.sent(mine.ino, 2, 60);
@@ -3129,6 +3140,7 @@ mod tests {
             ino: node.attr.ino,
             node: Some(node),
             data: Overwrite::Nothing,
+            hidden: false,
         };
         let (_, missing) = table.adopt(vec![
             changed(node(2, Kind::Dir, Some(vec![("inner", 5)]))),
@@ -3205,6 +3217,7 @@ mod tests {
                 target: None,
             }),
             data: Overwrite::Ranges(vec![(0, 64)]),
+            hidden: false,
         };
 
         let (stale, _) = table.adopt(vec![theirs]);
@@ -3466,6 +3479,7 @@ mod tests {
                     ino: ino,
                     node: Some(node),
                     data: data,
+                    hidden: false,
                 }]);
                 table.fill(ino, 0, 96, &[3u8; 96]).unwrap();
                 kept(&mut table);
