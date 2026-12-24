@@ -677,6 +677,17 @@ impl Shared {
         self.lost.load(Ordering::Relaxed)
     }
 
+    /// The answer to an fsync that needs no server: an error once changes were lost with the lease, ok
+    /// for a mount that only reads. A loss changes both flags under this lock.
+    pub fn synced_as_is(&self) -> Option<Result<(), Errno>> {
+        let _changing = lock(&self.read_only_reason);
+        match (self.lost(), self.read_only()) {
+            (true, _) => Some(Err(libc::EIO)),
+            (false, true) => Some(Ok(())),
+            (false, false) => None,
+        }
+    }
+
     /// Acts on a `Notify` from the server: pulls now when the server waits for this mount, and
     /// soon when the disk moved past what its table has seen.
     pub fn notified(&self, head_seq: u64, wanted: bool) {

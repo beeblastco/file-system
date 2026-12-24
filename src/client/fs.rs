@@ -381,21 +381,18 @@ impl ByeolFs {
     /// everything, with an error when what was written to the file was dropped.
     /// After a lost lease dropped changes it answers EIO, until the disk is mounted again.
     fn sync(&self, (ino, handle): (Ino, u64), durable: bool, reply: ReplyEmpty) {
+        match self.shared.synced_as_is() {
+            Some(Ok(())) => return reply.ok(),
+            Some(Err(code)) => return reply.error(code),
+            None => {}
+        }
         let job = Job::Sync {
             durable: durable,
             handle: handle,
             ino: ino,
             reply: reply,
         };
-        if self.shared.lost() {
-            if let Job::Sync { reply, .. } = job {
-                reply.error(libc::EIO);
-            }
-        } else if self.shared.read_only() {
-            if let Job::Sync { reply, .. } = job {
-                reply.ok();
-            }
-        } else if let Err(failed) = self.jobs.send(job)
+        if let Err(failed) = self.jobs.send(job)
             && let Job::Sync { reply, .. } = failed.0
         {
             reply.error(libc::EIO);
@@ -590,7 +587,7 @@ impl Filesystem for ByeolFs {
         }
         let ahead = self.shared.works_ahead();
         let (attr, dropped, waits) = {
-            let mut table = self.shared.table();
+            let table = self.shared.table();
             let waits = !table.owns(ino) && (table.unshipped(ino) || self.shared.sending());
 
             (table.attr(ino), table.dropped(ino, handle), waits)

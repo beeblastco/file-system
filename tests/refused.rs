@@ -1109,6 +1109,57 @@ fn y5_a_truncate_elsewhere_clears_no_error() {
     assert_eq!(server.read("/file").as_deref(), Some(&b"short"[..]));
 }
 
+/// A save by rename whose new file was refused: an fsync of the name hears of it, though the old file
+/// that is still there is whole.
+#[test]
+fn an_fsync_of_the_name_hears_of_a_refused_save() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"old")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    // Alone the save would fit: it makes one file and removes one.
+    fs::write(mount.at("other"), "new").unwrap();
+    fs::write(mount.at("tmp"), "new").unwrap();
+    fs::rename(mount.at("tmp"), mount.at("file")).unwrap();
+    let inodes = main_disk(&server, "GET", "")["inodes"].as_u64().unwrap();
+    limit(&server, json!({ "inodes": inodes }));
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    mount.read_notice(&told);
+    let sync = |path: PathBuf| in_time("an fsync", move || File::open(path)?.sync_all());
+    assert_eq!(errno(sync(mount.at("file"))), libc::EDQUOT);
+    sync(mount.at("file")).unwrap();
+    assert_eq!(fs::read(mount.at("file")).unwrap(), b"old");
+    assert_eq!(server.read("/file").as_deref(), Some(&b"old"[..]));
+}
+
+/// The close of a copy of the open file, such as every child process makes as it starts, does not take
+/// the error that is owed: nobody looks at it.
+#[test]
+fn a_childs_close_takes_no_error() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    let mut file = File::create(mount.at("file")).unwrap();
+    file.write_all(&vec![1u8; 300_000]).unwrap();
+    fill_up(&server, 100);
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    mount.read_notice(&told);
+    drop(file.try_clone().unwrap());
+    let sync = |path: PathBuf| in_time("an fsync", move || File::open(path)?.sync_all());
+    assert_eq!(errno(sync(mount.at("file"))), libc::EDQUOT);
+    sync(mount.at("file")).unwrap();
+    let (synced, file) = in_time("an fsync", move || (file.sync_all(), file));
+    assert_eq!(errno(synced), libc::EDQUOT);
+    drop(file);
+}
+
 /// Z8: a truncate that takes no room is saved, also behind data that was refused.
 #[test]
 fn z8_a_cut_behind_refused_data_is_saved() {

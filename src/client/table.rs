@@ -78,7 +78,7 @@ struct Dropped {
     errno: Errno,
     /// Open files with a handle below this one were open then: their fsync and close fail.
     before: u64,
-    /// Someone heard of it: an fsync through a file opened since is as good as any.
+    /// An fsync heard of it: one through a file opened since is as good as any.
     told: bool,
     left: Left,
 }
@@ -703,13 +703,12 @@ impl Table {
         self.data_epoch
     }
 
-    /// What the close of a file gets that was open when a change of it was refused.
-    pub fn dropped(&mut self, ino: Ino, handle: u64) -> Option<Errno> {
-        let dropped = self.dropped.get_mut(&ino)?;
-        let hears = handle < dropped.before;
-        dropped.told |= hears;
+    /// What the close of a file gets that was open when a change of it was refused. It does not count as
+    /// heard: it may be the copy of a child process, whose close nobody looks at.
+    pub fn dropped(&self, ino: Ino, handle: u64) -> Option<Errno> {
+        let dropped = self.dropped.get(&ino)?;
 
-        hears.then_some(dropped.errno)
+        (handle < dropped.before).then_some(dropped.errno)
     }
 
     /// The same for an fsync, which also the first one to open the file since hears it from.
