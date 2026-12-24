@@ -8,10 +8,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const ADMIN_SECRET: &str = "admin-secret-for-client-tests-32-bytes";
@@ -32,7 +33,10 @@ pub struct Mount {
 pub struct Server {
     pub admin: String,
     pub cert: Option<PathBuf>,
-    child: Child,
+    child: Mutex<Child>,
+    command: Command,
+    /// Servers that wait to be started by `crash`.
+    spares: Mutex<Vec<Child>>,
     _dir: tempfile::TempDir,
     pub mounts: String,
 }
@@ -215,17 +219,19 @@ impl Server {
                 .arg("--tls-key")
                 .arg(&key);
         }
-        let mut server = Server {
+        let server = Server {
             admin: admin,
             cert: tls.then_some(cert),
-            child: command.spawn().unwrap(),
+            child: Mutex::new(command.spawn().unwrap()),
+            command: command,
+            spares: Mutex::default(),
             _dir: dir,
             mounts: mounts,
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while server.api("PUT", "/v1/disks/main?mode=511", None).is_none() {
             // Another test's connection may have taken a port since it was picked.
-            if let Some(ended) = server.child.try_wait().unwrap() {
+            if let Some(ended) = server.child.lock().unwrap().try_wait().unwrap() {
                 eprintln!("the server ended ({ended}) before it answered, starting another");
                 return Server::start(tls);
             }
@@ -237,6 +243,52 @@ impl Server {
         }
 
         server
+    }
+
+    /// Makes ready for `count` calls of `crash`. A process with files open on a mount cannot start
+    /// another one while the server is away: closing them there waits for the server.
+    pub fn may_crash(&self, count: usize) {
+        let spare = |_| {
+            Command::new("sh")
+                .args(["-c", "read -r go && exec \"$0\" \"$@\""])
+                .arg(self.command.get_program())
+                .args(self.command.get_args())
+                .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
+                .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        self.spares.lock().unwrap().extend((0..count).map(spare));
+    }
+
+    /// SIGKILL and, after `gone`, the same server again.
+    pub fn crash(&self, gone: Duration) {
+        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = (child.kill(), child.wait());
+        std::thread::sleep(gone);
+        let start = || {
+            let mut spares = self.spares.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut spare = spares.pop().expect("a spare server");
+            spare.stdin.take().unwrap().write_all(b"go\n").unwrap();
+
+            spare
+        };
+        *child = start();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for address in [&self.admin, &self.mounts] {
+            while TcpStream::connect(address).is_err() {
+                assert!(Instant::now() < deadline, "the server did not come back");
+                std::thread::sleep(Duration::from_millis(5));
+                // Another process had taken its port meanwhile.
+                if child.try_wait().unwrap().is_some() {
+                    std::thread::sleep(Duration::from_millis(500));
+                    *child = start();
+                }
+            }
+        }
     }
 
     /// Calls the admin API with curl. `file` goes in the query as `path`. `None` when the call
@@ -482,8 +534,12 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let child = self.child.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let _ = (child.kill(), child.wait());
+        let spares = self.spares.get_mut();
+        for spare in spares.unwrap_or_else(PoisonError::into_inner) {
+            let _ = (spare.kill(), spare.wait());
+        }
     }
 }
 
