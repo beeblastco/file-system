@@ -1439,6 +1439,12 @@ impl Disk {
                 {
                     Join::Lease(lease) => return Ok(lease),
                     Join::Busy => return Err(exclusive_refusal()),
+                    Join::Late => {
+                        return Err(Refusal::new(
+                            libc::EAGAIN,
+                            "this mount has connected again since",
+                        ));
+                    }
                     Join::Wait(until) => until,
                 }
             };

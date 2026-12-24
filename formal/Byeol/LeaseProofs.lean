@@ -270,6 +270,9 @@ theorem inv_join {s : Leases} (inv : Inv s) (c conn : Nat) (r : Resume) (st : Bo
   have i1 := inv_expire inv now
   unfold join
   simp only
+  by_cases later : (s.expire now).late c conn = true
+  · rw [if_pos later]; exact i1
+  rw [if_neg later]
   split
   · exact inv_remove i1 _ _
   · split
@@ -291,6 +294,15 @@ theorem inv_join {s : Leases} (inv : Inv s) (c conn : Nat) (r : Resume) (st : Bo
         rw [hh] at held
         simp at held
         rw [held]
+
+/-- A hello that comes after a later one of the same mount changes nothing, however stale it is: the
+later connection goes on writing. -/
+theorem late_join_changes_nothing (s : Leases) (c conn : Nat) (r : Resume) (st : Bool) (now : Nat)
+    (later : (s.expire now).late c conn = true) :
+    s.join c conn r st now = (s.expire now, .late) := by
+  unfold join
+  simp only
+  rw [if_pos later]
 
 theorem inv_poll {s : Leases} (inv : Inv s) (c conn now : Nat) : Inv (s.poll c conn now).1 := by
   have i1 := inv_expire inv now

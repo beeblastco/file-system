@@ -58,6 +58,8 @@ inductive Lease where
 inductive Join where
   | lease (l : Lease)
   | wait (untilAt : Nat)
+  /-- The mount has said hello on a later connection already. -/
+  | late
   deriving Repr, DecidableEq
 
 inductive Resume where
@@ -249,11 +251,16 @@ def kept (s : Leases) (c : Nat) (resume : Resume) (stale : Bool) : Bool :=
       dirs.all (fun d => s.delegs.any (fun x => x.dir == d && x.holder == c))
     else !stale && !heldByOther && dirs.all (fun d => !s.delegs.any (·.dir == d))
 
-/-- `join` (lease.rs:231). `stale` is what `Writers::stale` said. -/
+/-- True when `c` said hello on a later connection than `conn` already. -/
+def late (s : Leases) (c conn : Nat) : Bool :=
+  s.writers.any (fun w => w.client == c && decide (conn < w.conn))
+
+/-- `join` in lease.rs. `stale` is what `Writers::stale` said. -/
 def join (s : Leases) (c conn : Nat) (resume : Resume) (stale : Bool) (now : Nat) :
     Leases × Join :=
   let s := s.expire now
-  if !s.kept c resume stale then (s.remove c now, .lease .readOnly)
+  if s.late c conn then (s, .late)
+  else if !s.kept c resume stale then (s.remove c now, .lease .readOnly)
   else if s.whole.any (· != c) then
     match s.recall now with
     | (s', some u) => (s', .wait u)

@@ -459,6 +459,8 @@ pub struct Handshakes {
 /// Hello is answered, or on the S3 and admin ports its first request is in. A connection over a
 /// limit is dropped before anything is read from it.
 pub(super) struct Admission {
+    /// Counts up as connections come in, before anything about them can take time.
+    connection: u64,
     handshaking: bool,
     peer: IpAddr,
     server: Arc<Server>,
@@ -486,6 +488,7 @@ impl Admission {
         handshakes.by_peer.insert(peer, from_peer + 1);
 
         Some(Admission {
+            connection: server.next_connection.fetch_add(1, Ordering::Relaxed),
             handshaking: true,
             peer: peer,
             server: server.clone(),
@@ -1137,7 +1140,7 @@ async fn greet(
     server: &Server,
     hello: Incoming<'_>,
     version: Option<&str>,
-    peer: IpAddr,
+    (peer, connection): (IpAddr, u64),
 ) -> Result<Session, Refusal> {
     check_version(server, version)?;
     let (token, client_id, identity, resume_at, delegated, mode, rules) = match hello {
@@ -1157,7 +1160,8 @@ async fn greet(
             client_id,
             identity,
         } => {
-            return greet_reader(server, &token, &client_id, peer, identity.as_deref()).await;
+            let from = (peer, connection);
+            return greet_reader(server, &token, &client_id, from, identity.as_deref()).await;
         }
         _ => return Err(Refusal::new(libc::EPROTO, "the first frame must be Hello")),
     };
@@ -1165,7 +1169,6 @@ async fn greet(
     claims.write &= mode != WriteMode::ReadOnly;
     let root = confined_root(&disk, &claims)?;
     let delegated: Vec<Ino> = delegated.iter().map(|ino| inbound(root, *ino)).collect();
-    let connection = server.next_connection.fetch_add(1, Ordering::Relaxed);
     let client_id = client_key(&claims, &client_id);
     let io = Arc::new(Io::default());
     let mount = Mount {
@@ -1231,7 +1234,7 @@ async fn greet_reader(
     server: &Server,
     token: &str,
     client_id: &str,
-    peer: IpAddr,
+    (peer, connection): (IpAddr, u64),
     identity: Option<&str>,
 ) -> Result<Session, Refusal> {
     let (disk, claims) = admit(server, token, client_id, peer, identity).await?;
@@ -1246,7 +1249,7 @@ async fn greet_reader(
         clean: false,
         io: Arc::new(Io::default()),
         client_id: format!("read:{}", client_key(&claims, client_id)),
-        connection: server.next_connection.fetch_add(1, Ordering::Relaxed),
+        connection: connection,
         disk: disk,
         ends_at: token_deadline(claims.exp),
         lease: Lease::ReadOnly,
@@ -1690,7 +1693,7 @@ async fn talk(
                 server,
                 request,
                 client_version(hello).as_deref(),
-                admission.peer,
+                (admission.peer, admission.connection),
             )
             .await
         }

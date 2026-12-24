@@ -753,6 +753,15 @@ theorem calls_on_one_disk_take_turns (inputs : List Turns.Input)
     (one : ∀ i ∈ inputs, Turns.OneCall i) : Turns.Apart (Turns.run [] inputs) :=
   Turns.run_apart inputs one [] (fun a ha => by cases ha)
 
+/-! ## A hello that comes late (`Lease.lean`) -/
+
+/-- Whatever a mount says on a connection that broke, once it was let in on a later one: the server
+only looks at the clock, and the later connection keeps its place. -/
+theorem a_late_hello_takes_no_place (s : Lease.Leases) (c conn : Nat) (r : Lease.Resume) (st : Bool)
+    (now : Nat) (later : (s.expire now).late c conn = true) :
+    s.join c conn r st now = (s.expire now, .late) :=
+  Lease.Leases.late_join_changes_nothing s c conn r st now later
+
 /-! ## The first listing of a disk over a bucket (`Listing.lean`) -/
 
 /-- However many creates failed or were cut short before, a disk said to be made holds what one

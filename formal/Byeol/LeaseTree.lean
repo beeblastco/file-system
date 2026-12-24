@@ -112,6 +112,9 @@ theorem sub_step (parent : Nat → Option Nat) (s : Leases) (i : Input)
     unfold Leases.join
     simp only
     apply sub_trans (Leases.sub_expire s now)
+    by_cases later : (s.expire now).late c conn = true
+    · rw [if_pos later]; exact sub_same _ _ rfl
+    rw [if_neg later]
     split
     · exact Leases.sub_remove _ _ _
     · have adm : ∀ (x : Leases), SubDelegs x (x.admit c conn r now).1 := by
@@ -334,6 +337,9 @@ theorem disjoint_join_delegations {parent : Nat → Option Nat} {s : Leases} (h 
     · exact clear_sub clear sub
   unfold Leases.join
   simp only
+  by_cases later : (s.expire now).late c conn = true
+  · rw [if_pos later]; exact h1
+  rw [if_neg later]
   split
   · exact disjoint_sub h1 (Leases.sub_remove _ _ _)
   · rename_i hkept
@@ -537,6 +543,9 @@ theorem dl_join {s : Leases} (h : DlOk s.recallDeadline) (c conn : Nat) (r : Res
   have h1 := dl_expire h now
   unfold join
   simp only
+  by_cases later : (s.expire now).late c conn = true
+  · rw [if_pos later]; exact h1
+  rw [if_neg later]
   split
   · exact dl_remove h1 _ _
   · split

@@ -1,4 +1,4 @@
-AUDIT PASSED: 5511 declarations, 2553 theorems, standard axioms only
+AUDIT PASSED: 5523 declarations, 2561 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -593,6 +593,13 @@ Byeol.Controls.SA_unconditional_put_overwrites_an_acked_record
 (Byeol.StoreAck.run { blind := true } Byeol.StoreAck.init inputs).acked = [(0, 2)] ∧
   (Byeol.StoreAck.run { blind := true } Byeol.StoreAck.init inputs).log = [1]
 
+Byeol.Controls.S_a_late_hello_took_the_place_of_the_live_one
+  have s :=
+  ((Byeol.Lease.empty.join 1 1 Byeol.Lease.Resume.nothing false 0).fst.join 1 3 Byeol.Lease.Resume.whole false 10).fst;
+(Byeol.Controls.anyHello s 1 2 Byeol.Lease.Resume.whole 20).writes 1 3 = false ∧
+  (s.join 1 2 Byeol.Lease.Resume.whole true 20).snd = Byeol.Lease.Join.late ∧
+    (s.join 1 2 Byeol.Lease.Resume.whole true 20).fst.writes 1 3 = true
+
 Byeol.Controls.T_was_future_token_outlives_a_revocation
   have ahead := { aud := Byeol.Token.Aud.mount, exp := 5000, iat := 4000, write := true };
 (decide (ahead.exp < 100) || Byeol.Token.revoked ahead.iat 101) = false ∧ Byeol.Token.admit true ahead 100 101 = 13
@@ -642,6 +649,10 @@ Byeol.Theorems.a_full_disk_holds_nothing_up
                 Byeol.Full.leads s.names name = file →
                   file ≠ 0 →
                     (∀ (op : Byeol.Full.Op), op ∈ s.queue → ¬file ∈ op.on) → Byeol.Full.leads after.names name = file
+
+Byeol.Theorems.a_late_hello_takes_no_place
+  ∀ (s : Byeol.Lease.Leases) (c conn : Nat) (r : Byeol.Lease.Resume) (st : Bool) (now : Nat),
+  (s.expire now).late c conn = true → s.join c conn r st now = (s.expire now, Byeol.Lease.Join.late)
 
 Byeol.Theorems.a_no_is_heard_and_silence_waited_for
   ∀ (grace since : Nat) (inputs : List Byeol.Refused.Input) (s : Byeol.Refused.State),

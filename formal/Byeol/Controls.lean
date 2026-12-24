@@ -988,6 +988,18 @@ theorem U_was_one_lock_holds_up_every_disk :
       Turns.step listing (.take [⟨3, 7, false⟩]) = listing := by
   decide
 
+/-! ### A hello that comes late -/
+
+/-- Taking whichever hello is worked on last, as it was: the live connection's commits are refused. -/
+def anyHello (s : Lease.Leases) (c conn : Nat) (r : Lease.Resume) (now : Nat) : Lease.Leases :=
+  (s.admit c conn r now).1
+
+theorem S_a_late_hello_took_the_place_of_the_live_one :
+    let s := ((Lease.empty.join 1 1 .nothing false 0).1.join 1 3 .whole false 10).1
+    (anyHello s 1 2 .whole 20).writes 1 3 = false ∧
+      (s.join 1 2 .whole true 20).2 = .late ∧ (s.join 1 2 .whole true 20).1.writes 1 3 = true := by
+  decide
+
 /-! ### Taking a listing in twice -/
 
 /-- A create that lists again on top of what a server that stopped halfway had committed takes keys in

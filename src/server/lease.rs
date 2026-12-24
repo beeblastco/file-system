@@ -54,6 +54,8 @@ pub enum Join {
     Lease(Lease),
     /// An exclusive join while another mount writes or holds the disk exclusively.
     Busy,
+    /// The mount has said `Hello` on a later connection already: this one is dead.
+    Late,
     /// The holder of the whole lease was told to share. Ask again when the lease table changes,
     /// and at the latest at this time, when a silent holder has lost its place.
     Wait(Instant),
@@ -354,6 +356,11 @@ impl LeaseTable {
         now: Instant,
     ) -> Join {
         self.expire(now);
+        // Greetings are worked on side by side: one whose connection broke may come last.
+        let latest = self.writers.get(client_id).map(|writer| writer.connection);
+        if latest.is_some_and(|latest| latest > connection) {
+            return Join::Late;
+        }
         let exclusive_other = self
             .exclusive
             .as_deref()
@@ -1337,6 +1344,24 @@ mod tests {
         leases.touch("slow", 3, now + 2 * OWED_LIMIT);
         leases.tick(now + 2 * OWED_LIMIT);
         assert!(leases.writes("slow", 3), "nothing is owed any more");
+    }
+
+    /// A mount whose connections break quickly says `Hello` on several: one that comes late takes neither
+    /// the place of a later one nor what it holds.
+    #[test]
+    fn a_late_hello_takes_nothing_from_a_later_one() {
+        let now = Instant::now();
+        let mut leases = LeaseTable::default();
+        let mut join = |connection: u64, resume: Resume, stale: bool| {
+            leases.join("a", connection, resume, stale, WriteMode::Auto, now)
+        };
+        assert_eq!(join(1, Resume::Nothing, false), Join::Lease(Lease::Whole));
+        assert_eq!(join(3, Resume::Whole, false), Join::Lease(Lease::Whole));
+        assert_eq!(join(2, Resume::Whole, true), Join::Late);
+        assert!(leases.writes("a", 3) && !leases.writes("a", 2));
+        assert_eq!(leases.whole(), Some("a"));
+        leases.leave("a", 2, false, now);
+        assert!(leases.writes("a", 3));
     }
 
     /// A rule goes ahead once every writer committed what it held, but for a silent one, whose data for
