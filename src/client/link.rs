@@ -116,9 +116,10 @@ impl No {
         }
     }
 
-    /// True once it stood long enough for programs to hear it.
+    /// True once the server said it long enough for programs to hear it. Only an answer counts: one
+    /// that went silent after its first no may know better when it is back.
     fn stands(&self) -> bool {
-        self.since.elapsed()
+        self.asked.duration_since(self.since)
             >= match self.code {
                 DISK_REPLACED | REVOKED_FOR_GOOD => Duration::ZERO,
                 libc::EKEYEXPIRED => EXPIRED_FOR_GOOD,
@@ -522,7 +523,10 @@ impl Link {
             .session()
             .no
             .take_if(|no| no.code == libc::EKEYEXPIRED);
-        let mut stream = open(&self.target).map_err(Failure::Retry)?;
+        let mut stream = open(&self.target).map_err(|error| {
+            self.target.heard(Some(&error));
+            Failure::Retry(error)
+        })?;
         let held = self.lease == Lease::Whole || !self.delegated.is_empty();
         let resume_at = held.then_some(self.seen());
         let welcome = hello(
@@ -690,10 +694,14 @@ impl Target {
         }
     }
 
-    /// Notes what the server made of a `Hello`. A connection that broke says nothing new.
+    /// Notes what the server made of a `Hello`. A connection that broke says nothing new, but a no that
+    /// does not stand yet has to stand from the next one on.
     fn heard(&self, error: Option<&anyhow::Error>) {
         let refused = match error.map(|error| error.downcast_ref::<Refused>()) {
-            Some(None) => return,
+            Some(None) => {
+                self.session().no.take_if(|no| !no.stands());
+                return;
+            }
             refused => refused.flatten(),
         };
         let mut session = self.session();
@@ -769,7 +777,7 @@ impl Target {
     }
 
     /// True when a token that cannot be read now may be readable later: it comes from a file.
-    fn renewable(&self) -> bool {
+    pub fn renewable(&self) -> bool {
         let given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
 
         given.is_none() && !matches!(self.token, TokenSource::Fixed(_))
@@ -1119,19 +1127,24 @@ mod tests {
             let mut session = target.session.lock().unwrap();
             let no = session.no.as_mut().unwrap();
             no.since -= NO_FOR_GOOD;
+            no.asked -= NO_FOR_GOOD;
         };
         target.heard(Some(&refused(DISK_GONE)));
         assert_eq!(target.ended(), None);
         assert_eq!(target.refused(), None);
         long_ago(&target);
-        // A broken connection says nothing, an admission takes it back.
-        target.heard(Some(&anyhow!("broken pipe")));
+        assert_eq!(target.ended(), None, "it said so once, long ago");
+        // An admission takes it back.
         target.heard(None);
         target.heard(Some(&refused(DISK_GONE)));
         assert_eq!(target.ended(), None, "the server knew the disk in between");
         long_ago(&target);
         target.heard(Some(&anyhow!("broken pipe")));
         target.heard(Some(&refused(DISK_GONE)));
+        assert_eq!(target.ended(), None, "nobody was asked in between");
+        long_ago(&target);
+        target.heard(Some(&refused(DISK_GONE)));
+        target.heard(Some(&anyhow!("broken pipe")));
         assert!(target.ended().is_some() && !target.replaced());
 
         let target = self::target();
@@ -1142,7 +1155,8 @@ mod tests {
         target.heard(Some(&refused(DISK_TRASHED)));
         assert_eq!(target.refused(), None);
         long_ago(&target);
-        target.heard(Some(&anyhow!("broken pipe")));
+        assert_eq!(target.refused(), None);
+        target.heard(Some(&refused(DISK_TRASHED)));
         assert_eq!(target.refused(), Some((libc::ENODEV, "no".to_string())));
         assert_eq!(target.ended(), None);
         target.heard(Some(&refused(libc::EBUSY)));

@@ -1185,6 +1185,16 @@ impl Shared {
         Ok(())
     }
 
+    /// True while this mount holds changes and only lacks a token to send them with, which its token
+    /// file or its command may still give it.
+    pub fn awaits_token(&self) -> bool {
+        let target = &self.shown.1;
+
+        target.expired()
+            && target.renewable()
+            && (lock(&self.backlog).has_unshipped() || lock(&self.table).has_unshipped())
+    }
+
     /// The handle of the next open file or directory: the kernel names it in each later call on
     /// that open file, and in its release.
     pub fn handle(&self) -> u64 {
@@ -2218,13 +2228,18 @@ impl Shared {
         self.kick();
     }
 
-    /// Answers the parked writes that nothing holds back any more.
+    /// Answers the parked writes that nothing holds back any more. When the server refuses the mount
+    /// they fail: what they wait for will not happen.
     fn release_parked(&self) {
         let waiting = self.table().unshipped_bytes() + self.in_flight_bytes.load(Ordering::Relaxed);
+        let refused = self.shown.1.refused().filter(|_| !self.shown.1.expired());
+        let mut parked = lock(&self.parked);
+        if let Some((code, _)) = refused {
+            return parked.drain(..).for_each(|write| write.reply.error(code));
+        }
         if waiting > self.max_dirty_bytes {
             return;
         }
-        let mut parked = lock(&self.parked);
         for write in std::mem::take(&mut *parked) {
             match write.held.is_some_and(|ino| self.holds(ino)) {
                 true => parked.push(write),

@@ -83,6 +83,8 @@ const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const MAX_CONNECTIONS: usize = 16;
 /// How often a mount that was detached looks whether the server refuses it.
 const DETACHED_POLL: Duration = Duration::from_millis(200);
+/// How often a mount that ends with an expired token looks for a new one.
+const TOKEN_POLL: Duration = Duration::from_secs(1);
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
                      [--read-only | --exclusive [--force]] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] [--xattrs] <mountpoint>\n\
                      or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect,\n\
@@ -346,7 +348,16 @@ impl Ending {
         std::mem::forget(ONE.lock().unwrap_or_else(PoisonError::into_inner));
         self.closing.store(true, Ordering::Relaxed);
         let (shared, stats) = (&self.shared, &self.shared.stats);
-        let shipped = shared.ship(true);
+        let mut shipped = shared.ship(true);
+        if shipped.is_err() && shared.awaits_token() {
+            eprintln!(
+                "byeol: the token expired: waiting for a new one to save what this mount holds"
+            );
+        }
+        while shipped.is_err() && shared.awaits_token() {
+            std::thread::sleep(TOKEN_POLL);
+            shipped = shared.ship(true);
+        }
         let whole = shared.account(shipped);
         shared.note_sent();
         shared.bye();

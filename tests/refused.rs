@@ -643,18 +643,13 @@ fn a_deleted_workspace_hangs_nobody() {
     let mut mount = Bay::foreground(&server);
     let mut late = File::create(mount.at("late.txt")).unwrap();
     late.sync_all().unwrap();
-    assert!(server.api("DELETE", "/v1/disks/main", None).is_some());
+    // Gone before the change is on its way: the server lets an open connection live 5 s longer.
+    mount.proxy.cut();
     late.write_all(b"late").unwrap();
-    // The server lets the open connection live 5 s longer.
-    let deadline = Instant::now() + SAYS_NO;
-    while late.sync_all().is_ok() {
-        assert!(
-            Instant::now() < deadline,
-            "an fsync of a deleted disk is ok"
-        );
-        late.write_all(b"late").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(server.api("DELETE", "/v1/disks/main", None).is_some());
+    mount.proxy.join();
+    let (synced, late) = in_time("an fsync", move || (late.sync_all(), late));
+    assert_eq!(errno(synced), libc::ENODEV);
     let unread = mount.at("unread.txt");
     let read = in_time("a read", move || fs::read(unread));
     assert_eq!(

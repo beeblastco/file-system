@@ -11,7 +11,7 @@ A shared POSIX filesystem for agent sandboxes, backed by object storage. One bin
 A mount tells a server that is away from one that refuses it.
 
 - A server that does not answer is waited for: reads give up after 30 s, an fsync waits as long as it takes, and what was written is kept and sent once the server is back.
-- A server that says no for 5 s fails what needs it: ENODEV when the workspace was deleted, EACCES when the token or the address is refused (30 s for a token that only expired, as the next one may be on its way). A read of the kernel's says EIO for both. New changes are refused as well, except for an expired token. What was answered before is kept and tried again every second, so a mount goes on by itself after an undelete once it has a new token. `byeol status` says why under `refused`.
+- A server that says no for 5 s, from one answer to a later one with none missing in between, fails what needs it: ENODEV when the workspace was deleted, EACCES when the token or the address is refused (30 s for a token that only expired, as the next one may be on its way). A read of the kernel's says EIO for both. New changes are refused as well, except for an expired token. What was answered before is kept and tried again every second, so a mount goes on by itself after an undelete once it has a new token. A write that waited because too much was unsent fails as well. `byeol status` says why under `refused`.
 - A no for good (the session was revoked, the disk was purged or made again) drops what is held and names it. `byeol mount` in the foreground then unmounts and exits 1.
 - Asked to end while the server says no, a mount ends at once, in use or not, names what it could not save and exits 1.
 
