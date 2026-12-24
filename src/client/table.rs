@@ -1535,7 +1535,14 @@ impl Table {
                 let named = entries.iter().find(|(_, child)| **child == at);
                 named.map(|(name, _)| String::from_utf8_lossy(name).into_owned())
             });
-            let Some(name) = name else {
+            // A file with more names than one may have lost the one in its home.
+            let elsewhere = || self.names_of(at).into_iter().next();
+            let named = name.map(|name| (up, name)).or_else(|| {
+                let (dir, name) = elsewhere()?;
+
+                Some((dir, String::from_utf8_lossy(&name).into_owned()))
+            });
+            let Some((up, name)) = named else {
                 parts.push(format!("<inode {at}>"));
                 break;
             };
@@ -3363,6 +3370,22 @@ mod tests {
         );
         assert_eq!(table.write(b, 60, &[1u8; 1]), Err(libc::EDQUOT));
         table.write(b, 0, &[2u8; 60]).unwrap();
+        std::fs::remove_dir_all(&table.cache_dir).unwrap();
+    }
+
+    /// A file that lost the name in its home directory goes by the one it has elsewhere.
+    #[test]
+    fn a_file_goes_by_any_name_it_has() {
+        let mut table = table("names");
+        let dir = NewInode {
+            kind: Kind::Dir,
+            ..file()
+        };
+        let dir = table.create(ROOT_INO, b"dir", &dir, None).unwrap().attr.ino;
+        let ino = table.create(dir, b"first", &file(), None).unwrap().attr.ino;
+        table.link(ino, ROOT_INO, b"second", true).unwrap();
+        table.unlink(dir, b"first", false, true).unwrap();
+        assert_eq!(table.path(ino), "/second");
         std::fs::remove_dir_all(&table.cache_dir).unwrap();
     }
 
