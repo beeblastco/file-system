@@ -2051,7 +2051,7 @@ impl Shared {
                 record.lost(&format!(
                     "the workspace was cut off ({why}) and {} changes were not saved:\n{}",
                     lost.len(),
-                    lost[..lost.len().min(TOLD_LINES)].join("\n")
+                    names(&lost)
                 ));
             }
             self.lost.store(true, Ordering::Relaxed);
