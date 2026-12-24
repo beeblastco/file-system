@@ -1,4 +1,4 @@
-AUDIT PASSED: 4816 declarations, 2168 theorems, standard axioms only
+AUDIT PASSED: 5160 declarations, 2313 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -474,6 +474,29 @@ Byeol.Controls.N_by_id_alone_old_writes_land_on_the_new_disk
 (List.foldl Byeol.Controls.byId { } inputs).took = [0] ∧
   (List.foldl Byeol.Controls.byId { } inputs).disk = some 1 ∧ (Byeol.Birth.run { } inputs).took = []
 
+Byeol.Controls.O_a_refused_change_at_the_head_stops_all
+  have s :=
+  { used := 15,
+    queue :=
+      [Byeol.Full.Op.data 1 9, Byeol.Full.Op.over 1, Byeol.Full.Op.data 2 1, Byeol.Full.Op.free 15,
+        Byeol.Full.Op.data 3 9] };
+have was := List.foldl (fun s x => Byeol.Controls.stuck 20 s) s (List.range 9);
+was = s ∧
+  (Byeol.Full.run 20 9 s).queue = [] ∧
+    (Byeol.Full.run 20 9 s).named = [1] ∧
+      (Byeol.Full.run 20 9 s).saved = [Byeol.Full.Op.data 3 9, Byeol.Full.Op.free 15, Byeol.Full.Op.data 2 1]
+
+Byeol.Controls.O_a_rename_without_its_data_harms
+  have s := { used := 15, queue := [Byeol.Full.Op.data 1 9, Byeol.Full.Op.over 1] };
+(Byeol.Controls.careless 20 (Byeol.Controls.careless 20 s)).harmed = true ∧ (Byeol.Full.run 20 2 s).harmed = false
+
+Byeol.Controls.P_a_no_taken_for_silence_hangs
+  have inputs :=
+  [Byeol.Refused.Input.write, Byeol.Refused.Input.no, Byeol.Refused.Input.tick, Byeol.Refused.Input.tick,
+    Byeol.Refused.Input.no, Byeol.Refused.Input.tick, Byeol.Refused.Input.no];
+Byeol.Refused.stands 2 (List.foldl (Byeol.Controls.deaf 2) { } inputs) = false ∧
+  Byeol.Refused.stands 2 (Byeol.Refused.run 2 { } inputs) = true ∧ (Byeol.Refused.run 2 { } inputs).held = true
+
 Byeol.Controls.P_rename_above_brings_a_file_to_the_prefix
   have op := Byeol.Op.rename 1 (Byeol.Controls.nm "other") 1 (Byeol.Controls.nm "chat");
 Byeol.Plain.intoPrefix Byeol.Controls.exT2 [Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"] op = false ∧
@@ -482,6 +505,17 @@ Byeol.Plain.intoPrefix Byeol.Controls.exT2 [Byeol.Controls.nm "chat", Byeol.Cont
       some 3 ∧
     Byeol.Plain.checkNamespace Byeol.Controls.exT2 [op] [[Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"]] =
       Except.error Byeol.Errno.EACCES
+
+Byeol.Controls.Q_a_writer_works_ahead_by_old_rules
+  have inputs :=
+  [Byeol.Rules.Input.join 1, Byeol.Rules.Input.join 2, Byeol.Rules.Input.change, Byeol.Rules.Input.told 1,
+    Byeol.Rules.Input.says 1, Byeol.Rules.Input.grant 2];
+(List.foldl Byeol.Controls.hasty { } inputs).ahead = [2] ∧
+  (List.foldl Byeol.Controls.hasty { } inputs).knows = [1] ∧
+    (Byeol.Rules.run { } inputs).ahead = [] ∧
+      (Byeol.Rules.run { }
+            (inputs ++ [Byeol.Rules.Input.told 2, Byeol.Rules.Input.says 2, Byeol.Rules.Input.grant 2])).ahead =
+        [2]
 
 Byeol.Controls.R_was_rename_after_the_check_loses_a_write
   ((Byeol.Controls.edited.snd.applyOps [Byeol.Op.rename 1 (Byeol.Controls.nm "new") 1 (Byeol.Controls.nm "f")]
@@ -552,6 +586,29 @@ Byeol.Controls.aba_ok3
 Byeol.Theorems.a_disk_takes_only_its_own_writes
   ∀ (inputs : List Byeol.Birth.Input) (w : Nat),
   w ∈ (Byeol.Birth.run { } inputs).took → (Byeol.Birth.run { } inputs).disk = some w
+
+Byeol.Theorems.a_full_disk_holds_nothing_up
+  ∀ (limit used : Nat) (queue : List Byeol.Full.Op),
+  have after := Byeol.Full.run limit queue.length { used := used, queue := queue };
+  after.queue = [] ∧
+    (∀ (op : Byeol.Full.Op), op ∈ queue → op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named) ∧
+      (∀ (bytes : Nat), Byeol.Full.Op.free bytes ∈ queue → Byeol.Full.Op.free bytes ∈ after.saved) ∧
+        after.used ≤ max limit used ∧ after.harmed = false
+
+Byeol.Theorems.a_no_is_heard_and_silence_waited_for
+  ∀ (grace since : Nat) (inputs : List Byeol.Refused.Input),
+  ((∀ (i : Byeol.Refused.Input),
+        i ∈ inputs → i = Byeol.Refused.Input.tick ∨ i = Byeol.Refused.Input.silence ∨ i = Byeol.Refused.Input.write) →
+      Byeol.Refused.stands grace (Byeol.Refused.run grace { } inputs) = false) ∧
+    (∀ (s : Byeol.Refused.State),
+        s.since = some since →
+          (∀ (i : Byeol.Refused.Input),
+              i ∈ inputs →
+                i = Byeol.Refused.Input.tick ∨
+                  i = Byeol.Refused.Input.silence ∨ i = Byeol.Refused.Input.no ∨ i = Byeol.Refused.Input.write) →
+            since + grace ≤ (Byeol.Refused.run grace s inputs).now →
+              Byeol.Refused.stands grace (Byeol.Refused.run grace s inputs) = true) ∧
+      (¬Byeol.Refused.Input.noForGood ∈ inputs → (Byeol.Refused.run grace { } inputs).lost = false)
 
 Byeol.Theorems.acked_fsync_survives_crash
   ∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
@@ -1121,6 +1178,10 @@ Byeol.Theorems.unsent_bytes_stay_as_written
   (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).unsent i = true →
     (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).cache i =
       some ((Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).mine i)
+
+Byeol.Theorems.who_works_ahead_knows_the_rules
+  ∀ (inputs : List Byeol.Rules.Input) (m : Nat),
+  m ∈ (Byeol.Rules.run { } inputs).ahead → m ∈ (Byeol.Rules.run { } inputs).knows
 
 Byeol.Theorems.whole_lease_single_writer
   ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h c conn : Nat},
