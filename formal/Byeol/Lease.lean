@@ -15,6 +15,8 @@ namespace Byeol.Lease
 
 def GRACE : Nat := 5000
 def REGRANT_AFTER : Nat := 10000
+/-- How long the one left waits for a writer that lost its place in silence (lease.rs). -/
+def AWAY_LIMIT : Nat := 120000
 /-- How long after a recall a holder that keeps shipping may keep the whole lease (lease.rs). -/
 def SHIP_LIMIT : Nat := 40000
 /-- How long a writer may owe a flush without shipping anything (lease.rs). -/
@@ -47,6 +49,8 @@ structure Leases where
   otherAt : Option Nat
   /-- When the whole lease was recalled, and when its holder loses it, alive or not. -/
   recallDeadline : Option (Nat × Nat)
+  /-- The writers that lost their place in silence, and when. -/
+  away : List (Nat × Nat) := []
   deriving Repr, DecidableEq
 
 inductive Lease where
@@ -76,10 +80,16 @@ namespace Leases
 
 def find (s : Leases) (c : Nat) : Option Writer := s.writers.find? (·.client == c)
 
-/-- `remove`: the writer goes with its delegations; a holder gives the whole lease up. -/
+/-- Nobody waits for `c`: it said goodbye, was sent away, or is back. -/
+def notAway (s : Leases) (c : Nat) : Leases :=
+  { s with away := s.away.filter (·.1 != c) }
+
+/-- `lose`: the writer goes with its delegations; a holder gives the whole lease up. It went
+silent and may come back; `remove` in lease.rs is this and then `notAway`. -/
 def remove (s : Leases) (c : Nat) (at_ : Nat) : Leases :=
   let s1 := { s with writers := s.writers.filter (·.client != c),
-                     delegs := s.delegs.filter (·.holder != c) }
+                     delegs := s.delegs.filter (·.holder != c),
+                     away := (c, at_) :: s.away }
   if s.whole = some c then { s1 with whole := none, recalled := false, recallDeadline := none }
   else { s1 with otherAt := some (match s.otherAt with | some b => max b at_ | none => at_) }
 
@@ -114,7 +124,7 @@ def leave (s : Leases) (c conn : Nat) (clean : Bool) (now : Nat) : Leases :=
   match s.find c with
   | some w =>
     if w.conn = conn then
-      if clean then s.remove c now
+      if clean then (s.remove c now).notAway c
       else { s with writers := s.writers.map (fun w =>
               if w.client == c then { w with connected := false, seen := now } else w) }
     else s
@@ -232,7 +242,7 @@ def admit (s : Leases) (c conn : Nat) (resume : Resume) (now : Nat) : Leases × 
     | none => (0, 0, none)
   let w : Writer := { client := c, conn := conn, connected := true, seen := now,
                       asked := asked, flushed := flushed, owes := owes }
-  let s := { s with writers := w :: s.writers.filter (·.client != c) }
+  let s := { s.notAway c with writers := w :: s.writers.filter (·.client != c) }
   match resume with
   | .delegations dirs => ({ s.grant c dirs with otherAt := some now }, .lease .shared)
   | _ =>
@@ -260,10 +270,10 @@ def join (s : Leases) (c conn : Nat) (resume : Resume) (stale : Bool) (now : Nat
     Leases × Join :=
   let s := s.expire now
   if s.late c conn then (s, .late)
-  else if !s.kept c resume stale then (s.remove c now, .lease .readOnly)
+  else if !s.kept c resume stale then ((s.remove c now).notAway c, .lease .readOnly)
   else if s.whole.any (· != c) then
     match s.recall now with
-    | (s', some u) => (s', .wait u)
+    | (s', some u) => (s'.notAway c, .wait u)
     | (s', none) => s'.admit c conn resume now
   else s.admit c conn resume now
 
@@ -273,6 +283,10 @@ def quietSince (otherAt : Option Nat) (now : Nat) : Bool :=
   | none => true
   | some at_ => at_ + REGRANT_AFTER ≤ now
 
+/-- True while a writer that went silent may still come back and find its place. -/
+def awaits (s : Leases) (now : Nat) : Bool :=
+  s.away.any (fun a => decide (now < a.2 + AWAY_LIMIT))
+
 /-- `poll`, on every pull: the lease now, and the last writer left gets the whole lease back. -/
 def poll (s : Leases) (c conn now : Nat) : Leases × Lease × Bool :=
   let s := s.expire now
@@ -280,7 +294,8 @@ def poll (s : Leases) (c conn now : Nat) : Leases × Lease × Bool :=
   else
     let s := s.touch c conn now
     if s.whole = some c then (s, .whole, s.recalled)
-    else if s.whole.isNone && s.writers.length == 1 && quietSince s.otherAt now && !s.guarded then
+    else if s.whole.isNone && s.writers.length == 1 && quietSince s.otherAt now && !s.guarded &&
+        !s.awaits now then
       ({ s with whole := some c, delegs := [] }, .whole, false)
     else (s, .shared, false)
 
@@ -351,7 +366,7 @@ def step (parent : Nat → Option Nat) (s : Leases) : Input → Leases
   | .shipped c now => s.shipped c now
   | .stalled c now => s.stalled c now
   | .tick now => s.expire now
-  | .evict c now => if (s.find c).isSome then s.remove c now else s
+  | .evict c now => if (s.find c).isSome then (s.remove c now).notAway c else s
 
 def run (parent : Nat → Option Nat) (inputs : List Input) : Leases :=
   inputs.foldl (step parent) empty

@@ -235,11 +235,11 @@ theorem inv_admit {s : Leases} (inv : Inv s) (c conn : Nat) (r : Resume) (now : 
   simp only
   -- the writer list after putting the client in
   have base : ∀ (w : Writer), w.client = c →
-      Inv { s with writers := w :: s.writers.filter (·.client != c) } := by
+      Inv { s.notAway c with writers := w :: s.writers.filter (·.client != c) } := by
     intro w hw h hh
     rcases fr with e | e
-    · simp only at hh; rw [e] at hh; cases hh
-    · simp only at hh; rw [e] at hh; cases hh
+    · simp only [notAway] at hh; rw [e] at hh; cases hh
+    · simp only [notAway] at hh; rw [e] at hh; cases hh
       have none_other : s.writers.filter (·.client != c) = [] := by
         rw [List.filter_eq_nil_iff]
         intro x hx
@@ -318,7 +318,7 @@ theorem inv_poll {s : Leases} (inv : Inv s) (c conn now : Nat) : Inv (s.poll c c
     · split
       · rename_i hcond
         simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-        obtain ⟨⟨⟨_, hlen⟩, _⟩, _⟩ := hcond
+        obtain ⟨⟨⟨⟨_, hlen⟩, _⟩, _⟩, _⟩ := hcond
         obtain ⟨w, hw1, hw2⟩ := writes_mem hw'
         have mem : ∃ x ∈ ((s.expire now).touch c conn now).writers, x.client = c := by
           refine ⟨_, List.mem_map_of_mem hw1, ?_⟩
@@ -335,6 +335,15 @@ theorem inv_poll {s : Leases} (inv : Inv s) (c conn now : Nat) : Inv (s.poll c c
         simp at hx hy
         rw [hy, ← hx, hxc]
       · exact i2
+
+/-- While a writer that went silent may come back, nobody is handed the whole lease. -/
+theorem poll_waits {s : Leases} (c conn now : Nat) (free : (s.expire now).whole = none)
+    (away : (s.expire now).awaits now = true) : (s.poll c conn now).2.1 ≠ .whole := by
+  have h1 : ((s.expire now).touch c conn now).whole = none := free
+  have h2 : ((s.expire now).touch c conn now).awaits now = true := away
+  unfold poll
+  simp only [h1, h2]
+  split <;> simp
 
 theorem inv_shipped {s : Leases} (inv : Inv s) (c now : Nat) : Inv (s.shipped c now) := by
   have inv := inv_renewed inv c now

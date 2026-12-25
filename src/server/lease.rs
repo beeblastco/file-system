@@ -22,6 +22,9 @@ const EDITS_KEPT: usize = 4096;
 pub const GRACE: Duration = Duration::from_secs(5);
 /// How long a writer must have been the only one before it gets the whole lease back.
 pub const REGRANT_AFTER: Duration = Duration::from_secs(10);
+/// How long it waits for one that lost its place in silence: that one may come back with changes,
+/// and gets its delegations back only while nobody holds the whole lease.
+pub const AWAY_LIMIT: Duration = Duration::from_secs(120);
 /// How long after a recall a holder that keeps shipping may keep the whole lease, at most.
 /// Below the 45 s a new writer waits in `Disk::join`, so the newcomer gets in.
 pub const SHIP_LIMIT: Duration = Duration::from_secs(40);
@@ -87,6 +90,8 @@ struct Hold {
 /// `delegations` holds, by directory, the subtrees that one shared writer changes alone.
 #[derive(Debug, Default)]
 pub struct LeaseTable {
+    /// The writers that lost their place in silence less than `AWAY_LIMIT` ago, and when.
+    away: HashMap<String, Instant>,
     delegations: HashMap<Ino, Delegation>,
     /// The holder of the whole lease when it holds the disk exclusively.
     /// The files edited on a condition, oldest first, each with the writers that had settled.
@@ -364,6 +369,7 @@ impl LeaseTable {
         if latest.is_some_and(|latest| latest > connection) {
             return Join::Late;
         }
+        self.away.remove(client_id);
         let exclusive_other = self
             .exclusive
             .as_deref()
@@ -678,7 +684,8 @@ impl LeaseTable {
         let quiet = self
             .other_at
             .is_none_or(|at| now.saturating_duration_since(at) >= REGRANT_AFTER);
-        if self.whole.is_none() && self.writers.len() == 1 && quiet && !self.guarded {
+        let alone = self.writers.len() == 1 && self.away.is_empty();
+        if self.whole.is_none() && alone && quiet && !self.guarded {
             self.whole = Some(client_id.to_string());
             self.delegations.clear();
             return (Lease::Whole, false);
@@ -713,7 +720,7 @@ impl LeaseTable {
             }
             Some(_) => {
                 let holder = self.whole.clone().unwrap_or_default();
-                self.remove(&holder, now);
+                self.lose(&holder, now);
                 self.other_at = Some(now);
                 None
             }
@@ -765,7 +772,7 @@ impl LeaseTable {
         let mut waiting: Option<Instant> = None;
         for (client_id, silent_at) in owing {
             if now >= silent_at {
-                self.remove(&client_id, now);
+                self.lose(&client_id, now);
             } else {
                 waiting = Some(waiting.map_or(silent_at, |first| first.min(silent_at)));
             }
@@ -935,7 +942,7 @@ impl LeaseTable {
         if let (Some(holder), Some((_, deadline))) = (self.whole.clone(), self.recall_deadline)
             && now >= deadline
         {
-            self.remove(&holder, now);
+            self.lose(&holder, now);
         }
         let gone: Vec<(String, Instant)> = self
             .writers
@@ -949,8 +956,9 @@ impl LeaseTable {
             })
             .collect();
         for (client_id, at) in gone {
-            self.remove(&client_id, at);
+            self.lose(&client_id, at);
         }
+        self.away.retain(|_, at| now < *at + AWAY_LIMIT);
     }
 
     /// Recalls the delegations on `dirs`. A holder silent for the grace loses its place, and
@@ -967,7 +975,7 @@ impl LeaseTable {
                 .get(&holder)
                 .is_none_or(|writer| now >= writer.seen + GRACE);
             if silent {
-                self.remove(&holder, now);
+                self.lose(&holder, now);
             } else if let Some(delegation) = self.delegations.get_mut(&dir) {
                 delegation.recalled = true;
                 waiting = true;
@@ -975,6 +983,12 @@ impl LeaseTable {
         }
 
         waiting
+    }
+
+    /// `remove` for a writer that went silent, and may come back.
+    fn lose(&mut self, client_id: &str, at: Instant) {
+        self.remove(client_id, at);
+        self.away.insert(client_id.to_string(), at);
     }
 
     /// Takes a writer out, with its delegations. When it was not the holder, the quiet time
@@ -1481,6 +1495,35 @@ mod tests {
         );
         leases.flushed("a", 1, 3, start);
         assert_eq!(leases.settle_others(3, "b", later + GRACE), Settling::Done);
+    }
+
+    /// The one left waits `AWAY_LIMIT` for a writer that went silent, and `REGRANT_AFTER` for one
+    /// that came back and then said goodbye.
+    #[test]
+    fn a_silent_writer_finds_its_place_again() {
+        let start = Instant::now();
+        let (mut leases, _) = shared_by_two(start);
+        leases.grant("a", &[2]);
+        leases.leave("a", 1, false, start);
+        let gone = start + GRACE;
+        let last = gone + AWAY_LIMIT - SECOND;
+        assert_eq!(leases.poll("b", 2, last), (Lease::Shared, false));
+        assert!(!leases.knows("a"));
+        let back = Resume::Delegations(&[2]);
+        assert_eq!(
+            leases.join("a", 3, back, false, WriteMode::Auto, last),
+            Join::Lease(Lease::Shared)
+        );
+        assert_eq!(leases.delegation_holder(2), Some("a"));
+        leases.leave("a", 3, true, last);
+        assert_eq!(
+            leases.poll("b", 2, last + REGRANT_AFTER),
+            (Lease::Whole, false)
+        );
+
+        let (mut leases, _) = shared_by_two(start);
+        leases.leave("a", 1, false, start);
+        assert_eq!(leases.poll("b", 2, gone + AWAY_LIMIT).0, Lease::Whole);
     }
 
     #[test]

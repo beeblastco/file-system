@@ -1,4 +1,4 @@
-AUDIT PASSED: 5664 declarations, 2634 theorems, standard axioms only
+AUDIT PASSED: 5672 declarations, 2637 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -329,7 +329,7 @@ Byeol.Controls.K_heartbeat_holds_edits_up
     writers :=
       [{ client := 1, conn := 1, connected := true, seen := 200000, asked := 1, flushed := 0, owes := some 0 }],
     whole := __src.whole, delegs := __src.delegs, recalled := __src.recalled, guarded := __src.guarded,
-    flushes := __src.flushes, otherAt := __src.otherAt, recallDeadline := __src.recallDeadline };
+    flushes := __src.flushes, otherAt := __src.otherAt, recallDeadline := __src.recallDeadline, away := __src.away };
 (Byeol.Controls.expireWithoutDeadline s 200000).writes 1 1 = true ∧
   (s.expire 200000).writes 1 1 = false ∧
     (s.expire 119999).writes 1 1 = true ∧ ((s.shipped 1 100000).expire 200000).writes 1 1 = true
@@ -466,7 +466,7 @@ Byeol.Controls.N2_was_live_holder_keeps_lease
   have __src := Byeol.Lease.empty;
   { writers := [{ client := 1, conn := 1, connected := true, seen := 6000, asked := 0, flushed := 0 }], whole := some 1,
     delegs := __src.delegs, recalled := true, guarded := __src.guarded, flushes := __src.flushes,
-    otherAt := __src.otherAt, recallDeadline := some (0, Byeol.Lease.GRACE) };
+    otherAt := __src.otherAt, recallDeadline := some (0, Byeol.Lease.GRACE), away := __src.away };
 (Byeol.Controls.expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false
 
 Byeol.Controls.N_by_id_alone_old_writes_land_on_the_new_disk

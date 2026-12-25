@@ -772,6 +772,53 @@ fn h1_a_visitor_costs_an_absent_mount_nothing() {
     }
 }
 
+/// Away for 30 s with unsent changes beside one mount that does nothing, a mount goes on and saves them.
+#[test]
+fn a_mount_away_beside_an_idle_one_loses_nothing() {
+    away_beside_another(false);
+}
+
+/// When the other one writes meanwhile, the mount that was away drops its changes and says so.
+#[test]
+fn a_mount_away_beside_one_that_writes_is_told_of_its_loss() {
+    away_beside_another(true);
+}
+
+fn away_beside_another(writes: bool) {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let (other, mount) = (Bay::session(&server), Bay::session(&server));
+    fs::create_dir(mount.at("mine")).unwrap();
+    fs::write(mount.at("mine/old"), b"on disk").unwrap();
+    mount.flush_is(DONE);
+    assert_eq!(server.status()["delegations"].as_u64(), Some(1));
+    mount.proxy.cut();
+    fs::write(mount.at("mine/new"), b"new").unwrap();
+    fs::rename(mount.at("mine/old"), mount.at("mine/moved")).unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+    if writes {
+        fs::write(other.at("theirs"), b"theirs").unwrap();
+        other.flush_is(DONE);
+    }
+    mount.proxy.join();
+    let read = |name| server.read(name);
+    if writes {
+        wait("the loss", || mount.status()["lost"] == true);
+        assert_eq!(read("/mine/old").as_deref(), Some(&b"on disk"[..]));
+        assert_eq!((read("/mine/new"), read("/mine/moved")), (None, None));
+        let late = File::create(mount.at("mine/late"));
+        assert_eq!(errno(late), libc::EROFS);
+        return;
+    }
+    mount.flush_is(DONE);
+    assert_eq!(mount.status()["lost"], false);
+    assert_eq!(read("/mine/new").as_deref(), Some(&b"new"[..]));
+    assert_eq!(read("/mine/moved").as_deref(), Some(&b"on disk"[..]));
+    assert!(read("/mine/old").is_none());
+}
+
 /// N1: files that lie in the folder already are named, as nobody sees them while the disk is mounted.
 #[test]
 fn a_mount_names_what_it_hides() {
@@ -872,9 +919,7 @@ fn a_whiteout_that_waits_holds_no_other_call_up() {
         return;
     }
     let server = Server::start(false);
-    // Two others: one alone gets the whole disk while this one is away, and this one loses its place.
-    let _others = [Bay::session(&server), Bay::session(&server)];
-    let mount = Bay::session(&server);
+    let (_other, mount) = (Bay::session(&server), Bay::session(&server));
     // Three directories: the kernel holds the one that a call is in.
     for dir in ["mine", "full", "beside"] {
         fs::create_dir(mount.at(dir)).unwrap();
