@@ -55,6 +55,8 @@ pub type Errno = i32;
 /// an inode a listed one names that it has not loaded yet; `lacking` names the directory. It
 /// never reaches the kernel: `Shared` lists or fills it and calls again.
 pub const NOT_LISTED: Errno = -1;
+/// The server has to set inode numbers aside first (`Op::Numbers`): the caller asks and tries again.
+pub const NO_NUMBERS: Errno = -2;
 
 /// One step of a ship, in the order the server must apply it.
 #[derive(Debug, PartialEq, Eq)]
@@ -212,7 +214,6 @@ pub struct Table {
     lacking: Cell<Option<Ino>>,
     /// With the writeback cache the kernel keeps file times and sends them with `setattr`.
     kernel_keeps_times: bool,
-    next_ino: Ino,
     open_files: HashMap<Ino, Arc<File>>,
     /// Directories a pull or reload brought without their entries after this table had listed
     /// them, with the entries they had: unlisted again until listed, which then tells the
@@ -232,11 +233,11 @@ pub struct Table {
     /// one that takes its place as an heir, 0 for none.
     cancelled: HashMap<Ino, Ino>,
     /// By directory, the names that were to be given and that the server refused, with why, until
-    /// something is made there.
+    /// something is made there. Only names that some inode had before are kept.
     unmade: HashMap<Ino, HashMap<Vec<u8>, Errno>>,
     /// The handle the next open file or directory gets.
     handles: u64,
-    /// Inode numbers `[next, end)` set aside for what this mount makes inside its delegations.
+    /// Inode numbers `[next, end)` that the server set aside for what this mount makes ahead.
     pool: (Ino, Ino),
     /// Files the kernel answered a write to that this table then had no room for, until told.
     refused: BTreeMap<Ino, (String, Errno)>,
@@ -365,12 +366,7 @@ impl Table {
     /// Builds the table from nodes the server sent, at least the root: a directory sent with
     /// its entries is listed. `cache_dir` must be empty and private to this mount. `shared` is
     /// false only for the holder of the whole lease.
-    pub fn load(
-        nodes: Vec<Node>,
-        next_ino: Ino,
-        cache_dir: PathBuf,
-        shared: bool,
-    ) -> anyhow::Result<Table> {
+    pub fn load(nodes: Vec<Node>, cache_dir: PathBuf, shared: bool) -> anyhow::Result<Table> {
         let mut table = Table {
             accessed: BTreeSet::new(),
             cache_dir: cache_dir,
@@ -389,7 +385,6 @@ impl Table {
             inodes: HashMap::with_capacity(nodes.len()),
             kernel_keeps_times: false,
             lacking: Cell::new(None),
-            next_ino: next_ino,
             open_files: HashMap::new(),
             outdated: HashMap::new(),
             pending: Vec::new(),
@@ -483,7 +478,7 @@ impl Table {
 
     /// Makes a file, directory or symlink and counts one kernel reference on it. `ino` is the
     /// number the server picked. Without it the change is made ahead and the table picks the
-    /// number: the next one under the whole lease, one from the pool inside a delegation.
+    /// number, from the ones the server set aside for this mount. `NO_NUMBERS` when none is left.
     pub fn create(
         &mut self,
         parent: Ino,
@@ -504,16 +499,12 @@ impl Table {
         }
         let ino = match ino {
             Some(ino) => ino,
-            None if self.shared => {
-                if self.pool.0 >= self.pool.1 {
-                    return Err(libc::EIO);
-                }
+            None => {
+                self.numbered()?;
                 self.pool.0 += 1;
                 self.pool.0 - 1
             }
-            None => self.next_ino,
         };
-        self.next_ino = self.next_ino.max(ino + 1);
         let now = new.mtime_ns;
         let attr = Attr {
             ino: ino,
@@ -610,8 +601,7 @@ impl Table {
         self.delegations.iter().copied().collect()
     }
 
-    /// Gives up inodes that this mount made and never shipped, when it lost its lease, or that the
-    /// server lost: it will give their numbers to other inodes.
+    /// Gives up inodes that this mount made and never shipped, when it lost its lease.
     pub fn disown(&mut self, made: &[Ino]) {
         for ino in made {
             self.lose(*ino, &mut Vec::new());
@@ -620,13 +610,6 @@ impl Table {
                 false => drop(self.dropped.remove(ino)),
             }
         }
-    }
-
-    /// The inodes with this number and higher ones.
-    pub fn numbered_from(&self, first: Ino) -> Vec<Ino> {
-        let inos = self.inodes.keys().copied();
-
-        inos.filter(|ino| *ino >= first).collect()
     }
 
     /// One line that says what an unshipped change was, for the log of a lost lease.
@@ -671,6 +654,7 @@ impl Table {
                 None => format!("attributes of {}", self.path(*ino)),
             },
             Item::Meta(Op::Accessed { ino, .. }, _) => format!("atime of {}", self.path(*ino)),
+            Item::Meta(Op::Numbers, _) => "inode numbers".to_string(),
             Item::Meta(Op::Unlink { parent, name }, _) => format!("remove {}", under(parent, name)),
             Item::Meta(
                 Op::Exchange {
@@ -758,7 +742,10 @@ impl Table {
                 },
                 _,
             ) => vec![under(parent, name), under(new_parent, new_name)],
-            Item::Meta(Op::Accessed { .. } | Op::Write { .. } | Op::Append { .. }, _) => Vec::new(),
+            Item::Meta(
+                Op::Accessed { .. } | Op::Write { .. } | Op::Append { .. } | Op::Numbers,
+                _,
+            ) => Vec::new(),
         }
     }
 
@@ -912,7 +899,7 @@ impl Table {
         let unmade = self.unmade.entry(dir).or_default();
         unmade.insert(name.clone(), errno);
         if let (Op::Link { .. }, Some(inode)) = (op, self.inodes.get_mut(&ino)) {
-            inode.stood.push((dir, name.clone()));
+            inode.stand_at(dir, name);
         }
     }
 
@@ -941,6 +928,7 @@ impl Table {
             | Op::Append { ino, .. }
             | Op::SetXattr { ino, .. }
             | Op::RemoveXattr { ino, .. } => [*ino, 0],
+            Op::Numbers => [0, 0],
         };
         let gone = |ino: &Ino| self.dropped.get(ino).filter(|dropped| dropped.is_gone());
 
@@ -1207,6 +1195,11 @@ impl Table {
     /// counts this mount as their holder.
     pub fn forget_delegations(&mut self) {
         self.delegations.clear();
+        self.drop_numbers();
+    }
+
+    /// Uses the inode numbers set aside no more: what comes next asks for others.
+    pub fn drop_numbers(&mut self) {
         self.pool = (0, 0);
     }
 
@@ -1401,10 +1394,10 @@ impl Table {
         })
     }
 
-    /// True when a new inode in `parent` can be made ahead: it sits in a delegation and the
-    /// pool has numbers left.
+    /// True when a new inode in `parent` can be made ahead: this mount changes that directory alone,
+    /// and has a number left.
     pub fn may_create(&self, parent: Ino) -> bool {
-        self.pool.0 < self.pool.1 && self.owns(parent)
+        self.numbered().is_ok() && (!self.shared || self.owns(parent))
     }
 
     /// The names in directories `dirs` that point at inodes the table does not hold, as
@@ -1491,6 +1484,12 @@ impl Table {
         for ino in short {
             self.forget_file(ino);
         }
+        let stood = self.inodes.values().flat_map(|inode| &inode.stood);
+        let asked: HashSet<(Ino, &[u8])> = stood.map(|(dir, name)| (*dir, &**name)).collect();
+        for (dir, names) in &mut self.unmade {
+            names.retain(|name, _| asked.contains(&(*dir, name)));
+        }
+        self.unmade.retain(|_, names| !names.is_empty());
     }
 
     /// Notes that the kernel answered a write to `ino` that this table refuses with `errno`. It is
@@ -1758,9 +1757,17 @@ impl Table {
         format!("/{}", parts.join("/"))
     }
 
-    /// Lifts the next inode number to what the server says, when the whole lease comes back.
-    pub fn raise_next_ino(&mut self, next_ino: Ino) {
-        self.next_ino = self.next_ino.max(next_ino);
+    /// `NO_NUMBERS` when no inode number is left for what is made ahead.
+    pub fn numbered(&self) -> Result<(), Errno> {
+        match self.numbers_left() {
+            0 => Err(NO_NUMBERS),
+            _ => Ok(()),
+        }
+    }
+
+    /// How many inode numbers are left for what is made ahead.
+    pub fn numbers_left(&self) -> u64 {
+        self.pool.1 - self.pool.0
     }
 
     /// Where the cache holds `offset..offset + size` of a file, to read without holding the
@@ -3241,12 +3248,7 @@ impl Table {
     /// Points an inode that moved into directory `to` at it, and notes the name it had.
     fn moved(&mut self, ino: Ino, to: Ino, (dir, name): (Ino, &[u8])) {
         if let Some(inode) = self.inodes.get_mut(&ino) {
-            inode
-                .stood
-                .retain(|before| before.1 != name || before.0 != dir);
-            inode.stood.push((dir, name.to_vec()));
-            let old = inode.stood.len().saturating_sub(MAX_STOOD);
-            inode.stood.drain(..old);
+            inode.stand_at(dir, name);
             inode.warned = false;
             inode.attr.ctime_ns = now_ns();
             inode.created_at = None;
@@ -3270,6 +3272,17 @@ impl Table {
                 self.touched.insert(ino);
             }
         }
+    }
+}
+
+impl Inode {
+    /// Notes `name` in directory `dir` as the latest place it had before.
+    fn stand_at(&mut self, dir: Ino, name: &[u8]) {
+        self.stood
+            .retain(|before| before.1 != name || before.0 != dir);
+        self.stood.push((dir, name.to_vec()));
+        let old = self.stood.len().saturating_sub(MAX_STOOD);
+        self.stood.drain(..old);
     }
 }
 
@@ -3404,7 +3417,34 @@ mod tests {
         let cache_dir =
             std::env::temp_dir().join(format!("byeol-table-{}-{name}", std::process::id()));
 
-        Table::load(vec![root()], 2, cache_dir, false).unwrap()
+        let mut table = Table::load(vec![root()], cache_dir, false).unwrap();
+        table.delegate(&[], Some((2, 1 << 20)));
+
+        table
+    }
+
+    /// What the server refused is remembered for the files that may be the last copy, and no longer.
+    #[test]
+    fn f6_refused_names_do_not_pile_up() {
+        let mut table = table("refused-names");
+        let ino = table
+            .create(ROOT_INO, b"file", &file(), None)
+            .unwrap()
+            .attr
+            .ino;
+        for at in 0..100 {
+            let name = format!("link-{at}").into_bytes();
+            table.link(ino, ROOT_INO, &name, true).unwrap();
+            let op = Op::Link {
+                parent: ROOT_INO,
+                name: name,
+                ino: ino,
+            };
+            table.note_unmade(&op, libc::EDQUOT);
+        }
+        assert!(table.inodes[&ino].stood.len() <= MAX_STOOD);
+        table.mend();
+        assert!(table.unmade[&ROOT_INO].len() <= MAX_STOOD);
     }
 
     fn metas(items: &[Item]) -> Vec<&Op> {
@@ -3567,7 +3607,7 @@ mod tests {
         let cache_dir =
             std::env::temp_dir().join(format!("byeol-table-{}-lazy", std::process::id()));
         let mut table =
-            Table::load(vec![node(ROOT_INO, Kind::Dir, None)], 9, cache_dir, true).unwrap();
+            Table::load(vec![node(ROOT_INO, Kind::Dir, None)], cache_dir, true).unwrap();
         assert_eq!(table.lookup(ROOT_INO, b"d"), Err(NOT_LISTED));
         assert_eq!(table.lacking(), Some(ROOT_INO));
         let listing = vec![
@@ -4025,7 +4065,7 @@ mod tests {
         ];
         let cache_dir =
             std::env::temp_dir().join(format!("byeol-table-{}-plan", std::process::id()));
-        let mut table = Table::load(nodes, 9, cache_dir, false).unwrap();
+        let mut table = Table::load(nodes, cache_dir, false).unwrap();
         assert_eq!(
             table.fetch_plan(3, 0, 4096).unwrap(),
             vec![(3, 0, 10), (4, 0, 20), (6, 0, 30)]

@@ -1,4 +1,4 @@
-AUDIT PASSED: 5542 declarations, 2573 theorems, standard axioms only
+AUDIT PASSED: 5664 declarations, 2634 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -619,6 +619,21 @@ Byeol.Controls.S_a_late_hello_took_the_place_of_the_live_one
   (s.join 1 2 Byeol.Lease.Resume.whole true 20).snd = Byeol.Lease.Join.late ∧
     (s.join 1 2 Byeol.Lease.Resume.whole true 20).fst.writes 1 3 = true
 
+Byeol.Controls.S_a_lost_number_is_given_out_again
+  have inputs := [Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.restart 0, Byeol.Numbers.Input.commit 1];
+(List.foldl (Byeol.Numbers.reusing 9) (Byeol.Numbers.fresh 9) inputs).given = [2, 2] ∧
+  (Byeol.Numbers.run 9 (Byeol.Numbers.fresh 9) inputs).given = [12, 2]
+
+Byeol.Controls.S_the_latest_run_alone_hides_a_loss
+  have s :=
+  Byeol.Numbers.run 9 (Byeol.Numbers.fresh 9)
+    [Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.commit 1];
+have now :=
+  Byeol.Numbers.run 9 s
+    [Byeol.Numbers.Input.restart 1, Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.commit 1,
+      Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.restart 4];
+now.began = 4 ∧ List.take 3 now.records ≠ List.take 3 s.records ∧ Byeol.Numbers.opened now s.run = some 1
+
 Byeol.Controls.T_was_future_token_outlives_a_revocation
   have ahead := { aud := Byeol.Token.Aud.mount, exp := 5000, iat := 4000, write := true };
 (decide (ahead.exp < 100) || Byeol.Token.revoked ahead.iat 101) = false ∧ Byeol.Token.admit true ahead 100 101 = 13
@@ -673,6 +688,14 @@ Byeol.Theorems.a_late_hello_takes_no_place
   ∀ (s : Byeol.Lease.Leases) (c conn : Nat) (r : Byeol.Lease.Resume) (st : Bool) (now : Nat),
   (s.expire now).late c conn = true → s.join c conn r st now = (s.expire now, Byeol.Lease.Join.late)
 
+Byeol.Theorems.a_mount_is_told_exactly_when_it_lost
+  ∀ (stride : Byeol.Numbers.Stride) (before after : List Byeol.Numbers.Input) (known : Nat),
+  have s := Byeol.Numbers.run stride (Byeol.Numbers.fresh stride) before;
+  have now := Byeol.Numbers.run stride s after;
+  known ≤ s.records.length →
+    ((∃ began, Byeol.Numbers.opened now s.run = some began ∧ began < known) ↔
+      List.take known now.records ≠ List.take known s.records)
+
 Byeol.Theorems.a_no_is_heard_and_silence_waited_for
   ∀ (grace since : Nat) (inputs : List Byeol.Refused.Input) (s : Byeol.Refused.State),
   ((∀ (i : Byeol.Refused.Input),
@@ -721,6 +744,10 @@ Byeol.Theorems.an_appended_write_lands_whole
     List.take write.length
         (List.drop (Byeol.Append.offset f commits i + before.length) (Byeol.Append.serve f commits)) =
       write
+
+Byeol.Theorems.an_inode_number_is_given_out_once
+  ∀ (stride : Byeol.Numbers.Stride) (inputs : List Byeol.Numbers.Input),
+  (Byeol.Numbers.run stride (Byeol.Numbers.fresh stride) inputs).given.Nodup
 
 Byeol.Theorems.api_paths_stay_inside
   ∀ {path : List Char} {names : List Byeol.Name},

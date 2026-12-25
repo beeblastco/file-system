@@ -50,8 +50,24 @@ impl Site {
         command
     }
 
-    /// Ends the server there is and starts `binary` in its place.
+    /// What the admin API answers to a GET, an error too.
+    fn ask(&self, path: &str) -> String {
+        let mut curl = self.api("GET", path);
+        let answer = curl.arg("--no-fail").stdout(Stdio::piped()).output();
+
+        String::from_utf8(answer.unwrap().stdout).unwrap()
+    }
+
+    /// `start`, and waits until the disk is there.
     fn serve(&mut self, binary: &Path) {
+        self.start(binary);
+        wait("the server", || {
+            self.api("PUT", "?mode=511").status().unwrap().success()
+        });
+    }
+
+    /// Ends the server there is and starts `binary` in its place.
+    fn start(&mut self, binary: &Path) {
         self.stop();
         let mut command = self.command(binary);
         command.args(["serve", "--listen", &self.mounts, "--admin", &self.admin]);
@@ -59,9 +75,6 @@ impl Site {
         let store = format!("file://{}", self.dir.path().join("store").display());
         let command = command.args(["--store", &store]);
         self.server = Some(command.stderr(Stdio::null()).spawn().unwrap());
-        wait("the server", || {
-            self.api("PUT", "?mode=511").status().unwrap().success()
-        });
     }
 
     /// A call of the admin API on the disk, not started yet.
@@ -170,7 +183,8 @@ fn stops_saying_ok(at: &Path, most: Duration) -> bool {
 }
 
 /// A mount that lives through an upgrade of its server hears that it is over, names what it could not
-/// save and answers no program ok any more. A new mount shows what was saved.
+/// save and answers no program ok any more. The new server says that it cannot open the disk of the old
+/// one and leaves it as it is: put back, the old one still has what was saved.
 #[test]
 #[ignore = "needs BYEOL_OLD"]
 fn an_old_mount_ends_when_its_server_is_upgraded() {
@@ -184,7 +198,7 @@ fn an_old_mount_ends_when_its_server_is_upgraded() {
         .unwrap();
     site.stop();
     fs::write(mount.at.join("held"), b"held").unwrap();
-    site.serve(Path::new(NEW));
+    site.start(Path::new(NEW));
     assert!(
         stops_saying_ok(&mount.at, Duration::from_secs(20)),
         "{}",
@@ -193,9 +207,13 @@ fn an_old_mount_ends_when_its_server_is_upgraded() {
     let said = mount.said();
     assert!(said.contains("mount again with byeol"), "{said}");
     assert!(said.contains("held"), "{said}");
-    let new = site.mount(Path::new(NEW), "new");
-    assert_eq!(fs::read(new.at.join("saved")).unwrap(), b"saved");
-    fs::write(new.at.join("after"), b"after").unwrap();
+    let refused = site.ask("");
+    assert!(
+        refused.contains("written by another version of byeol"),
+        "{refused}"
+    );
+    site.serve(&old());
+    assert_eq!(site.ask("/file?path=/saved"), "saved");
 }
 
 /// A mount and a server of two revisions do not start with each other, and say why at once.

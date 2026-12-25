@@ -11,8 +11,9 @@ use byeol::proto::{
 use common::s3::FakeS3;
 use common::{ADMIN_SECRET, Client, Harness, TOKEN_SECRET, create, find, write};
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,6 +106,7 @@ fn core_path() {
         (Lease::Whole, 2, 0)
     );
     let hello = b"hello byeol, this is the first version".to_vec();
+    client.numbers();
     client.commit(
         vec![
             create(ROOT_INO, "docs", 2, Kind::Dir),
@@ -147,7 +149,7 @@ fn core_path() {
         ],
         false,
     );
-    assert_eq!(seq, 2);
+    assert_eq!(seq, 3);
     let nodes = client.tree();
     assert_eq!(nodes.len(), 4);
     let root = find(&nodes, ROOT_INO).unwrap();
@@ -287,7 +289,7 @@ fn core_path() {
 
         taking.join().unwrap()
     });
-    assert_eq!((status, snapshot["seq"].as_u64()), (201, Some(3)));
+    assert_eq!((status, snapshot["seq"].as_u64()), (201, Some(4)));
     assert_eq!(
         server
             .json(
@@ -348,7 +350,7 @@ fn core_path() {
     // made before it took the restore in is refused, and its next pull says reload.
     assert_eq!(client.pull(4, true).0, Lease::Shared);
     let (status, restored) = server.json("POST", "/v1/disks/main/snapshots/v1/restore", None);
-    assert_eq!((status, restored["seq"].as_u64()), (200, Some(5)));
+    assert_eq!((status, restored["seq"].as_u64()), (200, Some(6)));
     assert_eq!(
         client.commit_error(vec![write(3, 0, b"late")]),
         libc::ESTALE
@@ -370,7 +372,7 @@ fn core_path() {
     let again = server
         .connect(&server.token("main", true), "mount-b")
         .unwrap();
-    assert_eq!((again.next_ino, again.head_seq), (7, 5));
+    assert_eq!(again.head_seq, 6);
     again.bye();
 
     // A branch starts as the parent and diverges without changing it.
@@ -379,7 +381,7 @@ fn core_path() {
         "/v1/disks/main/branches",
         Some(serde_json::json!({ "new_disk": "fork" })),
     );
-    assert_eq!((status, branch["head_seq"].as_u64()), (201, Some(5)));
+    assert_eq!((status, branch["head_seq"].as_u64()), (201, Some(6)));
     assert_eq!(
         server
             .json(
@@ -400,7 +402,7 @@ fn core_path() {
     fork.commit(
         vec![
             write(3, 0, b"FORK!"),
-            create(ROOT_INO, "only-in-fork", fork.next_ino, Kind::File),
+            create(ROOT_INO, "only-in-fork", 0, Kind::File),
         ],
         true,
     );
@@ -421,7 +423,7 @@ fn core_path() {
         "/v1/disks/main/branches",
         Some(serde_json::json!({ "new_disk": "fork-v1", "from_snapshot": "v1" })),
     );
-    assert_eq!((status, old_branch["head_seq"].as_u64()), (201, Some(3)));
+    assert_eq!((status, old_branch["head_seq"].as_u64()), (201, Some(4)));
     assert_eq!(
         server.http("GET", "/v1/disks/fork-v1/file?path=/docs/readme", None, &[]),
         (200, expected.clone())
@@ -537,7 +539,7 @@ fn core_path() {
             status["inodes"].as_u64(),
             status["lease_holder"].as_str()
         ),
-        (Some(6), Some(5), None)
+        (Some(7), Some(5), None)
     );
     assert_eq!(server.json("PUT", "/v1/disks/Bad_Id", None).0, 400);
     assert_eq!(server.json("GET", "/v1/disks/missing", None).0, 404);
@@ -558,6 +560,89 @@ fn core_path() {
     );
 }
 
+/// A disk whose log is of another version of byeol is refused in words, and its files are left as they are.
+#[test]
+fn a_log_of_another_version_is_left_alone() {
+    let mut server = Harness::start(&["--upload-delay-ms", "60000"]);
+    assert_eq!(server.json("PUT", "/v1/disks/old", None).0, 201);
+    let mut client = server
+        .connect(&server.token("old", true), "mount-a")
+        .unwrap();
+    client.numbers();
+    client.commit(vec![create(ROOT_INO, "kept", 2, Kind::File)], true);
+    server.kill();
+    let folder = server.data_dir.join("disks/old/wal");
+    let log = std::fs::read_dir(&folder).unwrap().next();
+    let log = log.unwrap().unwrap().path();
+    let ours = std::fs::read(&log).unwrap();
+    let mut theirs = ours.clone();
+    assert_eq!(&theirs[..3], b"BYL");
+    theirs[3] -= 1;
+    std::fs::write(&log, &theirs).unwrap();
+    server.restart();
+    let (status, answer) = server.json("PUT", "/v1/disks/old", None);
+    assert!(status >= 500, "{status}: {answer}");
+    let said = answer.to_string();
+    assert!(said.contains("another version of byeol"), "{said}");
+    server.kill();
+    assert_eq!(std::fs::read(&log).unwrap(), theirs);
+
+    std::fs::write(&log, &ours).unwrap();
+    server.restart();
+    let listed = server.json("GET", "/v1/disks/old/files?path=/", None).1;
+    assert_eq!(listed["files"][0]["name"], "kept", "{listed}");
+}
+
+/// L2: a disk in the store that another version of byeol wrote is refused before it is taken over, so the
+/// server that has it goes on.
+#[test]
+fn l2_a_disk_of_another_version_is_not_taken_over() {
+    let first = Harness::start(&["--upload-delay-ms", "50"]);
+    let Some(store) = first.store.strip_prefix("file://") else {
+        return;
+    };
+    assert_eq!(first.json("PUT", "/v1/disks/main", None).0, 201);
+    first.wait_uploaded("main");
+    let path = PathBuf::from(store).join("disks/main/owner");
+    let mut owner: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    owner["format"] = json!(owner["format"].as_u64().unwrap() - 1);
+    std::fs::write(&path, owner.to_string()).unwrap();
+    let second = Harness::start_at(&first.store, &[], &[]);
+    let (status, answer) = second.json("GET", "/v1/disks/main", None);
+    assert!(status >= 500, "{status}: {answer}");
+    let said = answer.to_string();
+    assert!(said.contains("another version of byeol"), "{said}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        owner.to_string().into_bytes()
+    );
+}
+
+/// L5: opening a disk writes to the data dir. When that has no room at all the disk is refused, nothing is
+/// lost, and it opens once there is room.
+#[test]
+fn l5_a_disk_that_cannot_be_opened_yet_loses_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let mut server = Harness::start(&["--upload-delay-ms", "600000"]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let path = "/v1/disks/main/file?path=/kept";
+    assert_eq!(server.http("PUT", path, Some(b"kept"), &[]).0, 200);
+    server.kill();
+    let folder = server.data_dir.join("disks/main");
+    let room = |mode| {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    room(0o500);
+    server.restart();
+    assert_eq!(server.http("GET", path, None, &[]).0, 500);
+    room(0o700);
+    assert_eq!(server.http("GET", path, None, &[]), (200, b"kept".to_vec()));
+}
+
 #[test]
 fn crash_recovery() {
     let mut server = Harness::start(&["--checkpoint-secs", "1"]);
@@ -566,6 +651,7 @@ fn crash_recovery() {
         .connect(&server.token("crash", true), "mount-a")
         .unwrap();
     let first = vec![1u8; 100_000];
+    client.numbers();
     client.commit(
         vec![
             create(ROOT_INO, "first", 2, Kind::File),
@@ -600,7 +686,8 @@ fn crash_recovery() {
     let mut client = server
         .connect(&server.token("crash", true), "mount-a")
         .unwrap();
-    assert_eq!((client.head_seq, client.next_ino), (seq, 4));
+    assert_eq!(client.head_seq, seq);
+    assert!(client.next_ino > 4, "{}", client.next_ino);
     let mut expected_first = first.clone();
     expected_first[..7].copy_from_slice(b"durable");
     expected_first[50_000..50_012].copy_from_slice(b"checkpointed");
@@ -619,12 +706,11 @@ fn crash_recovery() {
         .map(|entry| entry.unwrap().path())
         .max()
         .unwrap();
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&wal)
-        .unwrap()
-        .write_all(&[0x42; 33])
-        .unwrap();
+    let mut torn = std::fs::read(&wal).unwrap();
+    torn.extend([0x42; 33]);
+    // A file of its own: the store may have the other one as a link.
+    std::fs::remove_file(&wal).unwrap();
+    std::fs::write(&wal, torn).unwrap();
     server.restart();
     let mut client = server
         .connect(&server.token("crash", true), "mount-a")
@@ -652,7 +738,8 @@ fn crash_recovery() {
     let mut client = server
         .connect(&server.token("crash", true), "mount-b")
         .unwrap();
-    assert_eq!((client.head_seq, client.next_ino), (seq, 4));
+    assert_eq!(client.head_seq, seq);
+    assert!(client.next_ino > 4, "{}", client.next_ino);
     assert_eq!(client.tree().len(), 3);
     assert_eq!(client.read(2, 0, 200_000), expected_first);
     expected_second[..4].copy_from_slice(b"kept");
@@ -689,6 +776,7 @@ fn expired_token_ends_the_connection() {
     let mut writer = server.connect(&token(true), "writer").unwrap();
     let mut reader = server.connect(&token(false), "reader").unwrap();
     let mut watcher = server.watch(&token(true), "writer");
+    writer.numbers();
     writer.commit(vec![create(ROOT_INO, "before", 2, Kind::File)], true);
 
     let pull = Request::Pull {
@@ -771,6 +859,7 @@ fn hostile_clients_are_refused() {
     let mut client = server
         .connect(&server.token("one", true), "mount-a")
         .unwrap();
+    client.numbers();
     client.commit(
         vec![
             create(ROOT_INO, "file", 2, Kind::File),
@@ -850,6 +939,7 @@ fn hostile_clients_are_refused() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
+            run: 0,
         }),
         Response::Error {
             code: libc::EPROTO,
@@ -911,6 +1001,7 @@ fn hostile_clients_are_refused() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
+            run: 0,
         }),
     )
     .unwrap();
@@ -976,6 +1067,7 @@ fn x14_a_resent_commit_of_single_changes_says_that_it_does_not_know() {
     let mut client = server
         .connect(&server.token("each", true), "mount-a")
         .unwrap();
+    client.numbers();
     client.commit(vec![create(ROOT_INO, "there", 2, Kind::File)], false);
     let send = |client: &mut Client| {
         let ops = vec![
@@ -984,7 +1076,7 @@ fn x14_a_resent_commit_of_single_changes_says_that_it_does_not_know() {
             create(ROOT_INO, "there", 4, Kind::File),
         ];
         let answer = client.request(&Request::CommitEach {
-            id: 2,
+            id: 3,
             seen: client.head_seq,
             was: vec![Was::default(); ops.len()],
             ops: ops,
@@ -1023,6 +1115,7 @@ fn n3_an_heir_outside_the_root_is_as_good_as_none() {
         create(3, "one", 4, Kind::File),
         create(3, "two", 5, Kind::File),
     ];
+    setup.numbers();
     setup.commit(ops, true);
     setup.bye();
     let now = unix_now();
@@ -1076,11 +1169,12 @@ fn resent_commit_is_applied_once() {
         .unwrap();
     assert_eq!(client.last_commit, 0);
     let first = vec![create(ROOT_INO, "file", 2, Kind::File), write(2, 0, b"one")];
-    let seq = client.commit_as(1, first.clone(), true);
-    assert_eq!(client.commit_as(1, first.clone(), true), seq);
-    let seq = client.commit_as(2, vec![write(2, 3, b"two")], true);
-    assert_eq!(client.commit_as(1, first.clone(), false), seq);
-    assert_eq!(client.commit_as(2, vec![write(2, 0, b"XXXXXX")], true), seq);
+    client.numbers();
+    let seq = client.commit_as(2, first.clone(), true);
+    assert_eq!(client.commit_as(2, first.clone(), true), seq);
+    let seq = client.commit_as(3, vec![write(2, 3, b"two")], true);
+    assert_eq!(client.commit_as(2, first.clone(), false), seq);
+    assert_eq!(client.commit_as(3, vec![write(2, 0, b"XXXXXX")], true), seq);
     assert_eq!(client.read(2, 0, 100), b"onetwo");
     assert!(matches!(
         client.request(&Request::Commit {
@@ -1101,11 +1195,11 @@ fn resent_commit_is_applied_once() {
     let mut client = server
         .connect(&server.token("idem", true), "mount-a")
         .unwrap();
-    assert_eq!((client.last_commit, client.head_seq), (2, seq));
-    assert_eq!(client.commit_as(2, vec![write(2, 0, b"XXXXXX")], true), seq);
+    assert_eq!((client.last_commit, client.head_seq), (3, seq));
+    assert_eq!(client.commit_as(3, vec![write(2, 0, b"XXXXXX")], true), seq);
     assert_eq!(client.read(2, 0, 100), b"onetwo");
     assert_eq!(
-        client.commit_as(3, vec![write(2, 6, b"three")], true),
+        client.commit_as(4, vec![write(2, 6, b"three")], true),
         seq + 1
     );
 
@@ -1113,13 +1207,13 @@ fn resent_commit_is_applied_once() {
     server.wait_uploaded("idem");
     std::thread::sleep(std::time::Duration::from_millis(1200));
     assert_eq!(
-        client.commit_as(4, vec![write(2, 11, b"four")], true),
+        client.commit_as(5, vec![write(2, 11, b"four")], true),
         seq + 2
     );
     server.wait_uploaded("idem");
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(
-        client.commit_as(5, vec![write(2, 15, b"five")], true),
+        client.commit_as(6, vec![write(2, 15, b"five")], true),
         seq + 3
     );
     server.wait_uploaded("idem");
@@ -1129,13 +1223,13 @@ fn resent_commit_is_applied_once() {
     let mut client = server
         .connect(&server.token("idem", true), "mount-a")
         .unwrap();
-    assert_eq!((client.last_commit, client.head_seq), (5, seq + 3));
+    assert_eq!((client.last_commit, client.head_seq), (6, seq + 3));
     assert_eq!(
-        client.commit_as(5, vec![write(2, 0, b"XXXXXX")], true),
+        client.commit_as(6, vec![write(2, 0, b"XXXXXX")], true),
         seq + 3
     );
     assert_eq!(
-        client.commit_as(4, vec![write(2, 0, b"XXXXXX")], true),
+        client.commit_as(5, vec![write(2, 0, b"XXXXXX")], true),
         seq + 3
     );
     assert_eq!(client.read(2, 0, 100), b"onetwothreefourfive");
@@ -1158,6 +1252,8 @@ fn garbage_collection_deletes_dead_segments() {
         .connect(&server.token("gc", true), "mount-a")
         .unwrap();
     let (ones, twos, threes) = (vec![1u8; 100_000], vec![2u8; 100_000], vec![3u8; 100_000]);
+    client.numbers();
+    server.wait_uploaded("gc");
     client.commit(
         vec![create(ROOT_INO, "a", 2, Kind::File), write(2, 0, &ones)],
         true,
@@ -1202,11 +1298,11 @@ fn garbage_collection_deletes_dead_segments() {
     while server.json("GET", "/v1/disks/gc", None).1["gc_horizon"]
         .as_u64()
         .unwrap()
-        < 4
+        < 5
     {
         assert!(
             std::time::Instant::now() < deadline,
-            "checkpoints never passed seq 4"
+            "checkpoints never passed seq 5"
         );
         client.commit(vec![write(4, 0, b"tick")], true);
         server.wait_uploaded("gc");
@@ -1227,10 +1323,10 @@ fn garbage_collection_deletes_dead_segments() {
             .map(|store| std::path::Path::new(&format!("{store}/disks/gc/seg/{obj:020}")).exists())
     };
 
-    // Pinned by the snapshot and by the branch made from it: segments 1 and 2 stay.
+    // Pinned by the snapshot and by the branch made from it: segments 2 and 3 stay.
     let pinned = collect(&server);
-    assert_ne!(segment(&server, 1), Some(false));
     assert_ne!(segment(&server, 2), Some(false));
+    assert_ne!(segment(&server, 3), Some(false));
     assert_eq!(
         server.json("DELETE", "/v1/disks/gc/snapshots/keep", None).0,
         204
@@ -1241,8 +1337,8 @@ fn garbage_collection_deletes_dead_segments() {
     );
     server.wait_uploaded("gc");
     collect(&server);
-    assert_ne!(segment(&server, 1), Some(false));
     assert_ne!(segment(&server, 2), Some(false));
+    assert_ne!(segment(&server, 3), Some(false));
     assert_eq!(
         server.http("GET", "/v1/disks/gc-old/file?path=/a", None, &[]),
         (200, ones.clone())
@@ -1261,13 +1357,13 @@ fn garbage_collection_deletes_dead_segments() {
         collect(&server) < pinned,
         "the store holds no fewer segments than before"
     );
-    assert_ne!(segment(&server, 1), Some(true));
     assert_ne!(segment(&server, 2), Some(true));
-    assert_ne!(segment(&server, 3), Some(false));
+    assert_ne!(segment(&server, 3), Some(true));
+    assert_ne!(segment(&server, 4), Some(false));
     assert!(
         !server
             .data_dir
-            .join("disks/gc/seg/00000000000000000001")
+            .join("disks/gc/seg/00000000000000000002")
             .exists()
     );
     assert_eq!(client.read(2, 0, 200_000), threes);
@@ -1304,6 +1400,7 @@ fn lifecycle_survives_a_crash_before_upload() {
     let mut client = server
         .connect(&server.token("local", true), "mount-a")
         .unwrap();
+    client.numbers();
     client.commit(
         vec![
             create(ROOT_INO, "file", 2, Kind::File),
@@ -1542,6 +1639,7 @@ fn new_disk_loses_to_an_owner_already_in_the_store() {
     let mut client = server
         .connect(&server.token("taken", true), "mount-a")
         .unwrap();
+    client.numbers();
     client.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], true);
     server.kill();
     std::fs::create_dir_all(format!("{store}/disks/taken")).unwrap();
@@ -1577,6 +1675,7 @@ fn upload_starts_within_a_second_under_continuous_commits() {
     let mut client = server
         .connect(&server.token("busy", true), "mount-a")
         .unwrap();
+    client.numbers();
     client.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], false);
     let started = std::time::Instant::now();
     let mut first_upload = None;
@@ -1609,6 +1708,7 @@ fn watchers_are_told_when_to_pull() {
     assert_eq!(server.json("PUT", "/v1/disks/told", None).0, 201);
     let token = server.token("told", true);
     let mut first = server.connect(&token, "mount-a").unwrap();
+    first.numbers();
     let mut first_hears = server.watch(&token, "mount-a");
     let mut reader_hears = server.watch(&server.token("told", false), "reader");
     assert_eq!(first_hears.until(false), first.head_seq);
@@ -1681,6 +1781,7 @@ fn writers_share_a_disk() {
     let token = server.token("duo", true);
     let mut first = server.connect(&token, "mount-a").unwrap();
     assert_eq!(first.lease, Lease::Whole);
+    first.numbers();
     first.commit(
         vec![
             create(ROOT_INO, "file", 2, Kind::File),
@@ -1718,7 +1819,7 @@ fn writers_share_a_disk() {
     // to make a name gets EEXIST.
     let ours = first.commit_create(ROOT_INO, "ours", Kind::File);
     let theirs = second.commit_create(ROOT_INO, "theirs", Kind::Dir);
-    assert_eq!((ours, theirs), (3, 4));
+    assert_eq!(theirs, ours + 1);
     assert_eq!(
         second.commit_error(vec![create(ROOT_INO, "ours", 0, Kind::File)]),
         libc::EEXIST
@@ -1731,7 +1832,7 @@ fn writers_share_a_disk() {
     let changes = changes.unwrap();
     assert_eq!((lease, recall), (Lease::Shared, false));
     let inos: Vec<u64> = changes.iter().map(|changed| changed.ino).collect();
-    assert_eq!(inos, vec![ROOT_INO, 2, 4]);
+    assert_eq!(inos, vec![ROOT_INO, 2, theirs]);
     let root = changes[0].node.as_ref().unwrap().entries.as_ref().unwrap();
     assert_eq!(root.len(), 3);
     assert_eq!(
@@ -1750,8 +1851,11 @@ fn writers_share_a_disk() {
         }],
         false,
     );
-    first.commit(vec![write(2, 0, b"too late"), write(3, 0, b"kept")], false);
-    assert_eq!(first.read(3, 0, 10), b"kept");
+    first.commit(
+        vec![write(2, 0, b"too late"), write(ours, 0, b"kept")],
+        false,
+    );
+    assert_eq!(first.read(ours, 0, 10), b"kept");
     let changes = first.pull(first.head_seq, false).2.unwrap();
     assert!(
         changes
@@ -1817,17 +1921,17 @@ fn writers_share_a_disk() {
         "{waited:?}"
     );
     assert_eq!(
-        first.commit_error(vec![write(3, 0, b"stale")]),
+        first.commit_error(vec![write(ours, 0, b"stale")]),
         libc::ESTALE
     );
     assert_eq!(first.pull(first.head_seq, false).0, Lease::ReadOnly);
-    third.commit(vec![write(3, 0, b"new!")], true);
+    third.commit(vec![write(ours, 0, b"new!")], true);
     drop(first);
     let back = server
         .connect_at(&token, "mount-a", Some(stale_at))
         .unwrap();
     assert_eq!(back.lease, Lease::ReadOnly);
-    assert_eq!(third.read(3, 0, 10), b"new!");
+    assert_eq!(third.read(ours, 0, 10), b"new!");
 }
 
 #[test]
@@ -2723,6 +2827,7 @@ fn status_lists_clients_leases_and_io() {
     };
     let started = unix_now();
     let mut writer = server.connect(&token("sandbox-a", true), "a").unwrap();
+    writer.numbers();
     writer.commit(vec![create(ROOT_INO, "file", 2, Kind::File)], true);
     let mut reader = server.connect(&token("sandbox-b", false), "b").unwrap();
     assert!(reader.read(2, 0, 10).is_empty());
@@ -2739,7 +2844,7 @@ fn status_lists_clients_leases_and_io() {
     assert_eq!(a["sub"], "sandbox-a");
     assert_eq!(a["lease"], "whole");
     assert_eq!(a["write"], true);
-    assert_eq!(a["commits"], 1);
+    assert_eq!(a["commits"], 2);
     assert_eq!(b["client"], "ro:sandbox-b/b");
     assert_eq!(b["sub"], "sandbox-b");
     assert_eq!(b["lease"], "read-only");
@@ -2757,7 +2862,7 @@ fn status_lists_clients_leases_and_io() {
     );
     writer.commit(vec![write(2, 0, &[7u8; 4096])], true);
     let after = &clients(&server)[0];
-    assert_eq!(after["commits"], 2);
+    assert_eq!(after["commits"], 3);
     assert_eq!(after["requests"].as_u64().unwrap(), before.0 + 1);
     assert!(after["bytes_in"].as_u64().unwrap() >= before.1 + 4096);
 
@@ -2810,6 +2915,7 @@ fn pulls_carry_the_entries_of_listed_directories_only() {
         create(ROOT_INO, "big", 3, Kind::Dir),
     ];
     ops.extend((0..50_001).map(|n| create(3, &format!("f{n}"), 10 + n, Kind::File)));
+    writer.numbers();
     writer.commit(ops, false);
     let reader_token = server.token("lazy", false);
     let mut lazy = server.connect(&reader_token, "lazy").unwrap();
@@ -2824,11 +2930,12 @@ fn pulls_carry_the_entries_of_listed_directories_only() {
         .collect();
     assert_eq!(sent, [true, true, false], "the big one is listed by pages");
     let since = lazy.head_seq;
+    let first = writer.numbers().0;
     writer.commit(
         vec![
-            create(ROOT_INO, "file", 100_000, Kind::File),
-            create(2, "inner", 100_001, Kind::File),
-            create(3, "more", 100_002, Kind::File),
+            create(ROOT_INO, "file", first, Kind::File),
+            create(2, "inner", first + 1, Kind::File),
+            create(3, "more", first + 2, Kind::File),
         ],
         false,
     );
@@ -2874,6 +2981,7 @@ fn store_puts_carry_sse_kms() {
         let made = server.json("PUT", "/v1/disks/kms", Some(json!({ "label": "kms" })));
         assert_eq!(made.0, 201, "{}", made.1);
         let mut client = server.connect(&server.token("kms", true), "kms").unwrap();
+        client.numbers();
         client.commit(
             vec![
                 create(ROOT_INO, "file", 2, Kind::File),
@@ -2959,6 +3067,7 @@ fn prefetch_warms_segments_without_a_mount() {
         write(2, 0, &body),
         create(ROOT_INO, "tick", 3, Kind::File),
     ];
+    client.numbers();
     client.commit(made, true);
     server.wait_uploaded("warm");
     let horizon = || server.json("GET", "/v1/disks/warm", None).1["gc_horizon"].as_u64();
@@ -3027,6 +3136,7 @@ fn log_is_zeroed_ahead_and_recovery_cuts_the_zeros() {
     let mut server = Harness::start(&["--upload-delay-ms", "600000"]);
     assert_eq!(server.json("PUT", "/v1/disks/zero", None).0, 201);
     let mut client = server.connect(&server.token("zero", true), "m").unwrap();
+    client.numbers();
     let seq = client.commit(
         vec![create(ROOT_INO, "f", 2, Kind::File), write(2, 0, b"kept")],
         true,
@@ -3056,6 +3166,7 @@ fn a_reader_connection_only_reads() {
     assert_eq!(server.json("PUT", "/v1/disks/rd", None).0, 201);
     let token = server.token("rd", true);
     let mut writer = server.connect(&token, "m").unwrap();
+    writer.numbers();
     writer.commit(
         vec![create(ROOT_INO, "f", 2, Kind::File), write(2, 0, b"data")],
         true,
@@ -3114,6 +3225,7 @@ fn subdir_token_cannot_reach_parent() {
     let server = Harness::start(&[]);
     assert_eq!(server.json("PUT", "/v1/disks/sub", None).0, 201);
     let mut setup = server.connect(&server.token("sub", true), "setup").unwrap();
+    setup.numbers();
     setup.commit(
         vec![
             create(ROOT_INO, "outside", 2, Kind::Dir),
@@ -3213,11 +3325,12 @@ fn subdir_token_cannot_reach_parent() {
     ] {
         assert_eq!(jail.commit_error(vec![op.clone()]), libc::EACCES, "{op:?}");
     }
+    let made = jail.numbers().0;
     jail.commit(
         vec![
-            create(ROOT_INO, "made", 21, Kind::Dir),
-            create(21, "file", 22, Kind::File),
-            out(21, "moved"),
+            create(ROOT_INO, "made", made, Kind::Dir),
+            create(made, "file", made + 1, Kind::File),
+            out(made, "moved"),
         ],
         true,
     );
@@ -3225,9 +3338,9 @@ fn subdir_token_cannot_reach_parent() {
     let mut setup = server.connect(&server.token("sub", true), "setup").unwrap();
     let tree = setup.tree();
     let jail_node = find(&tree, 4).unwrap();
-    assert_eq!(jail_node.entries, Some(vec![(b"made".to_vec(), 21)]));
+    assert_eq!(jail_node.entries, Some(vec![(b"made".to_vec(), made)]));
     assert_eq!(setup.read(3, 0, 10), b"secret");
-    let made = find(&tree, 21).unwrap();
+    let made = find(&tree, made).unwrap();
     let mut names: Vec<Vec<u8>> = made
         .entries
         .clone()
@@ -3421,6 +3534,7 @@ fn archive_streams_tar_of_snapshot() {
     let mut client = server
         .connect(&server.token("main", true), "mount-a")
         .unwrap();
+    client.numbers();
     client.commit(
         vec![
             create(ROOT_INO, "docs", 2, Kind::Dir),
@@ -3675,6 +3789,7 @@ fn old_client_is_refused_with_upgrade_message() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
+            run: 0,
         };
         let mut greeting = Greeting::new(&request);
         greeting.version = version;
@@ -3708,6 +3823,7 @@ fn another_protocol_revision_is_refused_in_words() {
         delegated: Vec::new(),
         mode: byeol::proto::WriteMode::Auto,
         rules: Vec::new(),
+        run: 0,
     };
     let refusal = |mut stream: std::net::TcpStream| match read_frame(&mut stream).unwrap() {
         Response::Error { code, message } => (code, message),
@@ -3745,6 +3861,7 @@ fn deprecated_client_is_warned() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
+            run: 0,
         };
         let mut greeting = Greeting::new(&request);
         greeting.version = version;
@@ -3787,6 +3904,7 @@ fn xattrs_survive_restart_and_restore() {
     };
     let pair = |name: &str, value: &[u8]| (name.to_string(), value.to_vec());
     let mut writer = server.connect(&server.token("main", true), "w").unwrap();
+    writer.numbers();
     writer.commit(
         vec![create(ROOT_INO, "f", 2, Kind::File), set("user.a", b"1", 0)],
         true,
@@ -3899,6 +4017,484 @@ fn store_ack_two_servers_never_both_commit() {
     assert_eq!(read("refused.txt").0, 404);
 }
 
+/// The server never gives an inode number out twice, whatever it loses: the power of its machine again
+/// and again, its whole data dir, or the disk to another server; also for a disk that its store does
+/// not have yet, a branch, one whose files are a bucket's, and one that is restored in between.
+#[test]
+fn an_inode_number_is_never_given_out_twice() {
+    let bucket = tempfile::tempdir().unwrap();
+    let plain = json!({ "plain": { "store": format!("file://{}", bucket.path().display()) } });
+    let mut server = Harness::start(&["--upload-delay-ms", "600000"]);
+    for (disk, body) in [("main", None), ("new", None), ("own", Some(plain))] {
+        let path = format!("/v1/disks/{disk}?mode=511");
+        assert_eq!(server.json("PUT", &path, body).0, 201);
+    }
+    let mut given: HashMap<&str, Vec<u64>> = HashMap::new();
+    let mut give = |server: &Harness, disk: &'static str, run: usize| {
+        let mut client = server
+            .connect(&server.token(disk, true), &format!("m{run}"))
+            .unwrap_or_else(|code| panic!("{disk} {run}: {code}"));
+        let mut made: Vec<u64> = (0..3)
+            .map(|file| client.commit_create(ROOT_INO, &format!("{run}-{file}"), Kind::File))
+            .collect();
+        let answer = client.request(&Request::Commit {
+            id: client.last_commit + 1,
+            seen: client.head_seq,
+            ops: vec![Op::Numbers],
+            durable: false,
+        });
+        let Response::Committed {
+            inos: Some((first, end)),
+            ..
+        } = answer
+        else {
+            panic!("{answer:?}");
+        };
+        made.extend([first, end - 1]);
+        client.bye();
+        let before = given.entry(disk).or_default();
+        let above = before.last().copied().unwrap_or(ROOT_INO);
+        assert!(made.is_sorted_by(|a, b| a < b), "{disk} {run}: {made:?}");
+        assert!(made[0] > above, "{disk} {run}: {made:?} after {before:?}");
+        before.extend(made);
+    };
+    give(&server, "main", 0);
+    let flushed = server.json(
+        "POST",
+        "/v1/disks/main/snapshots",
+        Some(json!({ "name": "one" })),
+    );
+    assert_eq!(flushed.0, 201, "{}", flushed.1);
+    let branch = json!({ "new_disk": "branch", "from_snapshot": "one" });
+    let branched = server.json("POST", "/v1/disks/main/branches", Some(branch));
+    assert_eq!(branched.0, 201, "{}", branched.1);
+    let copy = tempfile::tempdir().unwrap();
+    for run in 1..4 {
+        for disk in ["main", "new", "own", "branch"] {
+            // Opens it, which is as far as the machine's disk gets in this run.
+            assert_eq!(
+                server
+                    .json("GET", &format!("/v1/disks/{disk}/files?path=/"), None)
+                    .0,
+                200
+            );
+        }
+        let kept = copy.path().join(run.to_string());
+        let copied = |from: &Path, to: &Path| {
+            let done = Command::new("cp").arg("-a").args([from, to]).status();
+            assert!(done.unwrap().success());
+        };
+        copied(&server.data_dir, &kept);
+        for disk in ["main", "new", "own", "branch"] {
+            give(&server, disk, run);
+        }
+        server.kill();
+        std::fs::remove_dir_all(&server.data_dir).unwrap();
+        copied(&kept, &server.data_dir);
+        server.restart();
+    }
+    server.kill();
+    server.restart_with(&["--upload-delay-ms", "50"]);
+    give(&server, "main", 4);
+    server.wait_uploaded("main");
+    server.kill();
+    server.restart_with(&["--upload-delay-ms", "600000"]);
+    let restored = server.json("POST", "/v1/disks/main/snapshots/one/restore", None);
+    assert_eq!(restored.0, 200, "{}", restored.1);
+    give(&server, "main", 5);
+    let other = Harness::start_at(&server.store, &["--upload-delay-ms", "600000"], &[]);
+    give(&other, "main", 6);
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    give(&server, "main", 7);
+}
+
+/// Asks for `count` ranges of inode numbers, again when the server has none at the moment. The end of the
+/// last one.
+fn take_ranges(client: &mut Client, count: u64) -> u64 {
+    let mut last = 0;
+    let mut short = 0;
+    for id in 1..=count {
+        let numbers = Request::Commit {
+            id: id,
+            seen: client.head_seq,
+            ops: vec![Op::Numbers],
+            durable: false,
+        };
+        last = loop {
+            match client.request(&numbers) {
+                Response::Committed {
+                    inos: Some((first, end)),
+                    ..
+                } => {
+                    assert!(first >= last, "{first} after {last}");
+                    break end;
+                }
+                Response::Error {
+                    code: libc::EAGAIN, ..
+                } => {
+                    short += 1;
+                    assert!(short < 1_000, "no numbers any more after {last}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+    }
+
+    last
+}
+
+/// The numbers go on past the first mark, and the marks after it hold as well.
+#[test]
+fn inode_numbers_go_on_past_a_mark() {
+    let mut server = Harness::start(&["--upload-delay-ms", "50"]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let mut client = server.connect(&server.token("main", true), "m").unwrap();
+    let last = take_ranges(&mut client, 9_000);
+    assert!(last > 2 << 28, "{last}");
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    let mut client = server.connect(&server.token("main", true), "m2").unwrap();
+    assert!(client.commit_create(ROOT_INO, "next", Kind::File) >= last);
+}
+
+/// F5: a new disk that cannot be put in the store yet has inode numbers past the first mark as well.
+#[test]
+fn f5_a_new_disk_gets_numbers_while_the_store_is_down() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = Harness::start(&["--upload-delay-ms", "50"]);
+    let Some(store) = server.store.strip_prefix("file://") else {
+        return;
+    };
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let up = |mode| {
+        std::fs::set_permissions(store, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    up(0o500);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let mut client = server.connect(&server.token("main", true), "m").unwrap();
+    let last = take_ranges(&mut client, 5_000);
+    assert!(last > 1 << 28, "{last}");
+    assert!(!PathBuf::from(store).join("disks/main/owner").exists());
+    up(0o700);
+    server.wait_uploaded("main");
+}
+
+/// H2: a mount never loses the inode numbers set aside for it to others, however many they take, and takes
+/// none but those itself.
+#[test]
+fn h2_others_use_up_nobodys_inode_numbers() {
+    let server = Harness::start(&["--upload-delay-ms", "50"]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let token = server.token("main", true);
+    let mut mine = server.connect(&token, "mine").unwrap();
+    let first = mine.numbers().0;
+    mine.bye();
+    let mut other = server.connect(&token, "other").unwrap();
+    for _ in 0..10_050 {
+        other.numbers();
+    }
+    let top = other.numbers().1 + (1 << 26);
+    let mut said = |ops| match other.request(&Request::Commit {
+        id: other.last_commit + 1,
+        seen: other.head_seq,
+        ops: ops,
+        durable: false,
+    }) {
+        Response::Error { code, .. } => code,
+        _ => {
+            other.last_commit += 1;
+            0
+        }
+    };
+    let many = said(vec![Op::Numbers, Op::Numbers]);
+    let far = said(vec![create(ROOT_INO, "far", top, Kind::File)]);
+    let theirs = said(vec![create(ROOT_INO, "theirs", first, Kind::File)]);
+    other.bye();
+    let mut mine = server.connect(&token, "mine").unwrap();
+    let made = mine.request(&Request::Commit {
+        id: mine.last_commit + 1,
+        seen: mine.head_seq,
+        ops: vec![create(ROOT_INO, "mine", first, Kind::File)],
+        durable: false,
+    });
+    let made = matches!(made, Response::Committed { .. });
+    assert_eq!(
+        (many, far, theirs, made),
+        (libc::EINVAL, libc::EINVAL, libc::EINVAL, true)
+    );
+}
+
+/// The logs that server `at` keeps of disk `main` under `folder`, by name.
+fn logs(at: &Path, folder: &str) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(at.join("disks/main").join(folder));
+    let mut files: Vec<PathBuf> = files
+        .into_iter()
+        .flatten()
+        .map(|file| file.unwrap().path())
+        .collect();
+    files.sort();
+
+    files
+}
+
+/// M2: a server comes back with commits that it had confirmed and not uploaded, after another one had
+/// the disk, confirmed commits of its own and ended before its upload. Theirs are both lost, each mount
+/// is told so, and what the first server kept is set aside.
+#[test]
+fn m2_a_server_that_comes_back_hides_no_loss() {
+    let held = ["--upload-delay-ms", "600000"];
+    let mut first = Harness::start(&["--upload-delay-ms", "50"]);
+    assert_eq!(first.json("PUT", "/v1/disks/main", None).0, 201);
+    let token = first.token("main", true);
+    first
+        .connect(&token, "m")
+        .unwrap()
+        .commit_create(ROOT_INO, "both", Kind::File);
+    first.wait_uploaded("main");
+    first.kill();
+    first.restart_with(&held);
+    let mut on_first = first.connect(&token, "one").unwrap();
+    for file in 0..10 {
+        on_first.commit_create(ROOT_INO, &format!("first-{file}"), Kind::File);
+    }
+    let one = (on_first.opened.run, on_first.head_seq + 10);
+    first.kill();
+    let mut second = Harness::start_at(&first.store, &held, &[]);
+    let mut on_second = second.connect_after(&token, "two", None, one.0).unwrap();
+    assert!(on_second.opened.seq < one.1, "{:?}", on_second.opened);
+    let two = (on_second.opened.run, on_second.head_seq + 3);
+    for file in 0..3 {
+        on_second.commit_create(ROOT_INO, &format!("second-{file}"), Kind::File);
+    }
+    second.kill();
+    first.restart();
+    for (run, known) in [one, two] {
+        let told = first.connect_after(&token, "back", None, run).unwrap();
+        assert!(told.opened.seq < known, "{known}: {:?}", told.opened);
+    }
+    let names = first.json("GET", "/v1/disks/main/files?path=/", None).1;
+    assert_eq!(names["files"].as_array().unwrap().len(), 1, "{names}");
+    let kept = logs(&first.data_dir, "wal");
+    let aside = |path: &PathBuf| path.extension().is_some_and(|end| end == "stale");
+    assert_eq!(
+        kept.iter().filter(|path| aside(path)).count(),
+        1,
+        "{kept:?}"
+    );
+
+    // What is set aside is no work of its own, so the next time it leaves the disk to who has it.
+    first.kill();
+    let third = Harness::start_at(&first.store, &held, &[]);
+    assert_eq!(
+        third.json("GET", "/v1/disks/main/files?path=/", None).0,
+        200
+    );
+    if let Some(store) = first.store.clone().strip_prefix("file://") {
+        let owner = || std::fs::read(Path::new(store).join("disks/main/owner")).unwrap();
+        let before = owner();
+        first.restart();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(owner(), before);
+    }
+}
+
+/// M2: a server is gone while its last upload is still on its way, which arrives after another one took
+/// the disk. That one uploads all the same and goes on, and so does the next one when it could not.
+#[test]
+fn m2_a_late_upload_takes_nothing_from_the_next_server() {
+    let s3 = FakeS3::start();
+    let env = s3.env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let folder = tempfile::tempdir().unwrap();
+    let file = format!("file://{}", folder.path().display());
+    for (store, uploads) in [
+        (format!("{file}/one"), true),
+        (format!("{file}/two"), false),
+        ("s3://bucket/one".to_string(), true),
+        ("s3://bucket/two".to_string(), false),
+    ] {
+        let start = |delay| Harness::start_at(&store, &["--upload-delay-ms", delay], &env);
+        let put = |server: &Harness, name: &str| {
+            let path = format!("/v1/disks/main/file?path=/{name}");
+            server.http("PUT", &path, Some(name.as_bytes()), &[]).0
+        };
+        let mut first = start("3000");
+        assert_eq!(first.json("PUT", "/v1/disks/main", None).0, 201);
+        assert_eq!(put(&first, "both"), 200);
+        first.wait_uploaded("main");
+        assert_eq!(put(&first, "late"), 200);
+        first.kill();
+        let second = start(if uploads { "3000" } else { "600000" });
+        assert_eq!(put(&second, "saved"), 200);
+        let late = logs(&first.data_dir, "wal").pop().unwrap();
+        let name = late.file_name().unwrap().to_str().unwrap();
+        let late = std::fs::read(&late).unwrap();
+        put_segment(&store, &env, name, &late);
+        if uploads {
+            second.wait_uploaded("main");
+        }
+        drop(second);
+        let third = start("50");
+        assert_eq!(put(&third, "after"), 200, "{store}");
+        third.wait_uploaded("main");
+        drop(third);
+        let fourth = start("50");
+        first.restart();
+        for server in [fourth, first] {
+            let read = |name: &str| {
+                let path = format!("/v1/disks/main/file?path=/{name}");
+                server.http("GET", &path, None, &[])
+            };
+            for name in ["both", "after"] {
+                assert_eq!(read(name), (200, name.as_bytes().to_vec()), "{store}");
+            }
+            assert_eq!(read("saved").0, if uploads { 200 } else { 404 }, "{store}");
+            assert_eq!(read("late").0, 404, "{store}");
+        }
+    }
+}
+
+/// Puts `bytes` as segment `name` of disk main in `store`, as an upload that arrives late does.
+fn put_segment(store: &str, env: &[(&str, &str)], name: &str, bytes: &[u8]) {
+    match store.strip_prefix("file://") {
+        Some(store) => {
+            let folder = Path::new(store).join("disks/main/seg");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
+        None => {
+            let path = store.replace("s3://", &format!("{}/", env[0].1));
+            let put = ureq::put(&format!("{path}/disks/main/seg/{name}"));
+            put.send_bytes(bytes).unwrap();
+        }
+    }
+}
+
+/// A segment arrives in the store with more than the server's own log had left after a power loss. The disk
+/// opens without the rest, also the time after that, whether the server ran on or stopped meanwhile.
+#[test]
+fn a_late_segment_with_more_keeps_no_disk_shut() {
+    let s3 = FakeS3::start();
+    let env = s3.env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let folder = tempfile::tempdir().unwrap();
+    let file = format!("file://{}", folder.path().display());
+    for (store, runs_on) in [
+        (format!("{file}/one"), false),
+        (format!("{file}/two"), true),
+        ("s3://bucket/one".to_string(), false),
+        ("s3://bucket/two".to_string(), true),
+    ] {
+        let delay = |ms: &str| vec!["--upload-delay-ms".to_string(), ms.to_string()];
+        let path = |name: &str| format!("/v1/disks/main/file?path=/{name}");
+        let put = |server: &Harness, name: &str| {
+            server
+                .http("PUT", &path(name), Some(name.as_bytes()), &[])
+                .0
+        };
+        let holds = |server: &Harness, names: &[&str]| {
+            for name in names {
+                let read = server.http("GET", &path(name), None, &[]);
+                assert_eq!(read, (200, name.as_bytes().to_vec()), "{store}");
+            }
+            assert_eq!(server.http("GET", &path("lost"), None, &[]).0, 404);
+        };
+        let mut server = Harness::start_at(&store, &["--upload-delay-ms", "50"], &env);
+        assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+        assert_eq!(put(&server, "both"), 200);
+        server.wait_uploaded("main");
+        server.kill();
+        server.extra = delay("600000");
+        server.restart();
+        assert_eq!(put(&server, "kept"), 200);
+        let log = logs(&server.data_dir, "wal").pop().unwrap();
+        let left = std::fs::read(&log).unwrap();
+        assert_eq!(put(&server, "lost"), 200);
+        server.kill();
+        let mut more = std::fs::read(&log).unwrap();
+        more.truncate(more.iter().rposition(|byte| *byte != 0).unwrap() + 1);
+        std::fs::write(&log, left).unwrap();
+        server.extra = delay(if runs_on { "1500" } else { "600000" });
+        server.restart();
+        assert_eq!(put(&server, "mine"), 200);
+        put_segment(
+            &store,
+            &env,
+            log.file_name().unwrap().to_str().unwrap(),
+            &more,
+        );
+        if runs_on {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        for name in ["after", "again"] {
+            server.kill();
+            server.extra = delay("50");
+            server.restart();
+            assert_eq!(put(&server, name), 200, "{store}");
+            server.wait_uploaded("main");
+            holds(&server, &["both", "kept", "mine", name]);
+        }
+        server.kill();
+        let other = Harness::start_at(&store, &["--upload-delay-ms", "600000"], &env);
+        holds(&other, &["both", "kept", "mine", "after", "again"]);
+    }
+}
+
+/// What a mount made with the numbers set aside for it is taken also after the server started again and
+/// forgot who was there, and nobody else can use them.
+#[test]
+fn a_mount_keeps_its_inode_numbers() {
+    let flags = [
+        "--checkpoint-secs",
+        "1",
+        "--upload-delay-ms",
+        "50",
+        "--evict-after-secs",
+        "1",
+    ];
+    let mut server = Harness::start(&flags);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let token = server.token("main", true);
+    let mut client = server.connect(&token, "m").unwrap();
+    let answer = client.request(&Request::Commit {
+        id: 1,
+        seen: client.head_seq,
+        ops: vec![Op::Numbers],
+        durable: true,
+    });
+    let Response::Committed {
+        inos: Some((first, _)),
+        ..
+    } = answer
+    else {
+        panic!("{answer:?}");
+    };
+    server.restart();
+    let mut other = server.connect(&token, "other").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut made = 0;
+    while server.connect(&token, "m").unwrap().last_commit > 0 {
+        assert!(Instant::now() < deadline, "the mount was never forgotten");
+        other.commit_create(ROOT_INO, &format!("other-{made}"), Kind::File);
+        made += 1;
+        std::thread::sleep(Duration::from_millis(1_200));
+    }
+    other.bye();
+    let mut other = server.connect(&token, "third").unwrap();
+    let taken = other.commit_error(vec![create(ROOT_INO, "taken", first, Kind::File)]);
+    assert_eq!(taken, libc::EINVAL);
+    other.bye();
+    let mut client = server.connect(&token, "m").unwrap();
+    client.commit(vec![create(ROOT_INO, "mine", first, Kind::File)], true);
+    assert_eq!(listed(&server, "main", "/", "mine").0, first);
+}
+
 /// A plain disk keeps its log in the data dir, so it refuses `ack: store`.
 #[test]
 fn store_ack_is_refused_for_plain_disks() {
@@ -3997,6 +4593,7 @@ fn oidc_token_mounts_bound_disk_only() {
         .connect(&byeol::identity::oidc("a", &writer), "workload")
         .unwrap();
     assert_eq!(client.lease, Lease::Whole);
+    client.numbers();
     client.commit(vec![create(ROOT_INO, "made.txt", 2, Kind::File)], true);
     client.bye();
     assert_eq!(hello(&server, "b", &writer), Err(libc::EACCES));
@@ -4149,6 +4746,7 @@ fn iam_hello_matches_principal() {
         .connect(&signed("a", "AKIDAGENT", now), "workload")
         .unwrap();
     assert_eq!(client.lease, Lease::Whole);
+    client.numbers();
     client.commit(vec![create(ROOT_INO, "from-iam.txt", 2, Kind::File)], true);
     client.bye();
     assert_eq!(hello(&signed("b", "AKIDAGENT", now)), Err(libc::EACCES));
@@ -4266,6 +4864,7 @@ fn branch_owned_bytes_counts_only_new_writes() {
     let mut client = server
         .connect(&server.token("main", true), "writer")
         .unwrap();
+    client.numbers();
     client.commit(vec![create(ROOT_INO, "big.bin", 2, Kind::File)], false);
     let chunk = vec![7u8; 32 * MIB as usize];
     for index in 0..32u64 {

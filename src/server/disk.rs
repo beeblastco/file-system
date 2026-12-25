@@ -23,7 +23,7 @@ use super::lease::{Join, LeaseTable, Resume, Settling};
 use super::locks::{Denied, Held, Locks};
 use super::orphans::Orphans;
 use super::plain::{self, Plain};
-use super::segment::{self, Body, Header, Writer};
+use super::segment::{self, Body, Header, OtherVersion, Writer};
 use super::store;
 use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table, Usage};
 use crate::proto::{
@@ -66,9 +66,12 @@ pub const ANSWER_ENTRIES: usize = 50_000;
 /// How long a reading of the data dir's free space is trusted.
 const FREE_SPACE_EVERY: Duration = Duration::from_secs(1);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
-const FORMAT: u32 = 10;
+const FORMAT: u32 = 11;
 /// How many inode numbers a mount with delegations gets set aside at a time.
-const INO_POOL: u64 = 1 << 16;
+pub(super) const INO_POOL: u64 = 1 << 16;
+/// How far above the numbers in use the mark goes (`State::mark`): inode numbers are given out below
+/// it, and it goes up in the background once half of them are gone.
+const INO_STEP: u64 = 1 << 28;
 /// Where local copies of bucket objects that removed files still read are made.
 const KEPT_DIR: &str = "kept";
 /// The start of every S3 access key's session; revoked ones are never pruned.
@@ -76,8 +79,6 @@ pub const KEY_SESSION_PREFIX: &str = "s3-";
 /// How long a new writer waits for the holder of the whole lease to share it.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// Inode numbers a client may pick stay below this, so `next_ino` never saturates.
-const MAX_CLIENT_INO: u64 = 1 << 62;
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 /// How often an API write that waits for a recalled delegation asks again, at the latest.
 /// How every refusal of `Disk::ready` starts.
@@ -89,7 +90,15 @@ const ROLL_BYTES: u64 = 64 << 20;
 const ZERO_AHEAD: u64 = 256 << 10;
 /// How long the server waits for other mounts' answers before a mount asks again.
 const SETTLE_WAIT: Duration = Duration::from_millis(50);
+/// How many ranges of inode numbers a disk keeps for one client: a mount uses up the one before the
+/// latest, and may ask again when an answer was lost.
+const RANGES_KEPT: usize = 4;
+/// For how many clients that are forgotten otherwise a disk keeps their ranges of inode numbers. A mount
+/// that was away for long can still send what it made with one.
+const POOLS_KEPT: usize = 10_000;
 const SMALL_WRITE: usize = 128 << 10;
+/// How many of its latest runs a disk remembers.
+const RUNS_KEPT: usize = 256;
 const WAIT_AHEAD_BYTES: u64 = 8 << 20;
 
 /// What a commit asks for: ops with the data their writes point into, in order, a whole table
@@ -157,7 +166,6 @@ pub struct Disk {
     lease_kick: Notify,
     local_store: Option<PathBuf>,
     maintenance: tokio::sync::Mutex<Maintenance>,
-    pub opened: Opened,
     owner: OnceLock<OwnerRecord>,
     /// Tokens issued before this, in Unix seconds, are refused. Kept in the store.
     revoked: watch::Sender<Arc<Revocation>>,
@@ -506,20 +514,30 @@ pub struct FeedChange {
 /// What a disk remembers about the clients that wrote it: per client the id and seq of its
 /// last commit, so a resend is spotted, and who changed the tree last, so a client that comes
 /// back with changes made on an older tree is spotted. `other_seq` is the latest change by
-/// anyone but `changed_by`. `pools` are the inode
-/// numbers set aside for each client. `restored` and `latest_ns`, the time of the latest
-/// record, are not in checkpoints, so after a restart only replayed records count.
+/// anyone but `changed_by`. `pools` are the latest ranges `[first, end)` of inode numbers set aside for a
+/// client. `runs` are the latest runs. `restored` and `latest_ns`,
+/// the time of the latest record, are not in checkpoints, so after a restart only replayed records
+/// count.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Writers {
     changed_by: Option<String>,
     changed_seq: u64,
     last: HashMap<String, (u64, u64)>,
     other_seq: u64,
-    pools: HashMap<String, BTreeMap<Ino, Ino>>,
+    pools: HashMap<String, VecDeque<(Ino, Ino)>>,
+    runs: VecDeque<Run>,
     #[serde(skip)]
     restored: Option<Restored>,
     #[serde(skip)]
     latest_ns: i64,
+}
+
+/// One time that a server had the disk open, from `seq` on. `first_ino` is the first inode number it
+/// may give out, above all that any run before gave out, so it names the run too.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+struct Run {
+    first_ino: Ino,
+    seq: u64,
 }
 
 /// The log file that commits are appended to. Past `len` it holds zeros up to `zeroed`, written
@@ -549,12 +567,20 @@ struct Maintenance {
     snapshot_segments: HashMap<String, HashSet<u64>>,
 }
 
-/// Which server instance may write the disk. A newer epoch in the store fences this one.
+/// Which server instance may write the disk. A newer epoch in the store fences this one. Every inode
+/// number it gives out is below `mark`: the next owner starts there. `run` is the latest one, there before
+/// its first answer: what an earlier run has after its begin, in the store or a data dir, was lost to it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct OwnerRecord {
+    #[serde(default)]
+    format: u32,
     instance: String,
     epoch: u64,
     birth: Birth,
+    #[serde(default)]
+    mark: Ino,
+    #[serde(default)]
+    run: Run,
 }
 
 /// What a disk gets when it is made and keeps for its life.
@@ -574,10 +600,11 @@ struct Point {
     writers: Writers,
 }
 
-/// What recovery has rebuilt so far.
+/// What recovery has rebuilt so far. `latest` is the latest run that the owner object knew.
 #[derive(Clone)]
 struct Recovered {
     head: Point,
+    latest: Run,
     lifecycle: VecDeque<Lifecycle>,
     snapshots: BTreeMap<String, Snapshot>,
 }
@@ -725,6 +752,10 @@ struct State {
     head: Point,
     leases: LeaseTable,
     lifecycle: VecDeque<Lifecycle>,
+    /// Every inode number that was ever given out is below it. It is kept, in the data dir and in the
+    /// owner object once there is one, before any number is given out, so what the server loses with
+    /// its machine or its data dir, the next run starts above all of them.
+    mark: Ino,
     orphans: Orphans,
     locks: Locks,
     /// What the files of the head's tree hold, kept up to date by each record.
@@ -1477,6 +1508,11 @@ impl Disk {
         self.lock().orphans.keep(ino, source, kept);
     }
 
+    /// What `Welcome` says to a mount that last heard of `run`.
+    pub fn opened(&self, run: Ino) -> Opened {
+        self.lock().head.writers.opened(run)
+    }
+
     /// The highest commit id applied for `client_id`, 0 for none.
     pub fn last_commit(&self, client_id: &str) -> u64 {
         self.lock().head.writers.last_commit(client_id)
@@ -1638,6 +1674,7 @@ impl Disk {
         let import = import.map(Arc::new);
         let owner = OnceLock::new();
         let birth;
+        let mut mark = block_in_place(|| read_mark(shared, id))?;
         let mut gc_horizon = 0;
         let mut recovered = match (&seed, from_store) {
             (Some(seed), _) => {
@@ -1648,12 +1685,14 @@ impl Disk {
                         table: seed.table.clone(),
                         writers: Writers::default(),
                     },
+                    latest: Run::default(),
                     lifecycle: VecDeque::new(),
                     snapshots: BTreeMap::new(),
                 }
             }
             (None, Some((claimed, horizon, recovered))) => {
                 birth = claimed.birth.clone();
+                mark = mark.max(claimed.mark - INO_STEP);
                 let _ = owner.set(claimed);
                 gc_horizon = horizon;
                 recovered
@@ -1666,31 +1705,30 @@ impl Disk {
         std::fs::create_dir_all(dir.join("seg"))?;
         std::fs::create_dir_all(dir.join("wal"))?;
         let _ = std::fs::remove_dir_all(dir.join(KEPT_DIR));
-        let mut local = Vec::new();
-        for file in std::fs::read_dir(dir.join("wal"))? {
-            local.extend(file?.file_name().to_string_lossy().parse::<u64>().ok());
-        }
-        local.sort_unstable();
         let mut sealed = VecDeque::new();
-        for obj in local {
+        for obj in local_logs(&dir.join("wal"))? {
             let path = shared.cache.wal_path(id, obj);
-            if obj <= uploaded_seq {
+            let bytes = std::fs::read(&path)?;
+            segment::check_layout(&bytes)?;
+            let uploaded = obj <= uploaded_seq && stored(store.as_ref(), id, obj, &bytes).await?;
+            if uploaded || bytes.iter().all(|byte| *byte == 0) {
                 std::fs::remove_file(&path)?;
                 continue;
             }
-            let bytes = std::fs::read(&path)?;
-            let Ok((next, good)) = block_in_place(|| replay(recovered.clone(), obj, &bytes)) else {
+            let replayed = block_in_place(|| replay(recovered.clone(), obj, &bytes));
+            let whole = |(next, good): &(Recovered, usize)| {
+                *good > 0 && !next.latest.ends_at(&bytes[*good..])
+            };
+            let Some((next, good)) = replayed.ok().filter(whole) else {
+                let aside = path.with_extension(format!("{mark}.stale"));
                 eprintln!(
-                    "byeol: disk {id}: local log {obj} does not follow seq {}, set aside as .stale",
-                    recovered.head.seq
+                    "byeol: disk {id}: local log {obj} does not follow seq {}, set aside as {}",
+                    recovered.head.seq,
+                    aside.display()
                 );
-                std::fs::rename(&path, path.with_extension("stale"))?;
+                std::fs::rename(&path, aside)?;
                 continue;
             };
-            if good == 0 {
-                std::fs::remove_file(&path)?;
-                continue;
-            }
             let file = File::options().read(true).write(true).open(&path)?;
             if good < bytes.len() {
                 file.set_len(good as u64)?;
@@ -1705,9 +1743,21 @@ impl Disk {
         }
 
         File::open(dir.join("wal"))?.sync_all()?;
+        let first_ino = mark.max(recovered.head.table.next_ino);
+        recovered.head.begin(first_ino);
+        let mark = mark_above(first_ino)?;
+        block_in_place(|| write_mark(shared, id, mark))?;
+        if let Some(owner) = owner.get() {
+            let run = recovered.head.writers.run();
+            raise_mark(store.as_ref(), id, owner, (mark, run)).await?;
+        }
         let usage = block_in_place(|| recovered.head.table.usage());
         let clock_ns = block_in_place(|| recovered.head.table.latest_ctime())
             .max(recovered.head.writers.latest_ns);
+        // One that was cut off by the end of the server before has as long to come back as any.
+        let known = recovered.head.writers.last.keys();
+        let known = known.map(|client_id| (client_id.clone(), (0, Instant::now())));
+        let known = known.collect();
         let mut leases = LeaseTable::default();
         leases.set_guarded(
             plain
@@ -1736,11 +1786,6 @@ impl Disk {
             lease_kick: Notify::new(),
             local_store: local_store,
             maintenance: tokio::sync::Mutex::new(Maintenance::default()),
-            opened: Opened {
-                next_ino: recovered.head.table.next_ino,
-                seq: recovered.head.seq,
-                time_ns: now_ns(),
-            },
             owner: owner,
             revoked: watch::Sender::new(Arc::new(
                 revoked.pruned(unix_now(), shared.revocation_kept()),
@@ -1766,10 +1811,11 @@ impl Disk {
                 head: recovered.head,
                 leases: leases,
                 lifecycle: recovered.lifecycle,
+                mark: mark,
                 orphans: Orphans::default(),
                 locks: Locks::default(),
                 usage: usage,
-                connected: HashMap::new(),
+                connected: known,
                 listed: HashMap::new(),
                 placed: None,
                 ruled: None,
@@ -1875,7 +1921,6 @@ impl Disk {
             head_seq: state.head.seq,
             lease: lease,
             recall: recall,
-            next_ino: table.next_ino,
             changes: changes,
             flush: flush,
             recalled: state.leases.recalled(client_id),
@@ -2740,6 +2785,7 @@ impl Disk {
             id: id,
         });
         let header = Header {
+            run: state.head.writers.run().first_ino,
             seq: seq,
             time_ns: time_ns,
             writer: writer,
@@ -2763,6 +2809,13 @@ impl Disk {
             restored,
             Some(&mut entry),
         )?;
+        if table.next_ino > state.mark {
+            self.flush_kick.notify_one();
+            return Err(Refusal::new(
+                libc::EAGAIN,
+                "the disk is short of inode numbers until its store answers, try again",
+            ));
+        }
         let usage = match &header.body {
             Body::Ops(_) => usage_after(state.usage, &state.head.table, &table, entry.touched()),
             Body::Restore | Body::RestoreAs { .. } => block_in_place(|| table.usage()),
@@ -2860,7 +2913,8 @@ impl Disk {
         origin: Option<(&str, u64)>,
     ) -> Result<Committed, Refusal> {
         let client = origin.map(|(client_id, _)| client_id);
-        if let (Some(client_id), Change::Ops(ops, _)) = (client, &change) {
+        let mount = client.filter(|client_id| *client_id != plain::BUCKET_WRITER);
+        if let (Some(client_id), Change::Ops(ops, _)) = (mount, &change) {
             check_inos(state, client_id, ops)?;
         }
         let mut placed = None;
@@ -3219,7 +3273,19 @@ impl Disk {
                 .await?;
         }
         let first = store.get(&store::owner(&self.id)).await;
-        let claimed = claim(&self.shared, store, &self.id, Some(&seed.birth), first).await?;
+        let (mark, run) = {
+            let state = self.lock();
+            (state.mark, state.head.writers.run())
+        };
+        let claimed = claim(
+            &self.shared,
+            store,
+            &self.id,
+            Some(&seed.birth),
+            (mark - INO_STEP, Some(run)),
+            first,
+        )
+        .await?;
         let Some(owner) = claimed else {
             return Ok(Some(false));
         };
@@ -3366,6 +3432,12 @@ impl Disk {
 
                 state.unpublished.clone()
             };
+            if let Err(error) = self.keep_mark_ahead().await {
+                eprintln!(
+                    "byeol: disk {}: could not set inode numbers aside, will retry: {error:#}",
+                    self.id
+                );
+            }
             if let Some(seed) = seed {
                 match self.publish(&seed).await {
                     Ok(Some(true)) => self.lock().unpublished = None,
@@ -3526,6 +3598,27 @@ impl Disk {
         }
     }
 
+    /// Raises the mark while there are still numbers below it. It is kept before any above it is given
+    /// out.
+    async fn keep_mark_ahead(&self) -> anyhow::Result<()> {
+        let (mark, run) = {
+            let state = self.lock();
+            let next_ino = state.head.table.next_ino;
+            if state.mark - next_ino > INO_STEP / 2 {
+                return Ok(());
+            }
+
+            (mark_above(next_ino)?, state.head.writers.run())
+        };
+        block_in_place(|| write_mark(&self.shared, &self.id, mark))?;
+        if let Some(owner) = self.owner.get() {
+            raise_mark(self.store.as_ref(), &self.id, owner, (mark, run)).await?;
+        }
+        self.lock().mark = mark;
+
+        Ok(())
+    }
+
     /// True while the owner object in the store still names this server instance.
     async fn still_owner(&self) -> anyhow::Result<bool> {
         let bytes = self
@@ -3536,7 +3629,7 @@ impl Disk {
             .await?;
         let current: OwnerRecord = serde_json::from_slice(&bytes)?;
 
-        Ok(self.owner.get() == Some(&current))
+        Ok(self.owner.get().is_some_and(|owner| owner.same(&current)))
     }
 
     /// One garbage collection round, under the maintenance lock.
@@ -3664,7 +3757,17 @@ impl Disk {
             {
                 Ok(_) => {}
                 Err(object_store::Error::AlreadyExists { .. }) => {
-                    if store.get(&target).await?.bytes().await? != bytes {
+                    let found = store.get(&target).await?;
+                    let version = UpdateVersion {
+                        e_tag: found.meta.e_tag.clone(),
+                        version: found.meta.version.clone(),
+                    };
+                    let there = found.bytes().await?;
+                    if there != bytes && !came_late(&there, &bytes) {
+                        return Ok(false);
+                    }
+                    let mode = PutMode::Update(version);
+                    if there != bytes && !put_as(store, &target, bytes, mode).await? {
                         return Ok(false);
                     }
                 }
@@ -3785,13 +3888,66 @@ impl Default for Writers {
             last: HashMap::new(),
             other_seq: 0,
             pools: HashMap::new(),
+            runs: VecDeque::new(),
             restored: None,
             latest_ns: 0,
         }
     }
 }
 
+impl OwnerRecord {
+    /// True when `other` is the same ownership, whatever its mark is by now.
+    fn same(&self, other: &OwnerRecord) -> bool {
+        (&self.instance, self.epoch, &self.birth) == (&other.instance, other.epoch, &other.birth)
+    }
+}
+
+impl Point {
+    /// Begins the run that gives out inode numbers from `first_ino` on.
+    fn begin(&mut self, first_ino: Ino) {
+        self.table.next_ino = self.table.next_ino.max(first_ino);
+        let runs = &mut self.writers.runs;
+        runs.push_back(Run {
+            first_ino: first_ino,
+            seq: self.seq,
+        });
+        if runs.len() > RUNS_KEPT
+            && let Some(oldest) = runs.pop_front()
+        {
+            // For a mount away since before the oldest one kept, everything after that may be lost.
+            runs[0].seq = oldest.seq;
+        }
+    }
+}
+
+impl Run {
+    /// True for a record that an earlier run wrote after this one had begun.
+    fn ends(&self, header: &Header) -> bool {
+        header.run < self.first_ino && header.seq > self.seq
+    }
+
+    /// True when the first record of `rest` is such a one.
+    fn ends_at(&self, rest: &[u8]) -> bool {
+        segment::first_header(rest).is_some_and(|header| self.ends(&header))
+    }
+}
+
 impl Writers {
+    /// The run that goes on now, and where the disk stood when the first one after `run` began.
+    fn opened(&self, run: Ino) -> Opened {
+        let after = self.runs.partition_point(|known| known.first_ino <= run);
+
+        Opened {
+            run: self.run().first_ino,
+            seq: self.runs.get(after).map_or(u64::MAX, |run| run.seq),
+        }
+    }
+
+    /// The latest run, the default on a disk that was never open.
+    fn run(&self) -> Run {
+        self.runs.back().copied().unwrap_or_default()
+    }
+
     /// The highest commit id applied for `client_id`, 0 for none.
     fn last_commit(&self, client_id: &str) -> u64 {
         self.last.get(client_id).map_or(0, |(id, _)| *id)
@@ -3803,7 +3959,7 @@ impl Writers {
         let (seq, body) = (header.seq, &header.body);
         self.latest_ns = self.latest_ns.max(header.time_ns);
         let changes_tree = match body {
-            Body::Ops(ops) => ops.is_empty() || !ops.iter().all(LogOp::is_bookkeeping),
+            Body::Ops(ops) => !ops.iter().all(LogOp::is_bookkeeping),
             Body::Restore | Body::RestoreAs { .. } => true,
             Body::Snapshot { .. } | Body::DropSnapshot { .. } => false,
         };
@@ -3828,36 +3984,41 @@ impl Writers {
             return;
         };
         if let Body::Ops(ops) = body {
-            let reserved = ops.iter().filter_map(|op| match op {
-                LogOp::Reserve { first, count } => Some((*first, first.saturating_add(*count))),
-                _ => None,
-            });
-            let pools = self.pools.entry(writer.client_id.clone()).or_default();
-            pools.extend(reserved);
-            if pools.is_empty() {
-                self.pools.remove(&writer.client_id);
+            for op in ops {
+                if let LogOp::Reserve { first, count } = op {
+                    let end = first.saturating_add(*count);
+                    let ranges = self.pools.entry(writer.client_id.clone()).or_default();
+                    ranges.push_back((*first, end));
+                    if ranges.len() > RANGES_KEPT {
+                        ranges.pop_front();
+                    }
+                }
             }
         }
         self.last.insert(writer.client_id.clone(), (writer.id, seq));
     }
 
-    /// True when `ino` lies in a range of inode numbers set aside for `client_id`: the range
-    /// starting at or before it, found in a sorted map.
+    /// True when `ino` lies in a range of inode numbers set aside for `client_id`.
     fn pooled(&self, client_id: &str, ino: Ino) -> bool {
-        let pools = self.pools.get(client_id);
-        let below = pools.and_then(|pools| pools.range(..=ino).next_back());
+        let ranges = self.pools.get(client_id);
+        let holds = |(first, end): &(Ino, Ino)| (*first..*end).contains(&ino);
 
-        below.is_some_and(|(_, end)| ino < *end)
+        ranges.is_some_and(|ranges| ranges.iter().any(holds))
     }
 
     /// Forgets the clients `keep` lets go whose last commit is at or below `covered`: what a
-    /// checkpoint holds.
+    /// checkpoint holds. The inode numbers of the latest `POOLS_KEPT` of them stay theirs.
     fn evict(&mut self, covered: u64, keep: impl Fn(&str) -> bool) {
         self.last
             .retain(|client_id, (_, seq)| *seq > covered || keep(client_id));
-        let last = &self.last;
-        self.pools
-            .retain(|client_id, _| last.contains_key(client_id));
+        let gone = self.pools.iter().filter(|(client_id, _)| !keep(client_id));
+        let mut gone: Vec<(Ino, String)> = gone
+            .filter_map(|(client_id, ranges)| Some((ranges.back()?.0, client_id.clone())))
+            .collect();
+        gone.sort_unstable();
+        for (_, client_id) in gone.iter().rev().skip(POOLS_KEPT) {
+            self.pools.remove(client_id);
+        }
     }
 
     /// True when someone other than `client_id` changed the tree after `seq`.
@@ -3955,8 +4116,9 @@ pub fn create(shared: &Shared, id: &str, root: Owner) -> Result<bool, Refusal> {
 pub fn local_work(shared: &Shared) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let (mut local_only, mut unfinished) = (Vec::new(), Vec::new());
     for id in shared.cache.disks()? {
-        let has_log = std::fs::read_dir(shared.cache.disk_dir(&id).join("wal"))
-            .is_ok_and(|mut files| files.next().is_some());
+        let has_log = !local_logs(&shared.cache.disk_dir(&id).join("wal"))
+            .unwrap_or_default()
+            .is_empty();
         let seed = read_seed(shared, &id)?;
         if let Some(seed) = &seed {
             pin_seed(shared, &id, &seed.table);
@@ -3972,6 +4134,17 @@ pub fn local_work(shared: &Shared) -> anyhow::Result<(Vec<String>, Vec<String>)>
     Ok((local_only, unfinished))
 }
 
+/// The numbers of the log files in `folder`, lowest first, without the ones that were set aside.
+fn local_logs(folder: &Path) -> std::io::Result<Vec<u64>> {
+    let mut logs = Vec::new();
+    for file in std::fs::read_dir(folder)? {
+        logs.extend(file?.file_name().to_string_lossy().parse::<u64>().ok());
+    }
+    logs.sort_unstable();
+
+    Ok(logs)
+}
+
 /// Logs a storage or internal failure and turns it into the errno a caller sees. The detail
 /// stays in the server log.
 pub fn storage(error: impl Display) -> Refusal {
@@ -3983,18 +4156,21 @@ pub fn storage(error: impl Display) -> Refusal {
 /// Takes ownership of a disk in the store: a conditional put that raises the epoch, so the
 /// previous owner sees it moved and stops uploading. `first` is the owner object as it was
 /// just read. With `birth`, the disk is one this server created: the owner object is made
-/// when it is missing, and None is returned when it belongs to another disk of this id.
+/// when it is missing, and None is returned when it belongs to another disk of this id. The new
+/// owner's inode numbers are the `INO_STEP` below its mark, above `mark` and all of the previous one.
+/// Without a `run` the record keeps the one it had, until the new owner's begins.
 async fn claim(
     shared: &Shared,
     store: &dyn ObjectStore,
     id: &str,
     birth: Option<&Birth>,
+    (mark, run): (Ino, Option<Run>),
     first: object_store::Result<GetResult>,
 ) -> anyhow::Result<Option<OwnerRecord>> {
     let path = store::owner(id);
     let mut found = first;
     for _ in 0..5 {
-        let (epoch, mode, kept_birth) = match found {
+        let (epoch, mode, kept_birth, before, latest) = match found {
             Ok(found) => {
                 let version = UpdateVersion {
                     e_tag: found.meta.e_tag.clone(),
@@ -4004,7 +4180,10 @@ async fn claim(
                 if birth.is_some_and(|birth| *birth != previous.birth) {
                     return Ok(None);
                 }
-                (previous.epoch + 1, PutMode::Update(version), previous.birth)
+                ensure!(previous.format == FORMAT, OtherVersion);
+                let mode = PutMode::Update(version);
+                let epoch = previous.epoch + 1;
+                (epoch, mode, previous.birth, previous.mark, previous.run)
             }
             Err(object_store::Error::NotFound { .. }) => (
                 1,
@@ -4016,29 +4195,22 @@ async fn claim(
                         .birth(id)
                         .map_err(|refusal| anyhow::anyhow!(refusal.message))?,
                 },
+                0,
+                Run::default(),
             ),
             Err(error) => return Err(error.into()),
         };
         let owner = OwnerRecord {
+            format: FORMAT,
             instance: shared.instance.clone(),
             epoch: epoch,
             birth: kept_birth,
+            mark: mark_above(before.max(mark))?,
+            run: run.unwrap_or(latest),
         };
         let body = serde_json::to_vec(&owner)?;
-        match store
-            .put_opts(&path, body.clone().into(), mode.into())
-            .await
-        {
-            Ok(_) => return Ok(Some(owner)),
-            Err(object_store::Error::NotImplemented { .. }) => {
-                store.put(&path, body.into()).await?;
-                return Ok(Some(owner));
-            }
-            Err(
-                object_store::Error::AlreadyExists { .. }
-                | object_store::Error::Precondition { .. },
-            ) => {}
-            Err(error) => return Err(error.into()),
+        if put_as(store, &path, body.into(), mode).await? {
+            return Ok(Some(owner));
         }
         found = store.get(&path).await;
     }
@@ -4046,13 +4218,60 @@ async fn claim(
     bail!("could not take ownership of disk {id}: the owner object keeps changing")
 }
 
+/// Writes object `path`. False when the one there is not what `mode` expects; a `file://` store cannot tell.
+async fn put_as(
+    store: &dyn ObjectStore,
+    path: &object_store::path::Path,
+    body: bytes::Bytes,
+    mode: PutMode,
+) -> anyhow::Result<bool> {
+    match store.put_opts(path, body.clone().into(), mode.into()).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotImplemented { .. }) => {
+            store.put(path, body.into()).await?;
+
+            Ok(true)
+        }
+        Err(
+            object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. },
+        ) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Raises the mark in the owner object, which has to be still `owner`'s, and names its run.
+async fn raise_mark(
+    store: &dyn ObjectStore,
+    id: &str,
+    owner: &OwnerRecord,
+    (mark, run): (Ino, Run),
+) -> anyhow::Result<()> {
+    let path = store::owner(id);
+    let found = store.get(&path).await?;
+    let version = UpdateVersion {
+        e_tag: found.meta.e_tag.clone(),
+        version: found.meta.version.clone(),
+    };
+    let current: OwnerRecord = serde_json::from_slice(&found.bytes().await?)?;
+    let raised = OwnerRecord {
+        mark: mark.max(current.mark),
+        run: run,
+        ..owner.clone()
+    };
+    let body = serde_json::to_vec(&raised)?;
+    let raised =
+        owner.same(&current) && put_as(store, &path, body.into(), PutMode::Update(version)).await?;
+    ensure!(raised, "another server took over this disk");
+
+    Ok(())
+}
+
 /// Reads a checkpoint or snapshot of `FORMAT`, the only one this server reads.
 fn decode_dump(bytes: &[u8]) -> anyhow::Result<Dump> {
     let format: u32 = bincode::deserialize(bytes)?;
-    ensure!(
-        format == FORMAT,
-        "format {format} is not supported, this server reads format {FORMAT}"
-    );
+    if format != FORMAT {
+        return Err(OtherVersion.into());
+    }
 
     Ok(bincode::deserialize(bytes)?)
 }
@@ -4103,22 +4322,56 @@ fn fill_cache(shared: &Arc<Shared>, store: &Arc<dyn ObjectStore>, disk: &str, ob
     });
 }
 
+/// True when segment `there` is of an earlier run than `ours` of the same name: a server put it after it
+/// had lost the disk, and no recovery takes it.
+fn came_late(there: &[u8], ours: &[u8]) -> bool {
+    let runs = segment::first_header(there).zip(segment::first_header(ours));
+
+    runs.is_some_and(|(there, ours)| there.run < ours.run)
+}
+
+/// The mark for a server that gives out inode numbers from `next_ino` on.
+fn mark_above(next_ino: Ino) -> anyhow::Result<Ino> {
+    next_ino
+        .checked_add(INO_STEP)
+        .context("no inode numbers are left")
+}
+
+/// True when the store has segment `obj` of disk `id` with these `bytes`.
+async fn stored(store: &dyn ObjectStore, id: &str, obj: u64, bytes: &[u8]) -> anyhow::Result<bool> {
+    match store.get(&store::seg(id, obj)).await {
+        Ok(found) => Ok(found.bytes().await? == bytes),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Makes a synced log file appear in a `file://` store as a hard link. False when the store is
-/// on another filesystem and the caller has to copy. An existing target with other bytes is an
-/// error: it is another server's segment.
+/// on another filesystem and the caller has to copy. An existing target with other bytes is another
+/// server's segment: replaced when it came late, an error otherwise.
 fn link_into(file: &File, path: &Path, target: &Path) -> anyhow::Result<bool> {
     file.sync_all()?;
     let folder = target.parent().context("segment path has no parent")?;
-    std::fs::create_dir_all(folder)?;
+    if !folder.exists() {
+        std::fs::create_dir_all(folder)?;
+        File::open(folder.parent().unwrap_or(folder))?.sync_all()?;
+    }
     match std::fs::hard_link(path, target) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => return Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let (there, ours) = (std::fs::read(target)?, std::fs::read(path)?);
             ensure!(
-                std::fs::read(target)? == std::fs::read(path)?,
+                there == ours || came_late(&there, &ours),
                 "segment {} already exists with other content",
                 target.display()
             );
+            if there != ours {
+                let partial = target.with_extension("part");
+                let _ = std::fs::remove_file(&partial);
+                std::fs::hard_link(path, &partial)?;
+                std::fs::rename(&partial, target)?;
+            }
         }
         Err(error) => return Err(error.into()),
     }
@@ -4212,10 +4465,6 @@ fn usage_after(before: Usage, old: &Table, new: &Table, touched: &[Ino]) -> Usag
     before.plus(added).minus(removed)
 }
 
-/// Refuses inode numbers a mount picked that are not its to pick: one kept for a removed file,
-/// one below `next_ino` outside the ranges set aside for it, or one so large that `next_ino`
-/// would run out. The whole-lease holder picks from `next_ino` up. 0 asks the server to pick,
-/// and a number in use is left to the table, which answers EEXIST.
 /// True for a change an immutable disk refuses: one to its files. A plain disk's mirror of
 /// its bucket and snapshots go on.
 fn changes_files(change: &Change) -> bool {
@@ -4226,8 +4475,18 @@ fn changes_files(change: &Change) -> bool {
     }
 }
 
+/// Refuses inode numbers a mount picked outside the ranges set aside for it, or one kept for a removed
+/// file, and more than one new range in a commit. 0 asks the server to pick, and a number in use is left
+/// to the table, which answers EEXIST.
 fn check_inos(state: &State, client_id: &str, ops: &[LogOp]) -> Result<(), Refusal> {
     let table = &state.head.table;
+    let ranges = ops.iter().filter(|op| matches!(op, LogOp::Reserve { .. }));
+    if ranges.count() > 1 {
+        return Err(Refusal::new(
+            libc::EINVAL,
+            "a commit asks for one range of inode numbers at most",
+        ));
+    }
     for op in ops {
         let LogOp::Change(Op::Create { ino, .. }) = op else {
             continue;
@@ -4236,9 +4495,7 @@ fn check_inos(state: &State, client_id: &str, ops: &[LogOp]) -> Result<(), Refus
         if ino <= ROOT_INO || table.inodes.contains_key(&ino) {
             continue;
         }
-        let fresh = ino >= table.next_ino;
-        let pooled = state.head.writers.pooled(client_id, ino);
-        if ino >= MAX_CLIENT_INO || state.orphans.view(ino).is_some() || !(fresh || pooled) {
+        if state.orphans.view(ino).is_some() || !state.head.writers.pooled(client_id, ino) {
             return Err(Refusal::new(
                 libc::EINVAL,
                 "that inode number was not set aside for this mount",
@@ -4393,6 +4650,29 @@ async fn read_revoked(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Revoc
     serde_json::from_slice(&bytes).context("bad revocation")
 }
 
+/// The mark that this server last kept for disk `id` in its data dir, 0 for none. A disk that is not in
+/// the store yet has no other.
+fn read_mark(shared: &Shared, id: &str) -> anyhow::Result<Ino> {
+    match std::fs::read_to_string(shared.cache.disk_dir(id).join("mark")) {
+        Ok(mark) => mark.parse().context("bad mark file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Keeps `mark` in the data dir: it is on the disk when this returns.
+fn write_mark(shared: &Shared, id: &str, mark: Ino) -> anyhow::Result<()> {
+    let dir = shared.cache.disk_dir(id);
+    let partial = dir.join("mark.part");
+    let mut file = File::create(&partial)?;
+    file.write_all(mark.to_string().as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&partial, dir.join("mark"))?;
+    File::open(&dir)?.sync_all()?;
+
+    Ok(())
+}
+
 fn read_seed(shared: &Shared, id: &str) -> anyhow::Result<Option<Seed>> {
     match std::fs::read(seed_path(shared, id)) {
         Ok(bytes) => {
@@ -4427,7 +4707,8 @@ async fn recover_from_store(
     let Some(newest) = checkpoints.last().copied() else {
         return Ok(None);
     };
-    let owner = claim(shared, store, id, None, first)
+    let mark = block_in_place(|| read_mark(shared, id))?;
+    let owner = claim(shared, store, id, None, (mark, None), first)
         .await?
         .context("owner claim without a birth cannot conflict")?;
     let (checkpoint_path, segment_prefix, snapshot_prefix) =
@@ -4452,6 +4733,7 @@ async fn recover_from_store(
             table: dump.table,
             writers: dump.writers,
         },
+        latest: owner.run,
         lifecycle: VecDeque::new(),
         snapshots: listed_snapshots.collect(),
     };
@@ -4465,12 +4747,32 @@ async fn recover_from_store(
     std::fs::create_dir_all(shared.cache.disk_dir(id).join("seg"))?;
     let mut fetched = futures_util::stream::iter(later)
         .map(|obj| async move {
-            anyhow::Ok((obj, store.get(&store::seg(id, obj)).await?.bytes().await?))
+            let found = store.get(&store::seg(id, obj)).await?;
+            let version = UpdateVersion {
+                e_tag: found.meta.e_tag.clone(),
+                version: found.meta.version.clone(),
+            };
+
+            anyhow::Ok((obj, version, found.bytes().await?))
         })
         .buffered(FETCHES_AT_ONCE);
-    while let Some((obj, bytes)) = fetched.try_next().await? {
+    while let Some((obj, version, mut bytes)) = fetched.try_next().await? {
         let good;
         (recovered, good) = block_in_place(|| replay(recovered, obj, &bytes))?;
+        if recovered.latest.ends_at(&bytes[good..]) {
+            eprintln!(
+                "byeol: disk {id}: segment {obj} has {} bytes that came after a later run began, left out",
+                bytes.len() - good
+            );
+            if good == 0 {
+                continue;
+            }
+            // The next run would take them for its own past.
+            bytes.truncate(good);
+            let path = store::seg(id, obj);
+            let cut = put_as(store, &path, bytes.clone(), PutMode::Update(version)).await?;
+            ensure!(cut, "{}", taken_over().message);
+        }
         ensure!(good == bytes.len(), "segment {obj} of disk {id} is damaged");
         block_in_place(|| std::fs::write(shared.cache.seg_path(id, obj), &bytes))?;
         shared.cache.insert(id, obj, bytes.len() as u64);
@@ -4491,17 +4793,28 @@ fn remove_seed(shared: &Shared, id: &str) -> std::io::Result<()> {
     File::open(shared.cache.disk_dir(id))?.sync_all()
 }
 
-/// Applies the records of segment `obj`, which must follow what was recovered so far. Returns
-/// the new state and how many bytes of the segment were good.
+/// Applies the records of segment `obj`, which must follow what was recovered so far, up to the first
+/// that came after the latest run began. Returns the new state and how many bytes of the segment were good.
 fn replay(mut recovered: Recovered, obj: u64, bytes: &[u8]) -> anyhow::Result<(Recovered, usize)> {
-    let (records, good) = segment::parse(bytes);
+    segment::check_layout(bytes)?;
+    let (records, mut good) = segment::parse(bytes);
+    let mut at = 0;
     for record in records {
         let (header, head) = (record.header, &recovered.head);
+        if recovered.latest.ends(&header) {
+            good = at;
+            break;
+        }
+        at = (record.data_base + record.data_len) as usize;
         ensure!(
             header.seq == head.seq + 1,
             "segment {obj} holds seq {} after seq {}",
             header.seq,
             head.seq
+        );
+        ensure!(
+            header.run >= head.writers.run().first_ino,
+            "segment {obj} is of a server that lost the disk to another one"
         );
         let place = Place {
             time_ns: header.time_ns,
@@ -4514,6 +4827,10 @@ fn replay(mut recovered: Recovered, obj: u64, bytes: &[u8]) -> anyhow::Result<(R
             )?),
             Body::Ops(_) | Body::Snapshot { .. } | Body::DropSnapshot { .. } => None,
         };
+        if header.run > head.writers.run().first_ino {
+            recovered.head.begin(header.run);
+        }
+        let head = &recovered.head;
         let table = next_table(&head.table, &header.body, &place, restored, None)
             .map_err(|refusal| anyhow::anyhow!(refusal.message))?;
         let mut writers = std::mem::take(&mut recovered.head.writers);
@@ -4727,5 +5044,48 @@ mod tests {
         assert_eq!(kept.before, 7);
         assert_eq!(kept.subs, ["s3-key", "young"].map(str::to_string).into());
         assert_eq!(kept.revoked_at.len(), 2);
+    }
+
+    /// The ranges of a mount that the server still knows stay, and those of the latest ones that it has
+    /// forgotten, of each its latest few.
+    #[test]
+    fn h2_ranges_of_known_mounts_stay() {
+        let mut writers = Writers::default();
+        let mut next = 0;
+        let mut ask = |writers: &mut Writers, client_id: &str| {
+            next += 1;
+            writers.note(&Header {
+                body: Body::Ops(vec![LogOp::Reserve {
+                    first: next * INO_POOL,
+                    count: INO_POOL,
+                }]),
+                run: 2,
+                seq: next,
+                time_ns: 0,
+                writer: Some(Writer {
+                    client_id: client_id.to_string(),
+                    id: next,
+                }),
+            });
+
+            next * INO_POOL
+        };
+        let known = ask(&mut writers, "known");
+        let gone = ask(&mut writers, "gone");
+        let firsts: Vec<Ino> = (0..POOLS_KEPT)
+            .map(|at| ask(&mut writers, &format!("m{at}")))
+            .collect();
+        writers.evict(u64::MAX, |client_id| client_id == "known");
+        assert!(writers.pooled("known", known) && !writers.pooled("known", gone));
+        assert!(!writers.pooled("gone", gone));
+        assert!(writers.pooled("m0", firsts[0]));
+        let more: Vec<Ino> = (0..RANGES_KEPT)
+            .map(|_| ask(&mut writers, "known"))
+            .collect();
+        assert!(!writers.pooled("known", known));
+        assert!(
+            more.iter()
+                .all(|first| writers.pooled("known", first + INO_POOL - 1))
+        );
     }
 }

@@ -3,12 +3,29 @@
 //! The header is a bincode `Header`; the crc covers header and data.
 
 use super::table::LogOp;
+use crate::proto::Ino;
 use serde::{Deserialize, Serialize};
 
 pub const PREFIX_BYTES: usize = 20;
 
-/// "BYL2": records of an older layout do not parse, nothing older was ever deployed.
-const MAGIC: u32 = 0x324c_5942;
+/// "BYL3": the last letter is the layout, see `check_layout`.
+const MAGIC: u32 = 0x334c_5942;
+const OLD_MAGIC: [u32; 2] = [0x314c_5942, 0x324c_5942];
+
+/// A log or a checkpoint in the layout of another version of byeol: this one does not touch it.
+#[derive(Debug)]
+pub struct OtherVersion;
+
+impl std::fmt::Display for OtherVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the disk was written by another version of byeol, and only that one opens it"
+        )
+    }
+}
+
+impl std::error::Error for OtherVersion {}
 
 /// What a commit did. A `Restore` record carries the whole restored table as its data.
 /// `Snapshot` names the tree as it is at that record; `DropSnapshot` deletes a snapshot.
@@ -23,8 +40,10 @@ pub enum Body {
     RestoreAs { name: String },
 }
 
+/// `run` names the time the disk was open when the record was written (`disk::Run`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Header {
+    pub run: Ino,
     pub seq: u64,
     pub time_ns: i64,
     pub writer: Option<Writer>,
@@ -66,6 +85,19 @@ pub fn encode(header: &Header, data: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Fails for a segment that another version of byeol wrote in a layout of its own.
+pub fn check_layout(bytes: &[u8]) -> Result<(), OtherVersion> {
+    match bytes.first_chunk().map(|first| u32::from_le_bytes(*first)) {
+        Some(magic) if OLD_MAGIC.contains(&magic) => Err(OtherVersion),
+        _ => Ok(()),
+    }
+}
+
+/// The header of the first record of a segment. None when that one is torn or damaged.
+pub fn first_header(bytes: &[u8]) -> Option<Header> {
+    parse_one(bytes, 0).map(|record| record.header)
+}
+
 /// Reads records from the start of a segment. Stops at the first torn or damaged record and
 /// returns how many bytes were good.
 pub fn parse(bytes: &[u8]) -> (Vec<Record>, usize) {
@@ -104,8 +136,21 @@ fn parse_one(bytes: &[u8], at: usize) -> Option<Record> {
 mod tests {
     use super::*;
 
+    /// Only a layout that there was is another version. A log that a crash cut short or a disk damaged is
+    /// one of ours.
+    #[test]
+    fn l1_a_damaged_log_is_not_another_version() {
+        for ours in [&b""[..], b"BYL", b"BYL3", b"BYLx", b"\0\0\0\0"] {
+            assert!(check_layout(ours).is_ok(), "{ours:?}");
+        }
+        for theirs in [b"BYL1", b"BYL2"] {
+            assert!(check_layout(theirs).is_err());
+        }
+    }
+
     fn record(seq: u64, data: &[u8]) -> Vec<u8> {
         let header = Header {
+            run: 2,
             seq: seq,
             time_ns: 1,
             writer: None,

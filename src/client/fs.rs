@@ -242,10 +242,10 @@ impl ByeolFs {
         }
     }
 
-    /// Runs a namespace change: right here under the whole lease, or in shared mode when
-    /// `local` says it stays inside this mount's delegations, where it only touches the table;
-    /// on a worker otherwise, where it waits for the server, and when one of `dirs` is not
-    /// listed yet.
+    /// Runs a namespace change: right here under the whole lease, once the server set inode numbers
+    /// aside, or in shared mode when `local` says it stays inside this mount's delegations, where it only
+    /// touches the table; on a worker otherwise, where it waits for the server, and when one of `dirs` is
+    /// not listed yet.
     fn change(
         &self,
         dirs: &[Ino],
@@ -255,7 +255,8 @@ impl ByeolFs {
         let here = {
             let table = self.shared.table();
             let listed = dirs.iter().all(|dir| table.is_listed(*dir) == Ok(true));
-            listed && (self.shared.works_ahead() || local(&table))
+            let ahead = self.shared.works_ahead() && table.numbered().is_ok();
+            listed && (ahead || local(&table))
         };
         if here {
             run(&self.shared);
@@ -1033,7 +1034,12 @@ impl Filesystem for ByeolFs {
             });
             return;
         }
-        let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
+        let leaves = flags & RENAME_WHITEOUT != 0;
+        let local = |table: &Table| {
+            let numbered = !leaves || table.numbered().is_ok();
+
+            numbered && table.owns(parent) && table.owns(new_parent)
+        };
         self.change(&[parent, new_parent], local, move |shared| {
             let whiteout = NewInode {
                 gid: gid,
@@ -1049,7 +1055,7 @@ impl Filesystem for ByeolFs {
                     (parent, &name),
                     (new_parent, &new_name),
                     flags & RENAME_NOREPLACE != 0,
-                    (flags & RENAME_WHITEOUT != 0).then_some(&whiteout),
+                    leaves.then_some(&whiteout),
                 ),
             };
             reply_empty(result, reply);

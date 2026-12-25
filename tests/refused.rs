@@ -10,6 +10,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use support::{Proxy, Server};
 
@@ -61,7 +63,7 @@ impl<'a> Bay<'a> {
     }
 
     fn mount(&mut self, extra: &[&str], cap: Option<u64>) {
-        fs::create_dir(self.point()).unwrap();
+        fs::create_dir_all(self.point()).unwrap();
         let log = File::create(self.log()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
         command
@@ -681,26 +683,102 @@ fn an_undeleted_workspace_goes_on() {
     assert_eq!(server.read("/after").as_deref(), Some(&b"after"[..]));
 }
 
-/// A session that was revoked never comes back: `byeol mount` says so and ends by itself.
+/// N1: a session that was revoked never comes back. `byeol mount` stays and says so to every program, so
+/// nothing lands in the folder below it with an ok.
 #[test]
-fn a_revoked_mount_in_the_foreground_ends() {
+fn a_revoked_mount_in_the_foreground_stays_and_answers_with_errors() {
     if no_fuse() {
         return;
     }
     let server = Server::start(false);
     let mut mount = Bay::foreground(&server);
     fs::write(mount.at("first"), "x").unwrap();
+    let mut held = File::create(mount.at("held")).unwrap();
     let revoke = json!({ "sub": "one" });
     assert!(server.post_json("/v1/disks/main/revoke", &revoke).is_some());
+    wait("the mount to hear it", || {
+        mount.said().contains("mount token was revoked")
+    });
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        let file = mount.at("late");
+        let wrote = in_time("a write", move || {
+            let mut file = File::create(file)?;
+            file.write_all(b"late")?;
+
+            file.sync_all()
+        });
+        assert!(wrote.is_err(), "a write that goes nowhere is answered ok");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Asked to end with files open it does, and who still writes to one hears an error.
     let mut child = mount.foreground.take().unwrap();
-    let ended = in_time("the mount", move || child.wait().unwrap());
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let ended = in_time("Ctrl-C", move || child.wait().unwrap());
     assert!(!ended.success());
+    let wrote = in_time("a write after the end", move || {
+        held.write_all(b"later").and_then(|()| held.sync_all())
+    });
+    assert!(wrote.is_err());
+    assert_eq!(fs::read_dir(mount.point()).unwrap().count(), 0);
+}
+
+/// H1: while a mount that still holds changes is cut off, another one comes and goes, or reads. Neither
+/// changes a file, so the first one goes on and saves what it held.
+#[test]
+fn h1_a_visitor_costs_an_absent_mount_nothing() {
+    if no_fuse() {
+        return;
+    }
+    for reads in [false, true] {
+        let server = Server::start(false);
+        let mount = Bay::foreground(&server);
+        fs::write(mount.at("old"), b"on disk").unwrap();
+        File::open(mount.at("old")).unwrap().sync_all().unwrap();
+        mount.hears();
+        mount.proxy.cut();
+        fs::write(mount.at("held"), b"held").unwrap();
+        fs::write(mount.at("old"), b"changed").unwrap();
+        {
+            let mut visitor = Bay::foreground(&server);
+            if reads {
+                assert_eq!(fs::read(visitor.at("old")).unwrap(), b"on disk");
+                visitor.hears();
+                std::thread::sleep(Duration::from_millis(1_500));
+            }
+            let mut child = visitor.foreground.take().unwrap();
+            unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+            assert!(in_time("the visitor", move || child.wait().unwrap()).success());
+        }
+        mount.proxy.join();
+        wait("the changes", || {
+            assert!(
+                !mount.said().contains("LEASE LOST"),
+                "{reads}: {}",
+                mount.said()
+            );
+            let read = |name| server.read(name);
+
+            read("/held").as_deref() == Some(b"held") && read("/old").as_deref() == Some(b"changed")
+        });
+    }
+}
+
+/// N1: files that lie in the folder already are named, as nobody sees them while the disk is mounted.
+#[test]
+fn a_mount_names_what_it_hides() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let mut mount = Bay::new(&server);
+    fs::create_dir(mount.point()).unwrap();
+    fs::write(mount.at("written-before"), "x").unwrap();
+    mount.mount(&[], None);
     let said = mount.said();
-    assert!(said.contains("mount token was revoked"), "{said}");
     assert!(
-        !fs::read_to_string("/proc/mounts")
-            .unwrap()
-            .contains(mount.point().to_str().unwrap())
+        said.contains("is not empty") && said.contains("written-before"),
+        "{said}"
     );
 }
 
@@ -776,6 +854,55 @@ fn a_server_that_is_away_is_waited_for() {
     mount.proxy.join();
     synced.recv_timeout(SAYS_NO).unwrap().unwrap();
     assert_eq!(size(&server, "/held"), Some(4));
+}
+
+/// A rename that leaves a whiteout behind needs an inode number from the server, which is away. It waits by
+/// itself: what the mount knows is answered meanwhile.
+#[test]
+fn a_whiteout_that_waits_holds_no_other_call_up() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let (_other, mount) = (Bay::session(&server), Bay::session(&server));
+    // Three directories: the kernel holds the one that a call is in.
+    for dir in ["mine", "full", "beside"] {
+        fs::create_dir(mount.at(dir)).unwrap();
+    }
+    fs::write(mount.at("mine/file"), "x").unwrap();
+    mount.flush_is(DONE);
+    assert_eq!(server.status()["delegations"].as_u64(), Some(3));
+    mount.proxy.cut();
+    // The range that came with the directory has 65,536 numbers. The first file after them waits.
+    let count = Arc::new(AtomicU64::new(0));
+    let (made, counted) = (mount.at("full/made"), count.clone());
+    let maker = std::thread::spawn(move || {
+        while counted.fetch_add(1, Ordering::SeqCst) < (1 << 16) + 100 {
+            File::create(&made)?;
+            fs::remove_file(&made)?;
+        }
+
+        std::io::Result::Ok(())
+    });
+    wait("the last number", || {
+        let before = count.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(700));
+
+        before > 1 << 15 && before == count.load(Ordering::SeqCst)
+    });
+    let (from, to) = (mount.at("mine/file"), mount.at("mine/moved"));
+    let (done, renamed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(rename_with(&from, &to, libc::RENAME_WHITEOUT)));
+    let early = renamed.recv_timeout(Duration::from_secs(1));
+    assert!(early.is_err(), "{early:?}");
+    let unknown = mount.at("beside/none");
+    let looked = in_time("a look", move || fs::metadata(unknown));
+    assert_eq!(errno(looked), libc::ENOENT);
+    mount.proxy.join();
+    renamed.recv_timeout(SAYS_NO).unwrap().unwrap();
+    maker.join().unwrap().unwrap();
+    mount.flush_is(DONE);
+    assert_eq!(server.read("/mine/moved").as_deref(), Some(&b"x"[..]));
 }
 
 fn freeze(server: &Server, frozen: bool) {
@@ -892,11 +1019,16 @@ fn set_attribute(path: &Path, name: &str, bytes: usize) -> std::io::Result<()> {
 
 /// Swaps two names, as `mv --exchange` does.
 fn exchange(a: &Path, b: &Path) {
+    rename_with(a, b, libc::RENAME_EXCHANGE).unwrap();
+}
+
+fn rename_with(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
     let name = |path: &Path| std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-    let (a, b) = (name(a), name(b));
-    let done =
-        unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), 2) };
-    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+    let (from, to, here) = (name(from), name(to), libc::AT_FDCWD);
+    match unsafe { libc::renameat2(here, from.as_ptr(), here, to.as_ptr(), flags) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// Y1: what came after a rename that was refused acts on the files it was meant for, or not at all.
@@ -1747,8 +1879,8 @@ fn x6_a_confirmed_change_that_the_server_lost_is_named() {
     }
 }
 
-/// R10: after such a loss the server gives the inode number of the lost file to the next one. What the
-/// mount still writes to its lost file, sent before the loss or after, does not reach that one.
+/// R10: what a mount still writes to a file that the server lost, sent before the loss or after, does not
+/// reach the next file that someone makes.
 #[test]
 fn r10_a_lost_file_is_not_the_one_that_gets_its_number() {
     if no_fuse() {
@@ -1792,9 +1924,9 @@ fn r10_a_lost_file_is_not_the_one_that_gets_its_number() {
     }
 }
 
-/// R10: and the next file that this mount makes may get the number while the lost one is still open.
+/// R10: nor the next file that this mount makes while the lost one is still open.
 #[test]
-fn r10_a_new_file_can_have_the_number_of_a_lost_one() {
+fn r10_a_new_file_beside_an_open_lost_one_is_another() {
     if no_fuse() {
         return;
     }
@@ -1820,6 +1952,55 @@ fn r10_a_new_file_can_have_the_number_of_a_lost_one() {
             assert_eq!(next.as_deref(), Some(&b"of the next one"[..]), "{writers}");
         }
         drop(mine);
+    }
+}
+
+/// R10: a mount that was away for a whole run of the server, in which others made files, hears of the
+/// loss all the same, and what it still writes to its lost file reaches none of theirs.
+#[test]
+fn r10_a_mount_that_missed_a_run_of_the_server_hits_no_other_file() {
+    if no_fuse() {
+        return;
+    }
+    for unsent in [false, true] {
+        let server = Server::start(false);
+        server.may_crash(2);
+        let mount = Bay::session(&server);
+        fs::write(mount.at("old"), b"on disk").unwrap();
+        File::open(mount.at("old")).unwrap().sync_all().unwrap();
+        server.copy_folders();
+        let mut mine = File::create(mount.at("mine")).unwrap();
+        mine.write_all(b"mine").unwrap();
+        wait("the server to confirm", || {
+            server.read("/mine").as_deref() == Some(b"mine")
+        });
+        mount.hears();
+        mount.proxy.cut();
+        if unsent {
+            mine.write_all(b" and more").unwrap();
+        }
+        server.lose_power();
+        let others: Vec<String> = (0..12).map(|file| format!("/other-{file}")).collect();
+        for other in &others {
+            wait("the other file", || server.put(other, b"of someone else"));
+        }
+        server.crash(Duration::ZERO);
+        mount.proxy.join();
+        let (wrote, mine) = in_time("a write", move || {
+            std::thread::sleep(Duration::from_millis(1_500));
+
+            (mine.write_all(b" and more").and(mine.sync_all()), mine)
+        });
+        for other in &others {
+            let read = server.read(other);
+            assert_eq!(read.as_deref(), Some(&b"of someone else"[..]), "{unsent}");
+        }
+        assert!(wrote.is_err(), "{unsent}");
+        in_time("the close", move || drop(mine));
+        let (code, told) = mount.run("flush", &[]);
+        let text = told["notice"].to_string();
+        assert!(code == LOST && text.contains("/mine"), "{code}: {told}");
+        assert!(!server.read("/mine").is_some_and(|mine| !mine.is_empty()));
     }
 }
 

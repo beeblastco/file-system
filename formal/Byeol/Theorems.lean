@@ -905,6 +905,31 @@ theorem a_rule_hides_all_and_loses_nothing_unsaid (inputs : List Hide.Input) :
   · exact .inr (.inr (.inl h))
   · exact .inr (.inr (.inr h))
 
+/-! ## Inode numbers (`Numbers.lean`) -/
+
+/-- Whatever a server loses and however often, no inode number is given out twice: a change that names
+a file that was lost can only miss. -/
+theorem an_inode_number_is_given_out_once (stride : Numbers.Stride) (inputs : List Numbers.Input) :
+    (Numbers.run stride (Numbers.fresh stride) inputs).given.Nodup :=
+  (Numbers.above_run stride inputs _ (Numbers.above_fresh stride)).1
+
+/-- A mount that comes back, however many runs of the server it missed, is told that the disk went back
+exactly when one of the records it knew is gone or another's. The server remembers its latest 256 runs
+(`RUNS_KEPT`): a mount that missed more may be told of a loss that was none, and never the other way. That
+recovery finds a beginning of the latest log (`Numbers.lean`) is not proved here but tested. -/
+theorem a_mount_is_told_exactly_when_it_lost (stride : Numbers.Stride)
+    (before after : List Numbers.Input) (known : Nat) :
+    let s := Numbers.run stride (Numbers.fresh stride) before
+    let now := Numbers.run stride s after
+    known ≤ s.records.length →
+      ((∃ began, Numbers.opened now s.run = some began ∧ began < known) ↔
+        now.records.take known ≠ s.records.take known) := by
+  intro s now had
+  have ordered : Numbers.Ordered s :=
+    Numbers.ordered_run stride before _ (Numbers.ordered_fresh stride)
+  exact Numbers.told_iff_lost s now ordered
+    (Numbers.follows_run stride s after s ordered (.inl ⟨rfl, List.prefix_rfl⟩)) known had
+
 /-! ## Folders left out by name (`Rules.lean`) -/
 
 /-- Whatever the order of changes, pulls and mounts that come and go: who works ahead of the server

@@ -71,7 +71,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -84,6 +84,8 @@ const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const MAX_CONNECTIONS: usize = 16;
 /// How often a mount that was detached looks whether the server refuses it.
 const DETACHED_POLL: Duration = Duration::from_millis(200);
+/// How many files that a mount hides it names.
+const HIDDEN_NAMES: usize = 10;
 /// How often a mount that ends with an expired token looks for a new one.
 const TOKEN_POLL: Duration = Duration::from_secs(1);
 const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
@@ -200,10 +202,8 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     };
     let read_only = reason.is_some();
     let cache_dir = options.cache_dir.join(format!("byeol-{client_id}"));
-    let next_ino = link.welcome().next_ino;
     let mut table = Table::load(
         root.into_iter().flatten().collect(),
-        next_ino,
         cache_dir.clone(),
         lease != Lease::Whole,
     )
@@ -228,6 +228,10 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     if let Some(folder) = &options.state_dir {
         shared.keep_record(Record::open(folder)?);
     }
+    // Without them now the first file that a program makes asks for them, and waits.
+    if shared.works_ahead() {
+        let _ = shared.ask_numbers(1);
+    }
 
     let banner = Banner {
         disk: disk.clone(),
@@ -249,6 +253,10 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         options.mountpoint.clone(),
     );
     let mountpoint = std::fs::canonicalize(&options.mountpoint)?;
+    // `byeol session` moves them aside and tells of them.
+    if options.state_dir.is_none() {
+        warn_of_hidden(&mountpoint);
+    }
     let bare = options.state_dir.as_ref().map(|_| File::open(&mountpoint));
     let how = mount_options(read_only, &options.fsname);
     let mounted = Session::new(Unserved, &options.mountpoint, &how).and_then(|mount| {
@@ -328,6 +336,30 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     served.context("the FUSE session failed")?;
 
     Ok(())
+}
+
+/// Names what already lies in the folder a disk is mounted on, such as files that a program wrote there
+/// while nothing was mounted.
+fn warn_of_hidden(mountpoint: &Path) {
+    let entries = std::fs::read_dir(mountpoint).into_iter().flatten();
+    let names: Vec<String> = entries
+        .flatten()
+        .take(HIDDEN_NAMES)
+        .map(|entry| format!("{:?}", entry.file_name()))
+        .collect();
+    if !names.is_empty() {
+        eprintln!(
+            "byeol: warning: {} is not empty: what lies there is not in the workspace, and hidden while it is \
+             mounted: {}{}",
+            mountpoint.display(),
+            names.join(", "),
+            if names.len() == HIDDEN_NAMES {
+                " and maybe more"
+            } else {
+                ""
+            }
+        );
+    }
 }
 
 /// Holds the mount, while a session beside it answers. One that mounts for a user alone would refuse

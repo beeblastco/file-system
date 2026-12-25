@@ -32,6 +32,7 @@ use budget::Budget;
 use cache::SegCache;
 use disk::{Disk, Shared};
 use futures_util::StreamExt;
+use segment::OtherVersion;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -274,7 +275,12 @@ impl Server {
                 Ok(Some(disk))
             }
             Err(None) => Ok(None),
-            Err(Some(error)) => Err(disk::storage(format!("opening disk {id}: {error:#}"))),
+            Err(Some(error)) => {
+                let refusal = disk::storage(format!("opening disk {id}: {error:#}"));
+                let other = error.downcast_ref::<OtherVersion>();
+
+                Err(other.map_or(refusal, |other| Refusal::new(libc::EIO, &other.to_string())))
+            }
         }
     }
 

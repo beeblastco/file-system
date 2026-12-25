@@ -274,16 +274,18 @@ impl From<TableFields> for Table {
 }
 
 impl LogOp {
-    /// True for plain bookkeeping that leaves the tree and the bytes of every file as they are.
+    /// True for bookkeeping that leaves the tree and the bytes of every file as they are.
     pub fn is_bookkeeping(&self) -> bool {
         matches!(
             self,
-            LogOp::Plain(
-                PlainOp::Stored { .. }
-                    | PlainOp::Forgot { .. }
-                    | PlainOp::Source { tag: Some(_), .. }
-                    | PlainOp::Uploading { .. }
-            )
+            LogOp::Reserve { .. }
+                | LogOp::Change(Op::Accessed { .. })
+                | LogOp::Plain(
+                    PlainOp::Stored { .. }
+                        | PlainOp::Forgot { .. }
+                        | PlainOp::Source { tag: Some(_), .. }
+                        | PlainOp::Uploading { .. }
+                )
         )
     }
 }
@@ -367,8 +369,8 @@ impl Table {
                 Ok(())
             }
             LogOp::Change(Op::Unlink { parent, name }) => self.unlink(*parent, name, place),
-            LogOp::Change(Op::Write { .. } | Op::Append { .. }) => {
-                Err(Refusal::new(libc::EINVAL, "write without a data reference"))
+            LogOp::Change(Op::Write { .. } | Op::Append { .. } | Op::Numbers) => {
+                Err(Refusal::new(libc::EINVAL, "not an op of the log"))
             }
             LogOp::Write {
                 ino,

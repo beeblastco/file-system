@@ -254,6 +254,7 @@ fn locks_are_checked_by_mount_and_type_and_capped() {
     let server = Harness::start(&[]);
     assert_eq!(put_disk(&server, "d", json!({})).0, 201);
     let mut writer = server.connect(&server.token("d", true), "w").unwrap();
+    writer.numbers();
     writer.commit(vec![create(ROOT_INO, "f", 2, Kind::File)], false);
     let mut reader = server.connect(&server.token("d", false), "r").unwrap();
     assert_eq!(lock(&mut reader, 2, 1, libc::F_WRLCK, false), libc::EROFS);
@@ -302,10 +303,7 @@ fn bucket_redirects_are_not_followed() {
     let (status, answer) = put_disk(&server, "c", json!({ "plain": lists.bucket() }));
     assert_eq!(status, 201, "{answer}");
     let mut mount = server.connect(&server.token("c", true), "m").unwrap();
-    mount.commit(
-        vec![create(ROOT_INO, "empty", mount.next_ino, Kind::Dir)],
-        true,
-    );
+    mount.commit(vec![create(ROOT_INO, "empty", 0, Kind::Dir)], true);
     mount.bye();
     let deadline = Instant::now() + Duration::from_secs(10);
     let marker = |seen: &String| seen.starts_with("PUT ") && seen.ends_with("/empty/");
@@ -430,6 +428,19 @@ fn disks_are_listed_by_prefix_with_what_they_hold() {
         std::thread::sleep(Duration::from_millis(50));
     }
     expect(&server, "closed");
+    // What a disk holds is noted in the store as it closes, which may take a moment longer.
+    if let Some(store) = server.store.strip_prefix("file://") {
+        let noted = |disk| {
+            std::path::Path::new(store)
+                .join("disks")
+                .join(disk)
+                .join("usage")
+        };
+        while !["fs-a", "fs-a-1"].iter().all(|disk| noted(disk).exists()) {
+            assert!(Instant::now() < deadline, "the usage was never noted");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     server.restart();
     expect(&server, "after a restart");
     assert!(open(&server), "listing opened a disk");
@@ -531,6 +542,7 @@ fn a_tree_is_deleted_in_one_call() {
         create(ROOT_INO, "bigger", 4, Kind::File),
         create(3, "link", 5, Kind::Symlink),
     ];
+    mount.numbers();
     mount.commit(dirs, false);
     commit_files(&mut mount, 3, 10, 12_000);
     commit_files(&mut mount, 2, 20_000, 9_000);

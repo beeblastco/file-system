@@ -175,6 +175,7 @@ fn a_mount_of_the_old_disk_gets_nothing_back() {
         delegated: vec![2],
         mode: WriteMode::Auto,
         rules: Vec::new(),
+        run: 0,
     };
     let reader = Request::Reader {
         token: token.clone(),

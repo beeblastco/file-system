@@ -4,6 +4,7 @@ import Byeol.Snapshot
 import Byeol.Token
 import Byeol.Replace
 import Byeol.Hold
+import Byeol.Numbers
 
 /-!
 `lake exe byeol-replay [--fault <name>]... <trace.jsonl>...` runs the model over steps the real
@@ -35,6 +36,8 @@ structure Faults where
   twoRecordRestore : Bool := false
   labelsIgnored : Bool := false
   accessedStamps : Bool := false
+  /-- A restarted server goes on with the number after the ones its log knows. -/
+  numbersReused : Bool := false
 
 structure DiskM where
   table : Table
@@ -55,6 +58,10 @@ structure DiskM where
   released : Bool := false
   history : List (Nat × Table)
   restarted : Bool
+  /-- Its runs and the mark, with a record for each seq. -/
+  numbers : Numbers.State
+  /-- The ranges `[first, end)` set aside, each with the mount that asked. -/
+  pools : List (String × Nat × Nat) := []
 
 structure ConnM where
   disk : String
@@ -119,24 +126,32 @@ def versionOf (answer : Json) : Option (Nat × Nat) :=
   | some v => parseVersion v
   | none => (optStr (field answer "json") "version").bind parseVersion
 
-/-- Commits `ops` as the next record of a disk, the way `Disk::apply` does for the API or a
-mount: the plain exclude check first, then the ops. -/
-def MAX_CLIENT_INO : Nat := 2 ^ 62
+/-- `INO_STEP` and `INO_POOL` (disk.rs). -/
+def INO_STEP : Nat := 2 ^ 28
+def INO_POOL : Nat := 2 ^ 16
 
-/-- `check_inos` (disk.rs): a mount may pick a fresh number below `MAX_CLIENT_INO`; one in use
-is left to the table. The replay holds no delegation pools. -/
-def checkInos (t : Table) (ops : List Op) : Except Nat Unit :=
+/-- The record of table `t`, the next of the disk. -/
+def DiskM.append (d : DiskM) (t : Table) : DiskM :=
+  { d with table := t, seq := d.seq + 1, history := (d.seq + 1, t) :: d.history,
+           numbers := Numbers.step (INO_STEP - 1) d.numbers (.commit (t.nextIno - d.table.nextIno)) }
+
+/-- `check_inos` (disk.rs): a mount may pick a number of a range set aside for it; one in use is left to
+the table. -/
+def checkInos (d : DiskM) (mount : String) (ops : List Op) : Except Nat Unit :=
+  let pooled (i : Ino) := d.pools.any fun (whose, first, last) => whose == mount && first ≤ i && i < last
   if ops.any (fun op => match op with
-      | .create _ _ i _ _ _ => i > rootIno && (t.get i).isNone && (i ≥ MAX_CLIENT_INO || i < t.nextIno)
+      | .create _ _ i _ _ _ => i > rootIno && (d.table.get i).isNone && !pooled i
       | _ => false) then .error Errno.EINVAL
   else .ok ()
 
-def commitOps (id : String) (raw : List Op) (fromMount : Bool := false) :
+/-- Commits `ops` as the next record of a disk, the way `Disk::apply` does for the API or for
+`mount`: the plain exclude check first, then the ops. -/
+def commitOps (id : String) (raw : List Op) (mount : Option String := none) :
     M (Except Nat (Nat × List Ino)) := do
   let st ← get
   let some d ← getDisk id | return .error Errno.ENOENT
-  if fromMount then
-    if let .error e := checkInos d.table raw then return .error e
+  if let some mount := mount then
+    if let .error e := checkInos d mount raw then return .error e
   let (numbered, created) := numberCreates raw d.table.nextIno
   let numbered := if !st.faults.accessedStamps then numbered else numbered.map fun
     | .accessed i a => .setattr i none none (some a)
@@ -153,7 +168,10 @@ def commitOps (id : String) (raw : List Op) (fromMount : Bool := false) :
     match d.table.applyOps numbered (d.seq + 1) with
     | .error e => return .error e
     | .ok t =>
-      setDisk id { d with table := t, seq := d.seq + 1, history := (d.seq + 1, t) :: d.history }
+      let asked := numbered.filterMap fun
+        | .reserve first count => some (mount.getD "", first, first + count)
+        | _ => none
+      setDisk id { d.append t with pools := asked ++ d.pools }
       return .ok (d.seq + 1, created)
 
 def parseOp (j : Json) : Option Op := do
@@ -174,6 +192,7 @@ def parseOp (j : Json) : Option Op := do
       (c.getObjValAs? Nat "atime").toOption
   if let .ok c := j.getObjVal? "accessed" then
     return .accessed (nat c "ino") (nat c "atime")
+  if j == Json.str "numbers" then return .reserve 0 INO_POOL
   none
 
 /-- An API write through `commit_if`: the `if_version` check, then the ops, then the answer. -/
@@ -310,6 +329,7 @@ def run1 (step answer : Json) : M Unit := do
                            exclude := if plain.isNull then none else some (prefixesOf keys),
                            excludeKeys := keys, cut := 0, times := [], acked := 0,
                            history := [(0, Table.fresh 493 0)], restarted := false,
+                           numbers := Numbers.fresh (INO_STEP - 1),
                            label := if st.faults.labelsIgnored then none else label }
         setDisk id d
         expect "status" 201 status
@@ -384,8 +404,7 @@ def run1 (step answer : Json) : M Unit := do
     let name := str step "name"
     if (d.snaps.lookup name).isSome then expect "status" 409 (nat answer "status")
     else
-      setDisk id { d with snaps := (name, d.table) :: d.snaps, seq := d.seq + 1,
-                          history := (d.seq + 1, d.table) :: d.history }
+      setDisk id { d.append d.table with snaps := (name, d.table) :: d.snaps }
       expect "status" 201 (nat answer "status")
       expect "seq" (d.seq + 1) (nat (field answer "json") "seq")
   | "restore" =>
@@ -402,7 +421,7 @@ def run1 (step answer : Json) : M Unit := do
           | none => (d, d.seq)
         let restored := if st.faults.noRestoreStamp then { snap with nextIno := max snap.nextIno d.table.nextIno }
                         else Table.restoreFrom d.table snap (seq + 1)
-        setDisk id { d with table := restored, seq := seq + 1, history := (seq + 1, restored) :: d.history }
+        setDisk id ({ d with seq := seq }.append restored)
         expect "status" 200 (nat answer "status")
         expect "seq" (seq + 1) (nat (field answer "json") "seq")
   | "revoke" =>
@@ -425,7 +444,11 @@ def run1 (step answer : Json) : M Unit := do
       if head < d.acked || head > d.seq then
         problem s!"recovered head {head} is outside [acked {d.acked}, committed {d.seq}]"
       match d.history.lookup head with
-      | some t => setDisk id { d with table := t, seq := head, restarted := false }
+      | some t =>
+        let start := if st.faults.numbersReused then Numbers.reusing else Numbers.step
+        let numbers := start (INO_STEP - 1) d.numbers (.restart head)
+        setDisk id { d with table := { t with nextIno := numbers.next }, seq := head, restarted := false,
+                            numbers := numbers }
       | none => problem s!"no committed state at seq {head}"
     else expect "head_seq" d.seq head
   | "hello" =>
@@ -446,6 +469,8 @@ def run1 (step answer : Json) : M Unit := do
       expect "lease" lease (str answer "lease")
       expect "next_ino" d.table.nextIno (nat answer "next_ino")
       expect "head_seq" d.seq (nat answer "head_seq")
+      let opened := (Numbers.opened d.numbers (nat step "run")).getD (2 ^ 64 - 1)
+      expect "opened" [d.numbers.run, opened] [nat answer "run", nat answer "began"]
       if c.write then
         let hold := if beside then d.hold else {}
         setDisk id { d with hold := Hold.step hold (.join st.step), released := beside }
@@ -456,12 +481,16 @@ def run1 (step answer : Json) : M Unit := do
     if !c.write then expect "error" Errno.EROFS (nat answer "error")
     else
       let ops := ((field step "ops").getArr?.toOption.getD #[]).toList.filterMap parseOp
-      match ← commitOps c.disk ops (fromMount := true) with
+      match ← commitOps c.disk ops (mount := some conn) with
       | .error e => expect "error" e (nat answer "error")
       | .ok (seq, created) =>
         expect "seq" seq (nat answer "seq")
         expect "created" created (((field answer "created").getArr?.toOption.getD #[]).toList.map
           (fun j => j.getNat?.toOption.getD 0))
+        if ops.any (· matches .reserve ..) then
+          let given := (← getDisk c.disk).bind fun d => d.pools.head?.map fun (_, first, last) => [first, last]
+          expect "inos" (given.getD []) (((field answer "inos").getArr?.toOption.getD #[]).toList.map
+            (fun j => j.getNat?.toOption.getD 0))
         if (step.getObjValAs? Bool "durable").toOption.getD false then
           let some d ← getDisk c.disk | return
           setDisk c.disk { d with acked := seq }
@@ -485,7 +514,7 @@ def run1 (step answer : Json) : M Unit := do
         expect "error" Errno.EAGAIN (nat answer "error")
         setDisk c.disk { d with hold := Hold.step d.hold .ask, editor := c.mount, edited := ino }
         return
-      match ← commitOps c.disk ops (fromMount := true) with
+      match ← commitOps c.disk ops (mount := some conn) with
       | .error e => expect "error" e (nat answer "error")
       | .ok (seq, _) =>
         expect "seq" seq (nat answer "seq")
@@ -540,6 +569,7 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "ctime-only-version" => some { f with ctimeOnlyVersion := true }
       | "two-record-restore" => some { f with twoRecordRestore := true }
       | "labels-ignored" => some { f with labelsIgnored := true }
+      | "numbers-reused" => some { f with numbersReused := true }
       | "accessed-stamps" => some { f with accessedStamps := true }
       | "no-restore-stamp" => some { f with noRestoreStamp := true }
       | "no-if-version" => some { f with noIfVersion := true }

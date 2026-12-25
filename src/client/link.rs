@@ -17,11 +17,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How long `bye` waits for the server to close the connection.
+/// How long the mount waits for the server to close the connection after `bye`, or to finish saying why
+/// it closes one.
 const BYE_WAIT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_BACKOFF: Duration = Duration::from_millis(50);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// The least time an answer gets, when little is left until its deadline.
+const LEAST_WAIT: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// How long a request keeps retrying once the mount is going away.
 const CLOSING_RETRY: Duration = Duration::from_secs(15);
@@ -194,7 +197,6 @@ pub struct Welcome {
     /// The highest commit id the server applied for this mount.
     pub last_commit: u64,
     pub lease: Lease,
-    pub next_ino: Ino,
     pub opened: Opened,
     pub usage: Usage,
     /// The disk is immutable now.
@@ -202,13 +204,6 @@ pub struct Welcome {
     pub rules: Vec<String>,
     /// What the server said besides, such as why a writable mount got no write lease.
     pub warning: Option<String>,
-}
-
-/// The disk after the server's machine stopped before its latest commits were on its disk: the latest
-/// commit of this mount that it `kept`, and the first inode number that it gives out again.
-pub struct WentBack {
-    pub kept: u64,
-    pub next_ino: Ino,
 }
 
 pub struct Link {
@@ -220,8 +215,10 @@ pub struct Link {
     give_up_at: Option<Instant>,
     /// The latest seq of the disk that an answer to a commit of this mount showed.
     heard: u64,
+    /// The latest seq that any answer showed: what this mount may know of the disk.
+    known: u64,
     /// See `take_went_back`.
-    went_back: Option<WentBack>,
+    went_back: Option<u64>,
     /// One of the mount's extra connections, which only read (`Request::Reader`).
     reader: bool,
     /// The lease this mount works under. A reconnect asks for the whole lease back only while
@@ -313,6 +310,7 @@ impl Link {
             delegated: Vec::new(),
             give_up_at: None,
             heard: 0,
+            known: 0,
             went_back: None,
             reader: reader,
             lease: welcome.lease,
@@ -327,9 +325,10 @@ impl Link {
         })
     }
 
-    /// Once after the disk went back. Before the mount took this no commit goes out: it was made on
-    /// files that the server lost, whose numbers may be others' by now.
-    pub fn take_went_back(&mut self) -> Option<WentBack> {
+    /// Once after the disk went back, as the server's machine stopped before its latest commits were on
+    /// its disk: the latest commit of this mount that it kept. Before the mount took this no commit goes
+    /// out: it was made on a tree that is gone.
+    pub fn take_went_back(&mut self) -> Option<u64> {
         self.went_back.take()
     }
 
@@ -372,7 +371,7 @@ impl Link {
         let mut backoff = FIRST_BACKOFF;
         let mut reported = String::new();
         loop {
-            let error = match self.attempt(requests) {
+            let error = match self.attempt(requests, deadline) {
                 Ok(responses) => return Ok(responses),
                 Err(Failure::Stop(error)) => return Err(error),
                 Err(Failure::Retry(error)) => error,
@@ -494,13 +493,21 @@ impl Link {
             let _ = tcp.set_nonblocking(true);
             let peeked = tcp.peek(&mut [0]);
             let _ = tcp.set_nonblocking(false);
-            match peeked {
-                Ok(read) => read == 0,
-                Err(error) => error.kind() != ErrorKind::WouldBlock,
-            }
+
+            // The server says nothing unasked but why it ends the connection.
+            !peeked.is_err_and(|error| error.kind() == ErrorKind::WouldBlock)
         };
-        if self.stream.take_if(ended).is_some() {
-            eprintln!("byeol: connection to {} lost, retrying", self.target.server);
+        if let Some(mut stream) = self.stream.take_if(ended) {
+            let _ = stream.tcp().set_read_timeout(Some(BYE_WAIT));
+            let why = match read_answer(&mut stream) {
+                Ok(Response::Error { message, .. }) => message,
+                Ok(_) => "an answer that nothing asked for".to_string(),
+                Err(error) => format!("{error:#}"),
+            };
+            eprintln!(
+                "byeol: connection to {} lost, retrying: {why}",
+                self.target.server
+            );
         }
         if self.stream.is_some() {
             return true;
@@ -515,7 +522,12 @@ impl Link {
         true
     }
 
-    fn attempt(&mut self, requests: &[Request]) -> Result<Vec<Response>, Failure> {
+    /// One try of `call_many`.
+    fn attempt(
+        &mut self,
+        requests: &[Request],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Response>, Failure> {
         if self.stream.is_some() && self.renewal_due() {
             eprintln!(
                 "byeol: the token expires soon, reconnecting with the new one from the token file"
@@ -529,12 +541,14 @@ impl Link {
         if let [Request::CommitEach { id, ops, short, .. }] = requests
             && *id <= self.welcome.last_commit
         {
+            self.known = self.known.max(self.welcome.head_seq);
             self.stream = Some(stream);
             return Ok(vec![unknown(ops, short)]);
         }
         if let [Request::Commit { id, .. } | Request::Replace { id, .. }] = requests
             && *id <= self.welcome.last_commit
         {
+            self.known = self.known.max(self.welcome.head_seq);
             self.stream = Some(stream);
             self.stats
                 .commits_not_resent
@@ -558,12 +572,17 @@ impl Link {
             }]);
         }
         let started = Instant::now();
+        let left = deadline.map(|deadline| deadline.saturating_duration_since(started));
+        let wait = left.map_or(IO_TIMEOUT, |left| left.clamp(LEAST_WAIT, IO_TIMEOUT));
+        let _ = stream.tcp().set_read_timeout(Some(wait));
         let responses = exchange(&mut stream, requests).map_err(Failure::Retry)?;
         self.stats.round_trips.fetch_add(1, Ordering::Relaxed);
         self.stats
             .wait_micros
             .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.stream = Some(stream);
+        let shown = responses.iter().filter_map(shown_seq).max();
+        self.known = self.known.max(shown.unwrap_or(0));
 
         Ok(responses)
     }
@@ -608,7 +627,7 @@ impl Link {
             &mut stream,
             &self.target,
             &token,
-            Some(&self.welcome.identity),
+            Some((&self.welcome.identity, self.welcome.opened.run)),
             (resume_at, &self.delegated),
             self.reader,
             (mode, &self.rules),
@@ -629,21 +648,13 @@ impl Link {
         {
             self.lease = Lease::ReadOnly;
         }
-        self.welcome.last_commit = welcome.last_commit;
-        let opened = welcome.opened;
-        let known = self.seen().max(self.heard);
-        if opened.time_ns != self.welcome.opened.time_ns && opened.seq < known {
-            let before = self.went_back.take();
-            let (kept, next_ino) = before.map_or((u64::MAX, Ino::MAX), |before| {
-                (before.kept, before.next_ino)
-            });
-            self.went_back = Some(WentBack {
-                kept: kept.min(welcome.last_commit),
-                next_ino: next_ino.min(opened.next_ino),
-            });
-            self.heard = 0;
+        (self.welcome.last_commit, self.welcome.head_seq) = (welcome.last_commit, welcome.head_seq);
+        if welcome.opened.seq < self.seen().max(self.known) {
+            let kept = self.went_back.unwrap_or(u64::MAX);
+            self.went_back = Some(kept.min(welcome.last_commit));
+            (self.heard, self.known) = (0, 0);
         }
-        self.welcome.opened = opened;
+        self.welcome.opened = welcome.opened;
         self.renew_at = self.target.renew_at(&token);
         self.token = token;
         self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -1004,8 +1015,20 @@ pub fn watch(target: &Target, closing: &AtomicBool, notified: impl Fn(u64, bool)
     }
 }
 
+/// The seq of the disk that an answer shows.
+fn shown_seq(answer: &Response) -> Option<u64> {
+    match answer {
+        Response::Committed { seq, .. } | Response::CommittedEach { seq, .. } => Some(*seq),
+        Response::Listed { head_seq, .. }
+        | Response::Lock { head_seq, .. }
+        | Response::Nodes { head_seq, .. }
+        | Response::Pulled { head_seq, .. }
+        | Response::Tree { head_seq, .. } => Some(*head_seq),
+        _ => None,
+    }
+}
+
 /// Writes every request, then reads one answer for each. The server answers frames in order.
-/// An `EKEYEXPIRED` error ends the connection: the server closes it when the token expires.
 fn exchange(stream: &mut Box<dyn Stream>, requests: &[Request]) -> anyhow::Result<Vec<Response>> {
     if let [request] = requests {
         write_frame(stream, request)?;
@@ -1020,25 +1043,32 @@ fn exchange(stream: &mut Box<dyn Stream>, requests: &[Request]) -> anyhow::Resul
 
     let mut responses = Vec::with_capacity(requests.len());
     for _ in requests {
-        match read_response(stream)? {
-            Response::Error {
-                code: libc::EKEYEXPIRED,
-                message,
-            } => bail!("the server closed the connection: {message}"),
-            response => responses.push(response),
-        }
+        responses.push(read_answer(stream)?);
     }
 
     Ok(responses)
 }
 
+/// Reads one answer. An `EKEYEXPIRED` error ends the connection: the server closes it when the token
+/// expires.
+fn read_answer(stream: &mut Box<dyn Stream>) -> anyhow::Result<Response> {
+    match read_response(stream)? {
+        Response::Error {
+            code: libc::EKEYEXPIRED,
+            message,
+        } => bail!("the server closed the connection: {message}"),
+        response => Ok(response),
+    }
+}
+
 /// Says `Hello`, or `Reader` with `reader`. `resume_at` asks for the whole lease, or the delegations in `delegated`,
-/// back after a lost connection. `mode` is how it asks to write, `rules` what the mount keeps to.
+/// back after a lost connection. `mode` is how it asks to write, `rules` what the mount keeps to and
+/// `known` the identity and the run of the disk that it knows.
 fn hello(
     stream: &mut Box<dyn Stream>,
     target: &Target,
     token: &str,
-    identity: Option<&str>,
+    known: Option<(&str, Ino)>,
     (resume_at, delegated): (Option<u64>, &[Ino]),
     reader: bool,
     (mode, rules): (WriteMode, &[String]),
@@ -1047,16 +1077,17 @@ fn hello(
         true => Request::Reader {
             token: token.to_string(),
             client_id: target.client_id.clone(),
-            identity: identity.map(str::to_string),
+            identity: known.map(|(identity, _)| identity.to_string()),
         },
         false => Request::Hello {
             token: token.to_string(),
             client_id: target.client_id.clone(),
-            identity: identity.map(str::to_string),
+            identity: known.map(|(identity, _)| identity.to_string()),
             resume_at: resume_at,
             delegated: delegated.to_vec(),
             mode: mode,
             rules: rules.to_vec(),
+            run: known.map_or(0, |(_, run)| run),
         },
     };
     write_frame(stream, &Greeting::new(&request))?;
@@ -1069,20 +1100,19 @@ fn hello(
             disk,
             identity,
             lease,
-            next_ino,
             head_seq,
             last_commit,
             opened,
             usage,
             frozen,
             rules,
+            ..
         } => Ok(Welcome {
             disk: disk,
             head_seq: head_seq,
             identity: identity,
             last_commit: last_commit,
             lease: lease,
-            next_ino: next_ino,
             opened: opened,
             usage: usage,
             frozen: frozen,

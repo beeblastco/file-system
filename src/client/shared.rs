@@ -14,10 +14,11 @@
 //! named at once (`note_refusals`). Meanwhile the table does not work ahead, and `mend` loads it from
 //! the server once the queue is empty.
 
-use crate::client::link::{Link, Stats, Target, WentBack};
+use crate::client::link::{Link, Stats, Target};
 use crate::client::record::Record;
 use crate::client::table::{
-    Change, Errno, Found, Item, Left, NOT_LISTED, NewInode, Stale, Table, Xattrs, now_ns,
+    Change, Errno, Found, Item, Left, NO_NUMBERS, NOT_LISTED, NewInode, Stale, Table, Xattrs,
+    now_ns,
 };
 use crate::proto::{
     Attr, FileLock, HOLD, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_EACH_OPS, MAX_READ_BYTES, Node,
@@ -32,7 +33,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Chunks one read-ahead exchange brings, so reads that miss meanwhile wait for little.
@@ -73,6 +74,8 @@ const UNLOCK_ALL: FileLock = FileLock {
     typ: libc::F_UNLCK,
     pid: 0,
 };
+/// With fewer inode numbers than this left the mount asks for more, before it runs out.
+const FEW_NUMBERS: u64 = 1 << 14;
 /// The first and the longest wait before a change that waits for another mount to give up a
 /// delegation is sent again, and when the caller gets EAGAIN instead.
 const RECALL_FIRST_NAP: Duration = Duration::from_millis(1);
@@ -207,6 +210,8 @@ struct Backlog {
     send_again: Option<Instant>,
     /// Commit ids count up from 1 for one mount.
     next_id: u64,
+    /// Until when a commit is tried while the server is away. None: until it is back.
+    until: Option<Instant>,
     /// The files that were dropped and not told yet, and why the first one was.
     refused: Vec<String>,
     refused_why: Errno,
@@ -373,6 +378,7 @@ impl Shared {
                 ahead_after: false,
                 short: HashSet::new(),
                 next_id: 1,
+                until: None,
                 refused: Vec::new(),
                 refused_why: 0,
                 cause: 0,
@@ -451,7 +457,7 @@ impl Shared {
         new: &NewInode,
         exclusive: bool,
     ) -> Result<Found, Errno> {
-        let local = |table: &Table| table.may_create(parent);
+        let local = |table: &Table| table.owns(parent) && table.numbered().is_ok();
         let ahead = |table: &mut Table| table.create(parent, name, new, None);
         let mut backlog = match self.turn(&[(parent, name)], local, ahead) {
             Ok(backlog) => backlog,
@@ -1268,6 +1274,7 @@ impl Shared {
     ) -> Result<(), Errno> {
         let local = |table: &Table| table.owns(parent) && table.owns(new_parent);
         let ahead = |table: &mut Table| {
+            whiteout.map_or(Ok(()), |_| table.numbered())?;
             table.rename(parent, name, new_parent, new_name, no_replace, true)?;
             if let Some(new) = whiteout {
                 let found = table.create(parent, name, new, None)?;
@@ -1478,6 +1485,9 @@ impl Shared {
                 let there = lock(&self.link).reach();
                 if there {
                     self.pull(&mut lock(&self.backlog), false);
+                }
+                if there && self.works_ahead() {
+                    let _ = self.ask_numbers(FEW_NUMBERS);
                 }
                 pulled = Instant::now();
             }
@@ -1966,18 +1976,17 @@ impl Shared {
     }
 
     /// The server's machine stopped before its latest commits were on its disk. What it had confirmed
-    /// to this mount is named, and an fsync of it fails. What the mount kept back was made on a tree
-    /// that is gone: it loses its place.
-    fn go_back(&self, backlog: &mut Backlog, back: WentBack) {
-        self.name_forgotten(back.kept);
-        if !self.read_only() {
-            return self.lose_lease(backlog, Some(back.next_ino));
+    /// to this mount, after commit `kept`, is named, and an fsync of it fails. What the mount kept back
+    /// was made on a tree that is gone: it loses its place.
+    fn go_back(&self, backlog: &mut Backlog, kept: u64) {
+        self.name_forgotten(kept);
+        match self.read_only() {
+            true => self.reload_soon(),
+            false => self.lose_lease(
+                backlog,
+                "the server's machine stopped and lost its latest commits",
+            ),
         }
-        let mut table = self.table();
-        let gone = table.numbered_from(back.next_ino);
-        table.disown(&gone);
-        drop(table);
-        self.reload_soon();
     }
 
     /// Names what the commits of this mount after commit `kept` changed, which the server confirmed
@@ -2036,14 +2045,14 @@ impl Shared {
     }
 
     /// Acts on the lease the server says this mount has. The caller holds the backlog.
-    fn follow_lease(&self, backlog: &mut Backlog, lease: Lease, recall: bool, next_ino: Ino) {
+    fn follow_lease(&self, backlog: &mut Backlog, lease: Lease, recall: bool) {
         let mine = lock(&self.link).lease();
         match (mine, lease) {
             (Lease::Whole | Lease::Shared, Lease::Whole) if recall => self.share(backlog),
             (Lease::Shared | Lease::Whole, Lease::Whole)
                 if !self.works_ahead() && self.stands(backlog) =>
             {
-                self.work_ahead(backlog, next_ino);
+                self.work_ahead(backlog);
             }
             _ => {}
         }
@@ -2134,17 +2143,16 @@ impl Shared {
     fn lose_if_ended(&self, backlog: &mut Backlog) {
         let holds = backlog.has_unshipped() || self.table().has_unshipped();
         if holds && !self.read_only() && self.shown.1.ended().is_some() {
-            self.lose_lease(backlog, None);
+            self.lose_lease(backlog, "another writer took over");
         }
     }
 
     /// The server no longer counts this mount as the writer it thinks it is: it was silent for
-    /// too long while someone else wanted to write, or the server restarted, or lost its latest commits
-    /// and gives out inode numbers from `gone_from` on again. What it kept back
-    /// was made on a tree that others have changed since, so it is dropped, listed in the log,
-    /// and the mount turns read-only; fsync and the close of a file it dropped say EIO. A mount
-    /// that kept nothing back just joins again.
-    fn lose_lease(&self, backlog: &mut Backlog, gone_from: Option<Ino>) {
+    /// too long while someone else wanted to write, or the server restarted, or lost its latest commits,
+    /// as `why` says. What it kept back was made on a tree that others have changed since, so it is
+    /// dropped, listed in the log, and the mount turns read-only; fsync and the close of a file it
+    /// dropped say EIO. A mount that kept nothing back just joins again.
+    fn lose_lease(&self, backlog: &mut Backlog, why: &str) {
         self.take_refused(backlog);
         let lost: Vec<String> = {
             let mut table = self.table();
@@ -2167,8 +2175,7 @@ impl Shared {
                 Item::Meta(Op::Create { ino, .. }, _) => Some(*ino),
                 _ => None,
             });
-            let gone = gone_from.map(|first| table.numbered_from(first));
-            let made: Vec<Ino> = made.chain(gone.into_iter().flatten()).collect();
+            let made: Vec<Ino> = made.collect();
             table.disown(&made);
             table.mend();
             for item in &backlog.items {
@@ -2187,10 +2194,7 @@ impl Shared {
         self.tell_refused(backlog);
         self.in_flight_bytes.store(0, Ordering::Relaxed);
         let ended = self.shown.1.ended();
-        let why = ended.unwrap_or_else(|| match gone_from {
-            Some(_) => "the server's machine stopped and lost its latest commits".to_string(),
-            None => "another writer took over".to_string(),
-        });
+        let why = ended.unwrap_or_else(|| why.to_string());
         let mut link = lock(&self.link);
         link.set_delegated(Vec::new());
         link.rejoin();
@@ -2300,7 +2304,6 @@ impl Shared {
             head_seq,
             lease,
             recall,
-            next_ino,
             changes,
             flush,
             recalled,
@@ -2315,8 +2318,6 @@ impl Shared {
             self.lose_if_ended(backlog);
             if self.shown.1.replaced() {
                 self.end(backlog);
-            } else if self.shown.1.ended().is_some() && self.record.get().is_none() {
-                leave_foreground();
             }
             return restored;
         };
@@ -2334,7 +2335,7 @@ impl Shared {
             );
         if lost {
             drop(link);
-            self.lose_lease(backlog, None);
+            self.lose_lease(backlog, "another writer took over");
             self.checked.fetch_max(check, Ordering::SeqCst);
             return restored;
         }
@@ -2367,7 +2368,7 @@ impl Shared {
         }
         self.hold(held);
         if !release && !frozen {
-            self.follow_lease(backlog, lease, recall, next_ino);
+            self.follow_lease(backlog, lease, recall);
         }
         if let Some(flush) = flush.filter(|flush| *flush > backlog.flushed)
             && !self.read_only()
@@ -2494,8 +2495,12 @@ impl Shared {
             Some(restored) => {
                 let (stale, mut replaced) = self.table().restore(nodes, restored.time_ns);
                 self.drop_replaced(backlog, &mut replaced);
+                let mending = match backlog.mending {
+                    true => ", while refused changes were sorted out",
+                    false => "",
+                };
                 eprintln!(
-                    "byeol: the disk was restored at seq {}: {} files replaced",
+                    "byeol: the disk was restored at seq {}{mending}: {} files replaced",
                     restored.seq,
                     replaced.len()
                 );
@@ -2803,6 +2808,9 @@ impl Shared {
                     _,
                 ) => table.note_refused(*ino, code, Left::Short),
                 Item::Meta(Op::Create { ino, parent, .. }, _) => {
+                    if *raw == libc::EINVAL {
+                        table.drop_numbers();
+                    }
                     let left = match *raw {
                         UNKNOWN => Left::Whole,
                         _ => Left::Gone,
@@ -2979,9 +2987,12 @@ impl Shared {
                     durable: durable && last,
                 },
             };
+            if backlog.mending && crate::server::standing_fault("slow-mend") {
+                std::thread::sleep(Duration::from_millis(500));
+            }
             let reconnects = self.stats.reconnects.load(Ordering::Relaxed);
             let mut each = None;
-            let result = self.exchange_each(&request, None, &mut each);
+            let result = self.exchange_each(&request, backlog.until, &mut each);
             let (Request::Commit { ops, .. } | Request::CommitEach { ops, .. }) = request else {
                 break;
             };
@@ -3007,6 +3018,10 @@ impl Shared {
                     backlog.built = Some(Built { ops: ops, ..built });
                     if code == libc::ESTALE {
                         if self.pull(backlog, false) {
+                            continue;
+                        }
+                        // The disk was restored: what is left goes on from there.
+                        if backlog.mending && backlog.built.is_some() && self.reload(backlog) {
                             continue;
                         }
                         // It lost its place, held nothing that is lost with that, and joined again.
@@ -3240,12 +3255,33 @@ impl Shared {
         self.closing.load(Ordering::Relaxed)
     }
 
+    /// Has the server set inode numbers aside when fewer than `least` are left. Everything that is sent
+    /// waits meanwhile, so a server that is away has `READ_TIMEOUT`.
+    pub fn ask_numbers(&self, least: u64) -> Result<(), Errno> {
+        let enough = || self.table().numbers_left() >= least;
+        if enough() {
+            return Ok(());
+        }
+        let mut backlog = lock(&self.backlog);
+        if enough() {
+            return Ok(());
+        }
+        self.gather(&mut backlog);
+
+        backlog.until = Some(Instant::now() + READ_TIMEOUT);
+        let asked = self.settle(&mut backlog, vec![Op::Numbers]);
+        backlog.until = None;
+
+        asked.map(drop)
+    }
+
     /// Decides who makes a change of `names`, once their directories are listed. Under
     /// the whole lease, and in shared mode where `local` says the change stays inside this
     /// mount's delegations, the table does, with `ahead`, and Err holds the result. Otherwise
     /// Ok holds the backlog, with everything kept back in it: the caller sends the change to
     /// the server under it, after or with that, so the server sees the changes of this mount
-    /// in the order they were made. A directory `ahead` stops at is listed and it runs again.
+    /// in the order they were made. A directory `ahead` stops at is listed and it runs again, as it does
+    /// once there are inode numbers for what it makes.
     fn turn<T>(
         &self,
         names: &[(Ino, &[u8])],
@@ -3287,8 +3323,13 @@ impl Shared {
                     done
                 }
             };
-            if done.as_ref().err() != Some(&NOT_LISTED) {
-                return Err(done);
+            match done {
+                Err(NOT_LISTED) => {}
+                Err(NO_NUMBERS) => {
+                    self.ask_numbers(1).map_err(Err)?;
+                    continue;
+                }
+                done => return Err(done),
             }
             let lacking = self.table().lacking();
             self.list(lacking.ok_or(Err(libc::EIO))?).map_err(Err)?;
@@ -3298,12 +3339,12 @@ impl Shared {
     /// Goes back to working ahead of the server: the other writers left and the server gave
     /// this mount the whole lease, in the answer that brought its table up to date, or what stopped it
     /// under the whole lease is over. The whole lease takes the place of its delegations.
-    fn work_ahead(&self, backlog: &mut Backlog, next_ino: Ino) {
+    fn work_ahead(&self, backlog: &mut Backlog) {
         {
             let mut table = self.table();
-            table.raise_next_ino(next_ino);
             table.set_shared(false);
-            table.forget_delegations();
+            let held = table.delegations();
+            table.undelegate(&held);
         }
         backlog.releasing.clear();
         let mut link = lock(&self.link);
@@ -3329,7 +3370,11 @@ fn held_bytes(op: &Op) -> usize {
             name.len() + new_name.len()
         }
         Op::SetXattr { name, value, .. } => name.len() + value.len(),
-        Op::Accessed { .. } | Op::SetAttr { .. } | Op::Append { .. } | Op::Write { .. } => 0,
+        Op::Accessed { .. }
+        | Op::SetAttr { .. }
+        | Op::Append { .. }
+        | Op::Write { .. }
+        | Op::Numbers => 0,
     }
 }
 
@@ -3355,7 +3400,11 @@ fn named_ino(op: &Op) -> Option<Ino> {
         | Op::Append { ino, .. }
         | Op::SetXattr { ino, .. }
         | Op::RemoveXattr { ino, .. } => Some(*ino),
-        Op::Create { .. } | Op::Rename { .. } | Op::Exchange { .. } | Op::Unlink { .. } => None,
+        Op::Create { .. }
+        | Op::Rename { .. }
+        | Op::Exchange { .. }
+        | Op::Unlink { .. }
+        | Op::Numbers => None,
     }
 }
 
@@ -3387,14 +3436,6 @@ pub fn fetch_nodes(
     let (head_seq, restored) = first?;
 
     Some((head_seq, restored, nodes))
-}
-
-/// Has this process unmount and end as Ctrl-C does, for `byeol mount` in the foreground.
-fn leave_foreground() {
-    static LEAVING: Once = Once::new();
-    LEAVING.call_once(|| unsafe {
-        libc::kill(libc::getpid(), libc::SIGTERM);
-    });
 }
 
 /// The first `TOLD_LINES` of `files`, a line each, and how many more there are.
@@ -3512,9 +3553,8 @@ mod tests {
 
     /// How the server of a test finds its disk.
     const FIRST: Opened = Opened {
-        next_ino: 2,
-        seq: 0,
-        time_ns: 1,
+        run: 1,
+        seq: u64::MAX,
     };
 
     const USAGE: Usage = Usage {
@@ -3615,7 +3655,6 @@ mod tests {
             head_seq: head_seq,
             lease: lease,
             recall: false,
-            next_ino: 2,
             changes: changes,
             flush: None,
             held: Vec::new(),
@@ -3732,7 +3771,8 @@ mod tests {
         };
         let (stats, closing) = (Arc::new(Stats::default()), Arc::new(AtomicBool::new(false)));
         let link = Link::connect(target, stats.clone(), closing.clone(), false).unwrap();
-        let table = Table::load(vec![root()], 2, cache.join("cache"), false).unwrap();
+        let mut table = Table::load(vec![root()], cache.join("cache"), false).unwrap();
+        table.delegate(&[], Some((2, 1 << 20)));
         let (notices, _stale) = std::sync::mpsc::channel();
         Shared::new(
             table,
@@ -3899,11 +3939,11 @@ mod tests {
         let server = serving(move |joined, request| {
             let opened = match joined {
                 0 => FIRST,
-                _ => Opened {
-                    next_ino: 2 + kept as u64,
+                1 => Opened {
+                    run: 2,
                     seq: kept as u64,
-                    time_ns: 2,
                 },
+                _ => Opened { run: 2, ..FIRST },
             };
             Some(match &request {
                 Request::Hello { .. } if joined == 1 => {
@@ -3948,6 +3988,44 @@ mod tests {
         names_what_the_server_lost(1, 1, true);
     }
 
+    /// The answer to a commit was lost, and the server said after the break that it has it. Then its machine
+    /// lost power, before it said anything else.
+    #[test]
+    fn f3_a_commit_the_server_only_named_can_be_lost_too() {
+        let mut files = Files::default();
+        let server = serving(move |joined, request| {
+            let opened = match joined {
+                0 | 1 => FIRST,
+                _ => Opened { run: 2, seq: 0 },
+            };
+            Some(match &request {
+                Request::Hello { .. } if joined < 2 => files.say(&request, joined as u64, opened),
+                Request::Hello { .. } => {
+                    if joined == 2 {
+                        files = Files::default();
+                    }
+                    files.say(&request, 0, opened)
+                }
+                Request::Commit { ops, .. } if joined == 0 => {
+                    files.commit(ops);
+                    return None;
+                }
+                Request::Bye => return None,
+                _ if joined < 2 => return None,
+                Request::Commit { ops, .. } => files.commit(ops),
+                request => files.say(request, 0, opened),
+            })
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let shared = mounted(cache.path(), server);
+        write(&shared, b"one", b"bytes");
+        for _ in 0..3 {
+            let _ = shared.ship(false);
+            shared.pull(&mut lock(&shared.backlog), false);
+        }
+        assert!(lock(&shared.not_saved).0.contains(&"/one".to_string()));
+    }
+
     /// Other mounts brought the disk past where this one last saw it before it came back, and the
     /// server knows nothing of it any more.
     #[test]
@@ -3968,9 +4046,8 @@ mod tests {
                 told.send(()).unwrap();
             }
             let opened = Opened {
-                next_ino: 2,
+                run: joined as u64,
                 seq: 7 * joined as u64,
-                time_ns: joined as i64,
             };
             match request {
                 Request::Bye => None,
@@ -4031,6 +4108,193 @@ mod tests {
         shared.reload_soon();
         shared.pull(&mut lock(&shared.backlog), false);
         assert_eq!(files.lock().unwrap().read(b"file"), Some(&b"bytes"[..]));
+    }
+
+    /// The server goes away while the mount has changes to send and no inode number left. Who asks for some
+    /// gives up in time, and the queue is free again with everything in it.
+    #[test]
+    fn numbers_from_a_server_that_is_away_hold_nothing_up() {
+        let files = Files::default();
+        let server = serving(move |joined, request| match request {
+            Request::Hello { .. } if joined == 0 => Some(files.say(&request, 0, FIRST)),
+            _ => None,
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let shared = Arc::new(mounted(cache.path(), server));
+        write(&shared, b"file", b"bytes");
+        shared.table().drop_numbers();
+        let (told, asked) = std::sync::mpsc::channel();
+        let asks = shared.clone();
+        std::thread::spawn(move || told.send(asks.ask_numbers(1)));
+        assert_eq!(
+            asked.recv_timeout(READ_TIMEOUT + Duration::from_secs(15)),
+            Ok(Err(libc::EIO))
+        );
+        assert!(lock(&shared.backlog).has_unshipped());
+    }
+
+    /// A server that keeps the connection open and says nothing gets no longer than the caller has.
+    #[test]
+    fn a_silent_server_is_left_at_the_deadline() {
+        let files = Files::default();
+        let server = serving(move |joined, request| match request {
+            Request::Hello { .. } if joined == 0 => Some(files.say(&request, 0, FIRST)),
+            _ => {
+                std::thread::sleep(Duration::from_secs(20));
+                None
+            }
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let shared = mounted(cache.path(), server);
+        let started = Instant::now();
+        let deadline = Some(started + Duration::from_secs(2));
+        assert!(lock(&shared.link).call(&Request::Bye, deadline).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A mount that shares the disk has a directory of its own and no inode number left. A rename that
+    /// leaves a whiteout behind gets some, like any other call that makes a file.
+    #[test]
+    fn m1_a_whiteout_needs_no_numbers_at_hand() {
+        let mut files = Files::default();
+        let server = serving(move |_, request| {
+            Some(match &request {
+                Request::Commit { ops, .. } => {
+                    let mut answer = files.commit(ops);
+                    if let Response::Committed { inos, .. } = &mut answer {
+                        *inos = ops.contains(&Op::Numbers).then_some((1 << 30, 1 << 31));
+                    }
+                    answer
+                }
+                Request::Bye => return None,
+                request => files.say(request, 0, FIRST),
+            })
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let shared = mounted(cache.path(), server);
+        write(&shared, b"file", b"");
+        shared.table().set_shared(true);
+        shared.works_ahead.store(false, Ordering::Relaxed);
+        shared.table().delegate(&[ROOT_INO], Some((9, 9)));
+        let whiteout = NewInode {
+            gid: 0,
+            kind: Kind::Whiteout,
+            mode: 0,
+            mtime_ns: now_ns(),
+            target: None,
+            uid: 0,
+        };
+        let (told, renamed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let names = ((ROOT_INO, &b"file"[..]), (ROOT_INO, &b"moved"[..]));
+            let _ = told.send(shared.rename(names.0, names.1, false, Some(&whiteout)));
+        });
+        assert_eq!(renamed.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+    }
+
+    /// What a listing showed counts as seen, also when no pull told of it yet: a server that lost it
+    /// gets nothing that was made on it.
+    #[test]
+    fn f2_what_a_listing_showed_can_be_lost_too() {
+        let files = Files {
+            seq: 1,
+            ..Files::default()
+        };
+        let (told, commits) = std::sync::mpsc::channel();
+        let server = serving(move |joined, request| {
+            let opened = Opened {
+                run: joined as u64,
+                seq: 0,
+            };
+            match request {
+                Request::Bye => None,
+                Request::Usage if joined == 0 => None,
+                Request::Commit { .. } => {
+                    told.send(()).unwrap();
+                    Some(refuse(libc::EPROTO))
+                }
+                request => Some(files.say(&request, 0, opened)),
+            }
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let shared = mounted(cache.path(), server);
+        {
+            let mut link = lock(&shared.link);
+            link.saw(0);
+            assert_eq!(fetch_nodes(&mut link, &[(ROOT_INO, true)]).unwrap().0, 1);
+            link.call(&Request::Usage, None).unwrap();
+        }
+        write(&shared, b"file", b"");
+        let _ = shared.ship(false);
+        assert_eq!(commits.try_iter().count(), 0);
+    }
+
+    /// A server that said something unasked before it went away, as a TLS server does, is away too.
+    #[test]
+    fn f5_a_connection_with_unread_bytes_is_over() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            read_frame::<(u32, u32, Request, String)>(&mut &stream).unwrap();
+            let hello = Request::Hello {
+                token: String::new(),
+                client_id: String::new(),
+                identity: None,
+                resume_at: None,
+                delegated: Vec::new(),
+                mode: crate::proto::WriteMode::Auto,
+                rules: Vec::new(),
+                run: 0,
+            };
+            let welcome = Files::default().say(&hello, 0, FIRST);
+            write_frame(&mut &stream, &welcome).unwrap();
+            write_frame(&mut &stream, &refuse(libc::EKEYEXPIRED)).unwrap();
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let shared = mounted(cache.path(), address);
+        server.join().unwrap();
+        assert!(!lock(&shared.link).reach());
+    }
+
+    /// The disk is restored while a mount sorts out its queue: what is left of the queue goes on from
+    /// the restored disk, and the mount works ahead again.
+    #[test]
+    fn f3_a_restore_while_mending_does_not_hold_the_queue_for_good() {
+        let mut files = Files::default();
+        let server = serving(move |_, request| {
+            Some(match &request {
+                Request::Commit { .. } if files.seq < 7 => refuse(libc::EDQUOT),
+                Request::CommitEach { seen, .. } if *seen < 7 => {
+                    files.seq = 7;
+                    refuse(libc::ESTALE)
+                }
+                Request::CommitEach { ops, .. } => {
+                    files.commit(ops);
+                    taken(files.seq)
+                }
+                Request::Commit { ops, .. } => files.commit(ops),
+                Request::Pull { since, .. } if *since < 7 => pulled(7, Lease::Whole, None),
+                Request::Nodes { .. } => {
+                    let mut answer = files.say(&request, 0, FIRST);
+                    if let Response::Nodes { restored, .. } = &mut answer {
+                        *restored = Some(Restored { seq: 7, time_ns: 7 });
+                    }
+                    answer
+                }
+                Request::Bye => return None,
+                request => files.say(request, 0, FIRST),
+            })
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let shared = mounted(cache.path(), server);
+        write(&shared, b"file", b"bytes");
+        for _ in 0..3 {
+            let _ = shared.ship(false);
+            shared.pull(&mut lock(&shared.backlog), false);
+        }
+        assert!(!lock(&shared.backlog).has_unshipped());
+        assert!(shared.works_ahead() && !shared.read_only());
     }
 
     /// A pull that comes before the queue is sent leaves the queue the seq it was made at, by which the

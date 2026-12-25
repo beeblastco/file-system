@@ -70,8 +70,7 @@ pub fn open(
         "file" => {
             std::fs::create_dir_all(parsed.path())?;
             let root = std::fs::canonicalize(parsed.path())?;
-            let local = LocalFileSystem::new_with_prefix(&root)?.with_automatic_cleanup(true);
-            return Ok((Arc::new(local), Some(root)));
+            return Ok((Arc::new(folder(&root)?), Some(root)));
         }
         "gs" => Arc::new(
             GoogleCloudStorageBuilder::from_env()
@@ -95,6 +94,13 @@ pub fn open(
     };
 
     Ok((store, None))
+}
+
+/// The store in directory `root`. What it answers to have written is on stable storage.
+pub fn folder(root: &std::path::Path) -> object_store::Result<LocalFileSystem> {
+    let store = LocalFileSystem::new_with_prefix(root)?;
+
+    Ok(store.with_automatic_cleanup(true).with_fsync(true))
 }
 
 pub fn owner(disk: &str) -> Path {
@@ -145,4 +151,18 @@ pub fn snaps(disk: &str) -> Path {
 /// The number a checkpoint or segment object is named after.
 pub fn tail_number(path: &Path) -> Option<u64> {
     path.filename()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A power loss may take nothing back that a `file://` store answered to have, or a disk is left with an
+    /// empty checkpoint and does not open.
+    #[test]
+    fn a_folder_syncs_what_it_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, _) = open(&format!("file://{}", root.path().display()), None).unwrap();
+        assert!(format!("{store:?}").contains("fsync: true"), "{store:?}");
+    }
 }

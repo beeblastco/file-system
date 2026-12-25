@@ -1,7 +1,7 @@
 """Makes damaged copies of recorded traces, one damage per copy, for the replay controls.
 
 Each damage changes one answer the real server gave: a status, a file's content, a version, a
-created inode number or an errno. The replay must disagree with every copy.
+created inode number, where a run began or an errno. The replay must disagree with every copy.
 """
 
 import json
@@ -38,6 +38,10 @@ def damages(lines):
          lambda a: a.__setitem__("version", bump(a["version"]))),
         ("created", lambda l: isinstance(l["answer"], dict) and l["answer"].get("created"),
          lambda a: a["created"].__setitem__(0, a["created"][0] + 1)),
+        ("inos", lambda l: isinstance(l["answer"], dict) and l["answer"].get("inos"),
+         lambda a: a["inos"].__setitem__(1, a["inos"][1] + 1)),
+        ("began", lambda l: isinstance(l["answer"], dict) and l["answer"].get("began"),
+         lambda a: a.__setitem__("began", a["began"] - 1)),
         ("errno", lambda l: isinstance(l["answer"], dict) and isinstance(l["answer"].get("error"), int),
          lambda a: a.__setitem__("error", a["error"] + 1)),
         ("held", lambda l: l["do"]["op"] == "pull" and l["answer"]["held"],

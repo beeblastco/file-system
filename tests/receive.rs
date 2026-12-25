@@ -46,6 +46,7 @@ fn reader(server: &Harness, disk: &str, client_id: &str) -> TcpStream {
         delegated: Vec::new(),
         mode: byeol::proto::WriteMode::Auto,
         rules: Vec::new(),
+        run: 0,
     };
     write_frame(&mut stream, &Greeting::new(&hello)).unwrap();
     let welcome = read_frame::<Response>(&mut stream).unwrap();
@@ -554,5 +555,6 @@ fn a_commit_of_tiny_operations_is_charged_what_it_takes() {
         let name = format!("{n:0>255}");
         create(ROOT_INO, &name, n + 100, Kind::File)
     });
+    mount.numbers();
     mount.commit(names.collect(), true);
 }

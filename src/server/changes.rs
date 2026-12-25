@@ -225,7 +225,7 @@ impl Entry {
                 self.touched.extend(named(parent, name));
                 self.gone.extend(gone(table, *parent, name));
             }
-            LogOp::Change(Op::Write { .. } | Op::Append { .. }) => {}
+            LogOp::Change(Op::Write { .. } | Op::Append { .. } | Op::Numbers) => {}
             LogOp::Write {
                 ino, offset, len, ..
             } => {

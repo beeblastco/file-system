@@ -4,8 +4,8 @@
 pub mod s3;
 
 use byeol::proto::{
-    Audience, Changed, Claims, Greeting, Ino, Kind, Lease, Node, Op, Request, Response, mint_token,
-    read_frame, unix_now, write_frame,
+    Audience, Changed, Claims, Greeting, Ino, Kind, Lease, Node, Op, Opened, Request, Response,
+    mint_token, read_frame, unix_now, write_frame,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,6 +25,7 @@ pub struct Client {
     pub next_ino: Ino,
     pub head_seq: u64,
     pub last_commit: u64,
+    pub opened: Opened,
     stream: TcpStream,
 }
 
@@ -40,7 +41,8 @@ pub struct Harness {
     admin: String,
     child: Child,
     env: Vec<(String, String)>,
-    extra: Vec<String>,
+    /// The flags of the next start.
+    pub extra: Vec<String>,
     mounts: String,
     _scratch: tempfile::TempDir,
 }
@@ -51,6 +53,7 @@ impl Client {
     }
 
     /// Commits with the next commit id.
+    #[track_caller]
     pub fn commit(&mut self, ops: Vec<Op>, durable: bool) -> u64 {
         self.last_commit += 1;
 
@@ -58,6 +61,7 @@ impl Client {
     }
 
     /// Commits with a chosen commit id, to act out a resend.
+    #[track_caller]
     pub fn commit_as(&mut self, id: u64, ops: Vec<Op>, durable: bool) -> u64 {
         match self.request(&Request::Commit {
             id: id,
@@ -81,6 +85,33 @@ impl Client {
         }) {
             Response::Committed { created, .. } => created[0],
             other => panic!("commit refused: {other:?}"),
+        }
+    }
+
+    /// Has the server set inode numbers aside, and returns the range. Waits for the next mark.
+    pub fn numbers(&mut self) -> (Ino, Ino) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        self.last_commit += 1;
+        loop {
+            match self.request(&Request::Commit {
+                id: self.last_commit,
+                seen: self.head_seq,
+                ops: vec![Op::Numbers],
+                durable: false,
+            }) {
+                Response::Committed {
+                    seq,
+                    inos: Some(range),
+                    ..
+                } => {
+                    self.head_seq = seq;
+                    return range;
+                }
+                Response::Error {
+                    code: libc::EAGAIN, ..
+                } if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                other => panic!("{other:?}"),
+            }
         }
     }
 
@@ -297,6 +328,17 @@ impl Harness {
         client_id: &str,
         resume_at: Option<u64>,
     ) -> Result<Client, i32> {
+        self.connect_after(token, client_id, resume_at, 0)
+    }
+
+    /// `connect_at` for a mount that last heard of `run`.
+    pub fn connect_after(
+        &self,
+        token: &str,
+        client_id: &str,
+        resume_at: Option<u64>,
+        run: Ino,
+    ) -> Result<Client, i32> {
         let mut stream = self.raw();
         write_frame(
             &mut stream,
@@ -308,6 +350,7 @@ impl Harness {
                 delegated: Vec::new(),
                 mode: byeol::proto::WriteMode::Auto,
                 rules: Vec::new(),
+                run: run,
             }),
         )
         .unwrap();
@@ -317,8 +360,10 @@ impl Harness {
                 next_ino,
                 head_seq,
                 last_commit,
+                opened,
                 ..
             } => Ok(Client {
+                opened: opened,
                 lease: lease,
                 next_ino: next_ino,
                 head_seq: head_seq,

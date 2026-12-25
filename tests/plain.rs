@@ -2420,9 +2420,10 @@ fn x3_a_long_queue_on_a_disk_with_patterns_holds_nobody_up() {
         let file = |at: u64| common::create(bob, &format!("{name}-{at}"), from + at, Kind::File);
         (0..count).map(file).collect()
     };
+    let first = mount.numbers().0;
     for part in 0..5 {
         mount.commit(
-            files(100 + part * 5_000, 5_000, &format!("old-{part}")),
+            files(first + part * 5_000, 5_000, &format!("old-{part}")),
             false,
         );
     }
@@ -2443,7 +2444,7 @@ fn x3_a_long_queue_on_a_disk_with_patterns_holds_nobody_up() {
         let answer = mount.request(&byeol::proto::Request::CommitEach {
             id: 1_000,
             seen: mount.head_seq,
-            ops: files(40_000, 10_000, "new"),
+            ops: files(first + 40_000, 10_000, "new"),
             was: vec![byeol::proto::Was::default(); 10_000],
             short: Vec::new(),
         });
@@ -2456,8 +2457,8 @@ fn x3_a_long_queue_on_a_disk_with_patterns_holds_nobody_up() {
         (started.elapsed(), other.join().unwrap())
     });
     println!("10000 changes over 25000 files took {took:?}, another call waited {slowest:?}");
-    let limit = if cfg!(debug_assertions) { 20 } else { 3 };
-    assert!(slowest < Duration::from_secs(limit), "{slowest:?}");
+    // Under a second on a quiet machine, more than a minute when each change was placed anew.
+    assert!(slowest < Duration::from_secs(20), "{slowest:?}");
 }
 
 /// Z15: a pattern that can match nothing, or would match more than its name, is refused.

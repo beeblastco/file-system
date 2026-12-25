@@ -38,7 +38,7 @@ BYEOL_TOKEN_FILE=/etc/byeol/data.token
 BYEOL_MOUNT_FLAGS=--tls
 ```
 
-`systemctl enable --now byeol-mount@data` mounts at boot. `systemctl stop` sends SIGTERM: the mount unmounts once nothing holds files open on it, ships everything it kept back, and exits 0 (60 s at most, then systemd kills it).
+`systemctl enable --now byeol-mount@data` mounts at boot. After a revoke of its session the mount stays and answers with errors: put a new token in the file and `systemctl restart` it. `systemctl stop` sends SIGTERM: the mount unmounts once nothing holds files open on it, ships everything it kept back, and exits 0 (60 s at most, then systemd kills it).
 
 ## IPv6
 

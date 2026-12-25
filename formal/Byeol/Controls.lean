@@ -29,6 +29,7 @@ import Byeol.Full
 import Byeol.Hide
 import Byeol.Refused
 import Byeol.Rules
+import Byeol.Numbers
 import Byeol.Listing
 
 /-!
@@ -1170,6 +1171,25 @@ theorem R_a_rule_stored_first_shows_what_it_hides :
       (Hide.run {} [.write 7, .send, .hide, .store]).stored = false ∧
       Hide.run {} [.write 7, .send, .upload, .write 8, .hide, .store, .send] =
         { stored := true, shown := false, bucket := [7], named := [8] } := by
+  decide
+
+/-! ### Inode numbers given out again -/
+
+/-- Without the mark the number of a lost file goes to the next one, and the change that a mount still
+has for the first hits it. -/
+theorem S_a_lost_number_is_given_out_again :
+    let inputs : List Numbers.Input := [.commit 1, .restart 0, .commit 1]
+    (inputs.foldl (Numbers.reusing 9) (Numbers.fresh 9)).given = [2, 2] ∧
+      (Numbers.run 9 (Numbers.fresh 9) inputs).given = [12, 2] := by
+  decide
+
+/-- Where the run that goes on now began says nothing to a mount that missed the one before: it knew
+three records, of which two were lost, and the disk stands past them again. -/
+theorem S_the_latest_run_alone_hides_a_loss :
+    let s := Numbers.run 9 (Numbers.fresh 9) [.commit 1, .commit 1, .commit 1]
+    let now := Numbers.run 9 s [.restart 1, .commit 1, .commit 1, .commit 1, .restart 4]
+    now.began = 4 ∧ now.records.take 3 ≠ s.records.take 3 ∧
+      Numbers.opened now s.run = some 1 := by
   decide
 
 /-! ### Rules that not every writer knows -/

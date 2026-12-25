@@ -96,8 +96,9 @@ pub enum Overwrite {
 /// A change to a disk. Ops in one commit apply in order, all or nothing.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Op {
-    /// Makes a new file, directory or symlink. The holder of the whole lease picks `ino` at or
-    /// above `next_ino`. With `ino` 0 the server picks it and says which in `Committed`.
+    /// Makes a new file, directory or symlink. `ino` is one of the numbers set aside for the mount
+    /// (`Numbers`), or at or above `next_ino`. With 0 the server picks it and says which in
+    /// `Committed`.
     Create {
         parent: Ino,
         name: Vec<u8>,
@@ -169,6 +170,9 @@ pub enum Op {
     },
     /// Removes an extended attribute; ENODATA when there is none of that name.
     RemoveXattr { ino: Ino, name: Vec<u8> },
+    /// Asks for a range of inode numbers for what the mount makes before the server hears of it:
+    /// `inos` in `Committed`. The server never gives a number out twice, whatever it loses.
+    Numbers,
 }
 
 /// How a mount with a token that may write asks to write. `Auto` shares the disk with other
@@ -194,6 +198,7 @@ pub enum Request {
     /// held when the server still knows it as that writer or nobody else changed the disk since,
     /// and `Lease::ReadOnly` otherwise. `mode` is how it asks to write. `rules` are the ones its
     /// `Welcome` or latest `Pulled` told: a mount that worked ahead by others gets nothing back.
+    /// `run` is the one of its latest `Welcome`, 0 when it starts.
     Hello {
         token: String,
         client_id: String,
@@ -204,6 +209,7 @@ pub enum Request {
         delegated: Vec<Ino>,
         mode: WriteMode,
         rules: Vec<String>,
+        run: Ino,
     },
     /// Full metadata of the disk.
     Tree,
@@ -327,14 +333,13 @@ pub enum Request {
 /// have been refused.
 pub const UNKNOWN: i32 = libc::ECONNRESET;
 
-/// How a server found the disk when it opened it, at `time_ns`. A mount that heard of a later seq from
-/// the one before knows by it that commits were lost with the power of a machine, and that inode
-/// numbers from `next_ino` on are given out again.
+/// `run` is the time that the disk is open now, known by the first inode number of it. `seq` is where
+/// the disk stood when the first run after the one in `Hello` began, `u64::MAX` when that one is not
+/// over: a mount that heard of a later seq knows by it that commits were lost with a machine.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Opened {
-    pub next_ino: Ino,
+    pub run: Ino,
     pub seq: u64,
-    pub time_ns: i64,
 }
 
 /// What a change in a `CommitEach` was made on, as the mount had it. It is taken only while the one or
@@ -417,7 +422,6 @@ pub enum Response {
         head_seq: u64,
         lease: Lease,
         recall: bool,
-        next_ino: Ino,
         changes: Option<Vec<Changed>>,
         flush: Option<u64>,
         recalled: Vec<Ino>,

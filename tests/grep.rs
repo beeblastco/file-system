@@ -181,7 +181,7 @@ fn grep_of_a_hundred_thousand_files() {
         .unwrap();
     let line = "lorem ipsum dolor sit amet ".repeat(4);
     for dir in 0..100u64 {
-        let dir_ino = 2 + dir * 1001;
+        let dir_ino = client.numbers().0;
         let mut ops = vec![create(ROOT_INO, &format!("d{dir}"), dir_ino, Kind::Dir)];
         for file in 1..=1000u64 {
             let ino = dir_ino + file;

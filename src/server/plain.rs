@@ -40,7 +40,6 @@ use object_store::client::{
     HttpRequestBody, HttpResponse, HttpService,
 };
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
-use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
 use object_store::{
@@ -64,7 +63,7 @@ use tokio::task::block_in_place;
 use zeroize::{Zeroize, Zeroizing};
 
 /// The writer a listing commits as: what it brings in reflects the bucket, so no quota stops it.
-pub const BUCKET_WRITER: &str = "bucket";
+pub const BUCKET_WRITER: &str = "bucket:";
 const CONFIG_FILE: &str = "plain.json";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The region an `s3://` bucket is signed for when none is given and it names none itself.
@@ -2151,8 +2150,7 @@ fn connect(
         "file" => {
             std::fs::create_dir_all(url.path())?;
             let root = std::fs::canonicalize(url.path())?;
-            let local = LocalFileSystem::new_with_prefix(root)?.with_automatic_cleanup(true);
-            Ok((Arc::new(local), None))
+            Ok((Arc::new(store::folder(&root)?), None))
         }
         "s3" => s3_store(config, &url, keys, reach),
         "gs" => gcs_store(config, &url, keys, reach).map(|store| (store, None)),

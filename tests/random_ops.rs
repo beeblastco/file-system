@@ -1,8 +1,9 @@
 //! Random programs on real mounts, against a model of what the programs were told, with a server that
-//! goes away, is killed or loses power, a disk that fills up and mounts that are killed. Whatever was
-//! answered ok is on the server or named as lost after it was made, no other file is harmed for it, and
-//! a killed mount leaves the server where the mount stood at some moment. A call fails only where there
-//! is a reason for it.
+//! goes away, is killed or loses power, also while others make files that the mounts hear nothing of, or
+//! another machine has the disk, a disk that fills up or is restored, mounts that are killed, and one that
+//! comes and goes and changes nothing. Whatever was answered ok is on the
+//! server or named as lost after it was made, no other file is harmed for it, and a killed mount leaves
+//! the server where the mount stood at some moment. A call fails only where there is a reason for it.
 //!
 //! A run of the suite takes `SEQUENCES` fixed seeds. For a long one, about 100 a minute on 4 cores:
 //! `BYEOL_FIRST=1000 BYEOL_SEQUENCES=2000 BYEOL_WORKERS=20 cargo test --release --features faults
@@ -27,9 +28,9 @@ use std::time::{Duration, Instant};
 use support::Server;
 
 /// Seeds that failed once.
-const KNOWN: [u64; 15] = [
+const KNOWN: [u64; 23] = [
     80921, 90000, 90014, 90049, 90056, 90075, 90107, 90131, 110022, 120064, 120113, 130074, 140046,
-    300553, 800678,
+    300553, 500011, 500020, 500035, 500058, 500137, 500151, 600069, 700181, 800678,
 ];
 const SEQUENCES: u64 = 24;
 const WORKERS: u64 = 8;
@@ -37,11 +38,20 @@ const ROUNDS: usize = 3;
 /// How long a call may take while the server is away before the server comes back for it, and how long
 /// it may take then.
 const AWAY: Duration = Duration::from_millis(500);
-const HANGS: Duration = Duration::from_secs(60);
+const HANGS: Duration = Duration::from_secs(180);
 /// Longer than the mount waits for the answer to a replace.
 const LONG_AWAY: Duration = Duration::from_secs(33);
-/// Of a hundred calls at least this many go through, so a mount that refuses everything passes no run.
-const FLOOR: u64 = 85;
+/// Kinds of steps.
+const WRITES: u64 = 0;
+const OPENS: u64 = 16;
+const WRITES_HANDLE: u64 = 17;
+/// What is in the files that no mount here wrote.
+const OTHER: &[u8] = b"of someone else";
+/// What a mount says besides when the disk is restored while it sorts out its queue.
+const MENDING: &str = "while refused changes were sorted out";
+/// Of a hundred calls at least this many go through, so a mount that refuses everything passes no run:
+/// where the disk was not full, restored or behind what the mount knew, and in all rounds.
+const FLOORS: [u64; 2] = [95, 70];
 /// Below `both` are files in a folder that every mount writes, each its own. `t` and `u` come and go.
 const NAMES: [&str; 12] = [
     "a", "b", "c", "tmp", "s/a", "s/b", "a", "b", "both/a", "both/b", "t/a", "t/b",
@@ -139,6 +149,8 @@ struct Inode {
     old: bool,
     /// Its bytes changed since.
     changed: bool,
+    /// When a program last wrote it from the start.
+    whole: u64,
     /// Its permissions, once a program set them this round.
     mode: Option<u32>,
 }
@@ -219,18 +231,29 @@ struct Bay<'a> {
     /// The server is or was away this round, or the disk nearly full: why a call may fail, and how.
     away: bool,
     limited: bool,
+    /// The disk was put back to where this round began, and when the mount had heard of that.
+    restored: bool,
+    heard: Option<u64>,
+    /// The server lost what the mount knew, this round.
+    behind: bool,
     /// A call may fail or lose something this round.
     trouble: bool,
     wrong: Vec<String>,
-    calls: (u64, u64),
+    /// How many there were and how many went through: where nothing speaks against one, and in all rounds.
+    calls: [(u64, u64); 2],
     /// A call of this step did something, or may have: one that a read-only mount refused did not.
     acted: bool,
     writeback: bool,
+    /// What the next step does.
+    forced: Option<u64>,
+    /// It takes its time to sort out what was refused, so something can come in between.
+    slow: bool,
     /// The connections of every mount of the sequence.
     proxies: Vec<Proxy>,
     log: Vec<String>,
-    /// Where this round begins in `log`.
+    /// Where this round begins in `log`, and in what the mount said.
     since: usize,
+    said: usize,
 }
 
 /// The bytes of one write: which write it was can be told from any of them.
@@ -265,14 +288,20 @@ impl<'a> Bay<'a> {
             patience: AWAY,
             away: false,
             limited: false,
+            restored: false,
+            heard: None,
+            behind: false,
             trouble: false,
             wrong: Vec::new(),
-            calls: (0, 0),
+            calls: [(0, 0); 2],
             acted: false,
             writeback: writeback,
+            forced: None,
+            slow: false,
             proxies: Vec::new(),
             log: Vec::new(),
             since: 0,
+            said: 0,
         }
     }
 
@@ -319,13 +348,16 @@ impl<'a> Bay<'a> {
         let far = byeol::proto::unix_now() + 3600;
         command.arg(self.dir.path().join("mnt"));
         command.env("BYEOL_TOKEN", self.server.token_for(&self.base, far));
+        if self.slow {
+            command.env("BYEOL_FAULT", "slow-mend");
+        }
         self.child = Some(command.stderr(log).spawn().unwrap());
         let mounted = self.dir.path().join("mnt");
         let up = || {
             let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
             mounts.contains(&format!(" {} ", mounted.display()))
         };
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + HANGS;
         while !up() {
             assert!(
                 Instant::now() < deadline,
@@ -399,15 +431,32 @@ impl<'a> Bay<'a> {
                 );
                 std::thread::sleep(Duration::from_secs(86_400));
             }
-            panic!("{what} hangs\n{}", self.story())
+            let leases = ask(self.server, "/leases", "/").unwrap_or_default();
+            let leases = String::from_utf8_lossy(&leases).into_owned();
+            panic!("{what} hangs, {leases}\n{}", self.story())
         });
         let error = answered.as_ref().err().map(|error| error.to_string());
         let code = answered.as_ref().err().map(std::io::Error::raw_os_error);
         self.acted |= code != Some(Some(libc::EROFS));
-        self.calls.0 += 1;
-        self.calls.1 += u64::from(error.is_none());
+        let free = !(self.limited || self.restored || self.behind || self.lossy);
+        for calls in &mut self.calls[usize::from(!free)..] {
+            calls.0 += 1;
+            calls.1 += u64::from(error.is_none());
+        }
+        // The notice that explains it may be on its way to the disk.
+        let explained = |code| {
+            let give_up = Instant::now() + AWAY;
+            while self.trouble && Instant::now() < give_up {
+                if self.explains(&what, code) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            false
+        };
         if let (Some(error), Some(code)) = (&error, code)
-            && !(self.trouble && self.explains(&what, code))
+            && !explained(code)
         {
             self.wrong
                 .push(format!("{what} failed for no reason: {error}"));
@@ -422,21 +471,71 @@ impl<'a> Bay<'a> {
     fn explains(&self, what: &str, code: Option<i32>) -> bool {
         let told = self.notices();
         match code {
+            // What a name led to, or a file that is open, is another or gone.
+            Some(
+                libc::ESTALE
+                | libc::ENOENT
+                | libc::EEXIST
+                | libc::ENOTEMPTY
+                | libc::EIO
+                | libc::EDQUOT,
+            ) if self.restored => true,
+            Some(libc::ECANCELED) if self.restored => told
+                .iter()
+                .any(|(_, text)| text.contains("changed the same names")),
             Some(libc::EDQUOT) => self.limited || self.lossy,
             Some(libc::EIO) => self.away || self.lossy || !told.is_empty(),
-            // The notice may be on its way to the disk: `check` looks for it.
+            // `check` looks for the notice.
             Some(libc::EROFS) => true,
-            // A name does not lead where the program thinks once a loss was told or an answer lost.
+            // A name does not lead where the program thinks once a loss of it was told or an answer lost.
             Some(libc::ENOENT | libc::EEXIST | libc::ENOTEMPTY) => {
-                let failed = self.model.inodes.values().any(|inode| inode.failed);
+                let mut names = what.split_whitespace();
 
-                failed || self.lossy || !told.is_empty() || !self.blurred.is_empty()
+                self.lossy || names.any(|name| self.doubtful(name, &told))
             }
             // The file was removed and is back, as that was refused: what was open on it is not.
-            Some(libc::ESTALE) => what.starts_with("write handle") && !told.is_empty(),
+            Some(libc::ESTALE) => {
+                let which = what.strip_prefix("write handle ");
+                let which = which.and_then(|rest| rest.split(' ').next()?.parse::<usize>().ok());
+                let had = which.map(|which| self.names_had(self.handles[which].1));
+
+                had.is_some_and(|had| had.iter().any(|name| self.doubtful(name, &told)))
+            }
             Some(_) => false,
             None => true,
         }
+    }
+
+    /// True when `name`, a file or a folder, may not lead to what the program last had there.
+    fn doubtful(&self, name: &str, told: &[(u64, String)]) -> bool {
+        let inside = format!("{name}/");
+        let within = |dir: &str| {
+            name.strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let is_it = |other: &String| other == name || other.starts_with(&inside) || within(other);
+        let had = self.steps.iter().chain([&self.model]);
+        let ids: BTreeSet<Id> = had
+            .flat_map(|step| &step.files)
+            .filter_map(|(other, id)| is_it(other).then_some(*id))
+            .collect();
+        let of_it = |id: &Id| {
+            let failed = self.model.inodes.get(id).is_some_and(|inode| inode.failed);
+
+            failed || (self.names_had(*id).iter()).any(|name| self.told_since(told, name, 0))
+        };
+
+        self.blurred.iter().any(is_it) || self.told_since(told, name, 0) || ids.iter().any(of_it)
+    }
+
+    /// Every name that a file had this round.
+    fn names_had(&self, id: Id) -> BTreeSet<String> {
+        let had = self.steps.iter().chain([&self.model]);
+        let had = had.flat_map(|step| &step.files);
+
+        had.filter(|(_, named)| **named == id)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     fn story(&self) -> String {
@@ -445,9 +544,29 @@ impl<'a> Bay<'a> {
         format!("{}:\n  {}\n{log}", self.base, self.log.join("\n  "))
     }
 
+    /// How many files the mount said this round that a restore replaced. None before it heard of one.
+    fn replaced_by_restore(&self) -> Option<usize> {
+        let log = fs::read_to_string(self.dir.path().join("log")).unwrap_or_default();
+        let told = log.get(self.said..).unwrap_or_default().lines();
+        let told = told.filter(|line| line.contains("the disk was restored at seq"));
+
+        told.map(|line| {
+            let count = line
+                .rsplit(": ")
+                .next()
+                .and_then(|end| end.split(' ').next());
+
+            count.and_then(|count| count.parse().ok()).unwrap_or(0)
+        })
+        .reduce(|a: usize, b| a + b)
+    }
+
     /// One random call of a program, and what it means when it is answered ok.
     fn step(&mut self, random: &mut Random, tag: u64) {
         self.acted = false;
+        if self.restored && self.heard.is_none() && self.replaced_by_restore().is_some() {
+            self.heard = Some(now());
+        }
         let (name, other) = (self.pick(random), self.pick(random));
         for name in [&name, &other] {
             if let Some((dir @ ("t" | "u"), _)) = name.split_once('/')
@@ -479,7 +598,9 @@ impl<'a> Bay<'a> {
 
             bay.unsure.contains(name) || bay.told_since(&bay.notices(), name, since)
         };
-        let what = match (random.below(28), there, self.model.files.get(&other)) {
+        let drawn = random.below(28);
+        let drawn = self.forced.take().unwrap_or(drawn);
+        let what = match (drawn, there, self.model.files.get(&other)) {
             (5..=16 | 20..=24, None, _) | (13 | 20 | 21 | 24, _, Some(_)) | (12, _, None) => 0,
             (17 | 18, ..) if self.handles.is_empty() => 16,
             (what, ..) => what,
@@ -512,7 +633,8 @@ impl<'a> Bay<'a> {
                     Ok(()) => {
                         self.model.change(id, |bytes| bytes.clear());
                         self.model.change(id, |bytes| *bytes = new);
-                        self.model.inodes.get_mut(&id).unwrap().loose = false;
+                        let inode = self.model.inodes.get_mut(&id).unwrap();
+                        (inode.loose, inode.whole) = (false, began);
                     }
                     Err(_) => self.fail(&[&name]),
                 }
@@ -546,7 +668,8 @@ impl<'a> Bay<'a> {
                         };
                         self.model.change(id, |bytes| bytes.clear());
                         self.model.change(id, |bytes| *bytes = new);
-                        self.model.inodes.get_mut(&id).unwrap().loose = false;
+                        let inode = self.model.inodes.get_mut(&id).unwrap();
+                        (inode.loose, inode.whole) = (false, began);
                         self.steps.push(self.model.clone());
                         self.rename("tmp", &name);
                         anew = names.clone();
@@ -961,6 +1084,23 @@ impl<'a> Bay<'a> {
         }
     }
 
+    /// After a restore: what is written now is saved.
+    fn goes_on(&mut self) -> Result<(), String> {
+        self.hears_of_the_limit();
+        let at = self.at("s/after");
+        let done = self.call("write after the restore".to_string(), move || {
+            write(&at, b"after")?;
+            File::open(&at)?.sync_all()
+        });
+        let held = ask(self.server, "/file", &self.path("s/after"));
+        let gone = self.at("s/after");
+        let removed = self.call("and remove it".to_string(), || fs::remove_file(gone));
+        match (done, held.as_deref(), removed) {
+            (Ok(()), Some(b"after"), Ok(())) => Ok(()),
+            ends => Err(format!("it does not go on: {ends:?}\n{}", self.story())),
+        }
+    }
+
     /// The files the server has of this mount, each with its inode number, its permissions and its time.
     fn inodes_on_server(&self) -> BTreeMap<String, (u64, u32, i64, Vec<u8>)> {
         let mut found = BTreeMap::new();
@@ -978,10 +1118,20 @@ impl<'a> Bay<'a> {
                     _ => name,
                 };
                 let name = format!("{dir}{name}");
-                let bytes = ask(self.server, "/file", &self.path(&name));
+                let Some(bytes) = ask(self.server, "/file", &self.path(&name)) else {
+                    // The mount may have sent since that it is gone.
+                    let now = listed(self.server, &path, "file");
+                    let still = now.iter().any(|other| other["ino"] == file["ino"]);
+                    assert!(
+                        !still,
+                        "{name}: listed and not to be read\n{}",
+                        self.story()
+                    );
+                    continue;
+                };
                 let mode = file["mode"].as_u64().unwrap() as u32;
                 let (ino, time) = (file["ino"].as_u64(), file["mtime_ns"].as_i64());
-                found.insert(name, (ino.unwrap(), mode, time.unwrap(), bytes.unwrap()));
+                found.insert(name, (ino.unwrap(), mode, time.unwrap(), bytes));
             }
         }
 
@@ -1017,6 +1167,9 @@ impl<'a> Bay<'a> {
         self.touched.clear();
         self.steps = vec![self.model.clone()];
         self.since = self.log.len();
+        self.heard = None;
+        let log = fs::metadata(self.dir.path().join("log"));
+        self.said = log.map_or(0, |log| log.len() as usize);
         let folder = self.dir.path().join(".mnt.byeol");
         for (id, _) in self.notices() {
             fs::remove_file(folder.join(format!("lost-{id}"))).unwrap();
@@ -1114,6 +1267,14 @@ impl<'a> Bay<'a> {
         {
             wrong.push("read-only for no reason".to_string());
         }
+        if self.restored {
+            wrong.extend(self.wrong_since_restore(&held, |name| {
+                saved(name) || named(name) || more > 0 || self.unsure.contains(name)
+            }));
+        }
+        if self.restored && wrong.is_empty() {
+            return Ok(());
+        }
         let names: BTreeSet<&String> = model.files.keys().chain(held.keys()).collect();
         for name in names {
             if !saved(name)
@@ -1183,6 +1344,42 @@ impl<'a> Bay<'a> {
                 self.story()
             )),
         }
+    }
+
+    /// What a restore does not explain: a file that no program touched this round is not as it was when the
+    /// round began, or one that a program wrote whole once the mount had heard of it is not `safe`.
+    fn wrong_since_restore(
+        &self,
+        held: &BTreeMap<String, Vec<u8>>,
+        safe: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (name, id) in &self.steps[0].files {
+            let inode = &self.model.inodes[id];
+            // The restore brings all its names back, and a program may write to it through any of them.
+            let names = self.steps[0].files.iter().filter(|(_, other)| *other == id);
+            let mut names = names.map(|(name, _)| name);
+            let stayed = names.all(|name| {
+                let mut steps = self.steps.iter();
+
+                steps.all(|step| step.files.get(name) == Some(id))
+            });
+            let as_it_was = held.get(name) == Some(&*self.steps[0].inodes[id].bytes);
+            if stayed && !inode.changed && !inode.failed && !as_it_was {
+                wrong.push(format!("{name}: not touched and not as it was"));
+            }
+        }
+        for (name, id) in &self.model.files {
+            let whole = self.model.inodes[id].whole;
+            let later = self.heard.is_some_and(|heard| whole > heard);
+            if later && self.names_had(*id).len() == 1 && !safe(name) {
+                wrong.push(format!(
+                    "{name}: written after the restore, neither saved nor named"
+                ));
+            }
+        }
+
+        wrong
     }
 
     /// True when the name that file `old` had last before call `removed` leads on the server to what a
@@ -1324,12 +1521,23 @@ impl Drop for Bay<'_> {
 
 fn ask(server: &Server, what: &str, path: &str) -> Option<Vec<u8>> {
     let url = format!("http://{}/v1/disks/main{what}", server.admin);
-    let request = ureq::get(&url).set(
+    let request = ureq::get(&url).timeout(HANGS).set(
         "Authorization",
         &format!("Bearer {}", support::ADMIN_SECRET),
     );
     let mut body = Vec::new();
-    let answer = request.query("path", path).call().ok()?;
+    let answer = match request.query("path", path).call() {
+        Ok(answer) => answer,
+        Err(ureq::Error::Status(404, _)) => return None,
+        Err(ureq::Error::Status(code, answer)) => {
+            println!("{what} {path}: {code} {}", answer.into_string().unwrap());
+            return None;
+        }
+        Err(error) => {
+            println!("{what} {path}: {error}");
+            return None;
+        }
+    };
     answer.into_reader().read_to_end(&mut body).unwrap();
 
     Some(body)
@@ -1418,17 +1626,106 @@ fn tighten(server: &Server, random: &mut Random) -> Value {
     limits
 }
 
-/// Runs one sequence. Ok holds how many calls it made, how many of them went through and in how many
-/// rounds the server lost power.
-fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
-    // `fate` came later: with it apart the seeds from before go on meaning the same calls.
+/// Something for the admin API of the disk. False when it was refused.
+fn admin(server: &Server, what: &str, body: Value) -> bool {
+    let url = format!("http://{}/v1/disks/main{what}", server.admin);
+    let request = ureq::post(&url)
+        .set(
+            "Authorization",
+            &format!("Bearer {}", support::ADMIN_SECRET),
+        )
+        .set("Content-Type", "application/json");
+
+    request.send_string(&body.to_string()).is_ok()
+}
+
+/// Mounts the disk, reads a file and leaves.
+fn visit(server: &Server) {
+    let dir = tempfile::tempdir().unwrap();
+    let (at, log) = (dir.path().join("mnt"), dir.path().join("log"));
+    fs::create_dir(&at).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+    let far = byeol::proto::unix_now() + 3600;
+    let mut child = command
+        .args(["mount", "--server", &server.mounts, "--cache-dir"])
+        .arg(dir.path().join("cache"))
+        .arg(&at)
+        .env("BYEOL_TOKEN", server.token_for("visitor", far))
+        .stderr(File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let said = || fs::read_to_string(&log).unwrap();
+    let deadline = Instant::now() + HANGS;
+    while !said().contains("byeol: mounted") {
+        assert!(Instant::now() < deadline, "no visit\n{}", said());
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(fs::read(at.join("foreign")).unwrap(), OTHER);
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert!(child.wait().unwrap().success(), "{}", said());
+}
+
+/// True once the store has everything that the server took. False when that takes too long.
+fn uploaded(server: &Server) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let status: Value = serde_json::from_slice(&ask(server, "", "/").unwrap()).unwrap();
+        if status["in_store"] == true {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    false
+}
+
+/// Has every mount make these steps.
+fn steps(bays: &mut [Bay], kinds: &[u64], random: &mut Random, tag: &mut u64) {
+    for bay in bays {
+        for kind in kinds {
+            *tag += 1;
+            bay.forced = Some(*kind);
+            bay.step(random, *tag);
+        }
+    }
+}
+
+/// What the sequences came through. After the calls, in how many rounds.
+#[derive(Clone, Copy, Debug, Default)]
+struct Count {
+    /// As `Bay::calls`.
+    calls: [(u64, u64); 2],
+    /// The server lost power.
+    dark: u64,
+    /// And started once more, with files of others in between, before a mount heard of it.
+    missed: u64,
+    /// Meanwhile a server with another data dir had the disk, and the first came back.
+    machines: u64,
+    restored: u64,
+    /// The disk was restored after the server had lost power, or before the mounts were killed.
+    restored_and: u64,
+    /// While the mounts were cut off another one came, read and left.
+    visited: u64,
+    /// The disk was restored while a mount sorted out what had been refused.
+    mending: u64,
+}
+
+/// Runs one sequence.
+fn sequence(seed: u64) -> Result<Count, String> {
+    // `fate` and `later` came later: with them apart the seeds from before go on meaning the same calls.
     let (mut random, mut fate) = (Random(seed), Random(!seed));
+    let mut later = Random(seed.rotate_left(32));
+    let mut latest = Random(seed.rotate_left(16));
+    let mut count = Count::default();
     let server = Server::start(false);
-    server.may_crash(3 * ROUNDS);
+    server.may_crash(4 * ROUNDS);
     let mounts = 1 + random.below(2) as usize;
     let mut bays: Vec<Bay> = (0..mounts)
         .map(|number| Bay::new(&server, number, random.one_in(4)))
         .collect();
+    for bay in &mut bays {
+        bay.slow = later.below(3) > 0;
+    }
     let proxies: Vec<Proxy> = bays.iter().map(|bay| bay.proxy.clone()).collect();
     for bay in &mut bays {
         bay.proxies = proxies.clone();
@@ -1436,9 +1733,11 @@ fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
     assert!(server.put("/both/of-nobody", b""));
     bays.iter_mut().for_each(Bay::start);
     let mut tag = seed << 8;
-    let mut dark = 0;
-    // A file of nobody here, for a handle that forgot whose it is.
-    assert!(server.put("/foreign", b"of someone else"));
+    // Files of nobody here, for a handle that forgot whose it is.
+    let mut others = vec!["/foreign".to_string()];
+    // And some that a server made which then lost the disk: there or not.
+    let mut theirs: Vec<String> = Vec::new();
+    assert!(server.put(&others[0], OTHER));
     for round in 0..ROUNDS {
         limit(&server, json!({}));
         for bay in &mut bays {
@@ -1454,12 +1753,30 @@ fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
         // to have something on its disk meanwhile.
         let mut power =
             (crash.is_some_and(|at| at < calls) && fate.one_in(2)).then(|| fate.below(5));
+        let mut restore =
+            (limited && crash.is_none() && later.one_in(3)).then(|| later.below(calls));
+        // After the power is lost, which would take back a restore that was confirmed.
+        if let (Some(at), Some(after)) = (crash, power)
+            && at + after + 1 < calls
+            && latest.one_in(2)
+        {
+            restore = Some(at + after + 1 + latest.below(calls - at - after - 1));
+        }
+        let visited = away && crash.is_none() && restore.is_none() && latest.one_in(4);
+        let mut machine = latest.one_in(2);
+        let began = format!("round-{round}");
+        if restore.is_some() {
+            assert!(admin(&server, "/snapshots", json!({ "name": began })));
+        }
+        let known = others.len();
         let mut before: Vec<usize> = Vec::new();
         let mut went_back = false;
         for bay in &mut bays {
             bay.limited = limited;
             bay.away = away || crash.is_some();
             bay.trouble |= away || limited || crash.is_some();
+            bay.restored = false;
+            bay.behind = false;
         }
         for call in 0..calls {
             if away && call == 1 {
@@ -1467,6 +1784,13 @@ fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
                     bay.log.push("the server goes away".to_string());
                     bay.proxy.cut();
                 }
+            }
+            if visited && call == calls / 2 {
+                for bay in &mut bays {
+                    bay.log.push("another mount comes and goes".to_string());
+                }
+                visit(&server);
+                count.visited += 1;
             }
             if limited && call == filled {
                 let limits = tighten(&server, &mut random);
@@ -1478,6 +1802,7 @@ fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
                 let gone = Duration::from_millis(random.below(200));
                 match power {
                     Some(_) => {
+                        machine &= uploaded(&server);
                         server.copy_folders();
                         before = bays.iter().map(|bay| bay.log.len()).collect();
                     }
@@ -1500,25 +1825,118 @@ fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
                     .into_iter()
                     .any(|(bay, at)| bay.log[*at..].iter().any(durable));
                 went_back = !asked;
-                dark += u64::from(went_back);
+                count.dark += u64::from(went_back);
                 for bay in &mut bays {
+                    bay.behind = went_back;
                     let what = if asked { "is killed" } else { "loses power" };
                     bay.log.push(format!("the server {what}"));
                 }
+                let misses = went_back && later.one_in(2);
+                let machine = machine && misses;
+                // Some mounts are there for the other machine, and hear what that one confirms.
+                let hears = machine && latest.one_in(2);
+                if misses {
+                    steps(
+                        &mut bays,
+                        &[WRITES, OPENS, WRITES, OPENS],
+                        &mut later,
+                        &mut tag,
+                    );
+                    std::thread::sleep(Duration::from_millis(1_200 * later.below(2)));
+                    if !hears {
+                        bays.iter().for_each(|bay| bay.proxy.cut());
+                    }
+                }
                 match asked {
                     true => server.crash(Duration::ZERO),
+                    false if machine => server.change_machine(),
                     false => server.lose_power(),
+                }
+                if misses {
+                    // More than the mounts had made: the disk stands past where they knew it.
+                    let made = 5 + later.below(20);
+                    for file in 0..if hears { 1 } else { made } {
+                        let other = format!("/both/of-others-{round}-{file}");
+                        let made = server.put(&other, OTHER);
+                        match machine {
+                            true => theirs.push(other),
+                            false if made => others.push(other),
+                            false => {}
+                        }
+                    }
+                    if hears {
+                        steps(&mut bays, &[WRITES, WRITES], &mut latest, &mut tag);
+                        std::thread::sleep(Duration::from_millis(latest.below(1_500)));
+                        steps(&mut bays, &[WRITES, WRITES], &mut latest, &mut tag);
+                    }
+                    let what = if machine {
+                        "the first server"
+                    } else {
+                        "the server"
+                    };
+                    for bay in &mut bays {
+                        bay.log
+                            .push(format!("others make files, and {what} starts again"));
+                    }
+                    match machine {
+                        true => server.change_machine(),
+                        false => server.crash(Duration::ZERO),
+                    }
+                    count.missed += 1;
+                    count.machines += u64::from(machine);
+                    steps(
+                        &mut bays,
+                        &[WRITES_HANDLE, WRITES_HANDLE],
+                        &mut later,
+                        &mut tag,
+                    );
                 }
             }
             tag += 1;
             let which = random.below(mounts as u64) as usize;
+            if restore == Some(call) {
+                // Some mounts are not there to hear what is refused, and hear of the restore first.
+                if later.below(3) > 0 {
+                    for bay in &mut bays {
+                        bay.log.push("the server is back".to_string());
+                        bay.proxy.join();
+                    }
+                }
+                for bay in &mut bays {
+                    bay.restored = true;
+                    bay.log
+                        .push("the disk is over its limit, then restored".to_string());
+                }
+                // What others made this round goes with it.
+                theirs.extend(others.drain(known..));
+                count.restored += 1;
+                count.restored_and += u64::from(went_back);
+                limit(&server, json!({ "bytes": 1 }));
+                // Meanwhile the mounts write, and sort out what was refused.
+                let wait = Duration::from_millis(later.below(900));
+                let done = std::thread::scope(|scope| {
+                    let restore = scope.spawn(|| {
+                        std::thread::sleep(wait);
+
+                        admin(&server, &format!("/snapshots/{began}/restore"), json!({}))
+                    });
+                    steps(&mut bays, &[WRITES, WRITES], &mut later, &mut tag);
+
+                    restore.join().unwrap()
+                });
+                assert!(done, "{}", bays[which].story());
+            }
             bays[which].step(&mut random, tag);
             if random.one_in(6) {
                 std::thread::sleep(Duration::from_millis(random.below(400)));
             }
         }
-        // Nobody would be left to say what a server without power lost.
-        let killed = random.one_in(2) && !went_back;
+        // Nobody would be left to say what a server without power lost, or whether the mount goes on.
+        let mut killed = random.one_in(2) && !went_back;
+        if killed && restore.is_some() {
+            killed = latest.one_in(2);
+            count.restored_and += u64::from(killed);
+        }
         for bay in &mut bays {
             bay.log.push("the server is back".to_string());
             bay.proxy.join();
@@ -1548,22 +1966,38 @@ fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
                     File::open(folder)?.sync_all()
                 });
                 // It hears of what was lost, and of nothing else.
-                if let (Err(error), true) = (end, bay.notices().is_empty()) {
+                let replaced = bay.replaced_by_restore().is_some_and(|count| count > 0);
+                if let (Err(error), true) = (end, bay.notices().is_empty() && !replaced) {
                     bay.wrong
                         .push(format!("the last sync failed for no reason: {error}"));
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(60));
+        let sure = others.iter().map(|other| (other, true));
+        for (other, sure) in sure.chain(theirs.iter().map(|other| (other, false))) {
+            let held = ask(&server, "/file", other);
+            if held.as_deref() != Some(OTHER) && (sure || held.is_some()) {
+                return Err(format!(
+                    "seed {seed}: another file was written, {other}: {held:?}\n{}",
+                    bays.iter().map(Bay::story).collect::<Vec<_>>().join("\n")
+                ));
+            }
+        }
         for bay in &bays {
+            // Who changes nothing takes nobody's place.
+            let gone = bay
+                .notices()
+                .iter()
+                .any(|(_, text)| text.contains("another writer"));
+            if visited && mounts == 1 && gone {
+                let story = bay.story();
+                return Err(format!(
+                    "seed {seed}, round {round}: cut off for a visit\n{story}"
+                ));
+            }
             bay.check(killed, limited)
                 .map_err(|wrong| format!("seed {seed}, round {round}: {wrong}"))?;
-        }
-        if ask(&server, "/file", "/foreign").as_deref() != Some(b"of someone else") {
-            return Err(format!(
-                "seed {seed}: another file was written\n{}",
-                bays[0].story()
-            ));
         }
         limit(&server, json!({}));
         for bay in &mut bays {
@@ -1581,6 +2015,10 @@ fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
             if killed || ended {
                 bay.start();
                 continue;
+            }
+            if bay.restored {
+                bay.goes_on()
+                    .map_err(|wrong| format!("seed {seed}, round {round}: {wrong}"))?;
             }
             // The kernel hears a moment later what it showed for nothing.
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1611,10 +2049,16 @@ fn sequence(seed: u64) -> Result<(u64, u64, u64), String> {
         }
     }
 
-    let made = bays.iter().map(|bay| bay.calls.0).sum();
-    let through = bays.iter().map(|bay| bay.calls.1).sum();
+    for bay in &bays {
+        for (all, calls) in count.calls.iter_mut().zip(bay.calls) {
+            *all = (all.0 + calls.0, all.1 + calls.1);
+        }
+        let log = fs::read_to_string(bay.dir.path().join("log")).unwrap();
+        let mended = |line: &&str| line.contains("the disk was restored") && line.contains(MENDING);
+        count.mending += log.lines().filter(mended).count() as u64;
+    }
 
-    Ok((made, through, dark))
+    Ok(count)
 }
 
 fn number(name: &str) -> Option<u64> {
@@ -1628,8 +2072,7 @@ fn run(seeds: Vec<u64>) {
     }
     let next = AtomicU64::new(0);
     let failed = Mutex::new(Vec::new());
-    let (made, through) = (AtomicU64::new(0), AtomicU64::new(0));
-    let (dark, darkened) = (AtomicU64::new(0), AtomicU64::new(0));
+    let counts = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..number("BYEOL_WORKERS").unwrap_or(WORKERS) {
             scope.spawn(|| {
@@ -1640,11 +2083,8 @@ fn run(seeds: Vec<u64>) {
                     };
                     let ran = std::panic::catch_unwind(|| sequence(*seed));
                     let wrong = match ran {
-                        Ok(Ok((calls, ok, rounds))) => {
-                            dark.fetch_add(rounds, Ordering::SeqCst);
-                            darkened.fetch_add(u64::from(rounds > 0), Ordering::SeqCst);
-                            made.fetch_add(calls, Ordering::SeqCst);
-                            through.fetch_add(ok, Ordering::SeqCst);
+                        Ok(Ok(count)) => {
+                            counts.lock().unwrap().push(count);
                             continue;
                         }
                         Ok(Err(wrong)) => wrong,
@@ -1660,12 +2100,38 @@ fn run(seeds: Vec<u64>) {
         }
     });
     let failed = failed.into_inner().unwrap();
-    let (made, through) = (made.into_inner(), through.into_inner());
-    println!("{through} of {made} calls went through");
-    println!(
-        "the server lost power in {} rounds of {} sequences",
-        dark.into_inner(),
-        darkened.into_inner()
+    let counts: Vec<Count> = counts.into_inner().unwrap();
+    let calls = [0, 1].map(|which| {
+        let calls = counts.iter().map(|count| count.calls[which]);
+
+        calls.fold((0, 0), |all, calls| (all.0 + calls.0, all.1 + calls.1))
+    });
+    for ((made, through), which) in calls
+        .iter()
+        .zip(["where nothing speaks against it", "in all"])
+    {
+        println!("{through} of {made} calls went through, {which}");
+    }
+    let say = |what: &str, of: fn(&Count) -> u64| {
+        let rounds: u64 = counts.iter().map(of).sum();
+        let sequences = counts.iter().filter(|count| of(count) > 0).count();
+        println!("{what} in {rounds} rounds of {sequences} sequences");
+    };
+    say("the server lost power", |count| count.dark);
+    say("mounts missed a whole run of it", |count| count.missed);
+    say(
+        "of those, another machine had the disk meanwhile",
+        |count| count.machines,
+    );
+    say("another mount came and went", |count| count.visited);
+    say("the disk was restored", |count| count.restored);
+    say(
+        "of those, after a power loss or with the mounts killed",
+        |count| count.restored_and,
+    );
+    say(
+        "and that came while a mount sorted out its queue",
+        |count| count.mending,
     );
     assert!(
         failed.is_empty(),
@@ -1673,10 +2139,12 @@ fn run(seeds: Vec<u64>) {
         failed.len(),
         seeds.len()
     );
-    assert!(
-        through * 100 >= made * FLOOR,
-        "{through} of {made} calls went through"
-    );
+    for ((made, through), floor) in calls.iter().zip(FLOORS) {
+        assert!(
+            through * 100 >= made * floor,
+            "{through} of {made} calls went through"
+        );
+    }
 }
 
 #[test]

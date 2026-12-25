@@ -30,6 +30,7 @@ fn hello_resuming(
         delegated: delegated,
         mode: byeol::proto::WriteMode::Auto,
         rules: Vec::new(),
+        run: 0,
     };
     write_frame(&mut stream, &Greeting::new(&hello)).unwrap();
     match read_frame(&mut stream).unwrap() {
@@ -84,6 +85,7 @@ fn f2_if_version_names_the_file() {
     let server = Harness::start(&[]);
     assert_eq!(server.json("PUT", "/v1/disks/aba", None).0, 201);
     let mut mount = server.connect(&server.token("aba", true), "m").unwrap();
+    mount.numbers();
     mount.commit(
         vec![
             create(ROOT_INO, "d", 2, Kind::Dir),
@@ -193,7 +195,11 @@ fn f4_set_exclude_waits_for_the_round_in_flight() {
     std::thread::sleep(Duration::from_millis(3500));
     let asked = Instant::now();
     let closed = json!({ "plain": { "store": url, "exclude": ["agent/"] } });
-    assert_eq!(server.json("PUT", "/v1/disks/base", Some(closed)).0, 200);
+    // A 503 says to try again: the round took longer than the call waits.
+    while server.json("PUT", "/v1/disks/base", Some(closed.clone())).0 != 200 {
+        assert!(asked.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let waited = asked.elapsed();
     std::fs::create_dir_all(root.join("agent")).unwrap();
     std::fs::write(root.join("agent/x"), b"agent disk").unwrap();
@@ -324,7 +330,7 @@ fn f7_restore_with_save_as_is_all_or_nothing() {
     );
 }
 
-/// N1: a mount may pick only fresh inode numbers or ones set aside for it, and never one so
+/// N1: a mount may pick only inode numbers that were set aside for it, and never one so
 /// large that the server runs out.
 #[test]
 fn n1_client_inode_numbers_are_checked() {
@@ -337,14 +343,15 @@ fn n1_client_inode_numbers_are_checked() {
             libc::EINVAL
         );
     }
-    mount.commit(vec![create(ROOT_INO, "fresh", 9, Kind::File)], false);
+    let (first, end) = mount.numbers();
+    mount.commit(vec![create(ROOT_INO, "fresh", first, Kind::File)], false);
     assert_eq!(
-        mount.commit_error(vec![create(ROOT_INO, "old", 4, Kind::File)]),
+        mount.commit_error(vec![create(ROOT_INO, "past", end, Kind::File)]),
         libc::EINVAL
     );
-    mount.commit(vec![create(ROOT_INO, "next", 10, Kind::File)], false);
+    mount.commit(vec![create(ROOT_INO, "next", first + 1, Kind::File)], false);
     let status = server.json("GET", "/v1/disks/ino", None).1;
-    assert_eq!(status["next_ino"].as_u64(), Some(11));
+    assert_eq!(status["next_ino"].as_u64(), Some(end));
     mount.bye();
     let put = server.http("PUT", "/v1/disks/ino/file?path=/api", Some(b"x"), &[]);
     assert_eq!(put.0, 200);

@@ -153,6 +153,7 @@ fn mount_and_admin_over_tls() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
+            run: 0,
         }),
     )
     .unwrap();
@@ -182,11 +183,20 @@ fn mount_and_admin_over_tls() {
             data: body.clone(),
         },
     ];
+    let numbers = Request::Commit {
+        id: 1,
+        seen: 0,
+        ops: vec![Op::Numbers],
+        durable: false,
+    };
+    write_frame(&mut stream, &numbers).unwrap();
+    let answer = read_frame::<Response>(&mut stream).unwrap();
+    assert!(matches!(answer, Response::Committed { seq: 1, .. }));
     write_frame(
         &mut stream,
         &Request::Commit {
-            id: 1,
-            seen: 0,
+            id: 2,
+            seen: 1,
             ops: ops,
             durable: true,
         },
@@ -195,7 +205,7 @@ fn mount_and_admin_over_tls() {
     assert_eq!(
         read_frame::<Response>(&mut stream).unwrap(),
         Response::Committed {
-            seq: 1,
+            seq: 2,
             created: Vec::new(),
             delegated: Vec::new(),
             inos: None,
@@ -239,6 +249,7 @@ fn mount_and_admin_over_tls() {
             delegated: Vec::new(),
             mode: byeol::proto::WriteMode::Auto,
             rules: Vec::new(),
+            run: 0,
         }),
     )
     .unwrap();

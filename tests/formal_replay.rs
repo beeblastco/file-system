@@ -23,6 +23,8 @@ const FAST_PLAIN: [&str; 4] = ["--plain-quiet-secs", "1", "--plain-relist-secs",
 struct Trace {
     conns: HashMap<String, TcpStream>,
     lines: Vec<Value>,
+    /// The run each mount last heard of.
+    runs: HashMap<String, u64>,
     scenario: String,
 }
 
@@ -31,6 +33,7 @@ impl Trace {
         Trace {
             conns: HashMap::new(),
             lines: Vec::new(),
+            runs: HashMap::new(),
             scenario: scenario.to_string(),
         }
     }
@@ -139,8 +142,10 @@ impl Trace {
                 durable: durable,
             },
         ) {
-            Some(Response::Committed { seq, created, .. }) => {
-                json!({ "seq": seq, "created": created })
+            Some(Response::Committed {
+                seq, created, inos, ..
+            }) => {
+                json!({ "seq": seq, "created": created, "inos": inos })
             }
             Some(Response::Error { code, .. }) => json!({ "error": code }),
             other => json!({ "other": format!("{other:?}") }),
@@ -151,7 +156,9 @@ impl Trace {
     }
 
     /// Says `Hello` with a token of these claims, signed with the right secret or not.
+    /// Connects as a mount that heard of a run when it was last there, or never did.
     fn hello(&mut self, server: &Harness, conn: &str, claims: &Claims, signed: bool) -> Value {
+        let run = self.runs.get(conn).copied().unwrap_or(0);
         let secret = if signed {
             TOKEN_SECRET
         } else {
@@ -172,6 +179,7 @@ impl Trace {
                 delegated: Vec::new(),
                 mode: byeol::proto::WriteMode::Auto,
                 rules: Vec::new(),
+                run: run,
             }),
         )
         .unwrap();
@@ -181,16 +189,19 @@ impl Trace {
                 next_ino,
                 head_seq,
                 last_commit,
+                opened,
                 ..
             } => {
                 self.conns.insert(conn.to_string(), stream);
-                json!({ "lease": format!("{lease:?}"), "next_ino": next_ino, "head_seq": head_seq, "last_commit": last_commit })
+                self.runs.insert(conn.to_string(), opened.run);
+                json!({ "lease": format!("{lease:?}"), "next_ino": next_ino, "head_seq": head_seq,
+                    "last_commit": last_commit, "run": opened.run, "began": opened.seq })
             }
             Response::Error { code, .. } => json!({ "error": code }),
             other => json!({ "other": format!("{other:?}") }),
         };
         let step = json!({
-            "op": "hello", "conn": conn, "disk": claims.disk, "now": unix_now(), "signed": signed,
+            "op": "hello", "conn": conn, "disk": claims.disk, "now": unix_now(), "signed": signed, "run": run,
             "claims": { "aud": format!("{:?}", claims.aud), "exp": claims.exp, "iat": claims.iat, "write": claims.write },
         });
         self.push(step, answer.clone());
@@ -284,6 +295,16 @@ fn encode(path: &str) -> String {
         .collect()
 }
 
+/// A new file in the root with a number that the mount picked.
+fn numbered(name: &str, picked: u64) -> Op {
+    let mut made = file_op(1, name);
+    if let Op::Create { ino, .. } = &mut made {
+        *ino = picked;
+    }
+
+    made
+}
+
 fn file_op(parent: u64, name: &str) -> Op {
     Op::Create {
         parent: parent,
@@ -353,6 +374,7 @@ fn ops_json(ops: &[Op]) -> Value {
             "ino": ino, "name": String::from_utf8_lossy(name), "flags": flags } }),
         Op::RemoveXattr { ino, name } => json!({ "removexattr": {
             "ino": ino, "name": String::from_utf8_lossy(name) } }),
+        Op::Numbers => json!("numbers"),
     };
 
     Value::Array(ops.iter().map(one).collect())
@@ -889,7 +911,11 @@ fn replay_crash_and_restart() {
         true,
         vec![file_op(1, "f"), write_op(2, 0, b"durable")],
     );
-    trace.commit("m1", 2, false, vec![write_op(2, 7, b"+more")]);
+    let numbers = trace.commit("m1", 2, true, vec![Op::Numbers]);
+    let numbers = numbers["inos"].as_array().unwrap();
+    let (first, end) = (numbers[0].as_u64().unwrap(), numbers[1].as_u64().unwrap());
+    trace.commit("m1", 3, false, vec![write_op(2, 7, b"+more")]);
+    trace.commit("m1", 4, false, vec![numbered("picked", first + 1)]);
     server.kill();
     trace.conns.clear();
     trace.push(json!({ "op": "restart" }), Value::Null);
@@ -898,6 +924,28 @@ fn replay_crash_and_restart() {
     read(&mut trace, &server, "dur", "/f");
     write_file(&mut trace, &server, "dur", "/g", "after", None);
     read(&mut trace, &server, "dur", "/f");
+    // Its numbers are still its own, and the ones between them and the new run are nobody's.
+    trace.hello(&server, "m1", &claims("dur", now + 600, now, true), true);
+    trace.commit("m1", 5, false, vec![numbered("again", first + 2)]);
+    trace.commit("m1", 6, false, vec![numbered("lost", end + 1)]);
+    trace.commit("m1", 7, true, vec![file_op(1, "new")]);
+    // Twice more, the second time from a disk that is in the store. One mount misses a run of the two.
+    trace.hello(&server, "m2", &claims("dur", now + 600, now, false), true);
+    server.kill();
+    trace.conns.clear();
+    trace.push(json!({ "op": "restart" }), Value::Null);
+    server.restart_with(&["--upload-delay-ms", "50"]);
+    status(&mut trace, &server, "dur");
+    trace.hello(&server, "m1", &claims("dur", now + 600, now, true), true);
+    server.wait_uploaded("dur");
+    server.kill();
+    trace.conns.clear();
+    trace.push(json!({ "op": "restart" }), Value::Null);
+    server.restart();
+    status(&mut trace, &server, "dur");
+    trace.hello(&server, "m1", &claims("dur", now + 600, now, true), true);
+    trace.hello(&server, "m2", &claims("dur", now + 600, now, false), true);
+    trace.commit("m1", 8, false, vec![file_op(1, "newer")]);
     trace.save();
 }
 

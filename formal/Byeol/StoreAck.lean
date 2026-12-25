@@ -16,7 +16,10 @@ name: a later put under that name lands outside the history (`strays`), which re
 server's data dir (`lose`) drops all it has not put. The store keeps what was put (A2).
 
 Not modelled: the content of a checkpoint (a prefix of `log`), a put that answers an error
-after it landed, and the retry that then finds its own segment under the name.
+after it landed, and the retry that then finds its own segment under the name. Nor that a segment
+is replaced: `upload` puts its own over one of an earlier run that landed after this server had
+claimed the disk, and `recover_from_store` cuts off what an earlier run has in one after the latest
+began. `tests/server.rs` checks both (`m2_a_late_upload_*`, `a_late_segment_*`).
 -/
 
 namespace Byeol.StoreAck

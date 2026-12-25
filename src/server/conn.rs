@@ -9,7 +9,7 @@
 use super::admin::components;
 use super::budget::{Pace, Pool, Room};
 use super::disk::{
-    ANSWER_ENTRIES, Access, Change, Connected, Disk, Io, Mount, Revocation, unsettled,
+    ANSWER_ENTRIES, Access, Change, Connected, Disk, INO_POOL, Io, Mount, Revocation, unsettled,
 };
 use super::each::{self, Taken};
 use super::locks::Held;
@@ -88,6 +88,7 @@ enum Incoming<'a> {
         delegated: Vec<Ino>,
         mode: WriteMode,
         rules: Vec<String>,
+        run: Ino,
     },
     Tree,
     Read {
@@ -234,6 +235,7 @@ pub(super) enum IncomingOp<'a> {
         ino: Ino,
         name: Vec<u8>,
     },
+    Numbers,
 }
 
 /// A client that said a valid `Hello`. `lease` is what its `Welcome` said; `claims` and
@@ -258,6 +260,8 @@ struct Session {
     /// The directory the token confines the mount to (`Claims::root`), which the mount sees as
     /// its root inode. None for the whole disk.
     root: Option<Ino>,
+    /// The run of the disk that the mount last heard of (`Opened`).
+    run: Ino,
     write: bool,
 }
 
@@ -272,7 +276,6 @@ impl Session {
             head_seq,
             lease,
             recall,
-            next_ino,
             changes,
             flush,
             recalled,
@@ -303,7 +306,6 @@ impl Session {
             head_seq: head_seq,
             lease: lease,
             recall: recall,
-            next_ino: next_ino,
             changes: changes,
             flush: flush,
             recalled: recalled.into_iter().map(|ino| self.outbound(ino)).collect(),
@@ -1162,7 +1164,7 @@ async fn greet(
     (peer, connection): (IpAddr, u64),
 ) -> Result<Session, Refusal> {
     check_version(server, version)?;
-    let (token, client_id, identity, resume_at, delegated, mode, rules) = match hello {
+    let (token, client_id, identity, resume_at, delegated, mode, rules, run) = match hello {
         Incoming::Hello {
             token,
             client_id,
@@ -1171,8 +1173,9 @@ async fn greet(
             delegated,
             mode,
             rules,
+            run,
         } => (
-            token, client_id, identity, resume_at, delegated, mode, rules,
+            token, client_id, identity, resume_at, delegated, mode, rules, run,
         ),
         Incoming::Reader {
             token,
@@ -1243,6 +1246,7 @@ async fn greet(
         lease: lease,
         reader: false,
         root: root,
+        run: run,
         write: claims.write,
         claims: claims,
     })
@@ -1274,6 +1278,7 @@ async fn greet_reader(
         lease: Lease::ReadOnly,
         reader: true,
         root: root,
+        run: 0,
         write: false,
         claims: claims,
     })
@@ -1378,6 +1383,7 @@ pub(super) fn confine(root: Ino, table: &Table, ops: &mut [IncomingOp<'_>]) -> R
             | IncomingOp::Append { ino, .. }
             | IncomingOp::SetXattr { ino, .. }
             | IncomingOp::RemoveXattr { ino, .. } => vec![ino],
+            IncomingOp::Numbers => Vec::new(),
         };
         for ino in named {
             *ino = inbound(Some(root), *ino);
@@ -1552,6 +1558,10 @@ pub(super) fn log_ops<'a>(
                 ino: ino,
                 name: name,
             }),
+            IncomingOp::Numbers => LogOp::Reserve {
+                first: 0,
+                count: INO_POOL,
+            },
             IncomingOp::SetAttr {
                 ino,
                 mode,
@@ -1734,7 +1744,7 @@ async fn talk(
         next_ino: table.next_ino,
         head_seq: head_seq,
         last_commit: session.disk.last_commit(&session.client_id),
-        opened: session.disk.opened,
+        opened: session.disk.opened(session.run),
         usage: session.disk.usage(),
         frozen: session.disk.immutable(),
         rules: session.disk.rules(&table, session.root),
@@ -2120,6 +2130,7 @@ mod tests {
                 ino: 9,
                 name: b"user.k".to_vec(),
             },
+            Op::Numbers,
         ];
         for op in &ops {
             match op {
@@ -2133,7 +2144,8 @@ mod tests {
                 | Op::Append { .. }
                 | Op::Exchange { .. }
                 | Op::SetXattr { .. }
-                | Op::RemoveXattr { .. } => {}
+                | Op::RemoveXattr { .. }
+                | Op::Numbers => {}
             }
         }
 
@@ -2227,11 +2239,12 @@ mod tests {
             delegated: vec![3, 4],
             mode: WriteMode::Auto,
             rules: Vec::new(),
+            run: 0,
         })
         .unwrap();
         assert!(matches!(
             decode(&hello).unwrap(),
-            Incoming::Hello { token, client_id, identity: Some(identity), resume_at: Some(9), delegated, mode: WriteMode::Auto, rules }
+            Incoming::Hello { token, client_id, identity: Some(identity), resume_at: Some(9), delegated, mode: WriteMode::Auto, rules, run: 0 }
                 if token == "t" && client_id == "c" && identity == "i" && delegated == [3, 4] && rules.is_empty()
         ));
         let pull = bincode::serialize(&Request::Pull {
@@ -2397,6 +2410,7 @@ mod tests {
                 delegated: Vec::new(),
                 mode: WriteMode::Auto,
                 rules: Vec::new(),
+                run: 0,
             },
             Request::Tree,
             Request::Bye,

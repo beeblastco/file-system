@@ -408,6 +408,19 @@ impl Server {
         });
     }
 
+    /// SIGKILL, and a server on another machine takes the store over with a data dir of its own. Called
+    /// again, that one ends and the first comes back with its own.
+    pub fn change_machine(&self) {
+        self.crash_while(|| {
+            let [here, there, between] =
+                ["data", "data-there", "data-between"].map(|name| self.dir.path().join(name));
+            let _ = fs::create_dir(&there);
+            fs::rename(&here, &between).unwrap();
+            fs::rename(&there, &here).unwrap();
+            fs::rename(&between, &there).unwrap();
+        });
+    }
+
     /// Where the server keeps its log and its store, and where the copies go.
     fn folders(&self) -> [(PathBuf, PathBuf); 2] {
         let at = |name: &str| self.dir.path().join(name);
@@ -630,29 +643,13 @@ impl Server {
     }
 
     /// Sends `body` to the file API of disk `main`; `query` is the path and any flags after it.
+    /// From this process, as a new one could not start while a mount with open files is cut off.
     fn send_file(&self, method: &str, query: &str, body: &[u8]) -> bool {
-        let mut curl = Command::new("curl")
-            .args([
-                "-sf",
-                "-o",
-                "/dev/null",
-                "-X",
-                method,
-                "--data-binary",
-                "@-",
-                "-H",
-            ])
-            .arg(format!("Authorization: Bearer {ADMIN_SECRET}"))
-            .arg(format!(
-                "http://{}/v1/disks/main/file?path={query}",
-                self.admin
-            ))
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        curl.stdin.take().unwrap().write_all(body).unwrap();
+        let url = format!("http://{}/v1/disks/main/file?path={query}", self.admin);
+        let request = ureq::request(method, &url);
+        let request = request.set("Authorization", &format!("Bearer {ADMIN_SECRET}"));
 
-        curl.wait().unwrap().success()
+        request.send_bytes(body).is_ok()
     }
 }
 
