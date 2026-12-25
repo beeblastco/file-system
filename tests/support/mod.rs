@@ -8,11 +8,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const ADMIN_SECRET: &str = "admin-secret-for-client-tests-32-bytes";
@@ -29,6 +30,15 @@ pub struct Mount {
     dir: tempfile::TempDir,
 }
 
+/// Forwards TCP to the server until it is cut, and again once it is joined.
+pub struct Proxy {
+    pub address: String,
+    cut: Arc<AtomicBool>,
+    /// How long each piece waits before it goes on.
+    delay: Arc<Mutex<Duration>>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+}
+
 /// A running `byeol serve` on a file store with one disk `main` that anyone may write.
 pub struct Server {
     pub admin: String,
@@ -37,7 +47,7 @@ pub struct Server {
     command: Command,
     /// Servers that wait to be started by `crash`.
     spares: Mutex<Vec<Child>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     pub mounts: String,
 }
 
@@ -161,9 +171,74 @@ impl Mount {
     }
 }
 
+impl Proxy {
+    pub fn start(upstream: String) -> Proxy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = Proxy {
+            address: listener.local_addr().unwrap().to_string(),
+            cut: Arc::default(),
+            delay: Arc::default(),
+            streams: Arc::default(),
+        };
+        let (cut, streams) = (Arc::clone(&proxy.cut), Arc::clone(&proxy.streams));
+        let delay = Arc::clone(&proxy.delay);
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let mut open = streams.lock().unwrap();
+                if cut.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let Ok(server) = TcpStream::connect(&upstream) else {
+                    continue;
+                };
+                client.set_nodelay(true).unwrap();
+                server.set_nodelay(true).unwrap();
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    let delay = Arc::clone(&delay);
+                    std::thread::spawn(move || {
+                        let mut piece = vec![0u8; 1 << 20];
+                        while let Ok(read @ 1..) = std::io::Read::read(&mut from, &mut piece) {
+                            std::thread::sleep(*delay.lock().unwrap());
+                            if to.write_all(&piece[..read]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+                    });
+                }
+                open.extend([client, server]);
+            }
+        });
+
+        proxy
+    }
+
+    pub fn cut(&self) {
+        let mut open = self.streams.lock().unwrap();
+        self.cut.store(true, Ordering::SeqCst);
+        for stream in open.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub fn join(&self) {
+        self.cut.store(false, Ordering::SeqCst);
+    }
+
+    pub fn slow(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
+    }
+}
+
 impl Server {
     /// With `tls` the server gets a self-signed certificate for `localhost`.
     pub fn start(tls: bool) -> Server {
+        Server::start_with(tls, None)
+    }
+
+    /// `start` with a test hook that the server fails at.
+    pub fn start_with(tls: bool, fault: Option<&str>) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
         let (mounts, admin) = (free_address(), free_address());
@@ -184,6 +259,7 @@ impl Server {
             ])
             .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
             .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+            .envs(fault.map(|fault| ("BYEOL_FAULT", fault)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if tls {
@@ -225,7 +301,7 @@ impl Server {
             child: Mutex::new(command.spawn().unwrap()),
             command: command,
             spares: Mutex::default(),
-            _dir: dir,
+            dir: dir,
             mounts: mounts,
         };
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -233,7 +309,7 @@ impl Server {
             // Another test's connection may have taken a port since it was picked.
             if let Some(ended) = server.child.lock().unwrap().try_wait().unwrap() {
                 eprintln!("the server ended ({ended}) before it answered, starting another");
-                return Server::start(tls);
+                return Server::start_with(tls, fault);
             }
             assert!(
                 Instant::now() < deadline,
@@ -266,9 +342,14 @@ impl Server {
 
     /// SIGKILL and, after `gone`, the same server again.
     pub fn crash(&self, gone: Duration) {
+        self.crash_while(|| std::thread::sleep(gone));
+    }
+
+    /// `crash`, with `gone` done while the server is away.
+    pub fn crash_while(&self, gone: impl FnOnce()) {
         let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = (child.kill(), child.wait());
-        std::thread::sleep(gone);
+        gone();
         let start = || {
             let mut spares = self.spares.lock().unwrap_or_else(PoisonError::into_inner);
             let mut spare = spares.pop().expect("a spare server");
@@ -289,6 +370,49 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Copies the server's log and store as they are at this moment, for `lose_power`.
+    pub fn copy_folders(&self) {
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let signal = |signal| unsafe { libc::kill(child.id() as i32, signal) };
+        signal(libc::SIGSTOP);
+        let stopped = || {
+            let threads = fs::read_dir(format!("/proc/{}/task", child.id())).unwrap();
+            let mut states = threads.flatten().filter_map(|thread| {
+                let stat = fs::read_to_string(thread.path().join("stat")).ok()?;
+
+                Some(stat.rsplit(')').next()?.trim_start().starts_with('T'))
+            });
+
+            states.all(|stopped| stopped)
+        };
+        while !stopped() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for (folder, copy) in self.folders() {
+            let _ = fs::remove_dir_all(&copy);
+            copy_folder(&folder, &copy);
+        }
+        signal(libc::SIGCONT);
+    }
+
+    /// SIGKILL and the same server again, without what it did since `copy_folders`: nobody had asked to
+    /// have that on its disk. Starts no other program meanwhile, as `may_crash` says.
+    pub fn lose_power(&self) {
+        self.crash_while(|| {
+            for (folder, copy) in self.folders() {
+                fs::remove_dir_all(&folder).unwrap();
+                fs::rename(copy, folder).unwrap();
+            }
+        });
+    }
+
+    /// Where the server keeps its log and its store, and where the copies go.
+    fn folders(&self) -> [(PathBuf, PathBuf); 2] {
+        let at = |name: &str| self.dir.path().join(name);
+
+        ["data", "store"].map(|name| (at(name), at(&format!("{name}-copy"))))
     }
 
     /// Calls the admin API with curl. `file` goes in the query as `path`. `None` when the call
@@ -571,6 +695,20 @@ pub fn manifest(root: &Path) -> String {
     try_manifest(root).unwrap()
 }
 
+/// Sets the modification time by name: closing an opened file would send it at once.
+pub fn set_mtime(path: &Path, seconds: i64) -> io::Result<()> {
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let at = libc::timespec {
+        tv_sec: seconds,
+        tv_nsec: 0,
+    };
+
+    match unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), [at, at].as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// `manifest` for a mount that other writers are changing: a path that goes away while the
 /// tree is walked is an error here, and the caller walks again.
 pub fn try_manifest(root: &Path) -> io::Result<String> {
@@ -637,5 +775,16 @@ fn free_address() -> String {
         let guard = starts.find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok());
         // The servers in the last block may still run.
         std::mem::forget(block.replace((guard.expect("a free block of ports"), 0)));
+    }
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let (at, copy) = (entry.path(), to.join(entry.file_name()));
+        match entry.file_type().unwrap().is_dir() {
+            true => copy_folder(&at, &copy),
+            false => drop(fs::copy(at, copy).unwrap()),
+        }
     }
 }

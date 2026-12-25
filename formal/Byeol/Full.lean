@@ -3,12 +3,16 @@ What a mount does with changes the disk has no room for (`Shared::sort_out` and 
 `src/client/shared.rs`, `take` in `src/server/each.rs`). The mount sends what it answered in order,
 each change with the inodes its names led to when the program made it. The server takes each alone:
 only where its names still lead there, only what fits, and no more of a file that misses bytes, nor
-that file in the place of another, until it was emptied. What it does not take is named.
+that file in the place of another, until it was emptied. A change that takes a name away from a file
+says which file has to hold afterwards what that one held, its heir (`proto::Was`): itself under
+another name, or the one made where it stood before. It is taken only when the heir is there and
+whole. What is not taken is named.
 
 A commit is one change here. A larger one goes the same way, change by change.
 
-Not modelled: how much each name change frees (`free` is every delete and cut), directories, and
-changes of other mounts, which look like a name that leads elsewhere.
+Not modelled: how much each name change frees (`free` is every delete and cut), that a cut to nothing
+and what is written right behind it go in together or not at all, directories, and changes of other
+mounts, which look like a name that leads elsewhere.
 -/
 
 namespace Byeol.Full
@@ -24,9 +28,10 @@ inductive Op where
   /-- Makes `file` at a free name. -/
   | create (name file : Nat)
   | link (name file : Nat)
-  | unlink (name was : Nat)
-  /-- Moves `file` from `name` to `to`, which led to `over`. -/
-  | rename (name file to over : Nat)
+  /-- `heir` is the file that has to hold what `was` held, 0 for none. -/
+  | unlink (name was heir : Nat)
+  /-- Moves `file` from `name` to `to`, which led to `over`, whose heir is `heir`. -/
+  | rename (name file to over heir : Nat)
   | exchange (name file to other : Nat)
   deriving Repr, DecidableEq
 
@@ -47,14 +52,14 @@ structure State where
 
 /-- Whom a refused op is told for. A cut is never refused. -/
 def Op.file : Op → Option Nat
-  | .data file _ | .empty file | .create _ file | .link _ file | .unlink _ file
-  | .rename _ file _ _ | .exchange _ file _ _ => some file
+  | .data file _ | .empty file | .create _ file | .link _ file | .unlink _ file _
+  | .rename _ file _ _ _ | .exchange _ file _ _ => some file
   | .free _ => none
 
 /-- The inodes an op was made on: the ones whose names it changes. -/
 def Op.on : Op → List Nat
-  | .unlink _ was => [was]
-  | .rename _ file _ over => [file, over]
+  | .unlink _ was _ => [was]
+  | .rename _ file _ over _ => [file, over]
   | .exchange _ file _ other => [file, other]
   | _ => []
 
@@ -66,6 +71,11 @@ def drop (names : List (Nat × Nat)) (name : Nat) : List (Nat × Nat) :=
 def point (names : List (Nat × Nat)) (name file : Nat) : List (Nat × Nat) :=
   (name, file) :: drop names name
 
+/-- True when the heir of `was` holds what it has to once the names are `names`. -/
+def holds (names : List (Nat × Nat)) (short : List Nat) (was heir : Nat) : Bool :=
+  heir == 0 ||
+    (names.any (fun entry => leads names entry.1 == heir) && (heir == was || !short.contains heir))
+
 /-- True when `op` still means what it meant, and fits. -/
 def takes (limit : Nat) (s : State) : Op → Bool
   | .data file bytes =>
@@ -74,10 +84,12 @@ def takes (limit : Nat) (s : State) : Op → Bool
   | .empty file => s.files.contains file
   | .create name _ => leads s.names name == 0
   | .link name file => leads s.names name == 0 && s.files.contains file
-  | .unlink name was => leads s.names name == was
-  | .rename name file to over =>
+  | .unlink name was heir =>
+    leads s.names name == was && holds (drop s.names name) s.short was heir
+  | .rename name file to over heir =>
     leads s.names name == file && leads s.names to == over &&
-      !(s.short.contains file && over != 0 && over != file)
+      !(s.short.contains file && over != 0 && over != file) &&
+      holds (point (drop s.names name) to file) s.short over heir
   | .exchange name file to other =>
     leads s.names name == file && leads s.names to == other &&
       !(s.short.contains file || s.short.contains other)
@@ -89,8 +101,8 @@ def apply (s : State) : Op → State
   | .empty file => { s with short := s.short.filter (· != file) }
   | .create name file => { s with names := point s.names name file, files := file :: s.files }
   | .link name file => { s with names := point s.names name file }
-  | .unlink name _ => { s with names := drop s.names name }
-  | .rename name file to over =>
+  | .unlink name _ _ => { s with names := drop s.names name }
+  | .rename name file to over _ =>
     { s with
       names := point (drop s.names name) to file
       harmed := s.harmed || (s.short.contains file && over != 0 && over != file) }
@@ -187,7 +199,7 @@ theorem step_unharmed (limit : Nat) (s : State) (h : s.harmed = false) :
     · rename_i yes
       cases op <;> simp_all [apply, takes]
       intro misses over
-      rcases yes.2 with (whole | none) | same
+      rcases yes.1.2 with (whole | none) | same
       · exact absurd misses whole
       · exact absurd none over
       · exact same
@@ -259,21 +271,21 @@ theorem step_spares (limit name file : Nat) (s : State) (here : leads s.names na
           rintro rfl
           simp [takes, here, some'] at yes
         simpa [apply, leads_point _ _ _ _ ne] using here
-      | unlink at' was =>
+      | unlink at' was heir =>
         have ne : name ≠ at' := by
           rintro rfl
           simp [takes, here] at yes
-          simp [Op.on, yes] at mine
+          simp [Op.on, yes.1] at mine
         simpa [apply, leads_drop _ _ _ ne] using here
-      | rename at' moved to over =>
+      | rename at' moved to over heir =>
         simp [takes] at yes
         simp [Op.on] at mine
         have first : name ≠ at' := by
           rintro rfl
-          exact mine.1 (here.symm.trans yes.1.1)
+          exact mine.1 (here.symm.trans yes.1.1.1)
         have second : name ≠ to := by
           rintro rfl
-          exact mine.2 (here.symm.trans yes.1.2)
+          exact mine.2 (here.symm.trans yes.1.1.2)
         simpa [apply, leads_point _ _ _ _ second, leads_drop _ _ _ first] using here
       | exchange at' moved to swapped =>
         simp [takes] at yes
@@ -303,5 +315,97 @@ theorem run_spares (limit n name file : Nat) (s : State) (here : leads s.names n
   | succ n ih =>
     exact ih _ (step_spares limit name file s here some' other)
       (fun op mem => other op (step_queue limit s op mem))
+
+/-- A name leads to `file`. -/
+def Kept (s : State) (file : Nat) : Prop := ∃ name, leads s.names name = file
+
+theorem holds_kept (names : List (Nat × Nat)) (short : List Nat) (was heir : Nat)
+    (some' : heir ≠ 0) (h : holds names short was heir = true) :
+    ∃ name, leads names name = heir := by
+  simp only [holds, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at h
+  rcases h with none | ⟨⟨entry, _, here⟩, _⟩
+  · exact absurd none some'
+  · exact ⟨entry.1, here⟩
+
+/-- True when `op`, should it take a name away from `file`, was made while that had another one. -/
+def Op.leaves (file : Nat) : Op → Prop
+  | .unlink _ was heir => was = file → heir = file
+  | .rename _ _ _ over heir => over = file → heir = file
+  | _ => True
+
+/-- A file that every change left with a name in the mount keeps one on the server, whatever was
+refused in between. -/
+theorem step_keeps (limit file : Nat) (s : State) (some' : file ≠ 0) (kept : Kept s file)
+    (left : ∀ op ∈ s.queue, op.leaves file) : Kept (step limit s) file := by
+  unfold step
+  split
+  · exact kept
+  · rename_i op rest q
+    have mine : op.leaves file := left op (by simp [q])
+    obtain ⟨name, here⟩ := kept
+    split
+    · rename_i yes
+      cases op with
+      | data => exact ⟨name, here⟩
+      | free => exact ⟨name, here⟩
+      | empty => exact ⟨name, here⟩
+      | create at' made | link at' made =>
+        have ne : name ≠ at' := by
+          rintro rfl
+          simp [takes, here, some'] at yes
+        exact ⟨name, by simpa [apply, leads_point _ _ _ _ ne] using here⟩
+      | unlink at' was heir =>
+        simp [takes] at yes
+        by_cases same : name = at'
+        · subst same
+          have of : heir = file := mine (yes.1.symm.trans here)
+          subst of
+          exact holds_kept _ _ _ _ some' yes.2
+        · exact ⟨name, by simpa [apply, leads_drop _ _ _ same] using here⟩
+      | rename at' moved to over heir =>
+        simp only [takes, Bool.and_eq_true, beq_iff_eq] at yes
+        by_cases first : name = at'
+        · subst first
+          exact ⟨to, by simp [apply, leads, point]; exact yes.1.1.1.symm.trans here⟩
+        · by_cases second : name = to
+          · subst second
+            have of : heir = file := mine (yes.1.1.2.symm.trans here)
+            subst of
+            exact holds_kept _ _ _ _ some' yes.2
+          · exact ⟨name, by
+              simpa [apply, leads_point _ _ _ _ second, leads_drop _ _ _ first] using here⟩
+      | exchange at' moved to swapped =>
+        simp only [takes, Bool.and_eq_true, beq_iff_eq] at yes
+        by_cases first : name = at'
+        · subst first
+          exact ⟨to, by simp [apply, leads, point]; exact yes.1.1.symm.trans here⟩
+        · by_cases second : name = to
+          · subst second
+            have of : swapped = file := yes.1.2.symm.trans here
+            refine ⟨at', ?_⟩
+            have ne : at' ≠ name := fun h => first h.symm
+            simp only [apply, leads_point _ _ _ _ ne]
+            simp [leads, point, of]
+          · exact ⟨name, by
+              simpa [apply, leads_point _ _ _ _ second, leads_point _ _ _ _ first] using here⟩
+    · exact ⟨name, here⟩
+
+theorem run_keeps (limit n file : Nat) (s : State) (some' : file ≠ 0) (kept : Kept s file)
+    (left : ∀ op ∈ s.queue, op.leaves file) : Kept (run limit n s) file := by
+  induction n generalizing s with
+  | zero => exact kept
+  | succ n ih =>
+    exact ih _ (step_keeps limit file s some' kept left)
+      (fun op mem => left op (step_queue limit s op mem))
+
+/-- What goes for a heir that is another file goes only while that one is there and whole. -/
+theorem taken_for_a_whole_one (limit name was heir : Nat) (s : State) (some' : heir ≠ 0)
+    (other : heir ≠ was) (yes : takes limit s (.unlink name was heir) = true) :
+    Kept (apply s (.unlink name was heir)) heir ∧ heir ∉ s.short := by
+  simp only [takes, Bool.and_eq_true] at yes
+  refine ⟨holds_kept _ _ _ _ some' yes.2, ?_⟩
+  have h := yes.2
+  simp [holds, some', other] at h
+  exact h.2
 
 end Byeol.Full

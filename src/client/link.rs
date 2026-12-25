@@ -4,8 +4,8 @@
 use crate::identity;
 use crate::proto::{
     BAD_FRAME, DISK_GONE, DISK_LISTING, DISK_REPLACED, DISK_TRASHED, Greeting, Ino, Lease, Op,
-    REVOKED_FOR_GOOD, Request, Response, Usage, VERSION, WriteMode, read_claims, read_frame,
-    read_frame_and, read_response, unix_now, write_frame,
+    Opened, REVOKED_FOR_GOOD, Request, Response, UNKNOWN, Usage, VERSION, WriteMode, read_claims,
+    read_frame, read_frame_and, read_response, unix_now, write_frame,
 };
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
@@ -31,8 +31,6 @@ const CLOSING_RETRY: Duration = Duration::from_secs(15);
 const NO_FOR_GOOD: Duration = Duration::from_secs(5);
 /// The same for a token that expired: whoever replaces it may be waking up with this machine.
 const EXPIRED_FOR_GOOD: Duration = Duration::from_secs(30);
-/// What a change counts as refused with when nobody knows whether the server took it.
-pub const UNKNOWN: i32 = libc::ECONNRESET;
 /// How often a mount whose server says no asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(900);
 /// The answers to a `Hello` that stay until someone changes something. Any other, such as a server
@@ -190,17 +188,27 @@ pub enum TokenSource {
 /// What the server said in a `Welcome`.
 pub struct Welcome {
     pub disk: String,
+    /// The seq the disk stands at.
+    pub head_seq: u64,
     pub identity: String,
     /// The highest commit id the server applied for this mount.
     pub last_commit: u64,
     pub lease: Lease,
     pub next_ino: Ino,
+    pub opened: Opened,
     pub usage: Usage,
     /// The disk is immutable now.
     pub frozen: bool,
     pub rules: Vec<String>,
     /// What the server said besides, such as why a writable mount got no write lease.
     pub warning: Option<String>,
+}
+
+/// The disk after the server's machine stopped before its latest commits were on its disk: the latest
+/// commit of this mount that it `kept`, and the first inode number that it gives out again.
+pub struct WentBack {
+    pub kept: u64,
+    pub next_ino: Ino,
 }
 
 pub struct Link {
@@ -212,6 +220,8 @@ pub struct Link {
     give_up_at: Option<Instant>,
     /// The latest seq of the disk that an answer to a commit of this mount showed.
     heard: u64,
+    /// See `take_went_back`.
+    went_back: Option<WentBack>,
     /// One of the mount's extra connections, which only read (`Request::Reader`).
     reader: bool,
     /// The lease this mount works under. A reconnect asks for the whole lease back only while
@@ -273,11 +283,9 @@ impl Link {
                 &target,
                 &token,
                 None,
-                None,
-                &[],
+                (None, &[]),
                 reader,
-                mode,
-                &[],
+                (mode, &[]),
             )?;
 
             Ok((stream, welcome))
@@ -305,6 +313,7 @@ impl Link {
             delegated: Vec::new(),
             give_up_at: None,
             heard: 0,
+            went_back: None,
             reader: reader,
             lease: welcome.lease,
             renew_at: target.renew_at(&token),
@@ -316,6 +325,12 @@ impl Link {
             token: token,
             welcome: welcome,
         })
+    }
+
+    /// Once after the disk went back. Before the mount took this no commit goes out: it was made on
+    /// files that the server lost, whose numbers may be others' by now.
+    pub fn take_went_back(&mut self) -> Option<WentBack> {
+        self.went_back.take()
     }
 
     /// True while the table stands before a seq that an answer to a commit showed.
@@ -503,6 +518,16 @@ impl Link {
                 lost: Vec::new(),
             }]);
         }
+        if self.went_back.is_some()
+            && let [Request::Commit { .. } | Request::CommitEach { .. } | Request::Replace { .. }] =
+                requests
+        {
+            self.stream = Some(stream);
+            return Ok(vec![Response::Error {
+                code: libc::ESTALE,
+                message: "the server lost its latest commits".to_string(),
+            }]);
+        }
         let started = Instant::now();
         let responses = exchange(&mut stream, requests).map_err(Failure::Retry)?;
         self.stats.round_trips.fetch_add(1, Ordering::Relaxed);
@@ -545,20 +570,19 @@ impl Link {
         })?;
         let held = self.lease == Lease::Whole || !self.delegated.is_empty();
         let resume_at = held.then_some(self.seen());
+        let mode = match (self.lease, self.target.mode) {
+            (Lease::ReadOnly, _) => WriteMode::ReadOnly,
+            (_, WriteMode::Force) => WriteMode::Exclusive,
+            (_, mode) => mode,
+        };
         let welcome = hello(
             &mut stream,
             &self.target,
             &token,
             Some(&self.welcome.identity),
-            resume_at,
-            &self.delegated,
+            (resume_at, &self.delegated),
             self.reader,
-            match (self.lease, self.target.mode) {
-                (Lease::ReadOnly, _) => WriteMode::ReadOnly,
-                (_, WriteMode::Force) => WriteMode::Exclusive,
-                (_, mode) => mode,
-            },
-            &self.rules,
+            (mode, &self.rules),
         );
         self.target.heard(welcome.as_ref().err());
         let welcome = welcome.map_err(|error| self.target.stop_or_retry(error, closing))?;
@@ -577,6 +601,20 @@ impl Link {
             self.lease = Lease::ReadOnly;
         }
         self.welcome.last_commit = welcome.last_commit;
+        let opened = welcome.opened;
+        let known = self.seen().max(self.heard);
+        if opened.time_ns != self.welcome.opened.time_ns && opened.seq < known {
+            let before = self.went_back.take();
+            let (kept, next_ino) = before.map_or((u64::MAX, Ino::MAX), |before| {
+                (before.kept, before.next_ino)
+            });
+            self.went_back = Some(WentBack {
+                kept: kept.min(welcome.last_commit),
+                next_ino: next_ino.min(opened.next_ino),
+            });
+            self.heard = 0;
+        }
+        self.welcome.opened = opened;
         self.renew_at = self.target.renew_at(&token);
         self.token = token;
         self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -972,11 +1010,9 @@ fn hello(
     target: &Target,
     token: &str,
     identity: Option<&str>,
-    resume_at: Option<u64>,
-    delegated: &[Ino],
+    (resume_at, delegated): (Option<u64>, &[Ino]),
     reader: bool,
-    mode: WriteMode,
-    rules: &[String],
+    (mode, rules): (WriteMode, &[String]),
 ) -> anyhow::Result<Welcome> {
     let request = match reader {
         true => Request::Reader {
@@ -1005,17 +1041,20 @@ fn hello(
             identity,
             lease,
             next_ino,
+            head_seq,
             last_commit,
+            opened,
             usage,
             frozen,
             rules,
-            ..
         } => Ok(Welcome {
             disk: disk,
+            head_seq: head_seq,
             identity: identity,
             last_commit: last_commit,
             lease: lease,
             next_ino: next_ino,
+            opened: opened,
             usage: usage,
             frozen: frozen,
             rules: rules,

@@ -27,8 +27,8 @@ use super::segment::{self, Body, Header, Writer};
 use super::store;
 use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table, Usage};
 use crate::proto::{
-    Changed, DISK_LISTING, HOLD, Ino, Lease, MAX_COMMIT_BYTES, MAX_IAT_AHEAD_SECS, Op, ROOT_INO,
-    Response, Restored, WriteMode, unix_now,
+    Changed, DISK_LISTING, HOLD, Ino, Lease, MAX_COMMIT_BYTES, MAX_IAT_AHEAD_SECS, Op, Opened,
+    ROOT_INO, Response, Restored, WriteMode, unix_now,
 };
 use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt};
@@ -102,6 +102,9 @@ pub enum Change<'a> {
     DropSnapshot(String),
 }
 
+/// The inode numbers picked for `Create` ops that came without one, and the range a `Reserve` got.
+type Numbered = (Vec<Ino>, Option<(Ino, Ino)>);
+
 /// What a commit did: the seq of the disk after it, and the inode numbers picked for its
 /// `Create` ops that came without one. `created` is empty for a resend. For a shared writer,
 /// `delegated` and `inos` are what `Response::Committed` says. `time_ns` is the time of its
@@ -154,6 +157,7 @@ pub struct Disk {
     lease_kick: Notify,
     local_store: Option<PathBuf>,
     maintenance: tokio::sync::Mutex<Maintenance>,
+    pub opened: Opened,
     owner: OnceLock<OwnerRecord>,
     /// Tokens issued before this, in Unix seconds, are refused. Kept in the store.
     revoked: watch::Sender<Arc<Revocation>>,
@@ -396,7 +400,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
         return None;
     }
 
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    let bytes = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
+
+    Some(u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 
 #[derive(Serialize)]
@@ -869,19 +875,23 @@ impl Disk {
                     "the disk was restored after this mount last looked",
                 ));
             }
-            let admits = |table: &Table, op: &LogOp| {
+            let admits = |placed: Option<&Placed>, table: &Table, op: &LogOp| {
                 let op = std::slice::from_ref(op);
                 check_inos(state, origin.0, op)?;
-                if let Some(plain) = &self.plain {
-                    plain.check_namespace(None, table, op)?;
-                }
 
-                Ok(())
+                match &self.plain {
+                    Some(plain) => plain.check_namespace(placed, table, op),
+                    None => Ok(None),
+                }
             };
+            let plain = self.plain.as_ref();
             let room = Room {
                 admits: &admits,
                 bytes: state.usage.bytes,
                 limits: self.limits(),
+                resent: origin.1 <= state.head.writers.last_commit(origin.0),
+                placed: plain
+                    .and_then(|plain| plain.placement(state.placed.as_ref(), &state.head.table)),
             };
 
             build(&state.leases, &state.head.table, &room)
@@ -1704,6 +1714,9 @@ impl Disk {
                 .as_ref()
                 .is_some_and(|plain| !plain.config().exclude.is_empty()),
         );
+        if plain.as_ref().is_some_and(Plain::has_rules) {
+            leases.set_unsure_until(recovered.head.seq);
+        }
         let disk = Arc::new(Disk {
             id: id.to_string(),
             plain: plain,
@@ -1723,6 +1736,11 @@ impl Disk {
             lease_kick: Notify::new(),
             local_store: local_store,
             maintenance: tokio::sync::Mutex::new(Maintenance::default()),
+            opened: Opened {
+                next_ino: recovered.head.table.next_ino,
+                seq: recovered.head.seq,
+                time_ns: now_ns(),
+            },
             owner: owner,
             revoked: watch::Sender::new(Arc::new(
                 revoked.pruned(unix_now(), shared.revocation_kept()),
@@ -1796,13 +1814,11 @@ impl Disk {
     /// lazy client gets the entries of the directories it listed, while they fit the answer.
     pub fn pull(
         &self,
-        client_id: &str,
-        connection: u64,
+        (client_id, connection): (&str, u64),
         since: u64,
         release: bool,
         flushed: u64,
-        released: &[Ino],
-        holding: &[Ino],
+        (released, holding): (&[Ino], &[Ino]),
         (root, rules): (Option<Ino>, &[String]),
     ) -> Response {
         let mut state = self.lock();
@@ -2685,7 +2701,7 @@ impl Disk {
         mut change: Change<'_>,
         origin: Option<(&str, u64)>,
         quota: bool,
-    ) -> Result<(Vec<Ino>, Option<(Ino, Ino)>), Refusal> {
+    ) -> Result<Numbered, Refusal> {
         let seq = state.head.seq + 1;
         let time_ns = now_ns().max(state.clock_ns + 1);
         let (created, reserved) = match &mut change {
@@ -4236,7 +4252,7 @@ fn check_inos(state: &State, client_id: &str, ops: &[LogOp]) -> Result<(), Refus
 /// Gives every `Create` that came with `ino` 0 the next free inode number, counting up from
 /// `next_ino`, and returns the numbers it gave. A `Reserve` with `first` 0 is placed the same
 /// way, and its range `[first, end)` is returned too.
-pub(super) fn number_creates(ops: &mut [LogOp], next_ino: Ino) -> (Vec<Ino>, Option<(Ino, Ino)>) {
+pub(super) fn number_creates(ops: &mut [LogOp], next_ino: Ino) -> Numbered {
     let mut next = next_ino;
     let mut created = Vec::new();
     let mut reserved = None;

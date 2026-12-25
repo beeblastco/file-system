@@ -447,7 +447,6 @@ impl Plain {
         table: &Table,
         ops: &[LogOp],
     ) -> Result<Option<Placed>, Refusal> {
-        let prefixes = self.prefixes();
         let names_change = ops.iter().any(|op| {
             matches!(
                 op,
@@ -460,12 +459,11 @@ impl Plain {
                 )
             )
         });
-        if prefixes.is_empty() || !names_change {
+        if !names_change {
             return Ok(None);
         }
-        let mut placed = match placed.filter(|placed| placed.is_for(&prefixes)) {
-            Some(placed) => placed.clone(),
-            None => Placed::new(prefixes, table),
+        let Some(mut placed) = self.placement(placed, table) else {
+            return Ok(None);
         };
         let place = Place {
             time_ns: 0,
@@ -485,9 +483,30 @@ impl Plain {
         Ok(Some(placed))
     }
 
+    /// Where the prefixes in force are in `table`: `known` while it was made for them. None when
+    /// nothing is excluded.
+    pub fn placement(&self, known: Option<&Placed>, table: &Table) -> Option<Placed> {
+        let prefixes = self.prefixes();
+        if prefixes.is_empty() {
+            return None;
+        }
+
+        Some(match known.filter(|placed| placed.is_for(&prefixes)) {
+            Some(placed) => placed.clone(),
+            None => Placed::new(prefixes, table),
+        })
+    }
+
     /// Where the bucket is and which prefixes the disk keeps out of.
     pub fn config(&self) -> Config {
         lock(&self.config).clone()
+    }
+
+    /// True when the disk keeps out of anything.
+    pub fn has_rules(&self) -> bool {
+        let config = self.config();
+
+        !config.exclude.is_empty() || !config.exclude_patterns.is_empty()
     }
 
     /// Asks the mirror to put everything in the bucket now, without waiting for files to be
@@ -1438,7 +1457,8 @@ impl Signer {
         AwsAuthorizer::new(&self.credential, "s3", &self.region)
             .try_authorize(&mut request, None)?;
         let status = self.client.execute(request).await?.status();
-        if !status.is_success() && !(method == Method::DELETE && status == StatusCode::NOT_FOUND) {
+        let gone = method == Method::DELETE && status == StatusCode::NOT_FOUND;
+        if !status.is_success() && !gone {
             bail!("{method} {key} was answered {status}");
         }
 
@@ -2389,7 +2409,7 @@ fn gone_ops(table: &mut Table, key: &str, ops: &mut Vec<LogOp>) -> Result<(), Re
     while let Some(name) = names.pop() {
         let parent = table.resolve(&names)?;
         if !entry {
-            let ino = table.resolve(&[names.as_slice(), &[name.clone()]].concat())?;
+            let ino = table.resolve(&[names.as_slice(), std::slice::from_ref(&name)].concat())?;
             let empty = table.dir(ino).is_ok_and(|entries| entries.is_empty());
             if !empty
                 || table

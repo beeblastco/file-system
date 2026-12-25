@@ -63,18 +63,14 @@ fn encode(entries: &[Entry]) -> Vec<u8> {
 
 fn parse(bytes: &[u8]) -> Option<Vec<Entry>> {
     let (version, rest) = bytes.split_first_chunk::<4>()?;
-    if u32::from_le_bytes(*version) != VERSION || rest.len() % 8 != 0 {
+    let (entries, cut) = rest.as_chunks::<8>();
+    if u32::from_le_bytes(*version) != VERSION || !cut.is_empty() {
         return None;
     }
-    let entries = rest.chunks_exact(8).map(|entry| {
-        let tag = u16::from_le_bytes([entry[0], entry[1]]);
-        let perm = u16::from_le_bytes([entry[2], entry[3]]);
+    let entries = entries.iter().map(|&[a, b, c, d, id @ ..]| {
+        let (tag, perm) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
 
-        (
-            tag,
-            perm,
-            u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]),
-        )
+        (tag, perm, u32::from_le_bytes(id))
     });
 
     Some(entries.collect())

@@ -118,7 +118,7 @@ const MAX_ID_BYTES: usize = 64;
 const SWITCHES: [&str; 3] = ["insecure", "allow-file-plain", "allow-private-endpoints"];
 /// `statfs` type of ramfs, from linux/magic.h; libc does not name it.
 #[cfg(target_os = "linux")]
-const RAMFS_MAGIC: i64 = 0x8584_58f6;
+const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
@@ -535,18 +535,30 @@ fn drop_unopened<T>(
 /// test can fail or stop the server at that step. Only built with the `faults` feature.
 #[cfg(feature = "faults")]
 pub fn fault(point: &str) -> bool {
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
-    static NAMED: OnceLock<Option<String>> = OnceLock::new();
     static FIRED: AtomicBool = AtomicBool::new(false);
-    let named = NAMED.get_or_init(|| std::env::var("BYEOL_FAULT").ok());
 
-    named.as_deref() == Some(point) && !FIRED.swap(true, Ordering::SeqCst)
+    standing_fault(point) && !FIRED.swap(true, Ordering::SeqCst)
 }
 
 /// Without the `faults` feature no test hook fires, whatever the environment says.
 #[cfg(not(feature = "faults"))]
 pub fn fault(_point: &str) -> bool {
+    false
+}
+
+/// `fault` for a step that fails every time.
+#[cfg(feature = "faults")]
+pub fn standing_fault(point: &str) -> bool {
+    use std::sync::OnceLock;
+    static NAMED: OnceLock<Option<String>> = OnceLock::new();
+    let named = NAMED.get_or_init(|| std::env::var("BYEOL_FAULT").ok());
+
+    named.as_deref() == Some(point)
+}
+
+#[cfg(not(feature = "faults"))]
+pub fn standing_fault(_point: &str) -> bool {
     false
 }
 
@@ -611,7 +623,7 @@ fn in_memory(path: &Path) -> bool {
         return false;
     }
 
-    [libc::TMPFS_MAGIC as i64, RAMFS_MAGIC].contains(&(stat.f_type as i64))
+    [libc::TMPFS_MAGIC, RAMFS_MAGIC].contains(&stat.f_type)
 }
 
 #[cfg(not(target_os = "linux"))]

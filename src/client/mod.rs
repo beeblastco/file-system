@@ -59,7 +59,7 @@ mod table;
 use crate::proto::{Lease, ROOT_INO, WriteMode, read_claims};
 use anyhow::{Context, bail};
 use fs::{Banner, ByeolFs, OpStats};
-use fuser::{MountOption, Notifier, Session};
+use fuser::{Filesystem, MountOption, Notifier, Session, SessionACL};
 use link::{Link, Stats, Target};
 pub use link::{TokenSource, Unreachable};
 use record::Record;
@@ -69,6 +69,7 @@ use signal_hook::iterator::Signals;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -216,14 +217,11 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let (notices, stale) = channel();
     let shared = Arc::new(Shared::new(
         table,
-        link,
-        readers,
+        (link, readers),
         Arc::clone(&stats),
         Arc::clone(&closing),
-        cache_dir.clone(),
-        options.max_dirty_bytes,
-        reason,
-        frozen,
+        (cache_dir.clone(), options.max_dirty_bytes),
+        (reason, frozen),
         notices,
     ));
 
@@ -252,12 +250,14 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     );
     let mountpoint = std::fs::canonicalize(&options.mountpoint)?;
     let bare = options.state_dir.as_ref().map(|_| File::open(&mountpoint));
-    let mut session = match Session::new(
-        filesystem,
-        &options.mountpoint,
-        &mount_options(read_only, &options.fsname),
-    ) {
-        Ok(session) => session,
+    let how = mount_options(read_only, &options.fsname);
+    let mounted = Session::new(Unserved, &options.mountpoint, &how).and_then(|mount| {
+        let fuse = mount.as_fd().try_clone_to_owned()?;
+
+        Ok((mount, Session::from_fd(filesystem, fuse, SessionACL::All)))
+    });
+    let (mount, mut session) = match mounted {
+        Ok(mounted) => mounted,
         Err(error) => {
             shared.bye();
             let _ = std::fs::remove_dir_all(&cache_dir);
@@ -317,7 +317,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     });
 
     let served = session.run();
-    drop(session);
+    drop((session, mount));
     if let Some(socket) = socket {
         let _ = std::fs::remove_file(socket);
     }
@@ -329,6 +329,13 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Holds the mount, while a session beside it answers. One that mounts for a user alone would refuse
+/// what the kernel asks as root, such as to keep the times of a file it wrote back, and the kernel lets
+/// nobody else in anyway.
+struct Unserved;
+
+impl Filesystem for Unserved {}
 
 /// What is left to do for a mount that no longer serves. Whoever comes first does it, and the
 /// process ends after it.

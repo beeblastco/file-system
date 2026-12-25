@@ -5,18 +5,35 @@
 //! to in the mount when the program made the change, so whatever came after a refused change and
 //! relied on it is refused with it, and hits no other file. A file that misses bytes (`short`)
 //! takes no more, and no other file's place, until it was emptied: what is written then is whole.
+//! And no file loses a name before its heir (`Was`) holds what it held: the last whole copy stays.
 
 use super::conn::{IncomingOp, confine, inbound, log_ops};
 use super::disk::{DiskLimits, number_creates};
+use super::exclude::Placed;
 use super::table::{LogOp, Place, Refusal, Table};
-use crate::proto::{ANY_INO, Ino};
+use crate::proto::{Ino, UNKNOWN, Was};
 use std::collections::HashSet;
 
-/// What the disk has room for, and what else it refuses: a change of names a mount may not make.
+/// Refuses a change of names that a mount may not make. Answers where the excluded prefixes are after
+/// it, None for where they were.
+type Admits<'a> = &'a dyn Fn(Option<&Placed>, &Table, &LogOp) -> Result<Option<Placed>, Refusal>;
+
+/// What the disk has room for, and what else it refuses.
 pub struct Room<'a> {
-    pub admits: &'a dyn Fn(&Table, &LogOp) -> Result<(), Refusal>,
+    pub admits: Admits<'a>,
     pub bytes: u64,
     pub limits: DiskLimits,
+    pub placed: Option<Placed>,
+    /// The commit was taken before.
+    pub resent: bool,
+}
+
+/// The disk with what was taken so far.
+#[derive(Clone)]
+struct Now {
+    bytes: u64,
+    placed: Option<Placed>,
+    table: Table,
 }
 
 /// What was taken, and by their place in the commit the changes that were not, each with why. A
@@ -28,43 +45,61 @@ pub struct Taken<'a> {
     pub short: HashSet<Ino>,
 }
 
-/// Takes what it can of `ops` on `table`. `was` holds for each the inodes its names led to, `shared`
-/// and `root` are as for any commit.
+/// Takes what it can of `ops` on `table`. `was` holds for each what it was made on, `shared` and
+/// `root` are as for any commit.
 pub fn take<'a>(
     ops: Vec<IncomingOp<'a>>,
-    was: &[(Ino, Ino)],
+    was: &[Was],
     short: Vec<Ino>,
     table: &Table,
     room: &Room,
     (root, shared): (Option<Ino>, bool),
 ) -> Taken<'a> {
-    let runs = append_runs(&ops);
+    let runs = runs(&ops);
+    // The changes before this place go in with the cut that began their run.
+    let mut paid = 0;
     let mut taken = Taken {
         short: short.into_iter().collect(),
         ..Taken::default()
     };
-    let mut now = (table.clone(), room.bytes);
+    let mut now = Now {
+        bytes: room.bytes,
+        placed: room.placed.clone(),
+        table: table.clone(),
+    };
     for (index, mut op) in ops.into_iter().enumerate() {
         let place = index as u32;
-        let was = was.get(index).copied().unwrap_or((ANY_INO, ANY_INO));
-        let was = (inbound(root, was.0), inbound(root, was.1));
+        let was = was.get(index).copied().unwrap_or_default();
+        let was = Was {
+            first: inbound(root, was.first),
+            second: inbound(root, was.second),
+            heir: inbound(root, was.heir),
+        };
         let mut tried = try_one(
             &mut op,
             was,
-            runs[index],
+            (index >= paid).then_some(runs[index].0),
             &taken.short,
             &now,
             room,
             (root, shared),
         );
         if let (Err(refusal), IncomingOp::SetAttr { ino, size, .. }) = (&tried, &mut op)
-            && refusal.code == libc::EDQUOT
+            && [libc::EDQUOT, libc::ECANCELED].contains(&refusal.code)
             && size.take().is_some()
         {
             // The rest of the change stands without the size.
             taken.refused.push((place, refusal.code));
             taken.short.insert(*ino);
-            tried = try_one(&mut op, was, 0, &taken.short, &now, room, (root, shared));
+            tried = try_one(
+                &mut op,
+                was,
+                Some(0),
+                &taken.short,
+                &now,
+                room,
+                (root, shared),
+            );
         }
         match tried {
             Ok(next) => {
@@ -73,6 +108,7 @@ pub fn take<'a>(
                 } = &op
                 {
                     taken.short.remove(ino);
+                    paid = runs[index].1;
                 }
                 now = next;
                 taken.ops.push(op);
@@ -89,16 +125,33 @@ pub fn take<'a>(
     taken
 }
 
-/// The table and the bytes it holds once `op` is in, or why it is not taken.
+/// What is known of `ops` when the server took them before and the answer was lost: any of them may
+/// have been refused, and `short` miss bytes as before.
+pub fn taken_before(ops: &[IncomingOp], short: Vec<Ino>) -> Taken<'static> {
+    let written = ops.iter().filter_map(|op| match op {
+        IncomingOp::Write { ino, .. } | IncomingOp::Append { ino, .. } => Some(*ino),
+        _ => None,
+    });
+
+    Taken {
+        ops: Vec::new(),
+        refused: (0..ops.len() as u32).map(|at| (at, UNKNOWN)).collect(),
+        short: short.into_iter().chain(written).collect(),
+    }
+}
+
+/// The disk once `op` is in, or why it is not taken. `run` is how much the run it begins writes, None
+/// for one that goes in with its run.
 fn try_one(
     op: &mut IncomingOp,
-    was: (Ino, Ino),
-    run: u64,
+    was: Was,
+    run: Option<u64>,
     short: &HashSet<Ino>,
-    (table, bytes): &(Table, u64),
+    now: &Now,
     room: &Room,
     (root, shared): (Option<Ino>, bool),
-) -> Result<(Table, u64), Refusal> {
+) -> Result<Now, Refusal> {
+    let (table, bytes) = (&now.table, now.bytes);
     if let Some(root) = root {
         confine(root, table, std::slice::from_mut(op))?;
     }
@@ -124,12 +177,9 @@ fn try_one(
         } => (led(*parent, name)?, led(*new_parent, new_name)?),
         _ => (0, 0),
     };
-    let same = |was: Ino, is: Ino| was == ANY_INO || was == is;
-    if !same(was.0, first) || !same(was.1, second) {
-        return Err(Refusal::new(
-            libc::ECANCELED,
-            "the change builds on one that was refused",
-        ));
+    let builds = || Refusal::new(libc::ECANCELED, "the change builds on one that was refused");
+    if (was.first, was.second) != (first, second) {
+        return Err(builds());
     }
     let size = |ino: &Ino| table.usage_of(*ino).bytes;
     let (lacks, touched) = match &*op {
@@ -148,7 +198,17 @@ fn try_one(
         } => (short.contains(ino) && *to > size(ino), Some(*ino)),
         _ => (false, None),
     };
-    if lacks || over(room.limits.bytes, *bytes, bytes.saturating_add(run)) {
+    if lacks {
+        return Err(builds());
+    }
+    let cut = match &*op {
+        IncomingOp::SetAttr {
+            ino, size: Some(0), ..
+        } => size(ino),
+        _ => 0,
+    };
+    let grown = run.map(|run| bytes.saturating_sub(cut).saturating_add(run));
+    if grown.is_some_and(|grown| over(room.limits.bytes, bytes, grown)) {
         return Err(full());
     }
     let (mut logged, _) = log_ops(vec![op.clone()], table, shared);
@@ -158,10 +218,17 @@ fn try_one(
         obj: 0,
         data_base: 0,
     };
-    let mut next = table.clone();
+    let (mut next, mut placed) = (table.clone(), now.placed.clone());
     for op in &logged {
-        (room.admits)(&next, op)?;
+        placed = (room.admits)(placed.as_ref(), &next, op)?.or(placed);
         next.apply(op, &place)?;
+    }
+    // Itself under another name, or the file made in its place. That one has to be whole.
+    let own = was.heir == first || was.heir == second;
+    let there = next.inodes.contains_key(&was.heir)
+        && (own || root.is_none_or(|root| next.inside(was.heir, root)));
+    if was.heir != 0 && (!there || (short.contains(&was.heir) && !own)) {
+        return Err(builds());
     }
     let touched: HashSet<Ino> = touched.into_iter().chain([first, second]).collect();
     let held = |table: &Table| {
@@ -172,31 +239,58 @@ fn try_one(
     };
     let after = (bytes + held(&next)).saturating_sub(held(table));
     let inodes = |table: &Table| table.inodes.len() as u64;
-    if over(room.limits.bytes, *bytes, after)
+    if (run.is_some() && over(room.limits.bytes, bytes, after))
         || over(room.limits.inodes, inodes(table), inodes(&next))
     {
         return Err(full());
     }
 
-    Ok((next, after))
+    Ok(Now {
+        bytes: after,
+        placed: placed,
+        table: next,
+    })
 }
 
-/// For each op the bytes of all the appends it starts, one after the other to one file: they go in
-/// together or not at all. 0 for any other op.
-fn append_runs(ops: &[IncomingOp]) -> Vec<u64> {
-    let mut runs = vec![0; ops.len()];
-    let mut start: Option<(usize, Ino)> = None;
-    for (index, op) in ops.iter().enumerate() {
-        let IncomingOp::Append { ino, data } = op else {
-            start = None;
-            continue;
+/// The runs of changes that go in together or not at all: the appends to one file one after the other,
+/// and a cut of a file to nothing with what is written to it right behind it, so a file that there is
+/// no room to write anew keeps what it had. At the first change of each run how much the run writes
+/// and where it ends.
+fn runs(ops: &[IncomingOp]) -> Vec<(u64, usize)> {
+    let mut runs = vec![(0, 0); ops.len()];
+    let mut start = 0;
+    while let Some(first) = ops.get(start) {
+        let (ino, cut) = match first {
+            IncomingOp::Append { ino, .. } => (ino, false),
+            IncomingOp::SetAttr {
+                ino, size: Some(0), ..
+            } => (ino, true),
+            _ => {
+                start += 1;
+                continue;
+            }
         };
-        let first = match start {
-            Some((first, file)) if file == *ino => first,
-            _ => index,
-        };
-        start = Some((first, *ino));
-        runs[first] += data.len() as u64;
+        let mut end = start + usize::from(cut);
+        let mut size = 0u64;
+        while let Some(op) = ops.get(end) {
+            size = match op {
+                IncomingOp::Append { ino: file, data } if file == ino => size + data.len() as u64,
+                IncomingOp::Write {
+                    ino: file,
+                    offset,
+                    data,
+                } if cut && file == ino => size.max(offset.saturating_add(data.len() as u64)),
+                IncomingOp::SetAttr {
+                    ino: file,
+                    size: to,
+                    ..
+                } if cut && file == ino && *to != Some(0) => to.unwrap_or(size),
+                _ => break,
+            };
+            end += 1;
+        }
+        runs[start] = (size, end);
+        start = end;
     }
 
     runs

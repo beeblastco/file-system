@@ -17,12 +17,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// so, and commits the replace only within it.
 pub const HOLD: Duration = Duration::from_secs(5);
 pub const MAX_COMMIT_BYTES: usize = 64 << 20;
+/// The most changes of one `Request::CommitEach`: the disk takes nothing else meanwhile.
+pub const MAX_EACH_OPS: usize = 20_000;
 /// The most file data one `Request::Read` may ask for: the server holds that much of an answer.
 pub const MAX_READ_BYTES: u32 = 4 << 20;
 pub const MAX_FRAME_BYTES: usize = 256 << 20;
 pub const ROOT_INO: Ino = 1;
-/// In `Request::CommitEach`, for a name that may lead anywhere.
-pub const ANY_INO: Ino = Ino::MAX;
 
 pub type Ino = u64;
 
@@ -311,16 +311,42 @@ pub enum Request {
     },
     /// A commit like `Commit` that takes each change alone, for a mount one of whose changes was
     /// refused for good: what cannot be taken is left out, and named in the answer. `was` holds for
-    /// each change the inodes its one or two names led to when it was made, 0 for none: it is taken
-    /// only while they still do. `short` are the files that miss bytes refused before: they take no
-    /// more and no other file's place until they are emptied. Answered with `CommittedEach`.
+    /// each change what it was made on. `short` are the files that miss bytes refused before: they
+    /// take no more and no other file's place until they are emptied. At most `MAX_EACH_OPS` changes.
+    /// Answered with `CommittedEach`.
     CommitEach {
         id: u64,
         seen: u64,
         ops: Vec<Op>,
-        was: Vec<(Ino, Ino)>,
+        was: Vec<Was>,
         short: Vec<Ino>,
     },
+}
+
+/// In `CommittedEach`, for a change that the server got before: the answer to it was lost, and it may
+/// have been refused.
+pub const UNKNOWN: i32 = libc::ECONNRESET;
+
+/// How a server found the disk when it opened it, at `time_ns`. A mount that heard of a later seq from
+/// the one before knows by it that commits were lost with the power of a machine, and that inode
+/// numbers from `next_ino` on are given out again.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Opened {
+    pub next_ino: Ino,
+    pub seq: u64,
+    pub time_ns: i64,
+}
+
+/// What a change in a `CommitEach` was made on, as the mount had it. It is taken only while the one or
+/// two names in it still lead to `first` and `second`, 0 for none. When it takes a name away from a
+/// file, `heir` is the file that has to hold afterwards what that one held: itself when it has other
+/// names, or else the one that was made where it stood before it was moved aside, 0 for none. The
+/// change is taken only when the heir is there and misses no bytes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Was {
+    pub first: Ino,
+    pub second: Ino,
+    pub heir: Ino,
 }
 
 /// A byte range lock: `start` to `end` inclusive, `typ` `F_RDLCK`, `F_WRLCK` or `F_UNLCK`, and
@@ -345,6 +371,7 @@ pub enum Response {
         next_ino: Ino,
         head_seq: u64,
         last_commit: u64,
+        opened: Opened,
         usage: Usage,
         frozen: bool,
         rules: Vec<String>,
@@ -513,7 +540,7 @@ pub struct Claims {
 /// The revision of what goes over a mount's connections. It counts up with every change of a request
 /// or an answer: client and server talk only when both have the same. 1 is everything before
 /// `Greeting`.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 /// How a `Greeting` starts. No request of revision 1 starts so.
 pub const GREETING: u32 = u32::from_le_bytes(*b"byeo");
 /// What a server of revision 1 answers to a `Greeting`, with EPROTO.

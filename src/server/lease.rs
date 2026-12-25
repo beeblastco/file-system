@@ -107,6 +107,9 @@ pub struct LeaseTable {
     /// When the recalled holder loses the whole lease, alive or not: `GRACE` after the recall,
     /// pushed back by each commit it ships, never past `SHIP_LIMIT` after the recall.
     recall_deadline: Option<(Instant, Instant)>,
+    /// Where the disk stood when this server opened it, 0 without a rule: what one hid before that is
+    /// not in `hidden`.
+    unsure_until: u64,
     whole: Option<String>,
     writers: HashMap<String, Writer>,
 }
@@ -586,9 +589,12 @@ impl LeaseTable {
     }
 
     /// True for a file, gone since, that was hidden or edited on a condition while `client` was away:
-    /// what it kept back for the file was written before that and seen by nobody.
-    pub fn edited_without(&self, ino: Ino, client: &str) -> bool {
-        self.hidden.contains(&ino)
+    /// what it kept back for the file was written before that and seen by nobody. `seen` is where
+    /// the disk stood when the client last looked. From before this server started nobody knows whether
+    /// a rule hid the file or a mount deleted it: it counts as hidden.
+    pub fn edited_without(&self, ino: Ino, client: &str, seen: u64) -> bool {
+        seen < self.unsure_until
+            || self.hidden.contains(&ino)
             || self
                 .edits
                 .iter()
@@ -770,6 +776,10 @@ impl LeaseTable {
 
     /// Keeps every writer from working ahead of the server from now on, or lets them again.
     /// The caller recalls what is held already.
+    pub fn set_unsure_until(&mut self, seq: u64) {
+        self.unsure_until = seq;
+    }
+
     pub fn set_guarded(&mut self, guarded: bool) {
         self.guarded = guarded;
     }
@@ -1339,7 +1349,7 @@ mod tests {
         let due = leases.flush_due("slow", 3).unwrap();
         leases.flushed("slow", 3, due, now);
         assert_eq!(leases.hold(9, Some("a"), now), Settling::Done);
-        assert!(leases.edited_without(9, "b"), "b is told what it lost");
+        assert!(leases.edited_without(9, "b", 0), "b is told what it lost");
         assert!(leases.writes("a", 1), "the editor owes itself nothing");
         leases.touch("slow", 3, now + 2 * OWED_LIMIT);
         leases.tick(now + 2 * OWED_LIMIT);
@@ -1400,8 +1410,8 @@ mod tests {
         assert!(leases.hold_all(silent), "b is not waited for");
         leases.note_hidden(&HashSet::from([7, 8]), true);
         leases.note_hidden(&HashSet::from([8]), false);
-        assert!(leases.edited_without(7, "a") && leases.edited_without(7, "b"));
-        assert!(!leases.edited_without(8, "b"));
+        assert!(leases.edited_without(7, "a", 0) && leases.edited_without(7, "b", 0));
+        assert!(!leases.edited_without(8, "b", 0));
     }
 
     /// An edit goes ahead once every other writer committed what it held and holds back its
@@ -1457,7 +1467,7 @@ mod tests {
         assert!(leases.wanted("b"), "b still holds its writes back");
         assert!(leases.held("b", 2, start).is_empty());
         assert!(!leases.wanted("b"));
-        assert!(!leases.edited_without(9, "b") && leases.edited_without(9, "d"));
+        assert!(!leases.edited_without(9, "b", 0) && leases.edited_without(9, "d", 0));
 
         let later = start + GRACE;
         leases.touch("b", 2, later);

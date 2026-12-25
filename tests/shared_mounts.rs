@@ -19,7 +19,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Barrier, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use support::{Mount, Server, digest, manifest, try_manifest};
+use support::{Mount, Server, digest, manifest, set_mtime, try_manifest};
 
 /// How long one mount may take to show what another did.
 const SEEN_WITHIN: Duration = Duration::from_secs(2);
@@ -1503,13 +1503,13 @@ fn shared_writer_ships_a_file_with_its_next_create() {
     });
 
     let round_trips = |printed: &str| -> usize {
-        let counted = printed
+        let mut counted = printed
             .lines()
             .filter_map(|line| line.split_once("unmounted: "))
             .filter_map(|(_, rest)| rest.split_once(" round trips"))
             .map(|(count, _)| count.parse::<usize>().unwrap());
 
-        counted.last().unwrap()
+        counted.next_back().unwrap()
     };
     let (writer_clean, writer_printed) = writer.stop();
     let (idle_clean, idle_printed) = idle.stop();
@@ -1735,6 +1735,9 @@ fn stopped_holder_loses_its_lease_and_says_what_was_lost() {
         fs::write(a.join("more.txt"), "x").unwrap_err().kind(),
         ErrorKind::ReadOnlyFilesystem
     );
+    // The kernel would answer a write to it before the mount hears of it.
+    let append = OpenOptions::new().append(true).open(a.join("kept.txt"));
+    assert_eq!(append.unwrap_err().kind(), ErrorKind::ReadOnlyFilesystem);
     assert_eq!(read(a.join("kept.txt")), "this was fsynced");
     for _ in 0..2 {
         let root = File::open(&a).and_then(|root| root.sync_all());
@@ -1784,6 +1787,119 @@ fn stopped_holder_loses_its_lease_and_says_what_was_lost() {
          first mount showed the server's tree and was read-only. It printed:\n{}",
         said.join("\n")
     );
+}
+
+/// The kernel hands a file's time to the mount by itself, as root, once it wrote the file's bytes back
+/// in the background, and never again.
+#[test]
+fn a_time_the_kernel_sends_in_the_background_reaches_the_other_mount() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let a = first.path();
+    for index in 0..5 {
+        let mut file = File::create(a.join(format!("{index}.bin"))).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        file.write_all(&[7u8; 300_000]).unwrap();
+        assert_eq!(unsafe { libc::syncfs(file.as_raw_fd()) }, 0);
+    }
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    agree(&a, &second.path(), SEEN_WITHIN);
+    let (clean, printed) = first.stop();
+    assert!(clean, "{printed}");
+}
+
+/// A time set without opening the file is kept back for up to a second. What another mount does to the
+/// file meanwhile does not undo it, unless that is a later write.
+#[test]
+fn a_time_kept_back_outlives_what_another_mount_does_to_the_file() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let (a, b) = (first.path(), second.path());
+    for index in 0..10 {
+        fs::write(a.join(format!("{index}.txt")), "made by a").unwrap();
+    }
+    agree(&a, &b, SEEN_WITHIN);
+    let time = |root: &Path, name: &str| fs::metadata(root.join(name)).unwrap().mtime();
+    for (mine, other) in [(&a, &b), (&b, &a)] {
+        for index in 0..5 {
+            let name = format!("{index}.txt");
+            set_mtime(&mine.join(&name), 1_000_000 + index).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+            fs::set_permissions(other.join(&name), mode).unwrap();
+            assert_eq!(time(mine, &name), 1_000_000 + index);
+        }
+        for index in 5..10 {
+            let name = format!("{index}.txt");
+            set_mtime(&mine.join(&name), 1_000_000).unwrap();
+            fs::write(other.join(&name), "written after that").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        agree(&a, &b, SEEN_WITHIN);
+        for index in 0..5 {
+            assert_eq!(time(mine, &format!("{index}.txt")), 1_000_000 + index);
+        }
+        for index in 5..10 {
+            assert_ne!(time(mine, &format!("{index}.txt")), 1_000_000);
+        }
+    }
+}
+
+/// With little room left a new file goes past the kernel's cache, and the kernel does not see that its
+/// time moves.
+#[test]
+fn a_file_written_with_little_room_left_shows_one_time() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let first = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let limits = serde_json::json!({ "limits": { "bytes": 50 << 20 } });
+    server.send_json("PUT", "/v1/disks/main", &limits).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let a = first.path();
+    let mut file = File::create(a.join("log")).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    file.write_all(b"a line").unwrap();
+    let reader = File::open(a.join("log")).unwrap();
+    drop(file);
+    let second = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let mut said = String::new();
+    (&reader).read_to_string(&mut said).unwrap();
+    assert_eq!(said, "a line");
+    drop(reader);
+    agree(&a, &second.path(), SEEN_WITHIN);
+}
+
+/// A file that went past the kernel's cache is opened again as its last descriptor closes: what is
+/// opened then can be read, also after the kernel looked the name up again.
+#[test]
+fn a_file_opened_as_it_is_closed_can_be_read() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let server = Server::start(false);
+    let mount = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
+    let limits = serde_json::json!({ "limits": { "bytes": 50 << 20 } });
+    server.send_json("PUT", "/v1/disks/main", &limits).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    for round in 0..1_000 {
+        let at = mount.path().join(format!("file-{}", round % 20));
+        fs::write(&at, b"a line").unwrap();
+        let mut opened = File::open(&at).unwrap();
+        std::thread::sleep(Duration::from_micros(300));
+        fs::metadata(&at).unwrap();
+        drop(File::open(&at).unwrap());
+        let mut said = String::new();
+        let read = opened.read_to_string(&mut said);
+        assert_eq!((read.ok(), &said[..]), (Some(6), "a line"), "{round}");
+    }
 }
 
 #[test]

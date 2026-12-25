@@ -1067,7 +1067,7 @@ the large one was to replace stays. -/
 theorem O_a_refused_change_at_the_head_stops_all :
     let s : Full.State :=
       { used := 15, files := [1, 2, 3, 4], names := [(1, 1), (4, 4)]
-        queue := [.data 1 9, .rename 1 1 4 4, .data 2 1, .free 15, .data 3 9] }
+        queue := [.data 1 9, .rename 1 1 4 4 0, .data 2 1, .free 15, .data 3 9] }
     let was := (List.range 9).foldl (fun s _ => stuck 20 s) s
     (was = s) ∧ (Full.run 20 9 s).queue = [] ∧ (Full.run 20 9 s).named = [1, 1] ∧
       (Full.run 20 9 s).saved = [.data 3 9, .free 15, .data 2 1] ∧
@@ -1086,7 +1086,7 @@ def careless (limit : Nat) (s : Full.State) : Full.State :=
 theorem O_a_rename_without_its_data_harms :
     let s : Full.State :=
       { used := 15, files := [1, 4], names := [(1, 1), (4, 4)]
-        queue := [.data 1 9, .rename 1 1 4 4] }
+        queue := [.data 1 9, .rename 1 1 4 4 0] }
     (careless 20 (careless 20 s)).harmed = true ∧ (Full.run 20 2 s).harmed = false := by
   decide
 
@@ -1094,18 +1094,37 @@ theorem O_a_rename_without_its_data_harms :
 its new file after that is done to the old one. -/
 def byName (limit : Nat) (s : Full.State) : Full.State :=
   match s.queue with
-  | .unlink name _ :: rest =>
-    let made := Full.Op.unlink name (Full.leads s.names name)
+  | .unlink name _ heir :: rest =>
+    let made := Full.Op.unlink name (Full.leads s.names name) heir
     { Full.apply s made with queue := rest, saved := made :: s.saved }
   | _ => Full.step limit s
 
 theorem O_a_change_after_a_refused_one_hits_another_file :
     let s : Full.State :=
       { used := 15, files := [1, 4], names := [(1, 1), (4, 4)]
-        queue := [.data 1 9, .rename 1 1 4 4, .link 5 1, .unlink 4 1] }
+        queue := [.data 1 9, .rename 1 1 4 4 0, .link 5 1, .unlink 4 1 1] }
     let was := (List.range 4).foldl (fun s _ => byName 20 s) s
     Full.leads was.names 4 = 0 ∧ Full.leads (Full.run 20 4 s).names 4 = 4 ∧
       (Full.run 20 4 s).named = [1, 1, 1] := by
+  decide
+
+/-- Asking for no heir, as it was: the queue of `git`, which links a file to its place and removes the
+name it had, and that of a save that moves the old version aside and removes it at the end. -/
+def heirless : Full.Op → Full.Op
+  | .unlink name was _ => .unlink name was 0
+  | op => op
+
+theorem O_without_an_heir_the_only_copy_goes :
+    let git : Full.State :=
+      { used := 15, files := [1], names := [(1, 1), (2, 7)]
+        queue := [.link 2 1, .unlink 1 1 1] }
+    let save : Full.State :=
+      { used := 15, files := [1], names := [(1, 1)]
+        queue := [.rename 1 1 3 0 0, .create 1 2, .data 2 9, .unlink 3 1 2] }
+    let was := fun s : Full.State => Full.run 20 4 { s with queue := s.queue.map heirless }
+    Full.leads (was git).names 1 = 0 ∧ Full.leads (Full.run 20 4 git).names 1 = 1 ∧
+      Full.leads (was save).names 3 = 0 ∧ (was save).short = [2] ∧
+      Full.leads (Full.run 20 4 save).names 3 = 1 := by
   decide
 
 /-! ### A refusal taken for a server that is away -/

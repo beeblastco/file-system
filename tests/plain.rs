@@ -17,7 +17,7 @@ use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use support::Mount;
+use support::{Mount, Proxy};
 
 const FAST: [&str; 4] = ["--plain-quiet-secs", "1", "--plain-relist-secs", "2"];
 const SLOW_QUIET: [&str; 4] = ["--plain-quiet-secs", "600", "--plain-relist-secs", "600"];
@@ -2177,6 +2177,59 @@ fn y2_a_rule_loses_no_write_unsaid() {
     }
 }
 
+/// X11: a mount that was away while a rule hid a file it had unsent writes for, and while the server
+/// started anew: the program's next fsync says that it is lost.
+#[test]
+fn x11_a_write_to_a_hidden_file_is_named_after_a_restart() {
+    let bucket = Bucket::new();
+    bucket.write("bob/own-0a1f/log.txt", b"");
+    let mut server = Harness::start(&ONE_LISTING);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    let proxy = Proxy::start(server.mounts_address());
+    let start = |address: &str| {
+        let token = server.token("d", true);
+        Mount::start(address, &token, &["--no-writeback-cache"])
+    };
+    let (Some(mount), Some(other)) = (start(&proxy.address), start(&server.mounts_address()))
+    else {
+        return;
+    };
+    // A program of its own: with the file open here, no other process starts while the mount is cut
+    // off. It syncs once its input ends.
+    let mut program = Command::new("dd")
+        .arg(format!(
+            "of={}",
+            mount.path().join("bob/own-0a1f/log.txt").display()
+        ))
+        .args(["conv=notrunc,fsync", "status=none"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    proxy.cut();
+    let mut input = program.stdin.take().unwrap();
+    input.write_all(b"unsent").unwrap();
+    let rule = json!({ "add_patterns": [PRIVATE] });
+    eventually("the rule", Duration::from_secs(30), || {
+        server
+            .json("POST", "/v1/disks/d/exclude", Some(rule.clone()))
+            .0
+            == 200
+    });
+    assert!(other.stop().0);
+    server.restart();
+    proxy.join();
+    drop(input);
+    let ended = program.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&ended.stderr);
+    assert!(
+        !ended.status.success() && said.contains("fsync failed"),
+        "{said}"
+    );
+    assert_eq!(bucket.object("bob/own-0a1f/log.txt").unwrap(), b"");
+}
+
 /// X8 and X17: a rule that has to wait for a file that cannot get into its bucket. A caller that hangs
 /// up leaves nobody held back, and one that asks again at once does not hold the writers again.
 #[test]
@@ -2348,6 +2401,63 @@ fn z7_a_rule_hides_what_no_bucket_holds() {
     mount.bye();
     eventually("the rule", Duration::from_secs(20), || rule().0 == 200);
     assert_eq!(paths(&server, "d"), ["/bob", "/bob/open.txt"]);
+}
+
+/// X3: a mount with a long queue to sort out, on a disk with patterns and many files: every other
+/// writer still gets its answers well within the time after which it counts as gone.
+#[test]
+fn x3_a_long_queue_on_a_disk_with_patterns_holds_nobody_up() {
+    let bucket = Bucket::new();
+    let server = Harness::start(&SLOW_QUIET);
+    create_plain(
+        &server,
+        "d",
+        json!({ "store": bucket.url(), "exclude_patterns": [PRIVATE] }),
+    );
+    let mut mount = server.connect(&server.token("d", true), "m").unwrap();
+    let bob = mount.commit_create(ROOT_INO, "bob", Kind::Dir);
+    let files = |from: u64, count: u64, name: &str| -> Vec<Op> {
+        let file = |at: u64| common::create(bob, &format!("{name}-{at}"), from + at, Kind::File);
+        (0..count).map(file).collect()
+    };
+    for part in 0..5 {
+        mount.commit(
+            files(100 + part * 5_000, 5_000, &format!("old-{part}")),
+            false,
+        );
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (took, slowest) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let mut slowest = Duration::ZERO;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let asked = std::time::Instant::now();
+                server.json("GET", "/v1/disks/d", None);
+                slowest = slowest.max(asked.elapsed());
+            }
+
+            slowest
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let answer = mount.request(&byeol::proto::Request::CommitEach {
+            id: 1_000,
+            seen: mount.head_seq,
+            ops: files(40_000, 10_000, "new"),
+            was: vec![byeol::proto::Was::default(); 10_000],
+            short: Vec::new(),
+        });
+        let byeol::proto::Response::CommittedEach { refused, .. } = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(refused, []);
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        (started.elapsed(), other.join().unwrap())
+    });
+    println!("10000 changes over 25000 files took {took:?}, another call waited {slowest:?}");
+    let limit = if cfg!(debug_assertions) { 20 } else { 3 };
+    assert!(slowest < Duration::from_secs(limit), "{slowest:?}");
 }
 
 /// Z15: a pattern that can match nothing, or would match more than its name, is refused.

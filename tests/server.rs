@@ -5,11 +5,11 @@ mod common;
 
 use byeol::proto::{
     Audience, Claims, DISK_GONE, Greeting, Kind, Lease, MAX_FRAME_BYTES, Op, PROTOCOL,
-    REVOKED_FOR_GOOD, ROOT_INO, Request, Response, mint_token, read_claims, read_frame,
+    REVOKED_FOR_GOOD, ROOT_INO, Request, Response, Was, mint_token, read_claims, read_frame,
     read_frame_and, unix_now, write_frame,
 };
 use common::s3::FakeS3;
-use common::{ADMIN_SECRET, Harness, TOKEN_SECRET, create, find, write};
+use common::{ADMIN_SECRET, Client, Harness, TOKEN_SECRET, create, find, write};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -54,6 +54,9 @@ fn versioned(server: &Harness, method: &str, path: &str) -> (u16, Option<String>
         response.header("x-byeol-version").map(str::to_string),
     )
 }
+
+/// The headers of a signed request.
+type Headers = Vec<(String, String)>;
 
 fn paths(diff: &serde_json::Value) -> Vec<(String, String)> {
     let changes = diff["changes"].as_array().unwrap();
@@ -610,12 +613,12 @@ fn crash_recovery() {
     server.wait_uploaded("crash");
     let seq = client.commit(vec![write(3, 0, b"kept")], true);
     server.kill();
+    // The newest: one that is uploaded already may still be there.
     let wal = std::fs::read_dir(server.data_dir.join("disks/crash/wal"))
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .max()
+        .unwrap();
     std::fs::OpenOptions::new()
         .append(true)
         .open(&wal)
@@ -962,6 +965,106 @@ fn hostile_clients_are_refused() {
         .connect_at(&server.token("one", true), "mount-a", Some(head_seq))
         .unwrap();
     assert_eq!(late.lease, Lease::ReadOnly);
+}
+
+/// X14: a `CommitEach` that comes again after its answer was lost: nothing is applied twice, and as
+/// nobody knows which changes were refused the first time, each counts as unknown.
+#[test]
+fn x14_a_resent_commit_of_single_changes_says_that_it_does_not_know() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/each", None).0, 201);
+    let mut client = server
+        .connect(&server.token("each", true), "mount-a")
+        .unwrap();
+    client.commit(vec![create(ROOT_INO, "there", 2, Kind::File)], false);
+    let send = |client: &mut Client| {
+        let ops = vec![
+            create(ROOT_INO, "file", 3, Kind::File),
+            write(3, 0, b"one"),
+            create(ROOT_INO, "there", 4, Kind::File),
+        ];
+        let answer = client.request(&Request::CommitEach {
+            id: 2,
+            seen: client.head_seq,
+            was: vec![Was::default(); ops.len()],
+            ops: ops,
+            short: Vec::new(),
+        });
+        match answer {
+            Response::CommittedEach {
+                seq,
+                refused,
+                short,
+                ..
+            } => (seq, refused, short),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (seq, refused, short) = send(&mut client);
+    assert_eq!((refused.len(), refused[0].0, short), (1, 2, vec![]));
+    let unknown = byeol::proto::UNKNOWN;
+    let again = vec![(0, unknown), (1, unknown), (2, unknown)];
+    assert_eq!(send(&mut client), (seq, again, vec![3]));
+    assert_eq!(client.read(3, 0, 100), b"one");
+}
+
+/// N3: a confined mount does not learn from the heir of a change which inodes there are outside its
+/// root.
+#[test]
+fn n3_an_heir_outside_the_root_is_as_good_as_none() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/heir", None).0, 201);
+    let mut setup = server
+        .connect(&server.token("heir", true), "setup")
+        .unwrap();
+    let ops = vec![
+        create(ROOT_INO, "secret", 2, Kind::File),
+        create(ROOT_INO, "jail", 3, Kind::Dir),
+        create(3, "one", 4, Kind::File),
+        create(3, "two", 5, Kind::File),
+    ];
+    setup.commit(ops, true);
+    setup.bye();
+    let now = unix_now();
+    let claims = Claims {
+        aud: Audience::Mount,
+        disk: "heir".to_string(),
+        exp: now + 600,
+        iat: now,
+        write: true,
+        sub: None,
+        root: Some("/jail".to_string()),
+        once: false,
+        anywhere: false,
+    };
+    let token = mint_token(TOKEN_SECRET.as_bytes(), &claims);
+    let mut jail = server.connect(&token, "m").unwrap();
+    let mut id = 0;
+    let mut unlink = |heir: u64| {
+        id += 1;
+        let was = Was {
+            first: 4,
+            second: 0,
+            heir: heir,
+        };
+        let one = Op::Unlink {
+            parent: ROOT_INO,
+            name: b"one".to_vec(),
+        };
+        match jail.request(&Request::CommitEach {
+            id: id,
+            seen: jail.head_seq,
+            was: vec![was],
+            ops: vec![one],
+            short: Vec::new(),
+        }) {
+            Response::CommittedEach { refused, .. } => refused,
+            other => panic!("{other:?}"),
+        }
+    };
+    let refused = vec![(0, libc::ECANCELED)];
+    assert_eq!([unlink(99), unlink(2)], [refused.clone(), refused]);
+    assert_eq!(unlink(5), []);
 }
 
 #[test]
@@ -4058,7 +4161,7 @@ fn iam_hello_matches_principal() {
     let for_b = signed("b", "AKIDAGENT", now);
     let moved = for_b.replacen("byeol-aws:b:", "byeol-aws:a:", 1);
     assert_eq!(hello(&moved), Err(libc::EACCES));
-    let changed = |change: &dyn Fn(&mut Vec<(String, String)>)| {
+    let changed = |change: &dyn Fn(&mut Headers)| {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let token = signed("a", "AKIDAGENT", now);

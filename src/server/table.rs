@@ -318,12 +318,10 @@ impl Table {
                     gid: *gid,
                 };
                 self.create(
-                    *parent,
-                    name,
+                    (*parent, name),
                     *ino,
-                    *kind,
+                    (*kind, target.as_deref()),
                     owner,
-                    target.as_deref(),
                     *mtime_ns,
                     place,
                 )
@@ -360,7 +358,7 @@ impl Table {
                 mtime_ns,
             }) => {
                 let times = (*atime_ns, *mtime_ns);
-                self.set_attr(*ino, *mode, *uid, *gid, *size, times, place)
+                self.set_attr(*ino, *mode, (*uid, *gid), *size, times, place)
             }
             LogOp::Change(Op::Accessed { ino, atime_ns }) => {
                 if let Some(inode) = self.inodes.get_mut(ino) {
@@ -755,12 +753,10 @@ impl Table {
 
     fn create(
         &mut self,
-        parent: Ino,
-        name: &[u8],
+        (parent, name): (Ino, &[u8]),
         ino: Ino,
-        kind: Kind,
+        (kind, target): (Kind, Option<&[u8]>),
         owner: Owner,
-        target: Option<&[u8]>,
         mtime_ns: i64,
         place: &Place,
     ) -> Result<(), Refusal> {
@@ -1085,8 +1081,7 @@ impl Table {
         &mut self,
         ino: Ino,
         mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
+        (uid, gid): (Option<u32>, Option<u32>),
         size: Option<u64>,
         (atime_ns, mtime_ns): (Option<i64>, Option<i64>),
         place: &Place,

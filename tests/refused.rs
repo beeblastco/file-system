@@ -8,13 +8,10 @@ mod support;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::Server;
+use support::{Proxy, Server};
 
 const DONE: i32 = 0;
 const LOST: i32 = 3;
@@ -22,15 +19,6 @@ const RETRY: i32 = 5;
 /// How long a program may wait for a server that says no: the grace of the token, that of the
 /// answer, and a loaded machine.
 const SAYS_NO: Duration = Duration::from_secs(20);
-
-/// Forwards TCP to the server until it is cut, and again once it is joined.
-struct Proxy {
-    address: String,
-    cut: Arc<AtomicBool>,
-    /// How long each piece waits before it goes on.
-    delay: Arc<Mutex<Duration>>,
-    streams: Arc<Mutex<Vec<TcpStream>>>,
-}
 
 /// One mount behind a proxy: of `byeol session`, or of `byeol mount` in the foreground, which
 /// keeps the kernel's writeback cache. Dropping it kills the mount, so nothing stays hung.
@@ -41,64 +29,6 @@ struct Bay<'a> {
     foreground: Option<Child>,
     proxy: Proxy,
     server: &'a Server,
-}
-
-impl Proxy {
-    fn start(upstream: String) -> Proxy {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let proxy = Proxy {
-            address: listener.local_addr().unwrap().to_string(),
-            cut: Arc::default(),
-            delay: Arc::default(),
-            streams: Arc::default(),
-        };
-        let (cut, streams) = (Arc::clone(&proxy.cut), Arc::clone(&proxy.streams));
-        let delay = Arc::clone(&proxy.delay);
-        std::thread::spawn(move || {
-            for client in listener.incoming().flatten() {
-                let mut open = streams.lock().unwrap();
-                if cut.load(Ordering::SeqCst) {
-                    continue;
-                }
-                let server = TcpStream::connect(&upstream).unwrap();
-                client.set_nodelay(true).unwrap();
-                server.set_nodelay(true).unwrap();
-                for (from, to) in [(&client, &server), (&server, &client)] {
-                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
-                    let delay = Arc::clone(&delay);
-                    std::thread::spawn(move || {
-                        let mut piece = vec![0u8; 1 << 20];
-                        while let Ok(read @ 1..) = std::io::Read::read(&mut from, &mut piece) {
-                            std::thread::sleep(*delay.lock().unwrap());
-                            if to.write_all(&piece[..read]).is_err() {
-                                break;
-                            }
-                        }
-                        let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
-                    });
-                }
-                open.extend([client, server]);
-            }
-        });
-
-        proxy
-    }
-
-    fn cut(&self) {
-        let mut open = self.streams.lock().unwrap();
-        self.cut.store(true, Ordering::SeqCst);
-        for stream in open.drain(..) {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    }
-
-    fn join(&self) {
-        self.cut.store(false, Ordering::SeqCst);
-    }
-
-    fn slow(&self, delay: Duration) {
-        *self.delay.lock().unwrap() = delay;
-    }
 }
 
 impl<'a> Bay<'a> {
@@ -221,6 +151,15 @@ impl<'a> Bay<'a> {
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
     }
 
+    /// Waits until the mount has heard from the server that it has everything.
+    fn hears(&self) {
+        wait("the answer", || {
+            let status = self.status();
+
+            status["checked"] == true && status["unsaved"] == json!([])
+        });
+    }
+
     /// Kills the process that mounts it, whichever way it was started.
     fn kill(&self) {
         let point = self.point();
@@ -310,6 +249,7 @@ fn sh(command: &str, at: &Path) -> (i32, String) {
     )
 }
 
+#[track_caller]
 fn errno<T: std::fmt::Debug>(result: std::io::Result<T>) -> i32 {
     result.unwrap_err().raw_os_error().unwrap()
 }
@@ -932,6 +872,24 @@ fn fill_up(server: &Server, room: u64) {
     limit(server, json!({ "bytes": held + room }));
 }
 
+fn set_attribute(path: &Path, name: &str, bytes: usize) -> std::io::Result<()> {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let (name, value) = (std::ffi::CString::new(name).unwrap(), vec![1u8; bytes]);
+    let set = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            bytes,
+            0,
+        )
+    };
+
+    (set == 0)
+        .then_some(())
+        .ok_or_else(std::io::Error::last_os_error)
+}
+
 /// Swaps two names, as `mv --exchange` does.
 fn exchange(a: &Path, b: &Path) {
     let name = |path: &Path| std::ffi::CString::new(path.to_str().unwrap()).unwrap();
@@ -1278,23 +1236,7 @@ fn z4_too_many_attributes_hold_nothing_up() {
     }
     let server = full_with(&[("/file", b"1")]);
     let mount = Bay::foreground_with(&server, &["--xattrs"]);
-    let path = std::ffi::CString::new(mount.at("file").to_str().unwrap()).unwrap();
-    let set = |name: &str, bytes: usize| {
-        let (name, value) = (std::ffi::CString::new(name).unwrap(), vec![1u8; bytes]);
-        let set = unsafe {
-            libc::setxattr(
-                path.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                bytes,
-                0,
-            )
-        };
-
-        (set == 0)
-            .then_some(())
-            .ok_or_else(std::io::Error::last_os_error)
-    };
+    let set = |name: &str, bytes: usize| set_attribute(&mount.at("file"), name, bytes);
     set("user.a", 40_000).unwrap();
     let second = set("user.b", 40_000);
     fs::write(mount.at("after"), "x").unwrap();
@@ -1441,4 +1383,575 @@ fn w12_an_expired_token_ends_no_mount_that_still_holds_changes() {
     wait("the change", || size(&server, "/held") == Some(4));
     drop(open);
     in_time("the end", move || child.wait().unwrap());
+}
+
+/// What `byeol file-version` prints for `file`.
+fn version(file: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .arg("file-version")
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+/// X1: after a replace that nobody knows the end of, what is written next is saved or named.
+#[test]
+fn x1_what_follows_a_broken_replace_is_not_lost() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/file", b"one"), ("/log", b"line")]);
+    let mount = Bay::session(&server);
+    let seen = version(&mount.at("file"));
+    fs::write(mount.at("next"), b"two").unwrap();
+    File::open(mount.at("next")).unwrap().sync_all().unwrap();
+    let mut replace = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        .args(["replace", "--if-version", &seen])
+        .args([mount.at("next"), mount.at("file")])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Each piece takes its time, so the answer to the rename is still on its way.
+    mount.proxy.slow(Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(500));
+    mount.proxy.cut();
+    mount.proxy.slow(Duration::ZERO);
+    let replaced = replace.wait().unwrap();
+    println!("the replace: {replaced:?}");
+    let written = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            mount.proxy.join();
+        });
+        (0..200)
+            .filter(|file| fs::write(mount.at(&format!("after-{file}")), b"after").is_ok())
+            .collect::<Vec<i32>>()
+    });
+    std::thread::sleep(Duration::from_millis(2_500));
+    let (code, answer) = mount.run("flush", &[]);
+    let missing = written
+        .iter()
+        .filter(|file| server.read(&format!("/after-{file}")).as_deref() != Some(&b"after"[..]));
+    let missing = missing.count();
+    assert!(
+        missing == 0,
+        "{missing} of {} files are gone, flush said {code}: {answer}",
+        written.len()
+    );
+}
+
+/// X2: a save by rename whose bytes the mount can no longer read from its cache puts nothing in the
+/// place of the whole file, says so, and the next save goes through.
+#[test]
+fn x2_a_lost_cache_file_replaces_nothing() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[
+        ("/config", b"the old one"),
+        ("/plain", b"old"),
+        ("/s", b"old"),
+    ]);
+    let mount = Bay::foreground_with(&server, &["--no-writeback-cache"]);
+    mount.proxy.cut();
+    // Fills the commit that the mount may read before the cache is gone.
+    fs::write(mount.at("filler"), vec![4u8; 17 << 20]).unwrap();
+    fs::rename(mount.at("filler"), mount.at("first")).unwrap();
+    let mut plain = OpenOptions::new()
+        .append(true)
+        .open(mount.at("plain"))
+        .unwrap();
+    plain.write_all(&vec![2u8; 200_000]).unwrap();
+    fs::write(mount.at("tmp"), vec![1u8; 300_000]).unwrap();
+    fs::rename(mount.at("tmp"), mount.at("config")).unwrap();
+    // More files than the mount keeps open.
+    fs::create_dir(mount.at("many")).unwrap();
+    for file in 0..520 {
+        fs::write(mount.at(&format!("many/{file}")), vec![3u8; 140_000]).unwrap();
+    }
+    fs::write(mount.at("s"), b"small").unwrap();
+    // As a cleaner of temporary files does.
+    let clean = "find cache -type f -print -delete >&2";
+    let (code, said) = sh(clean, mount.dir.path());
+    assert!(code == 0 && said.lines().count() > 520, "{said}");
+    mount.proxy.join();
+    let named = || mount.said().contains("not saved: /config");
+    let deadline = Instant::now() + SAYS_NO * 2;
+    while !named() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(named(), "{}", mount.said());
+    // Sends all that is left.
+    let many = mount.at("many");
+    let _ = in_time("a sync", move || File::open(many).unwrap().sync_all());
+    assert_eq!(
+        server.read("/config").as_deref(),
+        Some(&b"the old one"[..]),
+        "{}",
+        mount.said()
+    );
+    assert_eq!(server.read("/plain").as_deref(), Some(&b"old"[..]));
+    let (synced, plain) = in_time("an fsync", move || (plain.sync_all(), plain));
+    assert_eq!(errno(synced), libc::EIO);
+    drop(plain);
+    wait("the small file", || {
+        server.read("/s") == Some(b"small".to_vec())
+    });
+    let saved = |file: &i32| server.read(&format!("/many/{file}")) == Some(vec![3u8; 140_000]);
+    let named = |file: &i32| mount.said().contains(&format!("not saved: /many/{file}\n"));
+    assert!((0..520).all(|file| saved(&file) != named(&file)));
+    wait("the next save", || {
+        fs::write(mount.at("plain"), b"new").is_ok()
+    });
+    let wrote = fs::write(mount.at("tmp"), b"new");
+    assert!(wrote.is_ok(), "{wrote:?}, {}", mount.said());
+    fs::rename(mount.at("tmp"), mount.at("config")).unwrap();
+    // The first one is owed the error of the refused rename.
+    let synced = || File::open(mount.point()).unwrap().sync_all();
+    assert_eq!((errno(synced()), synced().is_ok()), (libc::EIO, true));
+    for name in ["/config", "/plain"] {
+        assert_eq!(server.read(name).as_deref(), Some(&b"new"[..]), "{name}");
+        assert_eq!(fs::read(mount.at(&name[1..])).unwrap(), b"new", "{name}");
+    }
+}
+
+/// X4: a file whose create was refused, and the mount lost its place before it had the server's word
+/// on anything: its open file does not reach another mount's file that got its number.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn x4_a_refused_file_is_nobody_elses_after_a_lost_lease() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/kept", b"1")]);
+    let mut mount = Bay::new(&server);
+    mount.fault = Some("wait-in-mend");
+    let (code, answer) = mount.run("up", &[]);
+    assert_eq!(code, DONE, "{answer}");
+    mount.list();
+    mount.proxy.cut();
+    let mine = File::create(mount.at("mine")).unwrap();
+    limit(&server, json!({ "inodes": 2 }));
+    mount.proxy.join();
+    wait("the notice", || {
+        let answer = mount.run("status", &[]).1;
+        answer["notice"]["text"].to_string().contains("/mine")
+    });
+    // The mount waits before it asks how the disk stands, and is away longer than its grace.
+    mount.proxy.cut();
+    limit(&server, json!({}));
+    for file in 0..5 {
+        wait("the other file", || {
+            server.put(&format!("/other-{file}"), b"of someone else")
+        });
+    }
+    mount.proxy.join();
+    wait("the other files", || {
+        fs::read_dir(mount.point()).is_ok_and(|files| files.count() == 6)
+    });
+    let cut = in_time("a cut", move || {
+        (
+            mine.set_len(1),
+            mine.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600)),
+        )
+    });
+    let _ = mount.run("flush", &[]);
+    for file in 0..5 {
+        let name = format!("/other-{file}");
+        assert_eq!(
+            server.read(&name).as_deref(),
+            Some(&b"of someone else"[..]),
+            "{name}, {cut:?}"
+        );
+    }
+    assert!(cut.0.is_err() && cut.1.is_err(), "{cut:?}");
+}
+
+/// X7: a save that moves the old version aside and deletes it at the end keeps the old one when the
+/// new one could not be saved.
+#[test]
+fn x7_the_old_version_stays_while_the_new_one_misses_bytes() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/f", b"the old one"), ("/g", b"the old one")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    fs::rename(mount.at("f"), mount.at("f~")).unwrap();
+    fs::write(mount.at("f"), vec![1u8; 300_000]).unwrap();
+    fs::remove_file(mount.at("f~")).unwrap();
+    // The same, and another file takes the place of the old one.
+    fs::write(mount.at("small"), b"s").unwrap();
+    fs::rename(mount.at("g"), mount.at("g~")).unwrap();
+    fs::write(mount.at("g"), vec![1u8; 300_000]).unwrap();
+    fs::rename(mount.at("small"), mount.at("g~")).unwrap();
+    fill_up(&server, 10);
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    for name in ["/f", "/g"] {
+        let whole = [name.to_string(), format!("{name}~")]
+            .iter()
+            .any(|name| server.read(name).as_deref() == Some(&b"the old one"[..]));
+        assert!(whole, "{name}: {told}");
+    }
+}
+
+/// X12: a file that a program linked elsewhere and then unlinked, as git does, keeps the name the
+/// server has when the link was refused.
+#[test]
+fn x12_the_last_name_of_a_file_whose_link_was_refused_stays() {
+    if no_fuse() {
+        return;
+    }
+    for over in [false, true] {
+        let server = full_with(&[("/a", b"only copy"), ("/c", b"another")]);
+        let mount = Bay::session(&server);
+        mount.proxy.cut();
+        fs::create_dir(mount.at("d")).unwrap();
+        fs::hard_link(mount.at("a"), mount.at("d/b")).unwrap();
+        match over {
+            true => fs::rename(mount.at("c"), mount.at("a")).unwrap(),
+            false => fs::remove_file(mount.at("a")).unwrap(),
+        }
+        limit(&server, json!({ "inodes": 3 }));
+        mount.proxy.join();
+        let told = mount.flush_is(LOST);
+        assert_eq!(
+            server.read("/a").as_deref(),
+            Some(&b"only copy"[..]),
+            "over: {over}, {told}"
+        );
+        assert_eq!(server.read("/c").as_deref(), Some(&b"another"[..]));
+        let text = told["notice"]["text"].as_str().unwrap();
+        assert!(text.contains("/d/b") && text.contains("/a"), "{text}");
+    }
+}
+
+/// X13: a server that refuses the queue as a whole, again and again, does not keep it for ever: what
+/// it held is named, and what is written afterwards is saved.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn x13_a_queue_that_is_refused_as_a_whole_ends() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start_with(false, Some("refuse-each"));
+    assert!(server.put("/old", &[7u8; 100_000]));
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    fs::write(mount.at("big"), vec![1u8; 400_000]).unwrap();
+    fs::write(mount.at("small"), b"small").unwrap();
+    fill_up(&server, 200_000);
+    mount.proxy.join();
+    let answer = mount.flush_is(LOST);
+    let named = answer["notice"].to_string();
+    assert!(named.contains("big") && named.contains("small"), "{named}");
+    mount.read_notice(&answer);
+    fs::write(mount.at("later"), b"saved").unwrap();
+    mount.flush_is(DONE);
+    assert_eq!(server.read("/later").as_deref(), Some(&b"saved"[..]));
+    assert_eq!(size(&server, "/old"), Some(100_000));
+}
+
+/// X15: a file written anew at the size it had, on a disk that is over its limit: all of it is
+/// there, old or new, and never an empty file.
+#[test]
+fn x15_a_file_written_anew_on_an_overfull_disk_is_not_emptied() {
+    if no_fuse() {
+        return;
+    }
+    let old = vec![b'o'; 300_000];
+    let server = full_with(&[("/config", &old), ("/grows", &old), ("/other", &old)]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    fs::write(mount.at("big"), vec![1u8; 600_000]).unwrap();
+    fs::write(mount.at("config"), vec![b'n'; 300_000]).unwrap();
+    fs::write(mount.at("grows"), vec![b'n'; 300_001]).unwrap();
+    let held = main_disk(&server, "GET", "")["bytes"].as_u64().unwrap();
+    limit(&server, json!({ "bytes": held - 100_000 }));
+    mount.proxy.join();
+    let answer = mount.flush_is(LOST);
+    let named = answer["notice"].to_string();
+    assert!(
+        !named.contains("config") && named.contains("grows"),
+        "{named}"
+    );
+    assert_eq!(server.read("/config"), Some(vec![b'n'; 300_000]));
+    assert_eq!(server.read("/grows"), Some(old));
+}
+
+/// X9: more attributes than one commit may hold go out in several.
+#[test]
+fn x9_many_large_attributes_are_saved() {
+    if no_fuse() {
+        return;
+    }
+    let server = Server::start(false);
+    let mount = Bay::foreground_with(&server, &["--xattrs"]);
+    mount.proxy.cut();
+    for file in 0..1_100 {
+        let path = mount.at(&file.to_string());
+        File::create(&path).unwrap();
+        set_attribute(&path, "user.a", 65_000).unwrap();
+    }
+    mount.proxy.join();
+    let root = mount.point();
+    let synced = in_time("a sync", move || File::open(root).unwrap().sync_all());
+    assert!(synced.is_ok(), "{synced:?}, {}", mount.said());
+}
+
+/// X6: the server's machine loses power after it confirmed a change that nobody asked to have on disk:
+/// the mount names it, and an fsync that comes later does not say that it is there.
+#[test]
+fn x6_a_confirmed_change_that_the_server_lost_is_named() {
+    if no_fuse() {
+        return;
+    }
+    for writers in [1, 2] {
+        let server = Server::start(false);
+        server.may_crash(1);
+        let mount = Bay::foreground(&server);
+        let _other = (writers > 1).then(|| Bay::foreground(&server));
+        fs::write(mount.at("old"), b"on disk").unwrap();
+        File::open(mount.at("old")).unwrap().sync_all().unwrap();
+        server.copy_folders();
+        fs::write(mount.at("new"), b"confirmed").unwrap();
+        fs::write(mount.at("old"), b"confirmed too").unwrap();
+        wait("the server to confirm", || {
+            server.read("/new").as_deref() == Some(b"confirmed")
+                && server.read("/old").as_deref() == Some(b"confirmed too")
+        });
+        mount.hears();
+        server.lose_power();
+        let old = mount.at("old");
+        let synced = in_time("an fsync", move || {
+            File::open(old).and_then(|old| old.sync_all())
+        });
+        assert!(synced.is_err(), "{writers}: {}", mount.said());
+        for name in ["/new", "/old"] {
+            let named = format!("not saved: {name}\n");
+            wait("the name", || mount.said().contains(&named));
+        }
+        assert_eq!(server.read("/old").as_deref(), Some(&b"on disk"[..]));
+        // Told once. What is written next is as safe as ever.
+        for name in ["old", ""] {
+            let sync = || File::open(mount.at(name))?.sync_all();
+            assert!((0..2).any(|_| sync().is_ok()), "{writers}: {name}");
+        }
+        fs::write(mount.at("old"), b"anew").unwrap();
+        File::open(mount.at("old")).unwrap().sync_all().unwrap();
+        assert_eq!(server.read("/old").as_deref(), Some(&b"anew"[..]));
+    }
+}
+
+/// R10: after such a loss the server gives the inode number of the lost file to the next one. What the
+/// mount still writes to its lost file, sent before the loss or after, does not reach that one.
+#[test]
+fn r10_a_lost_file_is_not_the_one_that_gets_its_number() {
+    if no_fuse() {
+        return;
+    }
+    for unsent in [false, true] {
+        let server = Server::start(false);
+        server.may_crash(1);
+        let mount = Bay::session(&server);
+        fs::write(mount.at("old"), b"on disk").unwrap();
+        File::open(mount.at("old")).unwrap().sync_all().unwrap();
+        server.copy_folders();
+        let mut mine = File::create(mount.at("mine")).unwrap();
+        mine.write_all(b"mine").unwrap();
+        wait("the server to confirm", || {
+            server.read("/mine").as_deref() == Some(b"mine")
+        });
+        mount.hears();
+        mount.proxy.cut();
+        if unsent {
+            mine.write_all(b" and more").unwrap();
+        }
+        server.lose_power();
+        wait("the other file", || {
+            server.put("/other", b"of someone else")
+        });
+        mount.proxy.join();
+        let (wrote, mine) = in_time("a write", move || {
+            std::thread::sleep(Duration::from_millis(1_500));
+
+            (mine.write_all(b" and more").and(mine.sync_all()), mine)
+        });
+        assert!(wrote.is_err(), "{unsent}");
+        in_time("the close", move || drop(mine));
+        let (code, told) = mount.run("flush", &[]);
+        let text = told["notice"].to_string();
+        assert!(code == LOST && text.contains("/mine"), "{code}: {told}");
+        let other = server.read("/other");
+        assert_eq!(other.as_deref(), Some(&b"of someone else"[..]), "{unsent}");
+        assert!(!server.read("/mine").is_some_and(|mine| !mine.is_empty()));
+    }
+}
+
+/// R10: and the next file that this mount makes may get the number while the lost one is still open.
+#[test]
+fn r10_a_new_file_can_have_the_number_of_a_lost_one() {
+    if no_fuse() {
+        return;
+    }
+    for writers in [1, 2] {
+        let server = Server::start(false);
+        server.may_crash(1);
+        let mount = Bay::session(&server);
+        let _other = (writers > 1).then(|| Bay::session(&server));
+        fs::write(mount.at("old"), b"on disk").unwrap();
+        File::open(mount.at("old")).unwrap().sync_all().unwrap();
+        server.copy_folders();
+        let mine = File::create(mount.at("mine")).unwrap();
+        wait("the server to confirm", || server.read("/mine").is_some());
+        mount.hears();
+        server.lose_power();
+        let told = mount.flush_is(LOST);
+        mount.read_notice(&told);
+        fs::write(mount.at("next"), b"of the next one").unwrap();
+        fs::write(mount.at("next too"), b"of the next one").unwrap();
+        mount.flush_is(DONE);
+        for next in ["/next", "/next too"] {
+            let next = server.read(next);
+            assert_eq!(next.as_deref(), Some(&b"of the next one"[..]), "{writers}");
+        }
+        drop(mine);
+    }
+}
+
+/// N2: the same as X7, and the old version is removed only after the loss was told: that is refused
+/// while the new one misses bytes, and goes through once it is written anew, saved again or removed.
+#[test]
+fn n2_the_old_version_stays_after_the_loss_was_told() {
+    if no_fuse() {
+        return;
+    }
+    for (writers, way) in [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)] {
+        let server = full_with(&[("/f", b"the old one"), ("/small", b"s")]);
+        let mount = Bay::session(&server);
+        let _other = (writers > 1).then(|| Bay::session(&server));
+        fs::rename(mount.at("f"), mount.at("f~")).unwrap();
+        let mut new = File::create(mount.at("f")).unwrap();
+        mount.proxy.cut();
+        new.write_all(&vec![1u8; 300_000]).unwrap();
+        fill_up(&server, 10);
+        mount.proxy.join();
+        let told = mount.flush_is(LOST);
+        drop(new);
+        mount.read_notice(&told);
+        assert_eq!(errno(fs::remove_file(mount.at("f~"))), libc::EDQUOT);
+        let over = fs::rename(mount.at("small"), mount.at("f~"));
+        assert_eq!(errno(over), libc::EDQUOT);
+        mount.flush_is(DONE);
+        let kept = server.read("/f~");
+        assert_eq!(kept.as_deref(), Some(&b"the old one"[..]), "{writers}");
+        match way {
+            0 => fs::write(mount.at("f"), b"new").unwrap(),
+            1 => fs::rename(mount.at("small"), mount.at("f")).unwrap(),
+            _ => fs::remove_file(mount.at("f")).unwrap(),
+        }
+        fs::remove_file(mount.at("f~")).unwrap();
+        let _ = File::open(mount.point()).unwrap().sync_all();
+        assert_eq!(server.read("/f~"), None, "{writers} {way}");
+        let new = [Some(&b"new"[..]), Some(b"s"), None][way];
+        assert_eq!(server.read("/f").as_deref(), new, "{writers} {way}");
+    }
+}
+
+/// R5: the old version of a file that was moved aside twice, or from a name it was moved to before, or
+/// with the directory it is in, as build tools do with their output, stays while the new one misses
+/// bytes.
+#[test]
+fn r5_an_old_version_moved_twice_or_with_its_directory_stays() {
+    if no_fuse() {
+        return;
+    }
+    let old = Some(&b"the old one"[..]);
+    let server = full_with(&[
+        ("/f", b"the old one"),
+        ("/draft", b"the old one"),
+        ("/dist/js/app", b"the old one"),
+        ("/dist/gone", b"left out of the new one"),
+    ]);
+    let mount = Bay::session(&server);
+    for dir in ["dist", "dist/js"] {
+        assert!(fs::read_dir(mount.at(dir)).unwrap().count() > 0);
+    }
+    fs::rename(mount.at("draft"), mount.at("report")).unwrap();
+    fs::write(mount.at("draft"), b"the next one").unwrap();
+    mount.flush_is(DONE);
+    mount.proxy.cut();
+    fs::rename(mount.at("report"), mount.at("report~")).unwrap();
+    fs::write(mount.at("report"), vec![1u8; 300_000]).unwrap();
+    fs::remove_file(mount.at("report~")).unwrap();
+    fs::rename(mount.at("f"), mount.at("f~")).unwrap();
+    fs::rename(mount.at("f~"), mount.at("f.bak")).unwrap();
+    fs::write(mount.at("f"), vec![1u8; 300_000]).unwrap();
+    fs::remove_file(mount.at("f.bak")).unwrap();
+    fs::rename(mount.at("dist"), mount.at("dist.old")).unwrap();
+    fs::create_dir_all(mount.at("dist/js")).unwrap();
+    fs::write(mount.at("dist/js/app"), vec![1u8; 300_000]).unwrap();
+    fs::remove_dir_all(mount.at("dist.old")).unwrap();
+    fill_up(&server, 10);
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    let kept = ["/f.bak", "/report~", "/dist.old/js/app"].map(|name| server.read(name));
+    assert_eq!(kept.each_ref().map(Option::as_deref), [old; 3], "{told}");
+    assert_eq!(server.read("/dist.old/gone"), None);
+}
+
+/// N2 when the disk has no inodes left: the new file, or the other name, is refused and not there at
+/// all. The first removal of the last copy fails and the second one goes through.
+#[test]
+fn n2_the_last_copy_is_not_removed_without_a_word() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/f", b"the old one"), ("/a", b"the old one")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    fs::rename(mount.at("f"), mount.at("f~")).unwrap();
+    fs::write(mount.at("f"), b"the new one").unwrap();
+    fs::hard_link(mount.at("a"), mount.at("b")).unwrap();
+    fs::rename(mount.at("a"), mount.at("c")).unwrap();
+    let inodes = main_disk(&server, "GET", "")["inodes"].as_u64().unwrap();
+    limit(&server, json!({ "inodes": inodes }));
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    mount.read_notice(&told);
+    assert_eq!(server.read("/f"), None, "{told}");
+    assert_eq!(errno(fs::remove_file(mount.at("f~"))), libc::EDQUOT);
+    assert_eq!(server.read("/f~").as_deref(), Some(&b"the old one"[..]));
+    fs::remove_file(mount.at("f~")).unwrap();
+    // A link takes no inode, so this one is there and nothing is in the way.
+    fs::remove_file(mount.at("c")).unwrap();
+    mount.flush_is(DONE);
+    assert_eq!(server.read("/b").as_deref(), Some(&b"the old one"[..]));
+    assert_eq!(server.read("/f~"), None);
+}
+
+/// X12 when the file is unlinked only after the refusal of its other name was told.
+#[test]
+fn x12_the_last_name_is_not_removed_without_a_word() {
+    if no_fuse() {
+        return;
+    }
+    let server = full_with(&[("/a", b"only copy")]);
+    let mount = Bay::session(&server);
+    mount.proxy.cut();
+    fs::create_dir(mount.at("d")).unwrap();
+    fs::hard_link(mount.at("a"), mount.at("d/b")).unwrap();
+    limit(&server, json!({ "inodes": 2 }));
+    mount.proxy.join();
+    let told = mount.flush_is(LOST);
+    mount.read_notice(&told);
+    assert_eq!(errno(fs::remove_file(mount.at("a"))), libc::EDQUOT);
+    assert_eq!(server.read("/a").as_deref(), Some(&b"only copy"[..]));
+    fs::remove_file(mount.at("a")).unwrap();
+    mount.flush_is(DONE);
+    assert_eq!(server.read("/a"), None);
 }

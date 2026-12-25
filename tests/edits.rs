@@ -117,6 +117,9 @@ fn an_edit_never_overwrites_an_api_write() {
     assert_eq!(fs::read(&file).unwrap(), b"one\napi\nedit\n");
 }
 
+/// What the API does to a file, and what is left of it.
+type Case<'a> = (&'a str, &'a dyn Fn(), Option<&'a [u8]>);
+
 /// The same against an append, a delete, a rename over the file and a mode change by the API.
 #[test]
 fn an_edit_is_refused_after_any_api_change() {
@@ -130,7 +133,7 @@ fn an_edit_is_refused_after_any_api_change() {
         let done = server.api(method, path, None);
         assert!(done.is_some(), "{method} {path}");
     };
-    let cases: [(&str, &dyn Fn(), Option<&[u8]>); 4] = [
+    let cases: [Case; 4] = [
         (
             "append",
             &|| assert!(server.append("/f.txt", b"more")),

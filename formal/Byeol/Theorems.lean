@@ -849,6 +849,20 @@ theorem a_full_disk_holds_nothing_up (limit : Nat) (s : Full.State) (fine : s.ha
   · exact h
   · simp [Full.Op.file] at of
 
+/-- A file that the server has goes only when the program meant it to: while every change that took a
+name away from it left it another one in the mount, it keeps a name on the server, whichever changes
+were refused; and an old version that a new one was to stand in for is removed only while the new one
+is there and misses nothing. -/
+theorem the_last_copy_stays (limit file : Nat) (s : Full.State) (real : file ≠ 0)
+    (kept : ∃ name, Full.leads s.names name = file) (left : ∀ op ∈ s.queue, op.leaves file) :
+    (∃ name, Full.leads (Full.run limit s.queue.length s).names name = file) ∧
+      ∀ (at' : Full.State) (name was heir : Nat), heir ≠ 0 → heir ≠ was →
+        Full.takes limit at' (.unlink name was heir) = true →
+        (∃ other, Full.leads (Full.apply at' (.unlink name was heir)).names other = heir) ∧
+          heir ∉ at'.short :=
+  ⟨Full.run_keeps limit _ file s real kept left, fun at' name was heir some' other yes =>
+    Full.taken_for_a_whole_one limit name was heir at' some' other yes⟩
+
 /-! ## A server that says no (`Refused.lean`) -/
 
 /-- A server that is away fails nobody, also after a no that did not stand yet. One that says no since

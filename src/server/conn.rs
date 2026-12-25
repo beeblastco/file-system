@@ -18,9 +18,9 @@ use super::{Limits, Server, is_disk_id};
 use crate::identity::Credential;
 use crate::proto::{
     Audience, BAD_FRAME, Changed, Claims, DISK_GONE, DISK_REPLACED, DISK_TRASHED, FileLock,
-    GREETING, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_FRAME_BYTES, MAX_READ_BYTES, Node, Op,
-    PROTOCOL, REVOKED_FOR_GOOD, ROOT_INO, Response, VERSION, WriteMode, data_header, is_sub,
-    parse_version, unix_now, verify_token,
+    GREETING, Ino, Kind, Lease, MAX_COMMIT_BYTES, MAX_EACH_OPS, MAX_FRAME_BYTES, MAX_READ_BYTES,
+    Node, Op, PROTOCOL, REVOKED_FOR_GOOD, ROOT_INO, Response, VERSION, Was, WriteMode, data_header,
+    is_sub, parse_version, unix_now, verify_token,
 };
 use crate::server::identity;
 use crate::server::plain::KEYLESS;
@@ -159,7 +159,7 @@ enum Incoming<'a> {
         seen: u64,
         #[serde(borrow)]
         ops: Vec<IncomingOp<'a>>,
-        was: Vec<(Ino, Ino)>,
+        was: Vec<Was>,
         short: Vec<Ino>,
     },
 }
@@ -763,7 +763,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                         }
                         lost = edited_away(&ops, |ino| {
                             !table.inodes.contains_key(&ino)
-                                && leases.edited_without(ino, &session.client_id)
+                                && leases.edited_without(ino, &session.client_id, seen)
                         });
                         let (ops, data) = log_ops(ops, table, !whole);
 
@@ -781,6 +781,14 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                 lost: lost,
             })
         }
+        Incoming::CommitEach { ops, was, .. }
+            if ops.len() > MAX_EACH_OPS || ops.len() != was.len() =>
+        {
+            Err(Refusal::new(
+                libc::EINVAL,
+                "too many changes to take one by one, or not what each was made on",
+            ))
+        }
         Incoming::CommitEach {
             id,
             seen,
@@ -788,6 +796,9 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             was,
             short,
         } => {
+            if super::standing_fault("refuse-each") {
+                return Err(Refusal::new(libc::EINVAL, "refused for a test"));
+            }
             let origin = (session.client_id.as_str(), id);
             let root = session.root;
             let short = short.into_iter().map(|ino| inbound(root, ino)).collect();
@@ -800,11 +811,15 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
                         if !leases.writes(&session.client_id, session.connection) {
                             return Err(lost_place());
                         }
+                        if room.resent {
+                            taken = each::taken_before(&ops, short);
+                            return Ok(Change::Ops(Vec::new(), Vec::new()));
+                        }
                         let shared = leases.whole() != Some(session.client_id.as_str());
                         lost = edited_away(&ops, |ino| {
                             let ino = inbound(root, ino);
                             !table.inodes.contains_key(&ino)
-                                && leases.edited_without(ino, &session.client_id)
+                                && leases.edited_without(ino, &session.client_id, seen)
                         });
                         taken = each::take(ops, &was, short, table, room, (root, shared));
                         let (ops, data) = log_ops(std::mem::take(&mut taken.ops), table, shared);
@@ -836,13 +851,11 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             };
             let (released, holding) = (into(released), into(holding));
             let pulled = disk.pull(
-                client_id,
-                connection,
+                (client_id, connection),
                 since,
                 release,
                 flushed,
-                &released,
-                &holding,
+                (&released, &holding),
                 (session.root, &rules),
             );
 
@@ -1110,13 +1123,19 @@ fn decoded_bytes(length: usize, start: &[u8]) -> usize {
     }
 }
 
-/// The files `ops` write data to that `edited` says another writer replaced meanwhile.
+/// The files `ops` write data to that `edited` says another writer replaced meanwhile. Not those they
+/// make.
 fn edited_away(ops: &[IncomingOp<'_>], edited: impl Fn(Ino) -> bool) -> Vec<Ino> {
     let written = ops.iter().filter_map(|op| match op {
         IncomingOp::Write { ino, .. } | IncomingOp::Append { ino, .. } => Some(*ino),
         _ => None,
     });
-    let written: HashSet<Ino> = written.collect();
+    let mut written: HashSet<Ino> = written.collect();
+    for op in ops {
+        if let IncomingOp::Create { ino, .. } = op {
+            written.remove(ino);
+        }
+    }
 
     written.into_iter().filter(|ino| edited(*ino)).collect()
 }
@@ -1715,6 +1734,7 @@ async fn talk(
         next_ino: table.next_ino,
         head_seq: head_seq,
         last_commit: session.disk.last_commit(&session.client_id),
+        opened: session.disk.opened,
         usage: session.disk.usage(),
         frozen: session.disk.immutable(),
         rules: session.disk.rules(&table, session.root),
@@ -2344,7 +2364,11 @@ mod tests {
                 parent: 3,
                 name: b"a".to_vec(),
             }],
-            was: vec![(4, 0)],
+            was: vec![Was {
+                first: 4,
+                second: 0,
+                heir: 5,
+            }],
             short: vec![5],
         })
         .unwrap();
@@ -2352,7 +2376,7 @@ mod tests {
         assert!(matches!(
             decode(&each).unwrap(),
             Incoming::CommitEach { id: 1, seen: 2, ops, was, short }
-                if ops.len() == 1 && was == [(4, 0)] && short == [5]
+                if ops.len() == 1 && was[0].first == 4 && was[0].heir == 5 && short == [5]
         ));
         let version = bincode::serialize(&Request::Version { ino: 7, flush: 8 }).unwrap();
         assert!(matches!(

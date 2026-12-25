@@ -479,7 +479,6 @@ impl Filesystem for ByeolFs {
     ) {
         let _timed = self.ops.time(0);
         let (uid, gid, xattrs) = (request.uid(), request.gid(), self.xattrs);
-        let handle = self.shared.handle();
         let opened = self.open_flags(flags, true) & FOPEN_DIRECT_IO;
         let name = name.as_bytes().to_vec();
         let local = |table: &Table| table.may_create(parent);
@@ -510,6 +509,8 @@ impl Filesystem for ByeolFs {
             match made {
                 Ok(found) => {
                     let attr = file_attr(&found.attr);
+                    shared.table().opened(attr.ino);
+                    let handle = shared.handle();
                     reply.created(&ttl(shared), &attr, found.generation, handle, opened);
                 }
                 Err(code) => reply.error(code),
@@ -826,9 +827,15 @@ impl Filesystem for ByeolFs {
 
             (table.open_is_stale(ino, request.pid()), empty)
         };
+        // With its write cache the kernel would answer the writes before the mount hears of them.
+        let writes = flags & libc::O_ACCMODE != libc::O_RDONLY;
         match stale {
             true => reply.error(libc::ESTALE),
-            false => reply.opened(self.shared.handle(), self.open_flags(flags, empty)),
+            false if writes && self.shared.read_only() => reply.error(libc::EROFS),
+            false => {
+                self.shared.table().opened(ino);
+                reply.opened(self.shared.handle(), self.open_flags(flags, empty));
+            }
         }
     }
 
@@ -966,6 +973,7 @@ impl Filesystem for ByeolFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        self.shared.closed(ino, handle);
         if !self.shared.release_locks(ino, handle) {
             return reply.ok();
         }

@@ -594,7 +594,7 @@ pub fn create(parent: Ino, name: &str, ino: Ino, kind: Kind) -> Op {
     }
 }
 
-pub fn find<'a>(nodes: &'a [Node], ino: Ino) -> Option<&'a Node> {
+pub fn find(nodes: &[Node], ino: Ino) -> Option<&Node> {
     nodes.iter().find(|node| node.attr.ino == ino)
 }
 
