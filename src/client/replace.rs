@@ -10,9 +10,10 @@
 
 use crate::proto::Ino;
 use anyhow::{Context, bail};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Answers a file's version: `VERSION_BYTES` of text, NUL padded.
@@ -111,8 +112,9 @@ fn replace(version: &str, new: &Path, file: &Path) -> anyhow::Result<()> {
     let changed = || Changed {
         file: file.display().to_string(),
     };
-    let target = match std::fs::canonicalize(file) {
-        Ok(target) => target,
+    let found = std::fs::canonicalize(file).and_then(|at| Ok((std::fs::metadata(&at)?, at)));
+    let (in_way, target) = match found {
+        Ok(found) => found,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(changed().into()),
         Err(error) => return Err(error).context(format!("finding {}", file.display())),
     };
@@ -120,6 +122,11 @@ fn replace(version: &str, new: &Path, file: &Path) -> anyhow::Result<()> {
     opened
         .sync_all()
         .with_context(|| format!("writing {} to the disk", new.display()))?;
+    // The kernel answers such a rename itself, and nobody looks at the version.
+    let id = |file: &Metadata| (file.dev(), file.ino());
+    if id(&opened.metadata()?) == id(&in_way) {
+        bail!("{} and {} are the same file", new.display(), file.display());
+    }
     ioctl(&opened, REPLACE_IF, &mut encode(ino, ctime_ns)).map_err(|error| asked_of(error, new))?;
     match std::fs::rename(new, &target) {
         Ok(()) => Ok(()),

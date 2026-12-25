@@ -4,13 +4,15 @@
 mod common;
 mod support;
 
+use byeol::client::replace::{REPLACE_IF, encode};
 use common::Harness;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use support::{Mount, Server};
+use support::{Mount, Proxy, Server};
 
 /// What `byeol replace` exits with when the file changed since the version.
 const CHANGED: Option<i32> = Some(3);
@@ -88,6 +90,75 @@ fn eventually(what: &str, check: impl Fn() -> bool) {
     while !check() {
         assert!(Instant::now() < deadline, "never came: {what}");
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A replace that the kernel turns down marks the file for no later rename (seed 710567), and one of a
+/// file by another name of it, which the kernel answers itself, is not told as done.
+#[test]
+fn a_replace_that_renames_nothing_leaves_nothing_behind() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("file"), "x").unwrap();
+    let (new, file) = (mount.path().join("new"), mount.path().join("file"));
+    fs::write(&new, "one").unwrap();
+    fs::hard_link(&new, &file).unwrap();
+    let seen = version(&file);
+    let far = replace(&seen, &new, &outside.path().join("file"));
+    assert_eq!(far.status.code(), Some(1), "{far:?}");
+    let same = replace(&seen, &new, &file);
+    assert_eq!(same.status.code(), Some(1), "{same:?}");
+    fs::rename(&file, mount.path().join("other")).unwrap();
+}
+
+/// A replace that brings the new file from a folder whose entries the mount does not have, as each change
+/// by others leaves one with more than an answer holds: while it lists them again, and when that broke
+/// off. The version is looked at all the same.
+#[test]
+fn a_replace_from_a_folder_that_is_not_listed_looks_at_the_version() {
+    let server = Server::start_with(false, Some("few-entries"));
+    let proxy = Proxy::start(server.mounts.clone());
+    let Some(mount) = Mount::start(&proxy.address, &server.token(), &[]) else {
+        return;
+    };
+    let (new, file) = (mount.path().join("tmp/new"), mount.path().join("file"));
+    fs::create_dir(mount.path().join("tmp")).unwrap();
+    for round in 0..16u64 {
+        assert!(server.put("/file", b"old"));
+        let old = || fs::read(&file).is_ok_and(|held| held == b"old");
+        eventually("the old file", old);
+        fs::write(&new, "edit").unwrap();
+        let seen = version(&file);
+        let (ino, ctime_ns) = seen.split_once('-').unwrap();
+        let open = File::open(&new).unwrap();
+        open.sync_all().unwrap();
+        let mut bytes = encode(ino.parse().unwrap(), ctime_ns.parse().unwrap());
+        let armed = unsafe { libc::ioctl(open.as_raw_fd(), REPLACE_IF as _, bytes.as_mut_ptr()) };
+        assert_eq!(armed, 0);
+        // The kernel knows the name for a second from here on, and does not ask for it.
+        assert!(new.exists());
+        proxy.slow(Duration::from_millis(40));
+        assert!(server.put("/file", b"newer") && server.put(&format!("/tmp/{round}"), b""));
+        // The answer without the entries takes about 160 ms, the listing 80 more.
+        std::thread::sleep(Duration::from_millis(140 + 8 * round));
+        let done = std::thread::scope(|scope| {
+            if round % 2 == 1 {
+                proxy.cut();
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    proxy.join();
+                });
+            }
+
+            fs::rename(&new, &file)
+        });
+        proxy.slow(Duration::ZERO);
+        assert_eq!(server.read("/file").unwrap(), b"newer", "{round}: {done:?}");
+        assert!(done.is_err(), "{round}");
+        assert_eq!(fs::read(&new).unwrap(), b"edit");
     }
 }
 

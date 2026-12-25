@@ -9,7 +9,7 @@
 use super::admin::components;
 use super::budget::{Pace, Pool, Room};
 use super::disk::{
-    ANSWER_ENTRIES, Access, Change, Connected, Disk, INO_POOL, Io, Mount, Revocation, unsettled,
+    Access, Change, Connected, Disk, INO_POOL, Io, Mount, Revocation, answer_entries, unsettled,
 };
 use super::each::{self, Taken};
 use super::locks::Held;
@@ -369,7 +369,7 @@ impl Session {
                 let table = table();
                 let listed = inos.iter().filter(|(_, listed)| *listed);
                 let listed: usize = listed.map(|(dir, _)| entries(&table, *dir)).sum();
-                inos.len() + listed.min(ANSWER_ENTRIES)
+                inos.len() + listed.min(answer_entries())
             }
             _ => 0,
         };
@@ -904,7 +904,7 @@ async fn answer(session: &Session, request: Incoming<'_>) -> Result<Response, Re
             let disk = &session.disk;
             disk.note_listed(&session.client_id, listed.map(|(ino, _)| *ino));
             let (table, head_seq, restored) = disk.tree();
-            let mut budget = ANSWER_ENTRIES;
+            let mut budget = answer_entries();
             let nodes = block_in_place(|| {
                 let nodes = inos.iter();
 

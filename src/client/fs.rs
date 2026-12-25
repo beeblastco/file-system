@@ -7,7 +7,7 @@ use crate::client::acl;
 use crate::client::replace;
 use crate::client::shared::Shared;
 use crate::client::table::{
-    Change, Errno, Found, Located, NOT_LISTED, NewInode, Table, Xattrs, now_ns,
+    Change, Errno, Found, Left, Located, NOT_LISTED, NewInode, Table, Xattrs, now_ns,
 };
 use crate::proto::{Attr, FileLock, Ino, Kind};
 use fuser::consts::{
@@ -680,9 +680,9 @@ impl Filesystem for ByeolFs {
     /// `client::replace`. ENOTTY for any other.
     fn ioctl(
         &mut self,
-        _request: &Request,
+        request: &Request,
         ino: u64,
-        _handle: u64,
+        handle: u64,
         _flags: u32,
         command: u32,
         data: &[u8],
@@ -697,7 +697,7 @@ impl Filesystem for ByeolFs {
             }),
             replace::REPLACE_IF => match replace::decode(data) {
                 Some(expected) => {
-                    self.shared.arm(ino, expected);
+                    self.shared.arm(ino, (handle, request.pid()), expected);
                     reply.ioctl(0, &[]);
                 }
                 None => reply.error(libc::EINVAL),
@@ -1021,26 +1021,14 @@ impl Filesystem for ByeolFs {
         }
         let (uid, gid) = (request.uid(), request.gid());
         let (name, new_name) = (name.as_bytes().to_vec(), new_name.as_bytes().to_vec());
-        if let Some(expected) = self.shared.take_armed(parent, &name) {
-            let root = Arc::clone(&self.mountpoint);
-            self.later(move |shared| {
-                let replaced = match flags {
-                    0 => write_back(&root).and_then(|()| {
-                        shared.replace((parent, &name), (new_parent, &new_name), expected)
-                    }),
-                    _ => Err(libc::EINVAL),
-                };
-                reply_empty(replaced, reply);
-            });
-            return;
-        }
         let leaves = flags & RENAME_WHITEOUT != 0;
         let local = |table: &Table| {
             let numbered = !leaves || table.numbered().is_ok();
 
             numbered && table.owns(parent) && table.owns(new_parent)
         };
-        self.change(&[parent, new_parent], local, move |shared| {
+        let (old, new) = (name.clone(), new_name.clone());
+        let plain = move |shared: &Shared| {
             let whiteout = NewInode {
                 gid: gid,
                 kind: Kind::Whiteout,
@@ -1049,16 +1037,33 @@ impl Filesystem for ByeolFs {
                 target: None,
                 uid: uid,
             };
-            let result = match exchange {
-                true => shared.swap(parent, &name, new_parent, &new_name),
+
+            match exchange {
+                true => shared.swap(parent, &old, new_parent, &new),
                 false => shared.rename(
-                    (parent, &name),
-                    (new_parent, &new_name),
+                    (parent, &old),
+                    (new_parent, &new),
                     flags & RENAME_NOREPLACE != 0,
                     leaves.then_some(&whiteout),
                 ),
-            };
-            reply_empty(result, reply);
+            }
+        };
+        if !self.shared.is_armed() {
+            return self.change(&[parent, new_parent], local, move |shared| {
+                reply_empty(plain(shared), reply)
+            });
+        }
+        let (root, pid) = (Arc::clone(&self.mountpoint), request.pid());
+        self.later(move |shared| {
+            let expected = shared.take_armed(parent, &name, pid);
+            let renamed = expected.and_then(|expected| match (expected, flags) {
+                (None, _) => plain(shared),
+                (Some(expected), 0) => write_back(&root).and_then(|()| {
+                    shared.replace((parent, &name), (new_parent, &new_name), expected)
+                }),
+                (Some(_), _) => Err(libc::EINVAL),
+            });
+            reply_empty(renamed, reply);
         });
     }
 
@@ -1108,7 +1113,8 @@ impl Filesystem for ByeolFs {
             uid: uid,
         };
         let times_only = mode.is_none() && uid.is_none() && gid.is_none() && size.is_none();
-        if times_only && mtime.is_none() && atime.is_none() {
+        let dropped = handle.is_some_and(|handle| self.shared.table().is_dropped(ino, handle));
+        if times_only && (dropped || mtime.is_none() && atime.is_none()) {
             let attr = self.shared.table().attr(ino);
             reply_attr(&self.shared, attr, reply);
         } else if times_only {
@@ -1280,13 +1286,15 @@ impl Filesystem for ByeolFs {
                     .finish_write(table, file, reply, data.len() as u32)
             }
             // The program was told that this is written: its fsync or close fails instead, and the
-            // file is named as not saved.
+            // file is named as not saved, unless the whole workspace was.
             Err(code)
-                if from_cache
-                    && !self.shared.read_only()
-                    && table.is_of(ino, handle).is_ok()
-                    && table.attr(ino).is_ok() =>
+                if from_cache && table.is_of(ino, handle).is_ok() && table.attr(ino).is_ok() =>
             {
+                if self.shared.read_only() {
+                    // The kernel tells the first close only, which may be of a child process's copy.
+                    table.note_refused(ino, code, Left::Whole);
+                    return reply.error(code);
+                }
                 drop(table);
                 self.shared.refuse_answered(ino, code);
                 reply.written(data.len() as u32);

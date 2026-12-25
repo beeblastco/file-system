@@ -4344,9 +4344,7 @@ fn m2_a_late_upload_takes_nothing_from_the_next_server() {
         assert_eq!(put(&third, "after"), 200, "{store}");
         third.wait_uploaded("main");
         drop(third);
-        let fourth = start("50");
-        first.restart();
-        for server in [fourth, first] {
+        let looks = |server: &Harness| {
             let read = |name: &str| {
                 let path = format!("/v1/disks/main/file?path=/{name}");
                 server.http("GET", &path, None, &[])
@@ -4356,7 +4354,10 @@ fn m2_a_late_upload_takes_nothing_from_the_next_server() {
             }
             assert_eq!(read("saved").0, if uploads { 200 } else { 404 }, "{store}");
             assert_eq!(read("late").0, 404, "{store}");
-        }
+        };
+        looks(&start("50"));
+        first.restart();
+        looks(&first);
     }
 }
 

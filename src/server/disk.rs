@@ -62,7 +62,7 @@ const DUMP_BYTES_PER_INODE: usize = 160;
 const FETCHES_AT_ONCE: usize = 16;
 /// How many directory entries one `Pulled` or `Nodes` answer carries at most. A directory past
 /// what is left comes without them, and the mount lists it page by page.
-pub const ANSWER_ENTRIES: usize = 50_000;
+const ANSWER_ENTRIES: usize = 50_000;
 /// How long a reading of the data dir's free space is trusted.
 const FREE_SPACE_EVERY: Duration = Duration::from_secs(1);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -396,6 +396,14 @@ impl Shared {
         };
 
         bytes >= self.min_free
+    }
+}
+
+/// `ANSWER_ENTRIES`, or so few that nearly every directory comes without its entries, for the tests.
+pub fn answer_entries() -> usize {
+    match crate::server::standing_fault("few-entries") {
+        true => 1,
+        false => ANSWER_ENTRIES,
     }
 }
 
@@ -1897,7 +1905,7 @@ impl Disk {
         let table = &state.head.table;
         let changes = state.changes.since(since, state.head.seq, client_id);
         let listed = state.listed.get(client_id);
-        let mut budget = ANSWER_ENTRIES;
+        let mut budget = answer_entries();
         let mut unlimited = usize::MAX;
         let changes = changes.map(|changed| {
             let changed = changed.into_iter().map(|(ino, data)| {

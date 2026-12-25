@@ -8,6 +8,7 @@ mod support;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -696,21 +697,28 @@ fn a_revoked_mount_in_the_foreground_stays_and_answers_with_errors() {
     let mut held = File::create(mount.at("held")).unwrap();
     let revoke = json!({ "sub": "one" });
     assert!(server.post_json("/v1/disks/main/revoke", &revoke).is_some());
-    wait("the mount to hear it", || {
-        mount.said().contains("mount token was revoked")
-    });
-    let end = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < end {
-        let file = mount.at("late");
+    // Each connection has its own few seconds after a revoke: what is answered ok till then is saved.
+    let mut refused = None;
+    let mut round = 0;
+    while refused.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(4)) {
+        round += 1;
+        let (name, file) = (format!("/late-{round}"), mount.at(&format!("late-{round}")));
         let wrote = in_time("a write", move || {
             let mut file = File::create(file)?;
             file.write_all(b"late")?;
 
             file.sync_all()
         });
-        assert!(wrote.is_err(), "a write that goes nowhere is answered ok");
+        match wrote {
+            Ok(()) => {
+                assert!(refused.is_none(), "{name} is answered ok after a refusal");
+                assert_eq!(server.read(&name).as_deref(), Some(&b"late"[..]), "{name}");
+            }
+            Err(_) => refused = refused.or(Some(Instant::now())),
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(mount.said().contains("mount token was revoked"));
     // Asked to end with files open it does, and who still writes to one hears an error.
     let mut child = mount.foreground.take().unwrap();
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
@@ -864,7 +872,9 @@ fn a_whiteout_that_waits_holds_no_other_call_up() {
         return;
     }
     let server = Server::start(false);
-    let (_other, mount) = (Bay::session(&server), Bay::session(&server));
+    // Two others: one alone gets the whole disk while this one is away, and this one loses its place.
+    let _others = [Bay::session(&server), Bay::session(&server)];
+    let mount = Bay::session(&server);
     // Three directories: the kernel holds the one that a call is in.
     for dir in ["mine", "full", "beside"] {
         fs::create_dir(mount.at(dir)).unwrap();
@@ -884,6 +894,10 @@ fn a_whiteout_that_waits_holds_no_other_call_up() {
 
         std::io::Result::Ok(())
     });
+    // A busy machine takes longer for most of them than `wait` does.
+    while count.load(Ordering::SeqCst) < 60_000 && !maker.is_finished() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     wait("the last number", || {
         let before = count.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(700));
@@ -1358,6 +1372,38 @@ fn z10_w9_a_handle_of_a_refused_file_writes_nowhere() {
     assert!(written.0.is_err(), "the write says ok");
     assert!(written.1.is_err() && written.2.is_err());
     assert_eq!(errno(synced), libc::EDQUOT);
+}
+
+/// Seed 710176: a save is refused while a program still writes to the same file by its other name. The
+/// kernel drops the inode of that program with what it wrote, and the time of it is no news either.
+#[test]
+fn the_time_of_a_dropped_inode_reaches_no_file() {
+    if no_fuse() {
+        return;
+    }
+    let server = nearly_full();
+    let mount = Bay::foreground(&server);
+    fs::write(mount.at("a"), "x").unwrap();
+    fs::hard_link(mount.at("a"), mount.at("b")).unwrap();
+    let mut open = OpenOptions::new().write(true).open(mount.at("b")).unwrap();
+    File::open(mount.point()).unwrap().sync_all().unwrap();
+    mount.proxy.cut();
+    fs::write(mount.at("a"), [1; 600_000]).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    open.write_all(b"goes nowhere").unwrap();
+    mount.proxy.join();
+    let shown = || fs::metadata(mount.at("a")).unwrap();
+    wait("the kernel to drop it", || {
+        shown().len() < 600_000 && open.metadata().is_err()
+    });
+    let time = shown().mtime() * 1_000_000_000 + shown().mtime_nsec();
+    drop(open);
+    let _ = File::open(mount.point()).unwrap().sync_all();
+    let files = (server.api("GET", "/v1/disks/main/files", Some("/"))).unwrap();
+    let files: Value = serde_json::from_slice(&files).unwrap();
+    let mut files = files["files"].as_array().unwrap().iter();
+    let held = files.find(|file| file["name"] == "a").unwrap();
+    assert_eq!(held["mtime_ns"].as_i64(), Some(time), "{held}");
 }
 
 /// Z4: attributes over the server's limit are refused when they are set, and hold nothing up.

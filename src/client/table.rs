@@ -331,6 +331,9 @@ struct Inode {
     /// The time of the last change as the server has it, while this mount has a later word on it that the
     /// server did not confirm.
     told_mtime: Option<i64>,
+    /// The generation the kernel was told last, and the first handle after that: it dropped the inode
+    /// that the handles below are on.
+    told_generation: (u64, u64),
     /// How many times it is open here.
     opens: u32,
     /// Written past the kernel's cache, which then goes on showing the time it knew.
@@ -356,6 +359,19 @@ impl Inode {
     /// Call before its times change here ahead of the server.
     fn keep_times(&mut self) {
         self.told_mtime.get_or_insert(self.attr.mtime_ns);
+    }
+
+    /// What the kernel is told for a name that leads here, with `handles` the next handle.
+    fn tell(&mut self, handles: u64) -> Found {
+        self.lookups += 1;
+        if self.told_generation.0 != self.generation {
+            self.told_generation = (self.generation, handles);
+        }
+
+        Found {
+            attr: self.attr.clone(),
+            generation: self.generation,
+        }
     }
 }
 
@@ -572,8 +588,9 @@ impl Table {
                 past_kernel: false,
                 stale: false,
                 stood: Vec::new(),
-                warned: false,
+                told_generation: (generation, 0),
                 told_mtime: None,
+                warned: false,
                 xattrs: Some(Xattrs::new()),
             },
         );
@@ -986,6 +1003,12 @@ impl Table {
         }
     }
 
+    /// True for a handle on an inode the kernel dropped since. It still sends the time of the last write
+    /// through it, which went nowhere.
+    pub fn is_dropped(&self, ino: Ino, handle: u64) -> bool {
+        (self.inodes.get(&ino)).is_some_and(|inode| handle < inode.told_generation.1)
+    }
+
     /// The entries of a directory with `.` and `..` first, for one `opendir`.
     pub fn entries(&self, ino: Ino) -> Result<Vec<(Ino, Kind, Vec<u8>)>, Errno> {
         let entries = self.dir(ino)?;
@@ -1326,6 +1349,7 @@ impl Table {
         if ahead {
             self.admits(parent, name, None, false)?;
         }
+        let handles = self.handles;
         let inode = self.inodes.get_mut(&ino).ok_or(libc::ENOENT)?;
         if inode.attr.kind == Kind::Dir {
             return Err(libc::EPERM);
@@ -1333,11 +1357,7 @@ impl Table {
         inode.attr.nlink += 1;
         inode.attr.ctime_ns = now_ns();
         inode.created_at = None;
-        inode.lookups += 1;
-        let found = Found {
-            attr: inode.attr.clone(),
-            generation: inode.generation,
-        };
+        let found = inode.tell(handles);
         self.dir_mut(parent)?.insert(name.to_vec(), ino);
         self.touch_dir(parent, 0, ahead);
         if ahead {
@@ -1380,18 +1400,15 @@ impl Table {
             return Err(libc::ENAMETOOLONG);
         }
         let ino = *self.dir(parent)?.get(name).ok_or(libc::ENOENT)?;
+        let handles = self.handles;
         let Some(inode) = self.inodes.get_mut(&ino) else {
             self.lacking.set(Some(parent));
             return Err(NOT_LISTED);
         };
-        inode.lookups += 1;
         inode.stale = false;
         self.lost.remove(&ino);
 
-        Ok(Found {
-            attr: inode.attr.clone(),
-            generation: inode.generation,
-        })
+        Ok(inode.tell(handles))
     }
 
     /// True when a new inode in `parent` can be made ahead: this mount changes that directory alone,
@@ -2302,7 +2319,12 @@ impl Table {
                 .iter()
                 .filter(|(name, child)| entries.get(*name) != Some(child));
             let added = entries.keys().filter(|name| !old.contains_key(*name));
-            let names = moved.map(|(name, _)| name).chain(added);
+            // Files the kernel holds that changed while nobody could say what names them.
+            let held = |ino: &Ino| self.inodes.get(ino).filter(|inode| inode.lookups > 0);
+            let untold = entries.iter().filter(|(_, child)| {
+                held(child).is_some_and(|inode| inode.told_generation.0 != inode.generation)
+            });
+            let names = moved.chain(untold).map(|(name, _)| name).chain(added);
             stale.extend(names.map(|name| Stale::Entry(dir, name.clone())));
         }
         if let Some(Body::Dir {
@@ -2485,7 +2507,8 @@ impl Table {
         let size = inode.attr.size;
         let now = now_ns();
         inode.attr.size = size.max(end);
-        if !self.kernel_keeps_times {
+        // It takes ours with a generation that it was not told yet.
+        if !self.kernel_keeps_times || inode.told_generation.0 != inode.generation {
             inode.keep_times();
             inode.attr.mtime_ns = now;
             inode.attr.ctime_ns = now;
@@ -3338,8 +3361,9 @@ fn build_inodes(nodes: Vec<Node>) -> HashMap<Ino, Inode> {
                 past_kernel: false,
                 stale: false,
                 stood: Vec::new(),
-                warned: false,
+                told_generation: (0, 0),
                 told_mtime: None,
+                warned: false,
                 xattrs: None,
             },
         );
@@ -3679,6 +3703,32 @@ mod tests {
         );
         let listing = vec![(b"g".to_vec(), node(6, Kind::File, None))];
         table.take_listing(ROOT_INO, listing).unwrap();
+
+        // Seed 730480: a file in it changed as well, and the kernel goes by its name to the old one.
+        table.trust_kernel_times();
+        table.lookup(ROOT_INO, b"g").unwrap();
+        let mut longer = node(6, Kind::File, None);
+        longer.attr.size += 1;
+        table.adopt(vec![
+            changed(node(ROOT_INO, Kind::Dir, None)),
+            changed(longer),
+        ]);
+        let listing = vec![(b"g".to_vec(), node(6, Kind::File, None))];
+        let stale = table.take_listing(ROOT_INO, listing).unwrap();
+        assert!(
+            matches!(&stale[..], [Stale::Entry(ROOT_INO, name)] if name == b"g"),
+            "the kernel is not told"
+        );
+        // Nor is it bothered with one that it does not hold.
+        table.forget(6, u64::MAX);
+        let mut longer = node(6, Kind::File, None);
+        longer.attr.size += 2;
+        table.adopt(vec![
+            changed(node(ROOT_INO, Kind::Dir, None)),
+            changed(longer),
+        ]);
+        let listing = vec![(b"g".to_vec(), node(6, Kind::File, None))];
+        assert!(table.take_listing(ROOT_INO, listing).unwrap().is_empty());
         assert_eq!(table.lookup(ROOT_INO, b"g").unwrap().attr.ino, 6);
         assert_eq!(table.lookup(ROOT_INO, b"f"), Err(libc::ENOENT));
     }

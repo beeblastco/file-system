@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Barrier, Mutex};
@@ -21,6 +21,22 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use support::{Mount, Server, digest, manifest, set_mtime, try_manifest};
 
+/// Opens a file, waits for the end of its input, writes to it, has a child process close its copy, and
+/// says what its own close answers.
+const WRITES_LATE: &str = "import os, sys
+file = os.open(sys.argv[1], os.O_WRONLY)
+os.write(1, b'open\\n')
+sys.stdin.read()
+os.write(file, b'late')
+child = os.fork()
+if child == 0:
+    os._exit(0)
+os.waitpid(child, 0)
+try:
+    os.close(file)
+    print('closed: 0')
+except OSError as error:
+    print('closed:', error.errno)";
 /// How long one mount may take to show what another did.
 const SEEN_WITHIN: Duration = Duration::from_secs(2);
 const STRESS: Duration = Duration::from_secs(30);
@@ -1671,7 +1687,8 @@ fn snapshot_holds_what_mounts_wrote() {
 
 /// A frozen holder of the whole lease is passed over. When it wakes up, what it kept back is
 /// dropped and listed, it turns read-only, and from then on every fsync and directory fsync
-/// answers EIO, as does closing a file whose changes were dropped.
+/// answers EIO, as does closing a file whose changes were dropped. A write to a file that was open
+/// before fails its close too, though a child process closed its copy first.
 #[test]
 fn stopped_holder_loses_its_lease_and_says_what_was_lost() {
     if !Path::new("/dev/fuse").exists() {
@@ -1684,6 +1701,19 @@ fn stopped_holder_loses_its_lease_and_says_what_was_lost() {
     kept.write_all(b"this was fsynced").unwrap();
     kept.sync_all().unwrap();
     drop(kept);
+    let mut late = Command::new("python3")
+        .args(["-c", WRITES_LATE])
+        .arg(a.join("kept.txt"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut opened = [0; 5];
+    late.stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut opened)
+        .unwrap();
 
     // Freeze the holder right after changes it has not shipped. Try again when its tick was
     // faster than the freeze.
@@ -1749,6 +1779,8 @@ fn stopped_holder_loses_its_lease_and_says_what_was_lost() {
     }
     close_held.send(()).unwrap();
     assert_eq!(held.join().unwrap(), Some(libc::EIO));
+    let late = late.wait_with_output().unwrap();
+    assert_eq!(late.stdout, b"closed: 30\n");
     fs::write(
         second.path().join("later.txt"),
         "the reader keeps following",

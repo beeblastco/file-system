@@ -28,10 +28,13 @@ use std::time::{Duration, Instant};
 use support::Server;
 
 /// Seeds that failed once.
-const KNOWN: [u64; 23] = [
+const KNOWN: [u64; 28] = [
     80921, 90000, 90014, 90049, 90056, 90075, 90107, 90131, 110022, 120064, 120113, 130074, 140046,
-    300553, 500011, 500020, 500035, 500058, 500137, 500151, 600069, 700181, 800678,
+    300553, 500011, 500020, 500035, 500058, 500137, 500151, 600069, 700181, 710176, 710374, 710408,
+    710567, 710769, 800678,
 ];
+/// And since the server answers some of them with `few-entries`, which the ones above never get.
+const KNOWN_SINCE: [u64; 5] = [720269, 720363, 720808, 720892, 730480];
 const SEQUENCES: u64 = 24;
 const WORKERS: u64 = 8;
 const ROUNDS: usize = 3;
@@ -248,6 +251,10 @@ struct Bay<'a> {
     forced: Option<u64>,
     /// It takes its time to sort out what was refused, so something can come in between.
     slow: bool,
+    /// The server answers with so few entries that every change unlists a folder.
+    few: bool,
+    /// How many replaces came after another writer.
+    late: u64,
     /// The connections of every mount of the sequence.
     proxies: Vec<Proxy>,
     log: Vec<String>,
@@ -298,6 +305,8 @@ impl<'a> Bay<'a> {
             writeback: writeback,
             forced: None,
             slow: false,
+            few: false,
+            late: 0,
             proxies: Vec::new(),
             log: Vec::new(),
             since: 0,
@@ -489,17 +498,26 @@ impl<'a> Bay<'a> {
             Some(libc::EROFS) => true,
             // A name does not lead where the program thinks once a loss of it was told or an answer lost.
             Some(libc::ENOENT | libc::EEXIST | libc::ENOTEMPTY) => {
-                let mut names = what.split_whitespace();
+                // An atomic save writes there first.
+                let saves = what.starts_with("save ").then_some("tmp");
+                let mut names = what.split_whitespace().chain(saves);
+                let unnamed = told.iter().any(|(_, text)| text.contains("\nand "));
 
-                self.lossy || names.any(|name| self.doubtful(name, &told))
+                self.lossy || unnamed || names.any(|name| self.doubtful(name, &told))
             }
             // The file was removed and is back, as that was refused: what was open on it is not.
             Some(libc::ESTALE) => {
                 let which = what.strip_prefix("write handle ");
                 let which = which.and_then(|rest| rest.split(' ').next()?.parse::<usize>().ok());
-                let had = which.map(|which| self.names_had(self.handles[which].1));
+                let id = which.map(|which| self.handles[which].1);
 
-                had.is_some_and(|had| had.iter().any(|name| self.doubtful(name, &told)))
+                id.is_some_and(|id| {
+                    // A server that lost power no longer has the removed files that are open.
+                    let gone = self.behind && !self.model.has_name(id);
+                    let had = self.names_had(id);
+
+                    gone || had.iter().any(|name| self.doubtful(name, &told))
+                })
             }
             Some(_) => false,
             None => true,
@@ -872,6 +890,10 @@ impl<'a> Bay<'a> {
                     Err(_) => self.fail(&["tmp"]),
                 }
                 self.steps.push(self.model.clone());
+                let alone = self.away || self.restored || self.behind;
+                if made.is_ok() && self.few && !alone && random.one_in(2) {
+                    return self.replace_late(&name);
+                }
                 if made.is_ok() {
                     let cut = random.one_in(3).then(|| random.below(30));
                     if cut.is_some() && random.one_in(8) {
@@ -1043,6 +1065,44 @@ impl<'a> Bay<'a> {
         others.into_iter().chain([name.to_string()]).collect()
     }
 
+    /// Closes what is open. A write that only the kernel had is refused then, and the program hears it.
+    fn close_handles(&mut self) {
+        for (which, (file, id)) in std::mem::take(&mut self.handles).into_iter().enumerate() {
+            let Ok(file) = Arc::try_unwrap(file) else {
+                continue;
+            };
+            if let Err(error) = close(file) {
+                self.log.push(format!("close handle {which}: {error}"));
+                self.model.inodes.get_mut(&id).unwrap().fail();
+            }
+        }
+    }
+
+    /// Replaces `name` by `tmp` once another writer changed it: the replace says so and changes nothing.
+    fn replace_late(&mut self, name: &str) {
+        let (tmp, at) = (self.at("tmp"), self.at(name));
+        let seen = self.call(format!("version of {name}"), {
+            let at = at.clone();
+            move || byeol(&["file-version"], &[&at])
+        });
+        let path = self.path(name);
+        if let Ok(seen) = seen
+            && self.server.put(&path, OTHER)
+        {
+            self.trouble = true;
+            let late = self.call(format!("replace {name} too late"), move || {
+                byeol(&["replace", "--if-version", seen.trim()], &[&tmp, &at])
+            });
+            if late.is_ok() || ask(self.server, "/file", &path).as_deref() != Some(OTHER) {
+                self.wrong
+                    .push(format!("replace {name} went over a newer version"));
+            }
+            self.late += 1;
+        }
+        let names = [self.alike("tmp"), self.alike(name)].concat();
+        self.blur(names);
+    }
+
     /// The program does not know what `names` lead to any more.
     fn blur(&mut self, names: impl IntoIterator<Item = String>) {
         for name in names {
@@ -1088,7 +1148,10 @@ impl<'a> Bay<'a> {
     fn goes_on(&mut self) -> Result<(), String> {
         self.hears_of_the_limit();
         let at = self.at("s/after");
+        // The server may have lost the folder, and said so.
+        let folder = self.at("s");
         let done = self.call("write after the restore".to_string(), move || {
+            fs::create_dir_all(folder)?;
             write(&at, b"after")?;
             File::open(&at)?.sync_all()
         });
@@ -1506,7 +1569,7 @@ impl<'a> Bay<'a> {
                         .any(|version| **version == held[*name])
             });
 
-            same && differs.count() <= 1
+            same && differs.map(|(_, id)| id).collect::<BTreeSet<_>>().len() <= 1
         })
     }
 }
@@ -1639,30 +1702,52 @@ fn admin(server: &Server, what: &str, body: Value) -> bool {
     request.send_string(&body.to_string()).is_ok()
 }
 
-/// Mounts the disk, reads a file and leaves.
-fn visit(server: &Server) {
-    let dir = tempfile::tempdir().unwrap();
-    let (at, log) = (dir.path().join("mnt"), dir.path().join("log"));
-    fs::create_dir(&at).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
-    let far = byeol::proto::unix_now() + 3600;
-    let mut child = command
-        .args(["mount", "--server", &server.mounts, "--cache-dir"])
-        .arg(dir.path().join("cache"))
-        .arg(&at)
-        .env("BYEOL_TOKEN", server.token_for("visitor", far))
-        .stderr(File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
-    let said = || fs::read_to_string(&log).unwrap();
-    let deadline = Instant::now() + HANGS;
-    while !said().contains("byeol: mounted") {
-        assert!(Instant::now() < deadline, "no visit\n{}", said());
-        std::thread::sleep(Duration::from_millis(3));
+/// A mount that comes, reads a file and leaves. Its process is there before the others are cut off: a new
+/// one first closes the files that this one has open on them, which waits for them.
+struct Visitor {
+    child: Child,
+    dir: tempfile::TempDir,
+}
+
+impl Visitor {
+    fn new(server: &Server) -> Visitor {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("mnt");
+        fs::create_dir(&at).unwrap();
+        let far = byeol::proto::unix_now() + 3600;
+        let child = Command::new("sh")
+            .args(["-c", "read -r go && exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_byeol"))
+            .args(["mount", "--server", &server.mounts, "--cache-dir"])
+            .arg(dir.path().join("cache"))
+            .arg(&at)
+            .env("BYEOL_TOKEN", server.token_for("visitor", far))
+            .stdin(Stdio::piped())
+            .stderr(File::create(dir.path().join("log")).unwrap())
+            .spawn()
+            .unwrap();
+
+        Visitor {
+            child: child,
+            dir: dir,
+        }
     }
-    assert_eq!(fs::read(at.join("foreign")).unwrap(), OTHER);
-    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    assert!(child.wait().unwrap().success(), "{}", said());
+
+    fn visit(mut self) {
+        let said = || fs::read_to_string(self.dir.path().join("log")).unwrap();
+        self.child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let deadline = Instant::now() + HANGS;
+        while !said().contains("byeol: mounted") {
+            assert!(Instant::now() < deadline, "no visit\n{}", said());
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(
+            fs::read(self.dir.path().join("mnt/foreign")).unwrap(),
+            OTHER
+        );
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) };
+        assert!(self.child.wait().unwrap().success(), "{}", said());
+    }
 }
 
 /// True once the store has everything that the server took. False when that takes too long.
@@ -1708,6 +1793,8 @@ struct Count {
     visited: u64,
     /// The disk was restored while a mount sorted out what had been refused.
     mending: u64,
+    /// As `Bay::late`.
+    late: u64,
 }
 
 /// Runs one sequence.
@@ -1717,7 +1804,8 @@ fn sequence(seed: u64) -> Result<Count, String> {
     let mut later = Random(seed.rotate_left(32));
     let mut latest = Random(seed.rotate_left(16));
     let mut count = Count::default();
-    let server = Server::start(false);
+    let few = !KNOWN.contains(&seed) && Random(!seed.rotate_left(16)).one_in(2);
+    let server = Server::start_with(false, few.then_some("few-entries"));
     server.may_crash(4 * ROUNDS);
     let mounts = 1 + random.below(2) as usize;
     let mut bays: Vec<Bay> = (0..mounts)
@@ -1725,6 +1813,7 @@ fn sequence(seed: u64) -> Result<Count, String> {
         .collect();
     for bay in &mut bays {
         bay.slow = later.below(3) > 0;
+        bay.few = few;
     }
     let proxies: Vec<Proxy> = bays.iter().map(|bay| bay.proxy.clone()).collect();
     for bay in &mut bays {
@@ -1763,6 +1852,7 @@ fn sequence(seed: u64) -> Result<Count, String> {
             restore = Some(at + after + 1 + latest.below(calls - at - after - 1));
         }
         let visited = away && crash.is_none() && restore.is_none() && latest.one_in(4);
+        let mut visitor = visited.then(|| Visitor::new(&server));
         let mut machine = latest.one_in(2);
         let began = format!("round-{round}");
         if restore.is_some() {
@@ -1785,11 +1875,13 @@ fn sequence(seed: u64) -> Result<Count, String> {
                     bay.proxy.cut();
                 }
             }
-            if visited && call == calls / 2 {
+            if call == calls / 2
+                && let Some(visitor) = visitor.take()
+            {
                 for bay in &mut bays {
                     bay.log.push("another mount comes and goes".to_string());
                 }
-                visit(&server);
+                visitor.visit();
                 count.visited += 1;
             }
             if limited && call == filled {
@@ -1960,7 +2052,7 @@ fn sequence(seed: u64) -> Result<Count, String> {
                 bay.log.push("killed".to_string());
                 bay.kill();
             } else {
-                bay.handles.clear();
+                bay.close_handles();
                 let folder = bay.at("");
                 let end = bay.call("the last sync".to_string(), move || {
                     File::open(folder)?.sync_all()
@@ -2055,6 +2147,7 @@ fn sequence(seed: u64) -> Result<Count, String> {
         }
         let log = fs::read_to_string(bay.dir.path().join("log")).unwrap();
         let mended = |line: &&str| line.contains("the disk was restored") && line.contains(MENDING);
+        count.late += bay.late;
         count.mending += log.lines().filter(mended).count() as u64;
     }
 
@@ -2133,6 +2226,8 @@ fn run(seeds: Vec<u64>) {
         "and that came while a mount sorted out its queue",
         |count| count.mending,
     );
+    let late: u64 = counts.iter().map(|count| count.late).sum();
+    println!("{late} replaces came after another writer");
     assert!(
         failed.is_empty(),
         "{} of {} sequences: {failed:?}",
@@ -2154,5 +2249,6 @@ fn whatever_was_answered_is_saved_or_named() {
     }
     let first = number("BYEOL_FIRST").unwrap_or(1);
     let count = number("BYEOL_SEQUENCES").unwrap_or(SEQUENCES);
-    run(KNOWN.into_iter().chain(first..first + count).collect());
+    let known = KNOWN.into_iter().chain(KNOWN_SINCE);
+    run(known.chain(first..first + count).collect());
 }

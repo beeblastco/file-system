@@ -105,7 +105,7 @@ pub struct Shared {
     behind: AtomicBool,
     /// Files that the next rename of puts in place only while the file there has this inode
     /// and ctime, see `arm`.
-    armed: Mutex<HashMap<Ino, (Ino, i64)>>,
+    armed: Mutex<HashMap<Ino, Armed>>,
     cache_dir: PathBuf,
     /// Set when the mount is going away.
     closing: Arc<AtomicBool>,
@@ -275,6 +275,12 @@ struct Front {
     unread: bool,
 }
 
+/// What `arm` keeps of one file.
+struct Armed {
+    by: (u64, u32),
+    expected: (Ino, i64),
+}
+
 /// What the server left out of a `CommitEach`, by place, and the files that miss bytes now.
 struct Sorted {
     refused: Vec<(u32, Errno)>,
@@ -425,22 +431,44 @@ impl Shared {
         }
     }
 
-    /// Makes the next rename of file `ino` a `replace` that expects `expected`, for `byeol
-    /// replace`.
-    pub fn arm(&self, ino: Ino, expected: (Ino, i64)) {
-        lock(&self.armed).insert(ino, expected);
+    /// Makes the next rename of file `ino`, while `by` is open, a `replace` that expects `expected`, for
+    /// `byeol replace`. `by` is the handle and the process.
+    pub fn arm(&self, ino: Ino, by: (u64, u32), expected: (Ino, i64)) {
+        let armed = Armed {
+            by: by,
+            expected: expected,
+        };
+        lock(&self.armed).insert(ino, armed);
     }
 
-    /// What the rename of `name` in `parent` expects in its place, when it was armed. It holds
-    /// for one rename.
-    pub fn take_armed(&self, parent: Ino, name: &[u8]) -> Option<(Ino, i64)> {
-        let mut armed = lock(&self.armed);
-        if armed.is_empty() {
-            return None;
-        }
-        let ino = self.table().child(parent, name).ok()?;
+    /// False when no rename can be an armed one.
+    pub fn is_armed(&self) -> bool {
+        !lock(&self.armed).is_empty()
+    }
 
-        armed.remove(&ino)
+    /// What the rename of `name` in `parent` by process `pid` expects in its place, None when it is a
+    /// plain one. It holds for one rename. Fails when the name leads to another file than `pid` armed, or
+    /// nobody can say to which. Waits for the server when the directory is not listed.
+    pub fn take_armed(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        pid: u32,
+    ) -> Result<Option<(Ino, i64)>, Errno> {
+        let ino = loop {
+            self.list(parent)?;
+            match self.table().child(parent, name) {
+                Err(NOT_LISTED) => {}
+                found => break found?,
+            }
+        };
+        let mut armed = lock(&self.armed);
+        // The kernel gives 0 for a process of another pid namespace.
+        let another = |armed: &Armed| pid != 0 && armed.by.1 == pid;
+        match armed.remove(&ino) {
+            None if armed.values().any(another) => Err(libc::ECANCELED),
+            found => Ok(found.map(|armed| armed.expected)),
+        }
     }
 
     /// Ends the session with the server after the last ship.
@@ -939,6 +967,8 @@ impl Shared {
 
     /// An open file on `ino` is gone.
     pub fn closed(&self, ino: Ino, handle: u64) {
+        // The kernel may have turned the rename down itself.
+        lock(&self.armed).retain(|_, armed| armed.by.0 != handle);
         let stale = self.table().closed(ino, handle);
         self.notice(stale);
     }

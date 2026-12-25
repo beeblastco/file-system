@@ -487,6 +487,13 @@ fn pending(server: &Harness, disk: &str) -> u64 {
     status["plain"]["pending"].as_u64().unwrap()
 }
 
+/// Waits until every upload is noted as done, a moment after its object is there to see.
+fn settles(server: &Harness, disk: &str) {
+    eventually("the end of the uploads", Duration::from_secs(20), || {
+        pending(server, disk) == 0
+    });
+}
+
 fn put_file(server: &Harness, disk: &str, path: &str, body: &[u8]) {
     let (status, answer) = server.http(
         "PUT",
@@ -585,7 +592,7 @@ fn files_reach_the_bucket_as_plain_objects() {
         fs::read_link(root.join("latest")).unwrap(),
         PathBuf::from("notes/one.txt")
     );
-    assert_eq!(pending(&server, "own"), 0);
+    settles(&server, "own");
 }
 
 #[test]
@@ -623,7 +630,7 @@ fn swapped_files_reach_the_bucket_swapped() {
             ]
     });
     assert_eq!(read_file(&server, "own", "/a.txt").1, b"content of b");
-    assert_eq!(pending(&server, "own"), 0);
+    settles(&server, "own");
 }
 
 /// Files swapped by renames form a cycle that the mirror breaks by copying one of them to the
@@ -686,7 +693,7 @@ fn edit_during_a_cycle_copy_is_kept() {
         read_file(&server, "own", "/b.txt").1,
         b"b edited while the cycle was copied"
     );
-    assert_eq!(pending(&server, "own"), 0);
+    settles(&server, "own");
     println!("the edits were in the bucket {took:?} after they were made");
 }
 
@@ -755,7 +762,7 @@ fn excluded_prefix_belongs_to_another_disk() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(bucket.objects().len(), 3);
     assert_eq!(names("base"), vec!["agent", "top.txt"]);
-    assert_eq!(pending(&server, "base"), 0);
+    settles(&server, "base");
 
     let bad = json!({ "plain": { "store": bucket.url(), "exclude": ["../"] } });
     assert_eq!(server.json("PUT", "/v1/disks/base", Some(bad)).0, 400);
@@ -878,7 +885,7 @@ fn existing_objects_are_imported_and_followed() {
         },
     );
     println!("bucket changes seen on the mount after {took:?}");
-    assert_eq!(pending(&server, "own"), 0);
+    settles(&server, "own");
 }
 
 #[test]
@@ -1180,7 +1187,7 @@ fn killed_server_reopens_the_plain_disk_and_finishes_uploads() {
     );
     println!("pending uploads in the bucket {took:?} after the restart");
     assert_eq!(read_file(&server, "own", "/b/two.txt").1, b"two");
-    assert_eq!(pending(&server, "own"), 0);
+    settles(&server, "own");
 }
 
 /// A removed file that a mount still holds reads as it was: its object is not deleted while the
@@ -1274,7 +1281,7 @@ fn crash_after_an_upload_keeps_the_later_edit() {
                 && bucket.object("log.txt").as_deref() == Some(later)
         },
     );
-    assert_eq!(pending(&server, "own"), 0);
+    settles(&server, "own");
     println!("the later edit was in the bucket {took:?} after the restart");
 }
 
@@ -1321,7 +1328,7 @@ fn crash_after_an_upload_keeps_the_bytes_the_file_never_changed() {
         || bucket.object("log.txt").as_deref() == Some(whole),
     );
     assert_eq!(read_file(&server, "own", "/log.txt"), (200, whole.to_vec()));
-    assert_eq!(pending(&server, "own"), 0);
+    settles(&server, "own");
     println!("the whole file was in the bucket {took:?} after the restart");
 }
 
@@ -1741,7 +1748,7 @@ fn a_disk_keeps_out_of_folders_by_name() {
         "eve/own-1111/late.txt",
     ];
     assert!(kept.iter().all(|key| bucket.object(key).is_some()));
-    assert_eq!(pending(&server, "base"), 0);
+    settles(&server, "base");
 
     let store = format!("{}/bob/own-0a1f", bucket.url());
     let own = json!({ "store": store, "exclude_patterns": [PRIVATE] });
@@ -2963,7 +2970,7 @@ fn anonymous_bucket_is_read_only_on_minio() {
         read_file(&server, "pub", "/public/later.txt"),
         (200, b"came later".to_vec())
     );
-    assert_eq!(pending(&server, "pub"), 0);
+    settles(&server, "pub");
 }
 
 /// Azure Blob with an account key: imports, uploads, renames, a wrong key refused without
