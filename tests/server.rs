@@ -2837,6 +2837,11 @@ fn status_lists_clients_leases_and_io() {
         assert_eq!(status, 200, "{body}");
         body["clients"].as_array().unwrap().clone()
     };
+    // The bytes of an answer are counted once it is sent, so just after the client has it.
+    let limit = Instant::now() + Duration::from_secs(10);
+    while clients(&server)[1]["bytes_out"] == 0 && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let listed = clients(&server);
     assert_eq!(listed.len(), 2, "{listed:?}");
     let (a, b) = (&listed[0], &listed[1]);
