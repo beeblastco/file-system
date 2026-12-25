@@ -266,7 +266,13 @@ fn bring<'a>(state: &str, server: &'a Server, name: &str) -> Sandbox<'a> {
         assert!(!sandbox.mark(), "a flush leaves no mark");
     }
     match how {
-        "cut off" => sandbox.proxy.cut(),
+        "cut off" => {
+            sandbox.proxy.cut();
+            // Long enough for the mount to have asked the server something meanwhile.
+            if !held {
+                std::thread::sleep(Duration::from_millis(1_500));
+            }
+        }
         "killed" => sandbox.kill(),
         "restarted" => {
             sandbox.kill();

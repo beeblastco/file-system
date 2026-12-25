@@ -10,7 +10,7 @@ use crate::proto::{
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -484,6 +484,35 @@ impl Link {
 
     pub fn welcome(&self) -> &Welcome {
         &self.welcome
+    }
+
+    /// Connects again, once, when the connection is gone. False while the server is away: a call
+    /// would wait for it.
+    pub fn reach(&mut self) -> bool {
+        let ended = |stream: &mut Box<dyn Stream>| {
+            let tcp = stream.tcp();
+            let _ = tcp.set_nonblocking(true);
+            let peeked = tcp.peek(&mut [0]);
+            let _ = tcp.set_nonblocking(false);
+            match peeked {
+                Ok(read) => read == 0,
+                Err(error) => error.kind() != ErrorKind::WouldBlock,
+            }
+        };
+        if self.stream.take_if(ended).is_some() {
+            eprintln!("byeol: connection to {} lost, retrying", self.target.server);
+        }
+        if self.stream.is_some() {
+            return true;
+        }
+        match self.reconnect() {
+            Ok(stream) => self.stream = Some(stream),
+            Err(Failure::Retry(_)) => return false,
+            // A no for good is for the pull to act on.
+            Err(Failure::Stop(_)) => {}
+        }
+
+        true
     }
 
     fn attempt(&mut self, requests: &[Request]) -> Result<Vec<Response>, Failure> {

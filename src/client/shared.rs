@@ -1474,7 +1474,11 @@ impl Shared {
                 || (self.behind.load(Ordering::Relaxed) && pulled.elapsed() >= CATCH_UP_GAP);
             if pull || pulled.elapsed() >= every {
                 self.behind.store(false, Ordering::Relaxed);
-                self.pull(&mut lock(&self.backlog), false);
+                // A server that is away is waited for without the queue: `flush` and `down` ask it.
+                let there = lock(&self.link).reach();
+                if there {
+                    self.pull(&mut lock(&self.backlog), false);
+                }
                 pulled = Instant::now();
             }
             if !lock(&self.held).is_empty() {
