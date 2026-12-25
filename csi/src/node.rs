@@ -554,14 +554,17 @@ mod tests {
     #[tokio::test]
     async fn unpublish_revokes_the_session_of_the_token_file_left_behind() {
         use byeol::proto::{
-            Request as Frame, Response as Answer, read_frame, verify_token, write_frame,
+            GREETING, PROTOCOL, Request as Frame, Response as Answer, read_frame, verify_token,
+            write_frame,
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let server = listener.local_addr().unwrap().to_string();
         let seen = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let Frame::RevokeSelf { token } = read_frame(&mut stream).unwrap() else {
-                panic!("not a RevokeSelf frame");
+            // A `Greeting`: mark, revision, request, version.
+            let first: (u32, u32, Frame, String) = read_frame(&mut stream).unwrap();
+            let (GREETING, PROTOCOL, Frame::RevokeSelf { token }, _) = first else {
+                panic!("not a greeting with a RevokeSelf");
             };
             let claims = verify_token(&[&[7; 32]], &token).unwrap();
             let sub = claims.sub.clone().unwrap();
