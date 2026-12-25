@@ -2022,6 +2022,31 @@ fn a_kill_in_the_first_listing_shows_no_half() {
     }
 }
 
+/// X16: an import whose create was cut off by a restart lists its bucket by itself when it needs no
+/// keys for that.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn x16_an_import_cut_off_by_a_restart_goes_on() {
+    let bucket = Bucket::new();
+    for file in 0..2_050 {
+        bucket.write(&file.to_string(), b"from the bucket");
+    }
+    bucket.write("private/key", b"left out");
+    let killed = [("BYEOL_FAULT", "crash-in-listing")];
+    let mut server = Harness::start_with_env(&ONE_LISTING, &killed);
+    let import = json!({ "store": bucket.url(), "exclude": ["private/"] });
+    let body = json!({ "import": import });
+    let asked = std::panic::catch_unwind(|| server.json("PUT", "/v1/disks/d", Some(body)));
+    assert!(asked.is_err(), "the server did not stop: {asked:?}");
+    server.restart_with_env(&[]);
+    eventually("the listing", Duration::from_secs(20), || {
+        server.json("GET", "/v1/disks/d", None).1["listed"] == json!(true)
+    });
+    let found = paths(&server, "d");
+    assert_eq!(found.len(), 2_050);
+    assert!(!found.iter().any(|path| path.contains("private")));
+}
+
 /// A first listing that fails says why until one goes through. After that the disk stays open when
 /// another one fails.
 #[test]
@@ -2150,6 +2175,62 @@ fn y2_a_rule_loses_no_write_unsaid() {
         assert!(there > 0, "round {round}, {kind}: none");
         assert_eq!(rule(json!({ remove: list })).0, 200);
     }
+}
+
+/// X8 and X17: a rule that has to wait for a file that cannot get into its bucket. A caller that hangs
+/// up leaves nobody held back, and one that asks again at once does not hold the writers again.
+#[test]
+fn x8_x17_a_rule_that_waits_in_vain_lets_writers_go() {
+    use std::os::unix::fs::PermissionsExt;
+    let bucket = Bucket::new();
+    bucket.write("bob/own-0a1f/log.txt", b"");
+    let server = Harness::start(&ONE_LISTING);
+    create_plain(&server, "d", json!({ "store": bucket.url() }));
+    let Some(mount) = Mount::start(&server.mounts_address(), &server.token("d", true), &[]) else {
+        return;
+    };
+    let dir = bucket.root().join("bob/own-0a1f");
+    let open = |mode: u32| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    open(0o500);
+    if fs::write(dir.join("root"), b"").is_ok() {
+        return open(0o700);
+    }
+    fs::write(mount.path().join("bob/own-0a1f/new.txt"), b"not there yet").unwrap();
+    let lease = || {
+        let status = Command::new(env!("CARGO_BIN_EXE_byeol"))
+            .arg("status")
+            .arg(mount.path())
+            .output()
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+
+        status["lease"].as_str().unwrap().to_string()
+    };
+    let rule = json!({ "add_patterns": [PRIVATE] });
+    server.ask_and_hang_up("POST", "/v1/disks/d/exclude", &rule);
+    eventually("the shared lease", Duration::from_secs(5), || {
+        lease() == "shared"
+    });
+    eventually("the whole lease", Duration::from_secs(25), || {
+        lease() == "whole"
+    });
+
+    let ask = || server.json("POST", "/v1/disks/d/exclude", Some(rule.clone()));
+    assert_eq!(ask().0, 503);
+    let asked = Instant::now();
+    let again = ask();
+    assert_eq!(again.0, 503, "{}", again.1);
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        asked.elapsed()
+    );
+    open(0o700);
+    eventually("the rule", Duration::from_secs(30), || ask().0 == 200);
+    assert_eq!(
+        bucket.object("bob/own-0a1f/new.txt").unwrap(),
+        b"not there yet"
+    );
 }
 
 /// Y3: killed in the middle of hiding, a disk that says it has the rule shows nothing of it.

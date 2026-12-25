@@ -50,6 +50,8 @@ pub struct Import {
     kick: Notify,
     /// Set before the disk is purged; the copier then stops, and `pass` is held while it runs.
     halted: AtomicBool,
+    /// Held while the bucket is listed for the first time.
+    listing: tokio::sync::Mutex<()>,
     pass: tokio::sync::Mutex<()>,
 }
 
@@ -156,11 +158,12 @@ impl Import {
         self.kick.notify_one();
     }
 
-    /// Stops the copier for good and waits until no copy is in flight, so a purge of the disk
+    /// Stops the copier for good and waits until no listing or copy is in flight, so a purge of the disk
     /// leaves nothing of the import behind.
     pub async fn halt(&self) {
         self.halted.store(true, Ordering::SeqCst);
         self.kick.notify_one();
+        let _ = self.listing.lock().await;
         let _ = self.pass.lock().await;
     }
 
@@ -180,15 +183,20 @@ impl Import {
     }
 
     /// Lists the bucket and commits what it holds into `disk`, for the create, without the key
-    /// prefixes `asked` excludes. Answers once the listing is kept in the store; the copier starts
-    /// then. When it fails, or the server stops in the middle, it is called again and starts over:
-    /// until it is through nobody else sees or changes the disk (`Disk::ready`).
+    /// prefixes `asked` excludes, or waits for the listing that is on its way. Answers once it is kept
+    /// in the store; the copier starts then. When it fails, or the server stops in the middle, it
+    /// starts over with the next create, or by itself while there are credentials (`run`): until it is
+    /// through nobody else sees or changes the disk (`Disk::ready`).
     pub async fn list(
         &self,
         disk: &Disk,
         store: &dyn ObjectStore,
         asked: &plain::Config,
     ) -> anyhow::Result<()> {
+        let _alone = self.listing.lock().await;
+        if self.listed() {
+            return Ok(());
+        }
         self.source.note_first(None);
         let listed = self.take_listing(disk, store, asked).await;
         self.source.note_first(listed.as_ref().err());
@@ -234,7 +242,6 @@ impl Import {
         record.bytes = listing.iter().map(|file| file.size).sum();
         self.save(store, record).await?;
         lock(&self.progress).listing = Some(Arc::new(listing));
-        self.kick.notify_one();
 
         Ok(())
     }
@@ -245,7 +252,12 @@ impl Import {
 
     /// Why the latest try to list the bucket failed, or what it waits for.
     pub fn listing_error(&self) -> Option<String> {
-        self.source.listing_error()
+        let error = self.source.listing_error()?;
+
+        Some(match self.source.bucket() {
+            Ok(_) => error,
+            Err(_) => format!("{error}: send the create again with credentials"),
+        })
     }
 
     pub fn same_source(&self, config: &Config) -> bool {
@@ -541,6 +553,7 @@ pub async fn load(shared: &Shared, id: &str) -> anyhow::Result<Option<Import>> {
         progress: Mutex::new(Progress::default()),
         kick: Notify::new(),
         halted: AtomicBool::new(false),
+        listing: tokio::sync::Mutex::default(),
         pass: tokio::sync::Mutex::new(()),
     }))
 }
@@ -624,14 +637,28 @@ pub async fn read(
     Ok(bytes.to_vec())
 }
 
-/// The copier of one disk's import: runs until every file is copied or the disk closes.
+/// The copier of one disk's import: runs until every file is copied or the disk closes. It lists the
+/// bucket itself when the create that should have was cut off.
 pub async fn run(disk: Arc<Disk>, store: Arc<dyn ObjectStore>) {
     let Some(import) = disk.import.clone() else {
         return;
     };
     let mut backoff = MIN_BACKOFF;
     while !disk.stopped() && !import.halted.load(Ordering::SeqCst) {
-        let wait = match import.pass(&disk, &store).await {
+        let asked = import.source_config();
+        let listed = match import.source.bucket() {
+            Ok(_) => tokio::select! {
+                listed = import.list(&disk, store.as_ref(), &asked) => listed,
+                // The disk closes, or a create came with new credentials and lists it.
+                _ = import.kick.notified() => continue,
+            },
+            Err(_) => Ok(()),
+        };
+        let passed = match listed {
+            Ok(()) => import.pass(&disk, &store).await,
+            Err(error) => Err(error),
+        };
+        let wait = match passed {
             Ok(true) => return,
             Ok(false) => {
                 backoff = MIN_BACKOFF;

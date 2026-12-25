@@ -270,6 +270,20 @@ impl Harness {
         self.mounts.clone()
     }
 
+    /// Asks the admin API for something and hangs up before it answers.
+    pub fn ask_and_hang_up(&self, method: &str, path: &str, body: &serde_json::Value) {
+        let body = body.to_string();
+        let mut stream = TcpStream::connect(&self.admin).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {ADMIN_SECRET}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
     /// Connects and says hello. Err holds the errno the server answered.
     pub fn connect(&self, token: &str, client_id: &str) -> Result<Client, i32> {
         self.connect_at(token, client_id, None)

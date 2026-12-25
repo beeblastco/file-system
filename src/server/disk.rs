@@ -2324,7 +2324,14 @@ impl Disk {
             .plain
             .as_ref()
             .ok_or_else(|| Refusal::new(libc::EINVAL, "not a plain disk"))?;
-        let _changing = plain.exclude_lock().await;
+        let mut again_at = plain.exclude_lock().await;
+        if again_at.is_some_and(|at| Instant::now() < at) {
+            return Err(Refusal::new(
+                libc::EAGAIN,
+                "the last change of what the disk keeps out of had to wait for too long, and the \
+                 writers it held back go first: try again in a few seconds",
+            ));
+        }
         let mut config = plain.config();
         change(&mut config);
         plain::check_exclude(&config.exclude, &config.exclude_patterns)?;
@@ -2334,6 +2341,11 @@ impl Disk {
             state.ruled.take()
         };
         let changed = self.exclude(plain, config).await;
+        let waits = |refusal: &Refusal| refusal.code == libc::EAGAIN;
+        *again_at = changed
+            .as_ref()
+            .is_err_and(waits)
+            .then(|| Instant::now() + HOLD);
         let mut state = self.lock();
         state.ruled = match &changed {
             Ok(_) => Some(HashSet::new()),

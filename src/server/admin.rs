@@ -1180,7 +1180,8 @@ async fn list_disks(
 }
 
 /// Adds and removes key prefixes and patterns that a plain disk excludes in one change, which never
-/// interleaves with another, under the rules of a full replace. Answers the lists in force.
+/// interleaves with another, under the rules of a full replace. Answers the lists in force. It runs to
+/// the end even when the caller hangs up: writers would be held back for ever otherwise.
 async fn change_exclude(
     State(server): App,
     Path(id): Path<String>,
@@ -1200,8 +1201,8 @@ async fn change_exclude(
         changed.retain(|entry| !remove.contains(entry));
         list.extend(changed);
     };
-    let config = disk
-        .change_exclude(|config| {
+    let changing = tokio::spawn(async move {
+        disk.change_exclude(|config| {
             change(&mut config.exclude, body.add, &body.remove);
             change(
                 &mut config.exclude_patterns,
@@ -1209,7 +1210,9 @@ async fn change_exclude(
                 &body.remove_patterns,
             );
         })
-        .await?;
+        .await
+    });
+    let config = changing.await.map_err(internal)??;
 
     Ok(Json(
         json!({ "exclude": config.exclude, "exclude_patterns": config.exclude_patterns }),

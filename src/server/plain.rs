@@ -168,7 +168,7 @@ pub struct Plain {
     /// `config.exclude` as a trie, replaced with it.
     prefixes: Mutex<Arc<Prefixes>>,
     /// Held while the exclude list is changed, so changes never interleave.
-    exclude_lock: tokio::sync::Mutex<()>,
+    exclude_lock: tokio::sync::Mutex<Option<Instant>>,
     config_path: PathBuf,
     bucket: Mutex<Option<Bucket>>,
     gate: tokio::sync::Mutex<()>,
@@ -963,7 +963,7 @@ impl Plain {
     }
 
     /// Serializes changes of the exclude list: held from reading the list to writing the next.
-    pub async fn exclude_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    pub async fn exclude_lock(&self) -> tokio::sync::MutexGuard<'_, Option<Instant>> {
         self.exclude_lock.lock().await
     }
 
@@ -1029,7 +1029,7 @@ impl Plain {
             backlog_cap: shared.plain_backlog_cap,
             config: Mutex::new(config),
             prefixes: Mutex::new(prefixes),
-            exclude_lock: tokio::sync::Mutex::new(()),
+            exclude_lock: tokio::sync::Mutex::default(),
             config_path: config_path,
             bucket: Mutex::new(bucket),
             gate: tokio::sync::Mutex::new(()),

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -327,12 +327,11 @@ fn bucket_redirects_are_not_followed() {
 /// An import whose listing failed is listed again by the next create, which then answers 201.
 #[test]
 fn an_import_that_was_not_listed_is_listed_on_retry() {
-    let fails = Arc::new(AtomicUsize::new(1));
-    let left = fails.clone();
+    let fails = Arc::new(AtomicBool::new(true));
+    let failing = fails.clone();
     let bucket = Endpoint::start(move |_, target| {
         let whole = !target.contains("delimiter=");
-        if whole && left.load(Ordering::SeqCst) > 0 {
-            left.fetch_sub(1, Ordering::SeqCst);
+        if whole && failing.load(Ordering::SeqCst) {
             return Some(("403 Forbidden", String::new(), String::new()));
         }
         Some(("200 OK", String::new(), EMPTY_LISTING.to_string()))
@@ -342,12 +341,13 @@ fn an_import_that_was_not_listed_is_listed_on_retry() {
     assert_eq!(put_disk(&server, "imp", body.clone()).0, 502);
     let (_, status) = server.json("GET", "/v1/disks/imp", None);
     assert_eq!(status["import"]["state"], "listing", "{status}");
-    fails.store(1, Ordering::SeqCst);
     server.wait_uploaded("imp");
     server.restart();
     assert_eq!(put_disk(&server, "imp", body.clone()).0, 502);
+    fails.store(false, Ordering::SeqCst);
+    // With the credentials there the server tries again too, and may be first.
     let (status, answer) = put_disk(&server, "imp", body.clone());
-    assert_eq!(status, 201, "{answer}");
+    assert!([200, 201].contains(&status), "{status} {answer}");
     assert_ne!(answer["import"]["state"], "listing", "{answer}");
     assert_eq!(put_disk(&server, "imp", body).0, 200);
 }
