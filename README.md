@@ -258,6 +258,7 @@ The certificate names both Services: `<release>.<namespace>.svc` and `<release>-
 | `server.persistence.existingClaim` | `""` | Use your own claim for the data dir. |
 | `server.persistence.storageClassName`, `.size` | cluster default, `20Gi` | The chart's data dir claim. It is kept on uninstall. |
 | `server.service.type`, `.port`, `.adminPort` | `ClusterIP`, `7070`, `7071` | The mount Service's type and ports. The admin Service is always ClusterIP. |
+| `server.networkPolicy.enabled`, `.adminFrom` | `true`, `[]` | Only the CSI controller and the NetworkPolicy peers in `adminFrom` reach the admin port. Name what calls the admin API there. The network plugin has to enforce NetworkPolicy. |
 | `server.resources`, `.nodeSelector`, `.tolerations`, `.affinity`, `.podAnnotations` | empty | Pod scheduling and resources. |
 | `server.terminationGracePeriodSeconds` | `45` | SIGTERM gives the server up to 20 s to push what is left to the store. |
 | `csi.enabled` | `true` | Install the CSI driver `byeol.csi.beeblast.co`. |

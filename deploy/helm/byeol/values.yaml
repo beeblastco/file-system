@@ -33,6 +33,12 @@ server:
     type: ClusterIP
     port: 7070
     adminPort: 7071
+  # Lets only the CSI controller and what adminFrom names reach the admin port. The other ports stay
+  # open. It needs a network plugin that enforces NetworkPolicy.
+  networkPolicy:
+    enabled: true
+    # NetworkPolicy peers, for example [{ namespaceSelector: {}, podSelector: { matchLabels: { app: api } } }].
+    adminFrom: []
   resources: {}
   nodeSelector: {}
   tolerations: []
