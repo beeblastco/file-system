@@ -1,6 +1,7 @@
 //! Mounts and servers of two protocol revisions, with a real binary of the older one: neither hangs
 //! nor goes on answering ok, and both say in words what to do.
-//! `BYEOL_OLD=<path> cargo test --test upgrade -- --ignored`, with a byeol of protocol 1.
+//! `BYEOL_OLD=<path> cargo test --test upgrade -- --ignored`, with a byeol built from d9721e3 (0.1.0,
+//! protocol 1) or 5afac81 (0.2.0, protocol 2).
 //! Needs /dev/fuse, curl, and fusermount3 when not run as root.
 
 use std::fs;
@@ -167,13 +168,14 @@ fn wait(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// Writes one more file per try until `at` refuses one; false when it still takes them after `most`.
-fn stops_saying_ok(at: &Path, most: Duration) -> bool {
+/// Writes one more file per try until the mount refuses one or has ended; false when it still takes
+/// them after `most`.
+fn stops_saying_ok(mount: &Mounted, most: Duration) -> bool {
     let deadline = Instant::now() + most;
     let mut tries = 0;
     while Instant::now() < deadline {
         tries += 1;
-        if fs::write(at.join(format!("late-{tries}")), b"late").is_err() {
+        if !mount.shows() || fs::write(mount.at.join(format!("late-{tries}")), b"late").is_err() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -182,9 +184,10 @@ fn stops_saying_ok(at: &Path, most: Duration) -> bool {
     false
 }
 
-/// A mount that lives through an upgrade of its server hears that it is over, names what it could not
-/// save and answers no program ok any more. The new server says that it cannot open the disk of the old
-/// one and leaves it as it is: put back, the old one still has what was saved.
+/// A mount that lives through an upgrade of its server answers no program ok any more: one of protocol 1
+/// names what it could not save and ends or is read-only, one of protocol 2 keeps it. The new server says that it cannot
+/// open the disk of the old one and leaves it as it is: put back, the old one still has what was saved,
+/// and gets what was kept.
 #[test]
 #[ignore = "needs BYEOL_OLD"]
 fn an_old_mount_ends_when_its_server_is_upgraded() {
@@ -200,13 +203,13 @@ fn an_old_mount_ends_when_its_server_is_upgraded() {
     fs::write(mount.at.join("held"), b"held").unwrap();
     site.start(Path::new(NEW));
     assert!(
-        stops_saying_ok(&mount.at, Duration::from_secs(20)),
+        stops_saying_ok(&mount, Duration::from_secs(20)),
         "{}",
         mount.said()
     );
     let said = mount.said();
     assert!(said.contains("mount again with byeol"), "{said}");
-    assert!(said.contains("held"), "{said}");
+    let named = said.contains("lost: create /held");
     let refused = site.ask("");
     assert!(
         refused.contains("written by another version of byeol"),
@@ -214,6 +217,9 @@ fn an_old_mount_ends_when_its_server_is_upgraded() {
     );
     site.serve(&old());
     assert_eq!(site.ask("/file?path=/saved"), "saved");
+    if !named {
+        wait("the held file", || site.ask("/file?path=/held") == "held");
+    }
 }
 
 /// A mount and a server of two revisions do not start with each other, and say why at once.
@@ -258,7 +264,7 @@ fn a_new_mount_waits_for_its_server_to_come_back() {
     }
     site.serve(&old());
     assert!(
-        stops_saying_ok(&mount.at, Duration::from_secs(20)),
+        stops_saying_ok(&mount, Duration::from_secs(20)),
         "{}",
         mount.said()
     );
