@@ -103,7 +103,7 @@ theorem revoke_keeps_other_keys (kids : List Nat) (r : Revocation) (now : Nat) (
     cases e : refuses (revoke r none (some s)) k.iat (some k.session) with
     | false => rfl
     | true =>
-      have := revoke_session_apart r s k.iat (some k.session) (by simp [other]) e
+      have := revoke_session_apart r s none k.iat (some k.session) (by simp [other]) e
       simp [admits, this] at h
   simp only [admits, Bool.and_eq_true, Bool.not_eq_true'] at h ⊢
   exact ⟨⟨⟨⟨h.1.1.1.1, h.1.1.1.2⟩, h.1.1.2⟩, kept⟩, h.2⟩

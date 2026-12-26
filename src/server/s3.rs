@@ -10,7 +10,7 @@ use super::conn::{Admission, cut_stuck};
 use super::disk::{Change, Disk, FileView, KEY_SESSION_PREFIX, Revocation};
 use super::table::{LogOp, Refusal, Table, check_name};
 use super::{Server, is_disk_id, random_id};
-use crate::proto::{Attr, DISK_LISTING, Ino, Kind, Op, ROOT_INO, kid, unix_now};
+use crate::proto::{Attr, DISK_LISTING, Ino, Kind, Op, ROOT_INO, kid, unix_now, unix_now_ms};
 use anyhow::{Context, bail};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -87,14 +87,14 @@ const URL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~')
     .remove(b'/');
 
-/// An access key as its id spells it: `<disk>.<kid>.<iat>.<exp>.<r|w>.<nonce>`, `exp` 0 for
-/// none. Its secret is derived from the token secret `kid` names, so the server stores no secret
+/// An access key as its id spells it: `<disk>.<kid>.<iat_ms>.<exp>.<r|w>.<nonce>`, `exp`
+/// in seconds, 0 for none. Its secret is derived from the token secret `kid` names, so the server stores no secret
 /// and an id changed by hand has another secret. `s3-<nonce>` is its session on the disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessKey {
     pub disk: String,
     pub kid: String,
-    pub iat: u64,
+    pub iat_ms: u64,
     pub exp: Option<u64>,
     pub write: bool,
     pub nonce: String,
@@ -209,7 +209,7 @@ impl AccessKey {
             "{}.{}.{}.{}.{}.{}",
             self.disk,
             self.kid,
-            self.iat,
+            self.iat_ms,
             self.exp.unwrap_or(0),
             if self.write { "w" } else { "r" },
             self.nonce
@@ -218,7 +218,7 @@ impl AccessKey {
 
     /// Reads a key id. Numbers must be written as `id` writes them, so one key has one id.
     pub fn parse(id: &str) -> Option<AccessKey> {
-        let [disk, kid, iat, exp, mode, nonce] = id.split('.').collect::<Vec<_>>()[..] else {
+        let [disk, kid, iat_ms, exp, mode, nonce] = id.split('.').collect::<Vec<_>>()[..] else {
             return None;
         };
         let number = |text: &str| text.parse::<u64>().ok().filter(|n| n.to_string() == text);
@@ -230,7 +230,7 @@ impl AccessKey {
         Some(AccessKey {
             disk: disk.to_string(),
             kid: kid.to_string(),
-            iat: number(iat)?,
+            iat_ms: number(iat_ms)?,
             exp: Some(number(exp)?).filter(|exp| *exp != 0),
             write: match mode {
                 "w" => true,
@@ -288,7 +288,7 @@ impl S3Access for Endpoint {
         };
         let write = !READS.contains(&cx.s3_op().name());
         let revocation = match self.server.disk(&key.disk).await.map_err(refused)? {
-            Some(disk) if key.iat < disk.birth.tokens_from => {
+            Some(disk) if key.iat_ms < disk.birth.tokens_from => {
                 return Err(s3_error!(
                     AccessDenied,
                     "the key is from before this disk was made"
@@ -1292,14 +1292,13 @@ pub(super) async fn create_key(
     {
         return Err(Refusal::new(libc::EINVAL, "ttl_secs is 1 to 31536000 (a year)").into());
     }
-    existing(&server, &id).await?;
+    let disk = existing(&server, &id).await?;
     let secret = &server.token_secrets[0];
-    let now = unix_now();
     let key = AccessKey {
         disk: id,
         kid: kid(secret),
-        iat: now,
-        exp: request.ttl_secs.map(|ttl| now + ttl),
+        iat_ms: unix_now_ms().max(disk.tokens_from()),
+        exp: request.ttl_secs.map(|ttl| unix_now() + ttl),
         write: !request.read_only.unwrap_or(false),
         nonce: random_id().map_err(super::disk::storage)?[..16].to_string(),
     };
@@ -1406,7 +1405,7 @@ fn admits(
     if key.exp.is_some_and(|exp| exp < now) {
         return Err(Denied::Expired);
     }
-    if revocation.refuses(key.iat, Some(&key.session())) {
+    if revocation.refuses(key.iat_ms, Some(&key.session())) {
         return Err(Denied::Revoked);
     }
     if write && !key.write {
@@ -1984,7 +1983,7 @@ mod tests {
         AccessKey {
             disk: "d1".to_string(),
             kid: "0123456789abcdef".to_string(),
-            iat: 100,
+            iat_ms: 100,
             exp: exp,
             write: write,
             nonce: "fedcba9876543210".to_string(),

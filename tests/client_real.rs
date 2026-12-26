@@ -5,7 +5,7 @@
 
 mod support;
 
-use file_system::proto::{Audience, Claims, mint_token, unix_now};
+use file_system::proto::{Audience, Claims, mint_token, unix_now, unix_now_ms};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -324,7 +324,7 @@ fn mountpoint_must_be_a_directory() {
             aud: Audience::Mount,
             disk: "main".to_string(),
             exp: unix_now() + 600,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: None,
             root: None,

@@ -161,7 +161,7 @@ fn token(disk: &str, write: bool) -> String {
         aud: file_system::proto::Audience::Mount,
         disk: disk.to_string(),
         exp: now + 600,
-        iat: now,
+        iat_ms: file_system::proto::unix_now_ms(),
         write: write,
         sub: None,
         root: None,
@@ -493,7 +493,7 @@ fn session_token(disk: &str, sub: &str) -> String {
         aud: file_system::proto::Audience::Mount,
         disk: disk.to_string(),
         exp: now + 600,
-        iat: now,
+        iat_ms: file_system::proto::unix_now_ms(),
         write: true,
         sub: Some(sub.to_string()),
         root: None,
@@ -569,7 +569,7 @@ fn token_life_is_capped_and_revocations_outlast_every_token() {
             aud: file_system::proto::Audience::Mount,
             disk: "life".to_string(),
             exp: now + seconds,
-            iat: now,
+            iat_ms: file_system::proto::unix_now_ms(),
             write: false,
             sub: Some("sbx-old".to_string()),
             root: None,
@@ -606,7 +606,7 @@ fn token_life_is_capped_and_revocations_outlast_every_token() {
     revoke("sbx-mid");
     assert_eq!(subs(), ["s3-key", "sbx-mid", "sbx-old"]);
     let mut ahead = claims(2);
-    ahead.iat += 40;
+    ahead.iat_ms += 40_000;
     ahead.exp += 40;
     let ahead = file_system::proto::mint_token(TOKEN_SECRET.as_bytes(), &ahead);
     assert_eq!(
@@ -774,7 +774,7 @@ fn secrets_rotate_by_key_id() {
             aud: file_system::proto::Audience::Mount,
             disk: "rot".to_string(),
             exp: now + 600,
-            iat: now,
+            iat_ms: file_system::proto::unix_now_ms(),
             write: false,
             sub: None,
             root: None,

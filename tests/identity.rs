@@ -6,7 +6,7 @@ mod common;
 use common::{Client, Harness, write};
 use file_system::proto::{
     Audience, Claims, DISK_REPLACED, Greeting, Kind, ROOT_INO, Request, Response, WriteMode,
-    mint_token, read_frame, unix_now, write_frame,
+    mint_token, read_frame, unix_now, unix_now_ms, write_frame,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -53,12 +53,12 @@ fn first_answer(server: &Harness, request: &Request) -> Response {
     read_frame(&mut stream).unwrap()
 }
 
-fn token_from(disk: &str, iat: u64) -> String {
+fn token_from(disk: &str, iat_ms: u64) -> String {
     let claims = Claims {
         aud: Audience::Mount,
         disk: disk.to_string(),
-        exp: iat + 3600,
-        iat: iat,
+        exp: iat_ms / 1000 + 3600,
+        iat_ms: iat_ms,
         write: true,
         sub: None,
         root: None,
@@ -262,63 +262,35 @@ fn a_version_of_the_old_disk_never_matches() {
     );
 }
 
-/// Tokens of the old disk stay dead: one of its last minute through the purge, an older one also
-/// on a server that restarted in between. A token made just before its disk works.
+/// Tokens of the old disk stay dead, also one stamped in the very millisecond of its purge, on a
+/// server that restarted in between and on one that restarts later. What the answers say is the lowest
+/// stamp the new disk takes, is.
 #[test]
 fn a_token_of_the_old_disk_stays_dead() {
     let mut server = Harness::start(&[]);
     make(&server, "d", None);
-    let now = unix_now();
-    let (recent, old) = (token_from("d", now), token_from("d", now - 90));
-    assert_eq!(server.connect(&old, "o").err(), Some(libc::EACCES));
-    server.connect(&recent, "m").unwrap().bye();
-    assert_eq!(
-        server
-            .json("POST", "/v1/disks/d/revoke", Some(json!({ "sub": "gone" })))
-            .0,
-        200
-    );
-    while unix_now() == now {
-        std::thread::sleep(Duration::from_millis(20));
+    let first = token_from("d", unix_now_ms());
+    server.connect(&first, "m").unwrap().bye();
+    for restarts in [false, true] {
+        let last = token_from("d", unix_now_ms());
+        purge(&server, "d");
+        if restarts {
+            server.kill();
+            server.restart();
+        }
+        make(&server, "d", None);
+        let status = server.json("GET", "/v1/disks/d", None).1;
+        let again = server.json("PUT", "/v1/disks/d", None).1;
+        assert_eq!(status["tokens_from"], again["tokens_from"], "{status}");
+        let from = status["tokens_from"].as_u64().unwrap();
+        for dead in [&first, &last, &token_from("d", from - 1)] {
+            assert_eq!(server.connect(dead, "m").err(), Some(libc::EACCES));
+        }
+        server.connect(&token_from("d", from), "m").unwrap().bye();
     }
-    purge(&server, "d");
-    make(&server, "d", None);
-    assert_eq!(server.connect(&recent, "m").err(), Some(libc::EACCES));
-    server.connect(&server.token("d", true), "m").unwrap().bye();
     server.wait_uploaded("d");
     server.restart();
-    assert_eq!(server.connect(&recent, "m").err(), Some(libc::EACCES));
-    let early = token_from("later", unix_now() - 20);
-    make(&server, "later", None);
-    server.connect(&early, "m").unwrap().bye();
-}
-
-/// The server knows of a purge after a restart, and forgets that a purge of long ago ever was: a
-/// disk made then refuses tokens older than a minute, not only those from before the purge.
-#[test]
-fn a_purge_is_known_after_a_restart_and_only_for_a_minute() {
-    let mut server = Harness::start(&[]);
-    make(&server, "d", None);
-    let recent = token_from("d", unix_now());
-    server.connect(&recent, "m").unwrap().bye();
-    let now = unix_now();
-    while unix_now() == now {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    purge(&server, "d");
-    server.kill();
-    server.restart();
-    make(&server, "d", None);
-    assert_eq!(server.connect(&recent, "m").err(), Some(libc::EACCES));
-    server.connect(&server.token("d", true), "m").unwrap().bye();
-
-    server.kill();
-    let long_ago = json!({ "e": unix_now() - 3600 }).to_string();
-    std::fs::write(server.data_dir.join("purged"), long_ago).unwrap();
-    server.restart();
-    make(&server, "e", None);
-    let old = token_from("e", unix_now() - 90);
-    assert_eq!(server.connect(&old, "m").err(), Some(libc::EACCES));
+    assert_eq!(server.connect(&first, "m").err(), Some(libc::EACCES));
 }
 
 /// A token of the old disk does not revoke its session on the new one either.
@@ -330,7 +302,7 @@ fn a_token_of_the_old_disk_revokes_nothing() {
         aud: Audience::Mount,
         disk: "d".to_string(),
         exp: unix_now() + 3600,
-        iat: unix_now() - 90,
+        iat_ms: unix_now_ms() - 90_000,
         write: true,
         sub: Some("one".to_string()),
         root: None,
@@ -354,7 +326,7 @@ fn a_token_of_the_old_disk_revokes_nothing() {
     );
     let subs = || server.json("GET", "/v1/disks/d", None).1["revoked"]["subs"].clone();
     assert_eq!(subs(), json!([]));
-    claims.iat = unix_now();
+    claims.iat_ms = unix_now_ms();
     revoke(&claims);
     assert_eq!(subs(), json!(["one"]));
 }

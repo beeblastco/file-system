@@ -310,12 +310,14 @@ pub fn arn_matches(trusted: &str, caller: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
+/// The claims of an identity issued in second `iat`. It counts as issued when that began, so a
+/// revocation within it refuses one too many and never one too few.
 fn identity_claims(disk: &str, write: bool, iat: u64, exp: u64) -> Claims {
     Claims {
         aud: Audience::Mount,
         disk: disk.to_string(),
         exp: exp,
-        iat: iat,
+        iat_ms: iat.saturating_mul(1000),
         write: write,
         sub: None,
         root: None,
@@ -513,8 +515,13 @@ mod tests {
         let now = 1_800_000_000;
         let claims = admit_oidc(&[rsa_principal("r1", true)], "main", RS256_JWT, now).unwrap();
         assert_eq!(
-            (claims.disk.as_str(), claims.write, claims.iat, claims.exp),
-            ("main", true, 1_700_000_000, 4_102_444_800)
+            (
+                claims.disk.as_str(),
+                claims.write,
+                claims.iat_ms,
+                claims.exp
+            ),
+            ("main", true, 1_700_000_000_000, 4_102_444_800)
         );
         assert!(admit_oidc(&[rsa_principal("r2", true)], "main", RS256_JWT, now).is_err());
         let (signed, _) = RS256_JWT.rsplit_once('.').unwrap();

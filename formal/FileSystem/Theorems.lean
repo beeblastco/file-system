@@ -217,12 +217,12 @@ theorem restore_save_as_existing_refused (d : Snap.Disk) (n m : Name) (fail : Bo
 /-- Only a signed, unexpired, unrevoked mount token gets in, dated at most 60 s ahead. -/
 theorem token_admission_sound {sigOk : Bool} {c : Token.Claims} {now before : Nat}
     (h : Token.admit sigOk c now before = 0) :
-    sigOk = true ∧ c.aud = .mount ∧ now ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + Token.AHEAD :=
+    sigOk = true ∧ c.aud = .mount ∧ now / 1000 ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + Token.AHEAD :=
   Token.admitted_valid h
 
 /-- Every such token gets in (the control `K3` shows `<=` breaks this). -/
 theorem token_admission_complete {c : Token.Claims} {now before : Nat} (aud : c.aud = .mount)
-    (fresh : now ≤ c.exp) (after : before ≤ c.iat) (soon : c.iat ≤ now + Token.AHEAD) :
+    (fresh : now / 1000 ≤ c.exp) (after : before ≤ c.iat) (soon : c.iat ≤ now + Token.AHEAD) :
     Token.admit true c now before = 0 :=
   Token.valid_admitted aud fresh after soon
 
@@ -230,7 +230,7 @@ theorem token_admission_complete {c : Token.Claims} {now before : Nat} (aud : c.
 token reached it, and commits nothing with a read-only token. -/
 theorem live_connection_bounded (c : Token.Claims) (now before : Nat) (inputs : List Token.Input) :
     ∀ k t, (k, t) ∈ (Token.run (Token.open_ c now before) inputs).served →
-      t < c.exp + Token.GRACE ∧ (k = .commit → c.write = true) ∧
+      t < c.exp * 1000 + Token.GRACE ∧ (k = .commit → c.write = true) ∧
       ∀ r, (Token.run (Token.open_ c now before) inputs).revokedAt = some r → t < r + Token.GRACE :=
   Token.served_within_grace c now before inputs
 
@@ -453,14 +453,29 @@ theorem revocation_only_grows (r : Security.Revocation) (b : Option Nat) (s : Op
     Security.refuses (Security.revoke r b s) iat sub = true :=
   Security.revoke_monotone r b s iat sub h
 
-/-- Revoking session `s` refuses no token of another session, or of none, that was let in. -/
-theorem session_revocation_kept_apart (r : Security.Revocation) (s : String) (iat : Nat)
-    (sub : Option String) (other : sub ≠ some s)
-    (h : Security.refuses (Security.revoke r none (some s)) iat sub = true) :
+/-- Revoking session `s`, for good or up to a time, refuses no token of another session, or of none, that
+was let in. -/
+theorem session_revocation_kept_apart (r : Security.Revocation) (s : String) (before : Option Nat)
+    (iat : Nat) (sub : Option String) (other : sub ≠ some s)
+    (h : Security.refuses (Security.revoke r before (some s)) iat sub = true) :
     Security.refuses r iat sub = true :=
-  Security.revoke_session_apart r s iat sub other h
+  Security.revoke_session_apart r s before iat sub other h
 
-/-- A delete at second `now` refuses every token issued up to `now`, of any session, also after
+/-- Of a session that was not refused, a cut refuses exactly the tokens issued before it: the session
+goes on with a newer one. `Controls.K_a_session_ended_for_good_*` is the revocation without a time. -/
+theorem session_cut_ends_older_tokens_only (r : Security.Revocation) (s : String) (before iat : Nat)
+    (kept : Security.refuses r iat (some s) = false) :
+    Security.refuses (Security.revoke r (some before) (some s)) iat (some s) =
+      decide (iat < before) :=
+  Security.revoke_session_cut r s before iat kept
+
+/-- Forgetting a session's cut lets no older token in. -/
+theorem pruned_session_cut_admits_no_older_token (life keep cut now now' iat exp : Nat)
+    (dropped : (cut + 999) / 1000 + keep < now) (room : life ≤ keep) (older : iat < cut)
+    (later : now ≤ now') (short : exp ≤ iat / 1000 + life) : exp < now' :=
+  Security.pruned_cut_admits_no_older_token life keep cut now now' iat exp dropped room older later short
+
+/-- A delete at millisecond `now` refuses every token issued up to `now`, of any session, also after
 an undelete. `Controls.K_delete_at_now_*` shows a cut at `now` would let one in. -/
 theorem delete_cuts_every_issued_token (r : Security.Revocation) (now iat : Nat)
     (sub : Option String) (issued : iat ≤ now) :
@@ -897,6 +912,68 @@ disk takes only writes made for it, never one held for an earlier disk of its id
 theorem a_disk_takes_only_its_own_writes (inputs : List Birth.Input) :
     ∀ w ∈ (Birth.run {} inputs).took, (Birth.run {} inputs).disk = some w :=
   (Birth.run_own inputs {} ⟨by simp, by simp⟩).2
+
+/-- However soon after its purge an id is used again: only a token made for the disk that has the id now
+opens it. `Controls.N_*` compares whole seconds, and lets a minute of slack. -/
+theorem a_disk_opens_only_to_its_own_tokens (inputs : List Birth.Input) :
+    ∀ t ∈ (Birth.run {} inputs).opened, (Birth.run {} inputs).disk = some t.2 :=
+  (Birth.run_later inputs {} (by simp [Birth.Later])).2.2.2
+
+/-! ## Switching when durable commits are answered (`Switch.lean`) -/
+
+/-- Once a switch to `ack: store` is answered, and until one back, whatever was ever answered, by either
+rule, is in what a server with nothing but the store recovers. `Controls.W_*` are the two ways it was
+not so. -/
+theorem an_answered_switch_covers_every_commit (inputs : List Switch.Input) :
+    let s := Switch.run Switch.Real {} inputs
+    s.byStore = true → s.answered = true → ∀ n ∈ s.acked, n ≤ s.history :=
+  Switch.answered_switch_covers_all inputs
+
+/-- A commit answered under `ack: store` stays in the store's history, whatever is switched after. -/
+theorem a_commit_answered_by_the_store_holds_after_a_switch (inputs : List Switch.Input) :
+    let s := Switch.run Switch.Real {} inputs
+    ∀ n ∈ s.safe, n ≤ s.history :=
+  Switch.store_answers_hold inputs
+
+/-! ## Deletes that arrive late (`Fence.lean`) -/
+
+/-- Whatever was sent before arrives late, twice or never, and wherever the server stopped: while the
+workspace is live its disk is there, out of the trash, with every upload that was ever confirmed. So
+only a delete that started after an upload takes it away. `Controls.V_*` drops one rule each. -/
+theorem a_live_workspace_keeps_every_confirmed_upload (inputs : List Fence.Input) :
+    let s := Fence.run Fence.Real {} inputs
+    s.row = .live → ∃ d, s.disk = some d ∧ d.trashed = false ∧ ∀ f ∈ s.confirmed, f ∈ d.files :=
+  Fence.live_keeps_confirmed inputs
+
+/-- A token issued up to the latest delete of a workspace opens nothing once it is live again. -/
+theorem a_revoked_token_never_opens_a_live_workspace (inputs : List Fence.Input) (at_ issued : Nat) :
+    let s := Fence.run Fence.Real {} inputs
+    s.row = .live → s.deletedAt = some at_ → issued ≤ at_ → Fence.opens Fence.Real s issued = false :=
+  Fence.revoked_never_opens inputs at_ issued
+
+/-- A purge is final: the workspace is never live again, whatever else is asked or still arrives. -/
+theorem a_purged_workspace_never_comes_back (inputs : List Fence.Input) (s : Fence.State)
+    (h : s.row = .purging) : (Fence.run Fence.Real s inputs).row = .purging :=
+  Fence.purging_is_final inputs s h
+
+/-- After a purge the files are gone for good: nothing that arrives later makes the disk again. A create
+under the same id is another disk (`Birth.lean`), and is not in this model. -/
+theorem purged_files_never_come_back (inputs : List Fence.Input) (s : Fence.State)
+    (h : s.disk = none) (issued : Nat) :
+    (Fence.run Fence.Real s inputs).disk = none ∧
+      Fence.opens Fence.Real (Fence.run Fence.Real s inputs) issued = false :=
+  Fence.gone_stays_gone inputs s h issued
+
+/-- A request with a lower fence than the disk's changes nothing, all of it or half. -/
+theorem a_lower_fence_changes_nothing (s : Fence.State) (d : Fence.Disk) (r : Fence.Request)
+    (hd : s.disk = some d) (low : r.fence < d.fence) :
+    Fence.step Fence.Real s (.deliver r) = s ∧ Fence.step Fence.Real s (.deliverHalf r) = s :=
+  Fence.lower_changes_nothing s d r hd low
+
+/-- A request that arrives twice does what it did once, however much later the second comes. -/
+theorem a_retried_request_changes_nothing (d d' : Fence.Disk) (r : Fence.Request) (now later : Nat)
+    (h : Fence.whole now d r = some d') : Fence.whole later d' r = some d' :=
+  Fence.twice_is_once d d' r now later h
 
 /-! ## A mount on a full disk (`Full.lean`) -/
 

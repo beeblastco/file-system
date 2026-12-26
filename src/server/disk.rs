@@ -28,13 +28,14 @@ use super::store;
 use super::table::{self, LogOp, Owner, Place, Refusal, Source, Table, Usage};
 use crate::proto::{
     Changed, DISK_LISTING, HOLD, Ino, Lease, MAX_COMMIT_BYTES, MAX_IAT_AHEAD_SECS, Op, Opened,
-    ROOT_INO, Response, Restored, WriteMode, unix_now,
+    ROOT_INO, Response, Restored, WriteMode, unix_now, unix_now_ms,
 };
 use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt};
 use imbl::Vector;
 use ipnet::IpNet;
 use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -51,10 +52,6 @@ use tokio::sync::{Notify, watch};
 use tokio::task::block_in_place;
 
 /// Bucket bytes of a plain disk are fetched in ranges of at most this size, several at once.
-/// How far the clock that stamps tokens may be behind this server's when a disk is made.
-const BIRTH_SLACK_SECS: u64 = 60;
-/// The file of the data dir with `Shared::purged` as JSON.
-pub const PURGED: &str = "purged";
 const BUCKET_RANGE_BYTES: u64 = 1 << 20;
 const CHECKPOINT_SEGMENTS: u32 = 64;
 const CHECKPOINTS_KEPT: usize = 2;
@@ -65,7 +62,11 @@ const FETCHES_AT_ONCE: usize = 16;
 const ANSWER_ENTRIES: usize = 50_000;
 /// How long a reading of the data dir's free space is trusted.
 const FREE_SPACE_EVERY: Duration = Duration::from_secs(1);
+/// How long the `pause-segment` test hook holds an upload before its put, to let another server act.
+const FAULT_PAUSE: Duration = Duration::from_secs(3);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a change of a record in the store is tried while other servers write it.
+pub const RECORD_TRIES: usize = 5;
 const FORMAT: u32 = 11;
 /// How many inode numbers a mount with delegations gets set aside at a time.
 pub(super) const INO_POOL: u64 = 1 << 16;
@@ -80,9 +81,9 @@ pub const KEY_SESSION_PREFIX: &str = "s3-";
 const JOIN_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
-/// How often an API write that waits for a recalled delegation asks again, at the latest.
 /// How every refusal of `Disk::ready` starts.
 const LISTING: &str = "the disk is still listing its bucket";
+/// How often an API write that waits for a recalled delegation asks again, at the latest.
 const RECALL_POLL: Duration = Duration::from_millis(50);
 const ROLL_BYTES: u64 = 64 << 20;
 /// How far ahead of its records the active log is zeroed. A commit then overwrites zeros: an
@@ -174,6 +175,9 @@ pub struct Disk {
     revoking: tokio::sync::Mutex<()>,
     /// Immutability, the address allowlist and the one-use sessions used. Kept in the store.
     access: watch::Sender<Arc<Access>>,
+    /// True once the store has all that was acknowledged before `Ack::Store` took force. Held while the
+    /// rule changes.
+    all_stored: tokio::sync::Mutex<bool>,
     pub birth: Birth,
     shared: Arc<Shared>,
     state: Mutex<State>,
@@ -292,9 +296,14 @@ pub struct FileView {
     source: Option<Box<Source>>,
 }
 
-/// What every disk of this server shares. `local_store` is the directory of a `file://` store.
-/// `pending_pins` holds, per disk, the segments that branches not yet in the store point into.
-/// `plain_quiet` and `plain_relist` time the bucket mirror of plain disks.
+/// What a disk made now starts with.
+fn birth() -> Result<Birth, Refusal> {
+    Ok(Birth {
+        identity: super::random_id().map_err(storage)?,
+        tokens_from: unix_now_ms() + 1,
+    })
+}
+
 /// The most a disk may hold, set by the operator. None is no limit.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct DiskLimits {
@@ -302,6 +311,9 @@ pub struct DiskLimits {
     pub inodes: Option<u64>,
 }
 
+/// What every disk of this server shares. `local_store` is the directory of a `file://` store.
+/// `pending_pins` holds, per disk, the segments that branches not yet in the store point into.
+/// `plain_quiet` and `plain_relist` time the bucket mirror of plain disks.
 pub struct Shared {
     pub cache: SegCache,
     pub checkpoint_every: Duration,
@@ -330,36 +342,9 @@ pub struct Shared {
     /// The free space of `data_dir` and when it was read.
     pub free: Mutex<Option<(Instant, u64)>>,
     pub imports: super::import::Registry,
-    /// When each disk purged in the last `BIRTH_SLACK_SECS` went, in Unix seconds. Also in the
-    /// data dir, for the server after a restart.
-    pub purged: Mutex<HashMap<String, u64>>,
 }
 
 impl Shared {
-    /// What a disk made now under `id` starts with. The clock that stamps tokens may be behind
-    /// this one, so tokens of the last minute pass, unless a disk of this id was purged since.
-    fn birth(&self, id: &str) -> Result<Birth, Refusal> {
-        let purged = self.purged.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = unix_now().saturating_sub(BIRTH_SLACK_SECS);
-
-        Ok(Birth {
-            identity: super::random_id().map_err(storage)?,
-            tokens_from: purged.get(id).map_or(before, |at| before.max(*at)),
-        })
-    }
-
-    /// Notes that disk `id` was purged now, for `birth`.
-    pub fn note_purged(&self, id: &str) {
-        let now = unix_now();
-        let mut purged = self.purged.lock().unwrap_or_else(PoisonError::into_inner);
-        purged.retain(|_, at| at.saturating_add(BIRTH_SLACK_SECS) > now);
-        purged.insert(id.to_string(), now);
-        let path = self.data_dir.join(PURGED);
-        if let Err(error) = block_in_place(|| plain::write_config(&path, &*purged)) {
-            eprintln!("file-system: disk {id}: its purge is not known after a restart: {error:#}");
-        }
-    }
-
     /// How long after its revocation a session stays listed: until every token issued for it
     /// before then has expired, one stamped ahead by as much as admission takes too, and the grace
     /// of its last connection has run out.
@@ -596,7 +581,8 @@ struct OwnerRecord {
 pub struct Birth {
     /// Drawn at random: tells the disk from every other that has or had its id.
     pub identity: String,
-    /// Tokens and keys issued before this, in Unix seconds, were for an earlier disk of this id.
+    /// Tokens and keys issued before this, in Unix milliseconds, were for an earlier disk of this id:
+    /// the millisecond after it was made.
     pub tokens_from: u64,
 }
 
@@ -633,10 +619,16 @@ struct Seed {
     table: Table,
 }
 
-/// The label of a disk as the store keeps it.
-#[derive(Deserialize, Serialize)]
-struct TrashRecord {
-    deleted_at: u64,
+/// Whether a disk is in the trash and what may take it out or put it in, as the store keeps it. One
+/// record, so that the fence and what came with it are kept or lost together.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Standing {
+    /// When it went to the trash, in Unix milliseconds. None when it is not in there.
+    pub deleted_at: Option<u64>,
+    /// The highest fence of a delete, purge or undelete that was accepted.
+    pub fence: u64,
+    /// Set before the first object of a purged disk goes: it does not come back from then on.
+    pub purging: bool,
 }
 
 /// When a durable commit of a disk is acknowledged: once its log record is synced in the data
@@ -695,38 +687,54 @@ struct LabelRecord {
     label: String,
 }
 
-/// The revocation of a disk as the store keeps it: tokens issued before `before`, and every
-/// token of the sessions in `subs`. `revoked_at` says when each session was revoked, in Unix
-/// seconds; a record from before it had them counts its sessions as revoked when it was read.
+/// The revocation of a disk as the store keeps it: tokens issued before `before`, every token of the
+/// sessions in `subs`, and the tokens of a session in `sub_before` issued before its time there. Times
+/// are in Unix milliseconds. `revoked_at` says when each of `subs` was revoked, in Unix seconds; a
+/// record from before it had them counts its sessions as revoked when it was read.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Revocation {
     pub before: u64,
     #[serde(default)]
     pub subs: BTreeSet<String>,
     #[serde(default)]
+    pub sub_before: BTreeMap<String, u64>,
+    #[serde(default)]
     pub revoked_at: BTreeMap<String, u64>,
 }
 
 impl Revocation {
-    /// True when a token issued at `iat` for session `sub` is refused.
-    pub fn refuses(&self, iat: u64, sub: Option<&str>) -> bool {
-        iat < self.before || sub.is_some_and(|sub| self.subs.contains(sub))
+    /// True when a token issued at `iat_ms` for session `sub` is refused.
+    pub fn refuses(&self, iat_ms: u64, sub: Option<&str>) -> bool {
+        let ended = |sub| {
+            self.subs.contains(sub)
+                || self
+                    .sub_before
+                    .get(sub)
+                    .is_some_and(|before| iat_ms < *before)
+        };
+
+        iat_ms < self.before || sub.is_some_and(ended)
     }
 
     /// Forgets the mount sessions revoked more than `keep` seconds before `now`. With `keep` the
     /// longest a token may live plus the furthest ahead it may be stamped plus the grace of a live
-    /// connection, every token of such a
-    /// session issued before its revocation has expired, so admission refuses it anyway. S3 key
-    /// sessions stay: a key may live longer than any mount token.
+    /// connection, every token of such a session issued before its revocation has expired, so
+    /// admission refuses it anyway. S3 key sessions stay: a key may live longer than any mount token.
     pub fn pruned(&self, now: u64, keep: u64) -> Revocation {
         let mut kept = Revocation {
             before: self.before,
             subs: BTreeSet::new(),
+            sub_before: self.sub_before.clone(),
             revoked_at: BTreeMap::new(),
         };
+        let counts = |sub: &str, at: u64| {
+            sub.starts_with(KEY_SESSION_PREFIX) || at.saturating_add(keep) >= now
+        };
+        kept.sub_before
+            .retain(|sub, before| counts(sub, before.div_ceil(1000)));
         for sub in &self.subs {
             let at = self.revoked_at.get(sub).copied().unwrap_or(now);
-            if sub.starts_with(KEY_SESSION_PREFIX) || at.saturating_add(keep) >= now {
+            if counts(sub, at) {
                 kept.subs.insert(sub.clone());
                 kept.revoked_at.insert(sub.clone(), at);
             }
@@ -827,7 +835,7 @@ impl Disk {
         };
         block_in_place(|| self.wait_durable(seq.min(self.head().1))).map_err(storage)?;
         let seed = Seed {
-            birth: self.shared.birth(new_id)?,
+            birth: birth()?,
             seq: seq,
             table: table.branch(new_id),
         };
@@ -1045,12 +1053,24 @@ impl Disk {
             .await
             .map_err(storage)?;
         objects.sort_by_key(|meta| meta.location.prefix_matches(&checkpoints));
+        // Goes last: until then it says that this is what a purge left.
+        let standing = store::standing(&self.id);
+        objects.retain(|meta| meta.location != standing);
         for meta in objects {
             store.delete(&meta.location).await.map_err(storage)?;
+            if super::fault("crash-mid-purge") {
+                std::process::abort();
+            }
         }
         for ancestor in ancestors {
             let _ = store.delete(&store::child(&ancestor, &self.id)).await;
         }
+        if super::fault("crash-before-purged") {
+            std::process::abort();
+        }
+        delete_standing(store.as_ref(), &self.id)
+            .await
+            .map_err(storage)?;
         unpin(&self.shared, &self.id);
         let _ = std::fs::remove_dir_all(self.shared.cache.disk_dir(&self.id));
         self.shared.cache.drop_disk(&self.id);
@@ -1674,7 +1694,7 @@ impl Disk {
                 None => super::import::load(shared, id).await,
             }
         };
-        let (revoked, access, label, limits, from_store, import) = tokio::try_join!(
+        let ((revoked, _), access, label, limits, from_store, import) = tokio::try_join!(
             read_revoked(store.as_ref(), id),
             read_access(store.as_ref(), id),
             read_label(store.as_ref(), id),
@@ -1803,6 +1823,7 @@ impl Disk {
             )),
             revoking: tokio::sync::Mutex::new(()),
             access: watch::Sender::new(Arc::new(access)),
+            all_stored: tokio::sync::Mutex::new(false),
             birth: birth,
             shared: shared.clone(),
             sync: Mutex::new(SyncState {
@@ -2147,10 +2168,10 @@ impl Disk {
         Ok(committed.seq)
     }
 
-    /// Refuses tokens for this disk issued before `before`, in Unix seconds, and every token of
-    /// session `sub`, from now on and after restarts: new connections at once, live ones after
-    /// the token grace. The cut only moves forward and a revoked session stays revoked.
-    /// Returns the revocation in force.
+    /// Refuses tokens for this disk from now on and after restarts, new connections at once and live
+    /// ones after the token grace: those issued before `before`, in Unix milliseconds, of session `sub`
+    /// if one is given and of all otherwise. Without `before` every token of `sub`, for good. A cut
+    /// only moves forward. Returns the revocation in force.
     pub async fn revoke(
         &self,
         before: Option<u64>,
@@ -2160,25 +2181,45 @@ impl Disk {
         if let Some(refusal) = &self.lock().fenced {
             return Err(refusal.clone());
         }
-        let current = self.revoked.borrow().clone();
         let now = unix_now();
-        let mut next = current.pruned(now, self.shared.revocation_kept());
-        next.before = next.before.max(before.unwrap_or(0));
-        if let Some(sub) = sub.filter(|sub| !next.subs.contains(*sub)) {
-            next.subs.insert(sub.to_string());
-            next.revoked_at.insert(sub.to_string(), now);
-        }
-        if next == *current {
-            return Ok(next);
-        }
-        let record = serde_json::to_vec(&next).map_err(storage)?;
-        self.store
-            .put(&store::revoked(&self.id), record.into())
-            .await
-            .map_err(storage)?;
-        self.revoked.send_replace(Arc::new(next.clone()));
+        let extended = |kept: &Revocation| {
+            let mut next = kept.pruned(now, self.shared.revocation_kept());
+            match (before, sub) {
+                (Some(before), Some(sub)) => {
+                    let cut = next.sub_before.entry(sub.to_string()).or_default();
+                    *cut = before.max(*cut);
+                }
+                (None, Some(sub)) if !next.subs.contains(sub) => {
+                    next.subs.insert(sub.to_string());
+                    next.revoked_at.insert(sub.to_string(), now);
+                }
+                (before, _) => next.before = next.before.max(before.unwrap_or(0)),
+            }
 
-        Ok(next)
+            next
+        };
+        let current = self.revoked.borrow().clone();
+        if extended(&current) == *current {
+            return Ok((*current).clone());
+        }
+        // From the record there is: another server that has the disk now may have revoked more.
+        for _ in 0..RECORD_TRIES {
+            let (kept, mode) = read_revoked(self.store.as_ref(), &self.id)
+                .await
+                .map_err(storage)?;
+            let next = extended(&kept);
+            let record = serde_json::to_vec(&next).map_err(storage)?;
+            let path = store::revoked(&self.id);
+            if put_as(self.store.as_ref(), &path, record.into(), mode)
+                .await
+                .map_err(storage)?
+            {
+                self.revoked.send_replace(Arc::new(next.clone()));
+                return Ok(next);
+            }
+        }
+
+        Err(contended())
     }
 
     /// The lock for writing one of the disk's records to the store. ENOENT once it is deleted.
@@ -2188,6 +2229,12 @@ impl Disk {
             true => Err(Refusal::new(libc::ENOENT, "no such disk")),
             false => Ok(changing),
         }
+    }
+
+    /// The lowest `iat_ms` the disk takes now: past its birth and what was revoked. Whoever stamps
+    /// tokens with a clock behind this server's uses it instead.
+    pub fn tokens_from(&self) -> u64 {
+        self.birth.tokens_from.max(self.revoked.borrow().before)
     }
 
     /// The most the disk may hold.
@@ -2316,8 +2363,9 @@ impl Disk {
         Ok(())
     }
 
-    /// Sets when durable commits are acknowledged. A plain disk keeps its log in the data dir
-    /// alone, so it cannot wait for the store.
+    /// Sets when durable commits are acknowledged. Once `Ack::Store` is answered, the store also has
+    /// every commit from before; a call that failed makes it so when it is made again. A plain disk
+    /// keeps its log in the data dir alone, so it cannot wait for the store.
     pub async fn set_ack(&self, ack: Ack) -> Result<(), Refusal> {
         if ack == Ack::Store && self.plain.is_some() {
             return Err(Refusal::new(
@@ -2325,16 +2373,18 @@ impl Disk {
                 "a plain disk keeps its log in the data dir: ack store is for managed disks",
             ));
         }
-        if self.access.borrow().ack == ack {
-            return Ok(());
+        let mut all_stored = self.all_stored.lock().await;
+        if self.access.borrow().ack != ack {
+            *all_stored = false;
+            self.change_access(|access| {
+                access.ack = ack;
+                Ok(())
+            })
+            .await?;
         }
-        self.change_access(|access| {
-            access.ack = ack;
-            Ok(())
-        })
-        .await?;
-        if ack == Ack::Store {
+        if ack == Ack::Store && !*all_stored {
             self.push().await?;
+            *all_stored = true;
         }
 
         Ok(())
@@ -2689,7 +2739,10 @@ impl Disk {
             let uploaded_seq = *self.uploaded.borrow();
             let status = Status {
                 id: self.id.clone(),
-                birth: self.birth.clone(),
+                birth: Birth {
+                    identity: self.birth.identity.clone(),
+                    tokens_from: self.tokens_from(),
+                },
                 head_seq: state.head.seq,
                 uploaded_seq: uploaded_seq,
                 in_store: state.unpublished.is_none()
@@ -3503,6 +3556,9 @@ impl Disk {
                     }
                     Ok(false) => return self.fence(taken_over()),
                     Err(error) => {
+                        if matches!(self.still_owner().await, Ok(false)) {
+                            return self.fence(taken_over());
+                        }
                         eprintln!(
                             "file-system: disk {}: upload of segment {obj} failed, will retry: {error:#}",
                             self.id
@@ -3745,15 +3801,14 @@ impl Disk {
 
     /// Puts one sealed log file in the store and moves it into the read cache. A `file://`
     /// store on the same filesystem gets a hard link instead of a copy. False when another
-    /// server owns the disk now. With `Ack::Store` the owner is checked after the put: a put
-    /// that landed before the check is in the history the next owner recovers, so its commits
-    /// may be acknowledged.
+    /// server owns the disk now. The owner is checked after the put: a put that landed before the
+    /// check is in the history the next owner recovers, so with `Ack::Store` its commits may be
+    /// acknowledged, also when that took force meanwhile.
     async fn upload(&self, obj: u64, file: Arc<File>) -> anyhow::Result<bool> {
-        let store = &self.store;
-        let store_ack = self.access.borrow().ack == Ack::Store;
-        if !store_ack && !self.still_owner().await? {
-            return Ok(false);
+        if super::fault("pause-segment") {
+            tokio::time::sleep(FAULT_PAUSE).await;
         }
+        let store = &self.store;
         let path = self.shared.cache.wal_path(&self.id, obj);
         let target = store::seg(&self.id, obj);
         let linked = match &self.local_store {
@@ -3785,7 +3840,7 @@ impl Disk {
                 Err(error) => return Err(error.into()),
             }
         }
-        if store_ack && !self.still_owner().await? {
+        if !self.still_owner().await? {
             return Ok(false);
         }
         tokio::fs::rename(&path, self.shared.cache.seg_path(&self.id, obj)).await?;
@@ -4112,7 +4167,7 @@ impl FileView {
 /// reaches the store in the background. False when the disk already exists locally.
 pub fn create(shared: &Shared, id: &str, root: Owner) -> Result<bool, Refusal> {
     let seed = Seed {
-        birth: shared.birth(id)?,
+        birth: birth()?,
         seq: 0,
         table: Table::fresh(id, root, now_ns()),
     };
@@ -4202,9 +4257,7 @@ async fn claim(
                 // Without one it is what a purge that stopped short left, opened to be purged.
                 match birth {
                     Some(birth) => birth.clone(),
-                    None => shared
-                        .birth(id)
-                        .map_err(|refusal| anyhow::anyhow!(refusal.message))?,
+                    None => self::birth().map_err(|refusal| anyhow::anyhow!(refusal.message))?,
                 },
                 0,
                 Run::default(),
@@ -4606,38 +4659,32 @@ pub async fn read_label(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Opt
     Ok(Some(record.label))
 }
 
-/// When disk `id` went to the trash, in Unix seconds. None when it is not in the trash.
-pub async fn read_trashed(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Option<u64>> {
-    let bytes = match store.get(&store::trashed(id)).await {
-        Ok(found) => found.bytes().await?,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let record: TrashRecord = serde_json::from_slice(&bytes).context("bad trash record")?;
-
-    Ok(Some(record.deleted_at))
+pub async fn delete_standing(store: &dyn ObjectStore, id: &str) -> anyhow::Result<()> {
+    match store.delete(&store::standing(id)).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
-/// Puts disk `id` in the trash at `deleted_at`, in Unix seconds, or takes it out with None.
-pub async fn write_trashed(
+/// Whether disk `id` is in the trash and its fence, with the version of the record for
+/// `write_standing`.
+pub async fn read_standing(
     store: &dyn ObjectStore,
     id: &str,
-    deleted_at: Option<u64>,
-) -> anyhow::Result<()> {
-    match deleted_at {
-        Some(deleted_at) => {
-            let bytes = serde_json::to_vec(&TrashRecord {
-                deleted_at: deleted_at,
-            })?;
-            store.put(&store::trashed(id), bytes.into()).await?;
-        }
-        None => match store.delete(&store::trashed(id)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(error) => return Err(error.into()),
-        },
-    }
+) -> anyhow::Result<(Standing, PutMode)> {
+    read_record(store, &store::standing(id)).await
+}
 
-    Ok(())
+/// Replaces the record that `read_standing` read. False when another one is there by now.
+pub async fn write_standing(
+    store: &dyn ObjectStore,
+    id: &str,
+    standing: Standing,
+    mode: PutMode,
+) -> anyhow::Result<bool> {
+    let body = serde_json::to_vec(&standing)?;
+
+    put_as(store, &store::standing(id), body.into(), mode).await
 }
 
 /// The access record of disk `id` in `store`, the default when it has none.
@@ -4651,14 +4698,35 @@ async fn read_access(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Access
     serde_json::from_slice(&bytes).context("bad access record")
 }
 
-async fn read_revoked(store: &dyn ObjectStore, id: &str) -> anyhow::Result<Revocation> {
-    let bytes = match store.get(&store::revoked(id)).await {
-        Ok(found) => found.bytes().await?,
-        Err(object_store::Error::NotFound { .. }) => return Ok(Revocation::default()),
+/// The revocation of disk `id` in `store`, with how to replace it.
+async fn read_revoked(store: &dyn ObjectStore, id: &str) -> anyhow::Result<(Revocation, PutMode)> {
+    read_record(store, &store::revoked(id)).await
+}
+
+/// The JSON record at `path`, the default when there is none, with the mode for `put_as` that replaces
+/// this very one.
+async fn read_record<T: Default + DeserializeOwned>(
+    store: &dyn ObjectStore,
+    path: &object_store::path::Path,
+) -> anyhow::Result<(T, PutMode)> {
+    let found = match store.get(path).await {
+        Ok(found) => found,
+        Err(object_store::Error::NotFound { .. }) => return Ok((T::default(), PutMode::Create)),
         Err(error) => return Err(error.into()),
     };
+    let version = UpdateVersion {
+        e_tag: found.meta.e_tag.clone(),
+        version: found.meta.version.clone(),
+    };
+    let record = serde_json::from_slice(&found.bytes().await?)
+        .with_context(|| format!("bad record {path}"))?;
 
-    serde_json::from_slice(&bytes).context("bad revocation")
+    Ok((record, PutMode::Update(version)))
+}
+
+/// What a request gets when other servers keep writing the record it wants to change.
+pub fn contended() -> Refusal {
+    Refusal::new(libc::EAGAIN, "another server changes this disk, try again")
 }
 
 /// The mark that this server last kept for disk `id` in its data dir, 0 for none. A disk that is not in
@@ -5049,12 +5117,18 @@ mod tests {
         let revoked = Revocation {
             before: 7,
             subs: subs.clone().into(),
+            sub_before: subs
+                .clone()
+                .into_iter()
+                .zip([100_000, 100_001, 100_000])
+                .collect(),
             revoked_at: subs.into_iter().zip([100, 101, 100]).collect(),
         };
         let kept = revoked.pruned(166, 65);
         assert_eq!(kept.before, 7);
         assert_eq!(kept.subs, ["s3-key", "young"].map(str::to_string).into());
         assert_eq!(kept.revoked_at.len(), 2);
+        assert!(kept.sub_before.keys().eq(&kept.subs));
     }
 
     /// The ranges of a mount that the server still knows stay, and those of the latest ones that it has

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const LAST_MODIFIED: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
 const LAST_MODIFIED_ISO: &str = "2025-01-01T00:00:00.000Z";
@@ -21,6 +22,7 @@ pub struct Recorded {
 struct State {
     objects: BTreeMap<String, Vec<u8>>,
     requests: Vec<Recorded>,
+    delay: Duration,
     denies: Denies,
     scope: Option<Scope>,
     sealed: BTreeSet<String>,
@@ -97,6 +99,11 @@ impl FakeS3 {
         });
     }
 
+    /// From now on every answer takes `delay`, as one of a bucket far away does.
+    pub fn delay(&self, delay: Duration) {
+        self.state.lock().unwrap().delay = delay;
+    }
+
     pub fn requests(&self) -> Vec<Recorded> {
         self.state.lock().unwrap().requests.clone()
     }
@@ -161,7 +168,9 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             headers: headers.clone(),
         });
         let (status, extra, out) = answer(&mut state, method, &key, &query, &headers, body);
+        let delay = state.delay;
         drop(state);
+        std::thread::sleep(delay);
         let mut head = format!(
             "HTTP/1.1 {status}\r\ncontent-length: {}\r\nlast-modified: {LAST_MODIFIED}\r\n",
             out.len()

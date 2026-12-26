@@ -1,11 +1,14 @@
 /-!
 Mount tokens and the life of one connection (`src/proto.rs` `verify_token`, `src/server/conn.rs`
-`admit`, `greet`, `talk`, `token_deadline`, `revoked`). Time is in seconds.
+`admit`, `greet`, `talk`, `token_deadline`, `revoked`). Time is in milliseconds, but `exp`, which is in
+whole seconds as in every JWT.
 
-A token is admitted when its signature checks, it has not expired (`exp < now` refuses), it was
-not issued more than `AHEAD` seconds from now, which would let it outlive a revocation, its
-audience is `mount`, and the disk has not revoked it (`iat < before` refuses). A live connection
-answers requests until `exp + 5`, or `5` after a revocation that covers its token reached it.
+A token is admitted when its signature checks, it has not expired (`exp < now / 1000` refuses), it was
+not issued more than `AHEAD` from now, which would let it outlive a revocation, its audience is
+`mount`, and the disk has not revoked it (`iat < before` refuses). `before` stands for the latest of the
+three cuts that count for a token: the disk's birth, its revocation, and that of the token's session.
+A live connection answers requests until 5 s after `exp`, or 5 s after a revocation that covers its
+token reached it.
 Signatures are assumed unforgeable: a forged token is the input `sigOk := false`.
 
 Abstraction: `token_deadline` turns `exp` into a monotonic `Instant` at hello time; the model
@@ -14,8 +17,8 @@ keeps one clock for both, so a wall clock that jumps is not modelled (README, A6
 
 namespace FileSystem.Token
 
-def GRACE : Nat := 5
-def AHEAD : Nat := 60
+def GRACE : Nat := 5000
+def AHEAD : Nat := 60000
 
 inductive Aud where
   | mount
@@ -24,19 +27,20 @@ inductive Aud where
 
 structure Claims where
   aud : Aud
+  /-- In seconds. -/
   exp : Nat
   iat : Nat
   write : Bool
   deriving DecidableEq, Repr
 
-/-- `revoked` (conn.rs:583): tokens issued before the cut are refused. `orEqual` is the fault
+/-- `revoked` in conn.rs: tokens issued before the cut are refused. `orEqual` is the fault
 `iat <= before`, kept here so the controls can name it. -/
 def revoked (iat before : Nat) (orEqual : Bool := false) : Bool :=
   if orEqual then iat ≤ before else iat < before
 
 /-- `admit` at hello: 0 when the connection gets in, else the errno it is refused with. -/
 def admit (sigOk : Bool) (c : Claims) (now before : Nat) (orEqual : Bool := false) : Nat :=
-  if !sigOk || decide (c.exp < now) || decide (now + AHEAD < c.iat) || c.aud != .mount then 13
+  if !sigOk || decide (c.exp < now / 1000) || decide (now + AHEAD < c.iat) || c.aud != .mount then 13
   else if revoked c.iat before orEqual then 13
   else 0
 
@@ -57,14 +61,14 @@ structure Conn where
   deriving Repr
 
 inductive Input where
-  | wait (seconds : Nat)
+  | wait (ms : Nat)
   | revoke (before : Nat)
   | request (k : Kind)
   deriving Repr
 
-/-- A connection admitted at `now`: it ends at `exp + 5` (`token_deadline`). -/
+/-- A connection admitted at `now`: it ends `GRACE` after `exp` (`token_deadline`). -/
 def open_ (c : Claims) (now before : Nat) : Conn :=
-  { claims := c, now := now, before := before, endsAt := c.exp + GRACE, closed := false,
+  { claims := c, now := now, before := before, endsAt := c.exp * 1000 + GRACE, closed := false,
     revokedAt := none, served := [] }
 
 def step (s : Conn) : Input → Conn
@@ -84,9 +88,9 @@ def run (s : Conn) (inputs : List Input) : Conn := inputs.foldl step s
 
 /-- What every connection keeps true. -/
 def Inv (s : Conn) : Prop :=
-  s.endsAt ≤ s.claims.exp + GRACE ∧
+  s.endsAt ≤ s.claims.exp * 1000 + GRACE ∧
   (∀ r, s.revokedAt = some r → s.endsAt ≤ r + GRACE ∧ r ≤ s.now) ∧
-  (∀ k t, (k, t) ∈ s.served → t ≤ s.now ∧ t < s.claims.exp + GRACE ∧
+  (∀ k t, (k, t) ∈ s.served → t ≤ s.now ∧ t < s.claims.exp * 1000 + GRACE ∧
     (k = .commit → s.claims.write = true) ∧ ∀ r, s.revokedAt = some r → t < r + GRACE)
 
 theorem inv_open (c : Claims) (now before : Nat) : Inv (open_ c now before) :=
@@ -147,7 +151,7 @@ theorem inv_step {s : Conn} (h : Inv s) (i : Input) : Inv (step s i) := by
         · exact h3 k' t ht
         · subst e1; subst e2
           have hlt : s.now < s.endsAt := by simp at hopen; omega
-          refine ⟨Nat.le_refl _, show s.now < s.claims.exp + GRACE by omega, ?_, fun r hr => ?_⟩
+          refine ⟨Nat.le_refl _, show s.now < s.claims.exp * 1000 + GRACE by omega, ?_, fun r hr => ?_⟩
           · intro e; subst e; simpa using hkind
           · obtain ⟨a, _⟩ := h2 r hr; omega
 
@@ -160,7 +164,7 @@ theorem inv_run {s : Conn} (h : Inv s) (inputs : List Input) : Inv (run s inputs
 and not revoked. -/
 theorem admitted_valid {sigOk : Bool} {c : Claims} {now before : Nat}
     (h : admit sigOk c now before = 0) :
-    sigOk = true ∧ c.aud = .mount ∧ now ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + AHEAD := by
+    sigOk = true ∧ c.aud = .mount ∧ now / 1000 ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + AHEAD := by
   unfold admit at h
   split at h
   · cases h
@@ -182,16 +186,16 @@ theorem cut_ends_all_issued {sigOk : Bool} {c : Claims} {cutAt now before : Nat}
   omega
 
 /-- A signed mount token that has not expired and was issued at or after the cut gets in. -/
-theorem valid_admitted {c : Claims} {now before : Nat} (aud : c.aud = .mount) (fresh : now ≤ c.exp)
+theorem valid_admitted {c : Claims} {now before : Nat} (aud : c.aud = .mount) (fresh : now / 1000 ≤ c.exp)
     (after : before ≤ c.iat) (soon : c.iat ≤ now + AHEAD) : admit true c now before = 0 := by
   unfold admit revoked
   simp [aud, Nat.not_lt.2 fresh, Nat.not_lt.2 after, Nat.not_lt.2 soon]
 
-/-- Every request a connection answers comes before `exp + 5`, and before `5` after a
+/-- Every request a connection answers comes before 5 s after `exp`, and before 5 s after a
 revocation of its token reached it; it commits only with a write token. -/
 theorem served_within_grace (c : Claims) (now before : Nat) (inputs : List Input) :
     let s := run (open_ c now before) inputs
-    ∀ k t, (k, t) ∈ s.served → t < c.exp + GRACE ∧ (k = .commit → c.write = true) ∧
+    ∀ k t, (k, t) ∈ s.served → t < c.exp * 1000 + GRACE ∧ (k = .commit → c.write = true) ∧
       ∀ r, s.revokedAt = some r → t < r + GRACE := by
   intro s k t ht
   have inv := inv_run (inv_open c now before) inputs

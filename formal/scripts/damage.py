@@ -34,9 +34,9 @@ def damages(lines):
          lambda a: a.__setitem__("status", 599)),
         ("content", lambda l: l["do"]["op"] in ("read_file", "import_read") and l["answer"].get("status") == 200,
          lambda a: a.__setitem__("text", a["text"] + "!")),
-        # The versions of an import's files are not modelled.
+        # The versions of an import's files, and of those on the disk with fences, are not modelled.
         ("version", lambda l: isinstance(l["answer"], dict) and isinstance(l["answer"].get("version"), str)
-            and not l["do"]["op"].startswith("import_"),
+            and not l["do"]["op"].startswith(("import_", "fence_")),
          lambda a: a.__setitem__("version", bump(a["version"]))),
         ("created", lambda l: isinstance(l["answer"], dict) and l["answer"].get("created"),
          lambda a: a["created"].__setitem__(0, a["created"][0] + 1)),
@@ -62,6 +62,14 @@ def damages(lines):
          lambda a: a.__setitem__("done", not a["done"])),
         ("object", lambda l: l["do"]["op"] == "at_a_key" and l["answer"]["object"],
          lambda a: a.__setitem__("object", None)),
+        ("in", lambda l: l["do"]["op"] == "fence_open",
+         lambda a: a.__setitem__("in", not a["in"])),
+        ("tokens-from", lambda l: l["do"]["op"] == "fence_create",
+         lambda a: a["json"].__setitem__("tokens_from", 1)),
+        ("fence", lambda l: l["do"]["op"] == "fence_ask" and l["answer"]["status"] == 409,
+         lambda a: a["json"].__setitem__("fence", a["json"]["fence"] + 1)),
+        ("lost", lambda l: l["do"]["op"] == "switch_lose",
+         lambda a: a.__setitem__("head", a["head"] - 1)),
         ("kind", lambda l: l["do"]["op"] == "empty_object" and l["answer"]["kind"],
          lambda a: a.__setitem__("kind", "symlink")),
     ]

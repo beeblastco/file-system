@@ -7,7 +7,7 @@ mod support;
 
 use common::{Harness, TOKEN_SECRET, create, write};
 use file_system::proto::{
-    Audience, Claims, Kind, Op, ROOT_INO, Request, Response, mint_token, unix_now,
+    Audience, Claims, Kind, Op, ROOT_INO, Request, Response, mint_token, unix_now, unix_now_ms,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -64,7 +64,7 @@ fn token(disk: &str, write: bool) -> String {
             aud: Audience::Mount,
             disk: disk.to_string(),
             exp: unix_now() + 3600,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: write,
             sub: None,
             root: None,

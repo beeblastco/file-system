@@ -515,8 +515,10 @@ pub enum Audience {
     Files,
 }
 
-/// What a token grants. Core mints tokens; the server only verifies them. `iat` and `exp` are
-/// Unix seconds; a disk's revocation refuses tokens issued before it. `sub` names the session
+/// What a token grants. Core mints tokens; the server only verifies them. `exp` is in Unix seconds,
+/// `iat_ms` in milliseconds: a disk refuses tokens issued before its revocation or its birth, and a
+/// second is too long to tell them apart. A token also carries the standard `iat` in seconds, which
+/// nothing here reads. `sub` names the session
 /// the token is for (Broods sends the sandbox id): a disk can revoke one session's tokens, and
 /// a session's writers are its own, apart from any other session's. `root` confines the token
 /// to a directory of the disk, a path such as `/users/42`: the mount sees it as its root and
@@ -529,7 +531,7 @@ pub struct Claims {
     pub aud: Audience,
     pub disk: String,
     pub exp: u64,
-    pub iat: u64,
+    pub iat_ms: u64,
     pub write: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
@@ -620,10 +622,12 @@ pub fn kid(secret: &[u8]) -> String {
 /// Token format: `v2.<kid>.<base64url(json claims)>.<base64url(hmac-sha256(secret, "v2." + kid
 /// + "." + claims part))>`, `kid` from `kid(secret)`.
 pub fn mint_token(secret: &[u8], claims: &Claims) -> String {
+    let mut said = serde_json::to_value(claims).unwrap();
+    said["iat"] = (claims.iat_ms / 1000).into();
     let body = format!(
         "v2.{}.{}",
         kid(secret),
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap())
+        URL_SAFE_NO_PAD.encode(said.to_string())
     );
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
     mac.update(body.as_bytes());
@@ -751,7 +755,7 @@ pub fn token_main(args: &[String]) -> anyhow::Result<()> {
         aud: Audience::Mount,
         disk: disk.clone(),
         exp: now + ttl.parse::<u64>()?,
-        iat: now,
+        iat_ms: unix_now_ms(),
         write: !rest.iter().any(|arg| arg == "ro"),
         sub: rest
             .iter()
@@ -774,13 +778,17 @@ fn is_false(value: &bool) -> bool {
 }
 
 pub fn unix_now() -> u64 {
+    unix_now_ms() / 1000
+}
+
+pub fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
+        .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
 }
 
-/// How far ahead of the server's clock a token's `iat` may be. One further ahead would outlive a
+/// How far ahead of the server's clock a token's `iat_ms` may be. One further ahead would outlive a
 /// revocation of what was issued before now.
 pub const MAX_IAT_AHEAD_SECS: u64 = 60;
 
@@ -805,7 +813,7 @@ pub fn verify_token(secrets: &[&[u8]], token: &str) -> anyhow::Result<Claims> {
     if claims.exp < unix_now() {
         bail!("token expired");
     }
-    if claims.iat > unix_now().saturating_add(MAX_IAT_AHEAD_SECS) {
+    if claims.iat_ms > unix_now_ms().saturating_add(MAX_IAT_AHEAD_SECS * 1000) {
         bail!("token issued in the future");
     }
 
@@ -858,7 +866,7 @@ mod tests {
             aud: Audience::Mount,
             disk: "d1".to_string(),
             exp: unix_now() + 60,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: None,
             root: None,
@@ -880,10 +888,9 @@ mod tests {
         let relabeled = token.replacen(&kid(b"secret"), &kid(b"other"), 1);
         assert!(verify_token(&[b"other", b"secret"], &relabeled).is_err());
         let issued_in = |secs: u64| {
-            let iat = unix_now() + secs;
             let ahead = Claims {
-                iat: iat,
-                exp: iat + 60,
+                iat_ms: unix_now_ms() + secs * 1000,
+                exp: unix_now() + secs + 60,
                 ..claims.clone()
             };
 
@@ -896,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn tokens_without_a_known_audience_do_not_parse() {
+    fn tokens_without_a_known_audience_or_iat_ms_do_not_parse() {
         let sign = |json: &str| {
             let body = format!("v2.{}.{}", kid(b"secret"), URL_SAFE_NO_PAD.encode(json));
             let mut mac = Hmac::<Sha256>::new_from_slice(b"secret").unwrap();
@@ -909,15 +916,16 @@ mod tests {
         };
         let exp = unix_now() + 60;
         let files = sign(&format!(
-            r#"{{"aud":"files","disk":"d1","exp":{exp},"iat":1,"write":true}}"#
+            r#"{{"aud":"files","disk":"d1","exp":{exp},"iat":1,"iat_ms":1000,"write":true}}"#
         ));
         assert_eq!(
             verify_token(&[b"secret"], &files).unwrap().aud,
             Audience::Files
         );
         for json in [
-            format!(r#"{{"disk":"d1","exp":{exp},"iat":1,"write":true}}"#),
-            format!(r#"{{"aud":"other","disk":"d1","exp":{exp},"iat":1,"write":true}}"#),
+            format!(r#"{{"disk":"d1","exp":{exp},"iat_ms":1000,"write":true}}"#),
+            format!(r#"{{"aud":"other","disk":"d1","exp":{exp},"iat_ms":1000,"write":true}}"#),
+            format!(r#"{{"aud":"mount","disk":"d1","exp":{exp},"iat":1,"write":true}}"#),
         ] {
             assert!(verify_token(&[b"secret"], &sign(&json)).is_err(), "{json}");
         }

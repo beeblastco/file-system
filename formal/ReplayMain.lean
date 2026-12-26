@@ -8,6 +8,8 @@ import FileSystem.Numbers
 import FileSystem.Import
 import FileSystem.Listing
 import FileSystem.Absent
+import FileSystem.Fence
+import FileSystem.Switch
 
 /-!
 `lake exe file-system-replay [--fault <name>]... <trace.jsonl>...` runs the model over steps the real
@@ -52,6 +54,12 @@ structure Faults where
   deniedIsAbsent : Bool := false
   /-- The listing that tells what a 403 means goes on from the key itself. -/
   offsetTooFar : Bool := false
+  /-- The variants of `Fence.Broken`. -/
+  fence : Fence.Broken := {}
+  /-- A switch to `ack: store` is answered with nothing put in the store. -/
+  switchPutsNothing : Bool := false
+  /-- A commit under `ack: store` is answered from the data dir. -/
+  storeIsLocal : Bool := false
 
 structure DiskM where
   table : Table
@@ -108,6 +116,10 @@ structure St where
   disks : List (String × DiskM)
   conns : List (String × ConnM)
   imports : List (String × ImportM) := []
+  /-- The disk of the scenario `fence`, whose file `a` is 97. -/
+  fenced : Option Fence.Disk := none
+  /-- The disk of the scenario `switch`. -/
+  switched : Switch.State := {}
   problems : Array String
   checks : Nat
 
@@ -508,6 +520,93 @@ def runAbsent (op : String) (step answer : Json) : M Unit := do
       expect "left out" (if found == .file && flag "folder" then 1 else 0) (nat answer "left_out")
   | other => problem s!"unknown step {other}"
 
+/-- Deletes, undeletes and purges (`Fence.lean`). The server's clock is not in the answers: the recording
+stamps no token between a request and its answer, so the time of the request stands for it. -/
+def runFence (op : String) (step answer : Json) : M Unit := do
+  let st ← get
+  let broken := st.faults.fence
+  let now := nat step "now"
+  let status := nat answer "status"
+  let save (d : Option Fence.Disk) : M Unit := modify fun s => { s with fenced := d }
+  let file := (bytes (str step "name")).headD 0
+  let request (d : Fence.Disk) : Fence.Request :=
+    { fence := ((step.getObjValAs? Nat "fence").toOption).getD d.fence,
+      act := match str step "act" with
+        | "delete" => .delete
+        | "purge" => .purge
+        | _ => .undelete ((step.getObjValAs? Nat "before").toOption.getD 0) }
+  match op with
+  | "fence_create" =>
+    expect "status" 201 status
+    let from_ := nat (field answer "json") "tokens_from"
+    expect "tokens are taken from after the request on" true (decide (now < from_))
+    save (some { cut := from_ })
+  | "fence_restart" => pure ()
+  | "fence_half" => save (st.fenced.map fun d => Fence.first now d (request d))
+  | "fence_read" =>
+    let there := st.fenced.any fun d => !d.trashed && d.files.contains file
+    expect "status" (if there then 200 else 404) status
+  | "fence_write" =>
+    match st.fenced.filter (!·.trashed) with
+    | some d =>
+      expect "status" 200 status
+      save (some { d with files := file :: d.files })
+    | none => expect "status" 404 status
+  | "fence_open" =>
+    let state : Fence.State := { disk := st.fenced }
+    let enters := Fence.opens broken state (nat step "iat_ms")
+    expect "let in" enters ((answer.getObjValAs? Bool "in").toOption.getD false)
+  | "fence_ask" =>
+    let some d := st.fenced | expect "status" 404 status; return
+    let r := request d
+    let byHand := (step.getObjValAs? Nat "fence").toOption.isNone
+    let nothingToDo := byHand && match r.act with
+      | .delete => d.trashed
+      | .undelete _ => !d.trashed
+      | .purge => false
+    if !broken.noFence && r.fence < d.fence then
+      expect "status" 409 status
+      expect "code" "fenced" (str (field answer "json") "code")
+      expect "fence" d.fence (nat (field answer "json") "fence")
+    else if nothingToDo || !Fence.passes broken d r then expect "status" 404 status
+    else
+      expect "status" 204 status
+      save (Fence.whole now d r)
+  | other => problem s!"unknown step {other}"
+
+/-- A disk switched between `ack: local` and `ack: store` (`Switch.lean`), where only the rule uploads. -/
+def runSwitch (op : String) (step answer : Json) : M Unit := do
+  let st ← get
+  let run := Switch.run {}
+  let upload : List Switch.Input := [.put, .ask]
+  let s := st.switched
+  let head := nat answer "head"
+  match op with
+  | "switch_write" =>
+    expect "a write is a commit" true (decide (s.head < head))
+    let s := run s (List.replicate (head - s.head) .commit ++ [.reads head, .sync])
+    let s := if s.byStore && !st.faults.storeIsLocal then run s upload else s
+    let after := run s [.ack head s.byStore]
+    if !st.faults.storeIsLocal then expect "answered" true (after.acked.contains head)
+    modify fun st => { st with switched := after }
+  | "switch_ack" =>
+    expect "status" 200 (nat answer "status")
+    let s := if str step "ack" == "store"
+      then run s (.toStore :: (if st.faults.switchPutsNothing then [] else upload) ++ [.answer])
+      else run s [.toLocal]
+    if s.byStore && !st.faults.switchPutsNothing then expect "answered" true s.answered
+    modify fun st => { st with switched := s }
+  | "switch_lose" =>
+    let s := run s [.lose]
+    expect "head_seq" s.history head
+    if s.byStore && s.answered then
+      expect "everything answered is there" true (s.acked.all (· ≤ head))
+    modify fun st => { st with switched :=
+      { head := s.history, synced := s.history, stored := s.history, history := s.history,
+        byStore := s.byStore, owed := s.history, answered := s.answered,
+        acked := s.acked.filter (· ≤ s.history), safe := s.safe } }
+  | other => problem s!"unknown step {other}"
+
 def run1 (step answer : Json) : M Unit := do
   let st ← get
   let op := str step "op"
@@ -658,7 +757,7 @@ def run1 (step answer : Json) : M Unit := do
     let conn := str step "conn"
     let claims := field step "claims"
     let c : Token.Claims := { aud := if str claims "aud" == "Mount" then .mount else .files,
-                              exp := nat claims "exp", iat := nat claims "iat",
+                              exp := nat claims "exp", iat := nat claims "iat_ms",
                               write := (claims.getObjValAs? Bool "write").toOption.getD false }
     let signed := (step.getObjValAs? Bool "signed").toOption.getD false
     let now := nat step "now"
@@ -766,6 +865,8 @@ def run1 (step answer : Json) : M Unit := do
     expect "bucket keys" model (seen.mergeSort (· ≤ ·))
   | other =>
     if other == "at_a_key" || other == "empty_object" then runAbsent other step answer
+    else if other.startsWith "fence_" then runFence other step answer
+    else if other.startsWith "switch_" then runSwitch other step answer
     else runImport other id step answer
 
 def parseFaults : List String → Faults → Except String (Faults × List String)
@@ -794,6 +895,11 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "import-ignores-exclude" => some { f with excludeIgnored := true }
       | "denied-is-absent" => some { f with deniedIsAbsent := true }
       | "offset-too-far" => some { f with offsetTooFar := true }
+      | "no-fence" => some { f with fence.noFence := true }
+      | "whole-seconds" => some { f with fence.seconds := true }
+      | "purge-forgotten" => some { f with fence.noMark := true }
+      | "switch-puts-nothing" => some { f with switchPutsNothing := true }
+      | "store-is-local" => some { f with storeIsLocal := true }
       | _ => none
     match f with
     | some f => parseFaults rest f

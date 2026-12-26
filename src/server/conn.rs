@@ -603,7 +603,7 @@ async fn admit(
 
 /// Refuses a mount token that was for an earlier disk of this id.
 fn not_older(claims: &Claims, disk: &Disk) -> Result<(), Refusal> {
-    match claims.iat < disk.birth.tokens_from {
+    match claims.iat_ms < disk.birth.tokens_from {
         true => Err(Refusal::new(
             libc::EACCES,
             "the mount token is from before this disk was made",
@@ -659,7 +659,7 @@ async fn verify(
         .ok()
         .filter(|claims| claims.aud == Audience::Mount)
         .ok_or_else(|| Refusal::new(libc::EACCES, "mount token was refused"))?;
-    if claims.exp.saturating_sub(claims.iat) > server.shared.max_token_life {
+    if claims.exp.saturating_sub(claims.iat_ms / 1000) > server.shared.max_token_life {
         return Err(Refusal::new(
             libc::EACCES,
             "mount token lives longer than this server allows (--max-token-life)",
@@ -1899,11 +1899,11 @@ async fn talk(
     }
 }
 
-/// True when the disk revoked tokens issued at `iat`, in Unix seconds.
+/// True when the disk revoked tokens issued when this one was, or its session.
 fn revoked(revocations: &watch::Receiver<Arc<Revocation>>, claims: &Claims) -> bool {
     revocations
         .borrow()
-        .refuses(claims.iat, claims.sub.as_deref())
+        .refuses(claims.iat_ms, claims.sub.as_deref())
 }
 
 /// The name a connection of `client_id` is known by on its disk: the session and the client

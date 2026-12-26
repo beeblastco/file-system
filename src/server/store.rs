@@ -122,14 +122,14 @@ pub fn usage(disk: &str) -> Path {
     Path::from(format!("disks/{disk}/usage"))
 }
 
-/// Which tokens of the disk are revoked, as JSON `{"before": <unix seconds>, "subs": [...]}`.
+/// Which tokens of the disk are revoked, as JSON `{"before": <unix ms>, "subs": [...]}`.
 pub fn revoked(disk: &str) -> Path {
     Path::from(format!("disks/{disk}/revoked"))
 }
 
-/// Set while the disk is in the trash, as `{"deleted_at": <unix seconds>}`.
-pub fn trashed(disk: &str) -> Path {
-    Path::from(format!("disks/{disk}/trashed"))
+/// Whether the disk is in the trash, and its fence, as `disk::Standing` in JSON.
+pub fn standing(disk: &str) -> Path {
+    Path::from(format!("disks/{disk}/standing"))
 }
 
 pub fn seg(disk: &str, obj: u64) -> Path {

@@ -11,70 +11,88 @@ unforgeable, so a token whose kid names no secret of the server is a forged one.
 
 namespace FileSystem.Security
 
-/-- `Revocation`: tokens issued before `before`, and every token of a session in `subs`. -/
+/-- `Revocation`: tokens issued before `before`, every token of a session in `subs`, and the tokens of a
+session in `subBefore` issued before its cut there. Times are in milliseconds. -/
 structure Revocation where
   before : Nat
   subs : List String
+  subBefore : List (String × Nat) := []
   deriving Repr
 
 /-- `Revocation::refuses`. -/
 def refuses (r : Revocation) (iat : Nat) (sub : Option String) : Bool :=
   decide (iat < r.before) || (match sub with
-    | some s => decide (s ∈ r.subs)
+    | some s => decide (s ∈ r.subs) || r.subBefore.any (fun p => p.1 == s && decide (iat < p.2))
     | none => false)
 
-/-- `Disk::revoke`: the cut only moves forward and a revoked session stays revoked. -/
-def revoke (r : Revocation) (before : Option Nat) (sub : Option String) : Revocation :=
-  { before := max r.before (before.getD 0)
-    subs := match sub with
-      | some s => s :: r.subs
-      | none => r.subs }
+/-- `Disk::revoke`: a time alone cuts the disk's tokens, a session alone ends it for good, both cut that
+session's tokens. A cut only moves forward and a revoked session stays revoked. -/
+def revoke (r : Revocation) : Option Nat → Option String → Revocation
+  | some before, some s => { r with subBefore := (s, before) :: r.subBefore }
+  | none, some s => { r with subs := s :: r.subs }
+  | some before, none => { r with before := max r.before before }
+  | none, none => r
 
-/-- `delete_disk` at Unix second `now`: revokes every token issued up to `now`. -/
+/-- `delete_disk` at Unix millisecond `now`: revokes every token issued up to `now`. -/
 def delete (r : Revocation) (now : Nat) : Revocation :=
   revoke r (some (now + 1)) none
 
+theorem refuses_iff (r : Revocation) (iat : Nat) (sub : Option String) :
+    refuses r iat sub = true ↔ iat < r.before ∨
+      ∃ s, sub = some s ∧ (s ∈ r.subs ∨ ∃ p ∈ r.subBefore, p.1 = s ∧ iat < p.2) := by
+  cases sub <;> simp [refuses]
+
 theorem revoke_monotone (r : Revocation) (b : Option Nat) (s : Option String) (iat : Nat)
     (sub : Option String) (h : refuses r iat sub = true) : refuses (revoke r b s) iat sub = true := by
-  unfold refuses revoke at *
-  cases sub with
-  | none =>
-    simp only [Bool.or_false, decide_eq_true_eq] at *
-    omega
-  | some t =>
-    cases s with
-    | none =>
-      simp only [Bool.or_eq_true, decide_eq_true_eq] at *
-      rcases h with h | h
-      · exact Or.inl (by omega)
-      · exact Or.inr h
-    | some u =>
-      simp only [Bool.or_eq_true, decide_eq_true_eq, List.mem_cons] at *
-      rcases h with h | h
-      · exact Or.inl (by omega)
-      · exact Or.inr (Or.inr h)
+  rw [refuses_iff] at *
+  rcases h with low | ⟨t, own, gone | ⟨p, held, cut⟩⟩
+  · left; cases b <;> cases s <;> simp only [revoke] <;> omega
+  · right; refine ⟨t, own, .inl ?_⟩; cases b <;> cases s <;> simp [revoke, gone]
+  · right; refine ⟨t, own, .inr ⟨p, ?_, cut⟩⟩; cases b <;> cases s <;> simp [revoke, held]
 
-theorem revoke_session_apart (r : Revocation) (s : String) (iat : Nat) (sub : Option String)
-    (other : sub ≠ some s) (h : refuses (revoke r none (some s)) iat sub = true) :
-    refuses r iat sub = true := by
-  unfold refuses revoke at *
-  cases sub with
-  | none =>
-    simp only [Option.getD_none, Bool.or_false, decide_eq_true_eq] at *
-    omega
-  | some t =>
-    have ne : t ≠ s := fun e => other (by rw [e])
-    simp only [Option.getD_none, Bool.or_eq_true, decide_eq_true_eq, List.mem_cons] at *
-    rcases h with h | h | h
-    · exact Or.inl (by omega)
-    · exact absurd h ne
-    · exact Or.inr h
+theorem revoke_session_apart (r : Revocation) (s : String) (before : Option Nat) (iat : Nat)
+    (sub : Option String) (other : sub ≠ some s)
+    (h : refuses (revoke r before (some s)) iat sub = true) : refuses r iat sub = true := by
+  rw [refuses_iff] at *
+  rcases h with low | ⟨t, own, gone⟩
+  · left; cases before <;> exact low
+  · right
+    have ne : t ≠ s := fun same => other (by rw [own, same])
+    refine ⟨t, own, ?_⟩
+    cases before with
+    | none =>
+      rcases gone with gone | cut
+      · exact .inl (by simpa [revoke, ne] using gone)
+      · exact .inr cut
+    | some b =>
+      rcases gone with gone | ⟨p, held, mine, cut⟩
+      · exact .inl gone
+      · simp only [revoke, List.mem_cons] at held
+        rcases held with rfl | held
+        · exact absurd mine.symm ne
+        · exact .inr ⟨p, held, mine, cut⟩
+
+/-- A cut for session `s` leaves what it was issued from then on. -/
+theorem revoke_session_cut (r : Revocation) (s : String) (before iat : Nat)
+    (kept : refuses r iat (some s) = false) :
+    refuses (revoke r (some before) (some s)) iat (some s) = decide (iat < before) := by
+  have no : ¬ refuses r iat (some s) = true := by simp [kept]
+  rw [refuses_iff] at no
+  rw [Bool.eq_iff_iff, refuses_iff, decide_eq_true_eq]
+  constructor
+  · rintro (low | ⟨t, own, gone | ⟨p, held, mine, cut⟩⟩)
+    · exact absurd (.inl low) no
+    · exact absurd (.inr ⟨t, own, .inl gone⟩) no
+    · simp only [revoke, List.mem_cons] at held
+      rcases held with rfl | held
+      · exact cut
+      · exact absurd (.inr ⟨t, own, .inr ⟨p, held, mine, cut⟩⟩) no
+  · intro cut
+    exact .inr ⟨s, rfl, .inr ⟨(s, before), by simp [revoke], rfl, cut⟩⟩
 
 theorem delete_refuses_issued (r : Revocation) (now iat : Nat) (sub : Option String)
-    (issued : iat ≤ now) : refuses (delete r now) iat sub = true := by
-  unfold refuses delete revoke
-  simp only [Option.getD_some, Bool.or_eq_true, decide_eq_true_eq]
-  exact Or.inl (by omega)
+    (issued : iat ≤ now) : refuses (delete r now) iat sub = true :=
+  (refuses_iff ..).2 (.inl (Nat.lt_of_lt_of_le (Nat.lt_succ_of_le issued) (Nat.le_max_right _ _)))
 
 /-- The quota check in `Disk::append`: a change is refused when it takes usage over the limit
 and up from where it was, so a disk over its limit may still shrink. -/
@@ -141,7 +159,7 @@ theorem self_revoke_spares_others (r : Revocation) (own : String) (iat : Nat)
   | false =>
     cases h' : refuses (revoke r none (some own)) iat sub with
     | false => rfl
-    | true => rw [revoke_session_apart r own iat sub other h'] at h; exact h
+    | true => rw [revoke_session_apart r own none iat sub other h'] at h; exact h
 
 /-! ### Pruning revoked sessions (`Revocation::pruned`, `admit` in `src/server/conn.rs`) -/
 
@@ -198,5 +216,12 @@ theorem pruned_session_admits_no_older_token (life ahead grace now now' iat exp 
       · omega
       · simp [short]
     · simp [alive]
+
+/-- A session's cut (`subBefore`, in milliseconds) is dropped once `keep` seconds have passed since it: a
+token issued before it has expired by then, as admission caps its life. -/
+theorem pruned_cut_admits_no_older_token (life keep cut now now' iat exp : Nat)
+    (dropped : (cut + 999) / 1000 + keep < now) (room : life ≤ keep) (older : iat < cut)
+    (later : now ≤ now') (short : exp ≤ iat / 1000 + life) : exp < now' := by
+  omega
 
 end FileSystem.Security

@@ -26,11 +26,11 @@ mod segment;
 mod store;
 pub(crate) mod table;
 
-use crate::proto::{MIN_SECRET_BYTES, parse_version};
+use crate::proto::{MIN_SECRET_BYTES, parse_version, unix_now_ms};
 use anyhow::{Context, bail};
 use budget::Budget;
 use cache::SegCache;
-use disk::{Disk, Shared};
+use disk::{Disk, Shared, Standing};
 use futures_util::StreamExt;
 use segment::OtherVersion;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -141,8 +141,8 @@ pub struct Server {
     limits: Limits,
     disks: Mutex<HashMap<String, Arc<OnceCell<Arc<Disk>>>>>,
     known: Mutex<BTreeSet<String>>,
-    /// Known disks in the trash, with when they went there in Unix seconds. They do not open.
-    trash: Mutex<BTreeMap<String, u64>>,
+    /// Known disks in the trash. They do not open.
+    trash: Mutex<BTreeMap<String, Standing>>,
     /// How long a disk stays in the trash before it is purged.
     trash_after: Duration,
     labels: Mutex<BTreeMap<String, String>>,
@@ -432,23 +432,25 @@ impl Server {
     /// Purges the disks that have been in the trash for `trash_after`. One that cannot go yet,
     /// such as one a branch reads, stays and is tried again at the next round.
     async fn purge_due(&self) {
-        let now = crate::proto::unix_now();
-        let after = self.trash_after.as_secs();
+        let after = self.trash_after.as_millis() as u64;
+        let is_due = |standing: &Standing| {
+            standing.deleted_at.is_some_and(|deleted_at| {
+                standing.purging || unix_now_ms() >= deleted_at.saturating_add(after)
+            })
+        };
         let due: Vec<String> = lock(&self.trash)
             .iter()
-            .filter(|(_, deleted_at)| now >= deleted_at.saturating_add(after))
+            .filter(|(_, standing)| is_due(standing))
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
             let turn = self.turn(&id);
             let _alone = turn.write().await;
-            let still_due = lock(&self.trash)
-                .get(&id)
-                .is_some_and(|deleted_at| now >= deleted_at.saturating_add(after));
-            if !still_due {
+            // Asked of the store: another server may have had the disk meanwhile.
+            if !self.standing(&id).await.is_ok_and(|kept| is_due(&kept)) {
                 continue;
             }
-            match admin::purge(self, &id).await {
+            match admin::purge(self, &id, None).await {
                 Ok(()) => eprintln!("file-system: disk {id}: purged from the trash"),
                 Err(error) => {
                     eprintln!("file-system: disk {id}: not purged from the trash yet: {error}")
@@ -457,21 +459,52 @@ impl Server {
         }
     }
 
-    /// Puts disk `id` in the trash, durably, or takes it out with None. The caller holds the
-    /// disk's turn alone.
-    async fn set_trashed(&self, id: &str, deleted_at: Option<u64>) -> Result<(), Refusal> {
-        let store =
-            meta_store(&self.shared, id).map_err(|error| disk::storage(format!("{error:#}")))?;
-        disk::write_trashed(store.as_ref(), id, deleted_at)
-            .await
-            .map_err(|error| disk::storage(format!("disk {id}: {error:#}")))?;
-        let mut trash = lock(&self.trash);
-        match deleted_at {
-            Some(deleted_at) => trash.insert(id.to_string(), deleted_at),
-            None => trash.remove(id),
-        };
+    /// Removes the last thing a purge that stopped short left of disk `id`.
+    async fn drop_standing(&self, id: &str) -> Result<(), Refusal> {
+        let failed = |error: anyhow::Error| disk::storage(format!("disk {id}: {error:#}"));
+        let store = meta_store(&self.shared, id).map_err(failed)?;
 
-        Ok(())
+        disk::delete_standing(store.as_ref(), id)
+            .await
+            .map_err(failed)
+    }
+
+    /// Whether disk `id` is in the trash, and its fence, as the store has it now.
+    async fn standing(&self, id: &str) -> Result<Standing, Refusal> {
+        self.stand(id, |_| None).await
+    }
+
+    /// Changes what `standing` answers, durably and in one step: `change` gets the record there is and
+    /// says what takes its place, None to leave it. It is asked again when another server wrote in
+    /// between. The caller holds the disk's turn alone. Returns the record in force.
+    async fn stand(
+        &self,
+        id: &str,
+        change: impl Fn(Standing) -> Option<Standing>,
+    ) -> Result<Standing, Refusal> {
+        let failed = |error: anyhow::Error| disk::storage(format!("disk {id}: {error:#}"));
+        let store = meta_store(&self.shared, id).map_err(failed)?;
+        for _ in 0..disk::RECORD_TRIES {
+            let (kept, mode) = disk::read_standing(store.as_ref(), id)
+                .await
+                .map_err(failed)?;
+            let next = change(kept).unwrap_or(kept);
+            if next != kept
+                && !disk::write_standing(store.as_ref(), id, next, mode)
+                    .await
+                    .map_err(failed)?
+            {
+                continue;
+            }
+            let mut trash = lock(&self.trash);
+            match next.deleted_at {
+                Some(_) => trash.insert(id.to_string(), next),
+                None => trash.remove(id),
+            };
+            return Ok(next);
+        }
+
+        Err(disk::contended())
     }
 
     /// The lock that orders the requests that make, change or delete disk `id`.
@@ -482,8 +515,8 @@ impl Server {
         turns.entry(id.to_string()).or_default().clone()
     }
 
-    /// The disks in the trash, with when each went there in Unix seconds.
-    fn trash(&self) -> BTreeMap<String, u64> {
+    /// The disks in the trash.
+    fn trash(&self) -> BTreeMap<String, Standing> {
         lock(&self.trash).clone()
     }
 
@@ -826,10 +859,6 @@ async fn run(
         min_free: config.min_free,
         free: Mutex::new(None),
         imports: Mutex::new(HashMap::new()),
-        purged: Mutex::new(match std::fs::read(config.data_dir.join(disk::PURGED)) {
-            Ok(purged) => serde_json::from_slice(&purged).context("reading the purged disks")?,
-            Err(_) => HashMap::new(),
-        }),
     });
     let listed = shared
         .store
@@ -869,22 +898,22 @@ async fn run(
             async move {
                 let store = meta_store(&shared, &id).ok()?;
                 let label = disk::read_label(store.as_ref(), &id).await.ok()?;
-                let trashed = disk::read_trashed(store.as_ref(), &id).await.ok()?;
+                let (standing, _) = disk::read_standing(store.as_ref(), &id).await.ok()?;
                 let usage = disk::read_usage(store.as_ref(), &id).await.ok().flatten();
 
-                Some((id, label, trashed, usage))
+                Some((id, label, standing, usage))
             }
         })
         .buffer_unordered(LABELS_AT_ONCE)
         .collect::<Vec<_>>()
         .await;
-    for (id, label, trashed, usage) in records.into_iter().flatten() {
+    for (id, label, standing, usage) in records.into_iter().flatten() {
         server.note_label(&id, label);
         if let Some(usage) = usage {
             lock(&server.usages).insert(id.clone(), usage);
         }
-        if let Some(deleted_at) = trashed {
-            lock(&server.trash).insert(id, deleted_at);
+        if standing.deleted_at.is_some() {
+            lock(&server.trash).insert(id, standing);
         }
     }
     let closer = server.clone();

@@ -25,6 +25,8 @@ import FileSystem.Hold
 import FileSystem.Turns
 import FileSystem.Session
 import FileSystem.Birth
+import FileSystem.Fence
+import FileSystem.Switch
 import FileSystem.Full
 import FileSystem.Hide
 import FileSystem.Refused
@@ -383,13 +385,21 @@ def revokeForgets (r : Security.Revocation) (s : String) : Security.Revocation :
   { before := r.before, subs := [s] }
 
 theorem K_revoke_forgets_breaks_monotone :
-    Security.refuses ⟨0, ["a"]⟩ 5 (some "a") = true ∧
-      Security.refuses (revokeForgets ⟨0, ["a"]⟩ "b") 5 (some "a") = false := by
+    Security.refuses { before := 0, subs := ["a"] } 5 (some "a") = true ∧
+      Security.refuses (revokeForgets { before := 0, subs := ["a"] } "b") 5 (some "a") = false := by
   decide
 
-theorem K_delete_at_now_admits_its_second :
-    Security.refuses (Security.revoke ⟨0, []⟩ (some 10) none) 10 none = false ∧
-      Security.refuses (Security.delete ⟨0, []⟩ 10) 10 none = true := by
+/-- A session ended for good does not go on with a newer token. With a time it does. -/
+theorem K_a_session_ended_for_good_refuses_its_next_token :
+    let none_ : Security.Revocation := { before := 0, subs := [] }
+    Security.refuses (Security.revoke none_ none (some "a")) 20 (some "a") = true ∧
+      Security.refuses (Security.revoke none_ (some 10) (some "a")) 20 (some "a") = false ∧
+      Security.refuses (Security.revoke none_ (some 10) (some "a")) 9 (some "a") = true := by
+  decide
+
+theorem K_delete_at_now_admits_its_millisecond :
+    Security.refuses (Security.revoke { before := 0, subs := [] } (some 10) none) 10 none = false ∧
+      Security.refuses (Security.delete { before := 0, subs := [] } 10) 10 none = true := by
   decide
 
 def usageLate (max usage : Nat) : List Nat → Nat
@@ -639,31 +649,31 @@ def admitsAnyDisk (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S
   S3.admits kids r now k { q with bucket := none }
 
 def admitsUnrevoked (kids : List Nat) (now : Nat) (k : S3.Key) (q : S3.Request) : Bool :=
-  S3.admits kids ⟨0, []⟩ now k q
+  S3.admits kids { before := 0, subs := [] } now k q
 
 def admitsUnexpiring (kids : List Nat) (r : Security.Revocation) (now : Nat) (k : S3.Key)
     (q : S3.Request) : Bool :=
   S3.admits kids r now { k with exp := none } q
 
 theorem K_S3_any_mode_lets_a_read_only_key_write :
-    admitsAnyMode [7] ⟨0, []⟩ 50 (s3Key false) ⟨some "d1", true⟩ = true ∧
-      S3.admits [7] ⟨0, []⟩ 50 (s3Key false) ⟨some "d1", true⟩ = false := by
+    admitsAnyMode [7] { before := 0, subs := [] } 50 (s3Key false) ⟨some "d1", true⟩ = true ∧
+      S3.admits [7] { before := 0, subs := [] } 50 (s3Key false) ⟨some "d1", true⟩ = false := by
   decide
 
 theorem K_S3_any_disk_lets_a_key_reach_another_disk :
-    admitsAnyDisk [7] ⟨0, []⟩ 50 (s3Key true) ⟨some "d2", false⟩ = true ∧
-      S3.admits [7] ⟨0, []⟩ 50 (s3Key true) ⟨some "d2", false⟩ = false := by
+    admitsAnyDisk [7] { before := 0, subs := [] } 50 (s3Key true) ⟨some "d2", false⟩ = true ∧
+      S3.admits [7] { before := 0, subs := [] } 50 (s3Key true) ⟨some "d2", false⟩ = false := by
   decide
 
 theorem K_S3_unrevoked_lets_a_revoked_key_in :
     admitsUnrevoked [7] 50 (s3Key true) ⟨some "d1", false⟩ = true ∧
-      S3.admits [7] (Security.revoke ⟨0, []⟩ none (some "s3-a")) 50 (s3Key true)
+      S3.admits [7] (Security.revoke { before := 0, subs := [] } none (some "s3-a")) 50 (s3Key true)
         ⟨some "d1", false⟩ = false := by
   decide
 
 theorem K_S3_unexpiring_lets_an_expired_key_in :
-    admitsUnexpiring [7] ⟨0, []⟩ 101 (s3Key true) ⟨some "d1", false⟩ = true ∧
-      S3.admits [7] ⟨0, []⟩ 101 (s3Key true) ⟨some "d1", false⟩ = false := by
+    admitsUnexpiring [7] { before := 0, subs := [] } 101 (s3Key true) ⟨some "d1", false⟩ = true ∧
+      S3.admits [7] { before := 0, subs := [] } 101 (s3Key true) ⟨some "d1", false⟩ = false := by
   decide
 
 /-! ### Access: a one-use record kept only in memory, no owner check, a grace before a list
@@ -966,9 +976,9 @@ theorem ID_any_headers_sends_a_changed_request_on :
 /-- Admission before the check of `iat`: a token dated ahead outlives a revocation of all that
 was issued up to now. The code refuses it. -/
 theorem T_was_future_token_outlives_a_revocation :
-    let ahead : Token.Claims := { aud := .mount, exp := 5000, iat := 4000, write := true }
-    (decide (ahead.exp < 100) || Token.revoked ahead.iat 101) = false ∧
-      Token.admit true ahead 100 101 = 13 := by
+    let ahead : Token.Claims := { aud := .mount, exp := 5000, iat := 4000000, write := true }
+    (decide (ahead.exp < 100) || Token.revoked ahead.iat 100001) = false ∧
+      Token.admit true ahead 100000 100001 = 13 := by
   decide
 
 /-! ### An exclude check that looked only for directories with entries -/
@@ -1122,6 +1132,121 @@ theorem N_by_id_alone_old_writes_land_on_the_new_disk :
     let inputs : List Birth.Input := [.create, .purge, .create, .comeBack 0]
     (inputs.foldl byId {}).took = [0] ∧ (inputs.foldl byId {}).disk = some 1 ∧
       (Birth.run {} inputs).took = [] := by
+  decide
+
+/-- Tokens and births compared in whole seconds, or with a minute of slack for a clock that is behind. -/
+def loosely (same : Nat → Nat → Bool) (s : Birth.State) : Birth.Input → Birth.State
+  | .open_ token =>
+    if token ∈ s.tokens ∧ s.disk.isSome ∧ same s.tokensFrom token.1 then
+      { s with opened := token :: s.opened }
+    else s
+  | i => Birth.step s i
+
+/-- A disk purged and made again within a second opens to a token of the one before. -/
+theorem N_in_whole_seconds_an_old_token_opens_the_new_disk :
+    let inputs : List Birth.Input := [.create, .mint, .tick 5, .purge, .create, .open_ (1, 0)]
+    (inputs.foldl (loosely fun from_ at_ => from_ / 1000 ≤ at_ / 1000) {}).opened = [(1, 0)] ∧
+      (Birth.run {} inputs).opened = [] := by
+  decide
+
+theorem N_with_slack_an_old_token_opens_the_new_disk :
+    let inputs : List Birth.Input := [.create, .mint, .tick 5000, .purge, .create, .open_ (1, 0)]
+    (inputs.foldl (loosely fun from_ at_ => from_ ≤ at_ + 60000) {}).opened = [(1, 0)] ∧
+      (Birth.run {} inputs).opened = [] := by
+  decide
+
+/-- A create that answers in the millisecond of the birth. -/
+def hurried (s : Birth.State) : Birth.Input → Birth.State
+  | .create => { Birth.step s .create with now := s.now }
+  | .mint => match s.disk with
+    | some d => { s with tokens := (max s.now s.tokensFrom, d) :: s.tokens }
+    | none => s
+  | i => Birth.step s i
+
+/-- Its first token is stamped ahead, and opens the next disk that is made in the same millisecond. -/
+theorem N_a_hurried_create_lets_its_token_open_the_next_disk :
+    let inputs : List Birth.Input := [.create, .mint, .purge, .create, .open_ (1, 0)]
+    (inputs.foldl hurried {}).opened = [(1, 0)] ∧ (inputs.foldl hurried {}).disk = some 1 ∧
+      (Birth.run {} inputs).opened = [] := by
+  decide
+
+/-! ### Deletes that arrive late, one rule left out -/
+
+/-- A deleted workspace is restored, takes an upload, and the server gets the delete once more. -/
+def lateDelete : List Fence.Input :=
+  [.delete, .deliver ⟨1, .delete⟩, .restore, .deliver ⟨2, .undelete 0⟩, .publish, .tick 5, .mint,
+    .upload 7 5]
+
+/-- Without the fence the late delete takes the live workspace away, and a late purge its files. -/
+theorem V_without_a_fence_a_late_delete_lands :
+    let late := lateDelete ++ [.deliver ⟨1, .delete⟩]
+    ((Fence.run { noFence := true } {} late).row = .live ∧
+        ((Fence.run { noFence := true } {} late).disk.map (·.trashed)) = some true) ∧
+      (Fence.run { noFence := true } {} (late ++ [.expire])).disk = none ∧
+      Fence.run Fence.Real {} late = Fence.run Fence.Real {} lateDelete ∧
+      (Fence.run Fence.Real {} lateDelete).confirmed = [7] := by
+  decide
+
+/-- The fence checked in one step and the trash written in the next: what happens between is lost. -/
+theorem V_check_then_act_lets_a_restore_in_between :
+    let b : Fence.Broken := { checkThenAct := true }
+    let inputs : List Fence.Input := [.delete, .check ⟨1, .delete⟩, .restore,
+      .deliver ⟨2, .undelete 0⟩, .publish, .tick 5, .mint, .upload 7 5, .act ⟨1, .delete⟩]
+    ((Fence.run b {} inputs).row = .live ∧
+        ((Fence.run b {} inputs).disk.map (·.trashed)) = some true) ∧
+      ((Fence.run Fence.Real {} inputs).disk.map (·.trashed)) = some false := by
+  decide
+
+/-- Live before the server has the restore: the delete still on its way takes an upload with it. -/
+theorem V_live_too_early_loses_an_upload :
+    let b : Fence.Broken := { liveEarly := true }
+    let inputs : List Fence.Input :=
+      [.delete, .restore, .tick 5, .mint, .upload 7 5, .deliver ⟨1, .delete⟩]
+    ((Fence.run b {} inputs).row = .live ∧ (Fence.run b {} inputs).confirmed = [7] ∧
+        ((Fence.run b {} inputs).disk.map (·.trashed)) = some true) ∧
+      (Fence.run Fence.Real {} inputs).confirmed = [] := by
+  decide
+
+/-- In whole seconds a token of the second of the delete still opens the restored workspace. -/
+theorem V_in_whole_seconds_a_revoked_token_opens :
+    let inputs : List Fence.Input := [.mint, .tick 5, .delete, .deliver ⟨1, .delete⟩, .restore,
+      .deliver ⟨2, .undelete 5⟩, .publish]
+    ((Fence.run { seconds := true } {} inputs).row = .live ∧
+        Fence.opens { seconds := true } (Fence.run { seconds := true } {} inputs) 0 = true) ∧
+      Fence.opens Fence.Real (Fence.run Fence.Real {} inputs) 0 = false := by
+  decide
+
+/-- The server stopped in the middle of its own purge and forgot: the restore brings back what is left. -/
+theorem V_a_forgotten_purge_brings_back_half :
+    let inputs : List Fence.Input := [.mint, .upload 7 0, .delete, .deliver ⟨1, .delete⟩, .expireHalf,
+      .restore, .deliver ⟨2, .undelete 0⟩, .publish]
+    ((Fence.run { noMark := true } {} inputs).row = .live ∧
+        ((Fence.run { noMark := true } {} inputs).disk.map (·.files)) = some []) ∧
+      (Fence.run Fence.Real {} inputs).row = .restoring := by
+  decide
+
+/-! ### A switch of the rule for durable commits, as it was -/
+
+/-- The store did not take everything in time, so the switch failed; asked again it was answered at once:
+a commit answered before is not in the store. -/
+theorem W_was_a_retried_switch_answered_at_once :
+    let b : Switch.Broken := { retryAtOnce := true }
+    let inputs : List Switch.Input :=
+      [.commit, .reads 1, .sync, .ack 1 false, .toStore, .toStore, .lose]
+    ((Switch.run b {} inputs).answered = true ∧ (Switch.run b {} inputs).acked = [1] ∧
+        (Switch.run b {} inputs).history = 0) ∧
+      (Switch.run Switch.Real {} inputs).answered = false := by
+  decide
+
+/-- An upload that began under the old rule asked for the owner before its put: another server took the
+disk over in between, and the switch was answered with a commit that nobody will ever read. -/
+theorem W_was_an_upload_across_a_switch_not_checked :
+    let b : Switch.Broken := { asksFirst := true }
+    let inputs : List Switch.Input :=
+      [.commit, .reads 1, .sync, .ack 1 false, .ask, .takeOver, .toStore, .put, .ask, .answer]
+    ((Switch.run b {} inputs).answered = true ∧ (Switch.run b {} inputs).acked = [1] ∧
+        (Switch.run b {} inputs).history = 0) ∧
+      (Switch.run Switch.Real {} inputs).answered = false := by
   decide
 
 /-! ### A full disk, as it was -/

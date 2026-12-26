@@ -4,9 +4,9 @@
 
 mod common;
 
-use common::{Harness, create, write};
+use common::{Harness, create, rename, write};
 use file_system::proto::{
-    Greeting, Kind, Lease, Op, ROOT_INO, Request, Response, read_frame, write_frame,
+    Greeting, Kind, Lease, ROOT_INO, Request, Response, read_frame, write_frame,
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -36,15 +36,6 @@ fn hello_resuming(
     match read_frame(&mut stream).unwrap() {
         Response::Welcome { lease, .. } => lease,
         other => panic!("unexpected answer {other:?}"),
-    }
-}
-
-fn rename(parent: u64, name: &str, new_parent: u64, new_name: &str) -> Op {
-    Op::Rename {
-        parent: parent,
-        name: name.as_bytes().to_vec(),
-        new_parent: new_parent,
-        new_name: new_name.as_bytes().to_vec(),
     }
 }
 

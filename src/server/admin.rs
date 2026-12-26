@@ -4,14 +4,14 @@
 use super::archive;
 use super::budget::{self, Growing, Pace, SMALL_BYTES};
 use super::conn::{Admission, cut_stuck};
-use super::disk::{self, Change, Committed, Disk, FileView};
+use super::disk::{self, Change, Committed, Disk, FileView, Standing};
 use super::grep;
 use super::import;
 use super::patch;
 use super::plain::{self, Credentials, Plain};
 use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
-use crate::proto::{Attr, DISK_LISTING, Ino, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO};
+use crate::proto::{Attr, DISK_LISTING, Ino, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO, unix_now_ms};
 use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, RawPathParams, Request, State};
 use axum::http::header::{
@@ -59,6 +59,8 @@ const DELETE_BATCH: usize = 10_000;
 const DEFAULT_FILE_MODE: u32 = 0o666;
 /// How long the `pause-delete` test hook holds a delete after it started, to let a mount try.
 const FAULT_PAUSE: Duration = Duration::from_secs(2);
+/// The first Unix millisecond of March 1973. A time in seconds is below it until the year 5138.
+const FIRST_MILLIS: u64 = 100_000_000_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ALLOWED_IPS: usize = 100;
 const MAX_LABEL_BYTES: usize = 255;
@@ -137,9 +139,11 @@ struct DelegationQuery {
     force: Option<u8>,
 }
 
-/// Flags of a disk delete: `purge=1` deletes it now instead of moving it to the trash.
+/// Flags of a disk delete: `purge=1` deletes it now instead of moving it to the trash. `fence` orders
+/// the deletes and undeletes of a disk: one lower than the highest accepted changes nothing.
 #[derive(Deserialize)]
 struct DeleteQuery {
+    fence: Option<u64>,
     purge: Option<u8>,
 }
 
@@ -330,7 +334,15 @@ struct ReleaseRequest {
     client: String,
 }
 
-/// Tokens of a disk issued before `before`, in Unix seconds, are refused.
+/// The fence of an undelete, and with `before` the tokens it ends: those issued at or before that Unix
+/// millisecond.
+#[derive(Deserialize)]
+struct UndeleteQuery {
+    before: Option<u64>,
+    fence: Option<u64>,
+}
+
+/// Tokens of a disk issued before `before`, in Unix milliseconds, are refused.
 #[derive(Deserialize)]
 struct RevokeRequest {
     before: Option<u64>,
@@ -840,6 +852,7 @@ async fn create_branch(
     let seq = parent
         .branch(&body.new_disk, body.from_snapshot.as_deref())
         .await?;
+    born().await;
     server.learn(&body.new_disk);
     let (opener, new_disk) = (server.clone(), body.new_disk.clone());
     tokio::spawn(async move { opener.disk(&new_disk).await });
@@ -913,39 +926,74 @@ async fn create_snapshot(
 
 /// Moves a disk to the trash: its tokens issued so far are revoked, so live connections end
 /// within the token grace, it no longer opens, and it closes once quiet; its data stays until
-/// `--trash-days` pass or `undelete` brings it back. `?purge=1` deletes it now instead.
+/// `--trash-days` pass or `undelete` brings it back. `?purge=1` deletes it now instead. Sent again
+/// with the same `fence` it answers as it did before.
 async fn delete_disk(
     State(server): App,
     Path(id): Path<String>,
     Query(query): Query<DeleteQuery>,
 ) -> Api<StatusCode> {
+    check_disk_id(&id)?;
     let turn = server.turn(&id);
     let _alone = turn.write().await;
     if query.purge.is_some_and(|purge| purge != 0) {
-        check_disk_id(&id)?;
-        purge(&server, &id).await?;
+        purge(&server, &id, query.fence).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
-    let disk = existing(&server, &id).await?;
-    let now = crate::proto::unix_now();
-    disk.revoke(Some(now + 1), None).await?;
-    server.set_trashed(&id, Some(now)).await?;
+    let kept = server.standing(&id).await?;
+    fits(&kept, query.fence)?;
+    if kept.purging || (kept.deleted_at.is_some() && query.fence.is_none()) {
+        return Err(refuse(StatusCode::NOT_FOUND, "no such disk"));
+    }
+    let disk = there(&server, &id).await?;
+    let now = unix_now_ms();
+    if kept.deleted_at.is_none() {
+        disk.revoke(Some(now + 1), None).await?;
+        if super::fault("crash-before-trash") {
+            std::process::abort();
+        }
+    }
+    change_standing(&server, &id, query.fence, |kept| Standing {
+        deleted_at: kept.deleted_at.or(Some(now)),
+        ..kept
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Takes a disk out of the trash. Tokens issued before its delete stay revoked.
-async fn undelete_disk(State(server): App, Path(id): Path<String>) -> Api<StatusCode> {
+/// Takes a disk out of the trash. Tokens issued before its delete stay revoked, and with `before`
+/// those issued up to then are too. With a `fence` one that is not in the trash is no error: it takes
+/// the fence, so that no older delete reaches it any more.
+async fn undelete_disk(
+    State(server): App,
+    Path(id): Path<String>,
+    Query(query): Query<UndeleteQuery>,
+) -> Api<StatusCode> {
     check_disk_id(&id)?;
+    check_millis(query.before)?;
     let turn = server.turn(&id);
     let _alone = turn.write().await;
-    if !server.trash().contains_key(&id) {
+    let kept = server.standing(&id).await?;
+    fits(&kept, query.fence)?;
+    if kept.purging || (kept.deleted_at.is_none() && query.fence.is_none()) {
         return Err(refuse(
             StatusCode::NOT_FOUND,
             "the disk is not in the trash",
         ));
     }
-    server.set_trashed(&id, None).await?;
+    let disk = there(&server, &id).await?;
+    if let Some(before) = query.before {
+        disk.revoke(Some(before + 1), None).await?;
+        if super::fault("crash-before-undelete") {
+            std::process::abort();
+        }
+    }
+    change_standing(&server, &id, query.fence, |kept| Standing {
+        deleted_at: None,
+        ..kept
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -955,11 +1003,18 @@ async fn undelete_disk(State(server): App, Path(id): Path<String>) -> Api<Status
 /// before removing anything, they may again. Once objects are being removed the disk stays
 /// closed even when that fails, as part of its data may be gone: a second purge finishes the
 /// job. The caller holds the disk's turn alone.
-pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
-    let disk = server
-        .open_disk(id)
-        .await?
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))?;
+pub(super) async fn purge(server: &Server, id: &str, fence: Option<u64>) -> Api<()> {
+    let kept = server.standing(id).await?;
+    fits(&kept, fence)?;
+    let Some(disk) = server.open_disk(id).await? else {
+        if !kept.purging {
+            return Err(refuse(StatusCode::NOT_FOUND, "no such disk"));
+        }
+        server.drop_standing(id).await?;
+        server.forget(id);
+
+        return Ok(());
+    };
     disk.begin_delete()?;
     let ready = async {
         if super::fault("pause-delete") {
@@ -979,8 +1034,13 @@ pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
         if disk.plain.is_some() {
             disk.flush().await?;
         }
-
-        Ok(())
+        let now = unix_now_ms();
+        change_standing(server, id, fence, |kept| Standing {
+            deleted_at: kept.deleted_at.or(Some(now)),
+            purging: true,
+            ..kept
+        })
+        .await
     };
     if let Err(error) = ready.await {
         disk.cancel_delete();
@@ -990,7 +1050,6 @@ pub(super) async fn purge(server: &Server, id: &str) -> Api<()> {
         import.halt().await;
     }
     disk.destroy().await?;
-    server.shared.note_purged(id);
     server.forget(id);
 
     Ok(())
@@ -1169,7 +1228,10 @@ async fn list_disks(
         .collect();
     let trash: serde_json::Map<String, serde_json::Value> = trash
         .into_iter()
-        .map(|(id, deleted_at)| (id, json!({ "deleted_at": deleted_at })))
+        .filter_map(|(id, standing)| {
+            let deleted_at = standing.deleted_at? / 1000;
+            Some((id, json!({ "deleted_at": deleted_at })))
+        })
         .collect();
     let mut answer = json!({ "disks": disks, "labels": labels, "trash": trash });
     if query.usage == Some(1) {
@@ -1624,8 +1686,9 @@ async fn restore_snapshot(
     Ok(Json(json!({ "seq": seq, "saved_as": query.save_as })))
 }
 
-/// Refuses the disk's tokens issued before `before`: new connections at once, live ones within
-/// the token grace, and after restarts too. Answers the cut in force, which only moves forward.
+/// Refuses the disk's tokens issued before `before`, in Unix milliseconds: new connections at once,
+/// live ones within the token grace, and after restarts too. With `sub` only that session's, and
+/// `sub` alone ends the session for good. Answers the cut in force, which only moves forward.
 async fn revoke_tokens(
     State(server): App,
     Path(id): Path<String>,
@@ -1644,11 +1707,15 @@ async fn revoke_tokens(
             "a session id is 1 to 128 of A-Z, a-z, 0-9, ., _ and -",
         ));
     }
+    check_millis(body.before)?;
     let disk = existing(&server, &id).await?;
     let revocation = disk.revoke(body.before, body.sub.as_deref()).await?;
 
     let mut answer = json!({ "before": revocation.before });
     if let Some(sub) = body.sub {
+        if body.before.is_some() {
+            answer["before"] = json!(revocation.sub_before.get(&sub));
+        }
         answer["sub"] = json!(sub);
     }
 
@@ -2246,6 +2313,7 @@ async fn make_disk(
             gid: owner.gid.unwrap_or(0),
         };
         disk::create(&server.shared, id, root)?;
+        born().await;
         server.learn(id);
     }
     let disk = existing(server, id).await?;
@@ -2471,6 +2539,69 @@ pub(super) fn body_length(headers: &HeaderMap) -> usize {
         true => usize::MAX,
         false => 0,
     })
+}
+
+/// Waits until the clock is past the millisecond a disk was made in. So a token for it is stamped with
+/// the time as it is, and a disk that has the id after it refuses that token.
+async fn born() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// Changes whether disk `id` is in the trash and raises its fence to `fence`, in one step. The fence is
+/// checked again here: another server may have written since the caller looked.
+async fn change_standing(
+    server: &Server,
+    id: &str,
+    fence: Option<u64>,
+    change: impl Fn(Standing) -> Standing,
+) -> Api<()> {
+    if super::fault("pause-fence") {
+        tokio::time::sleep(FAULT_PAUSE).await;
+    }
+    let kept = server
+        .stand(id, |kept| {
+            fits(&kept, fence).ok()?;
+            Some(Standing {
+                fence: fence.unwrap_or(kept.fence),
+                ..change(kept)
+            })
+        })
+        .await?;
+
+    fits(&kept, fence)
+}
+
+/// Refuses a time that is not in Unix milliseconds: seconds would revoke nothing.
+fn check_millis(time: Option<u64>) -> Api<()> {
+    match time.is_some_and(|time| time < FIRST_MILLIS) {
+        true => Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "before is in Unix milliseconds",
+        )),
+        false => Ok(()),
+    }
+}
+
+/// Refuses a `fence` lower than the disk's.
+fn fits(kept: &Standing, fence: Option<u64>) -> Api<()> {
+    match fence.is_some_and(|fence| fence < kept.fence) {
+        true => Err(ApiError {
+            status: StatusCode::CONFLICT,
+            body: json!({
+                "error": "a later delete or undelete of this disk was accepted",
+                "code": "fenced",
+                "fence": kept.fence,
+            }),
+        }),
+        false => Ok(()),
+    }
+}
+
+/// The disk `id`, in the trash or not.
+async fn there(server: &Server, id: &str) -> Api<Arc<Disk>> {
+    let disk = server.open_disk(id).await?;
+
+    disk.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))
 }
 
 fn refuse(status: StatusCode, message: &str) -> ApiError {

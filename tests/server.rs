@@ -8,7 +8,7 @@ use common::{ADMIN_SECRET, Client, Harness, TOKEN_SECRET, create, find, write};
 use file_system::proto::{
     Audience, Claims, DISK_GONE, Greeting, Kind, Lease, MAX_FRAME_BYTES, Op, PROTOCOL,
     REVOKED_FOR_GOOD, ROOT_INO, Request, Response, Was, mint_token, read_claims, read_frame,
-    read_frame_and, unix_now, write_frame,
+    read_frame_and, unix_now, unix_now_ms, write_frame,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -73,15 +73,15 @@ fn paths(diff: &serde_json::Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A token for `disk` issued at `iat`, valid for ten minutes.
-fn token_for(disk: &str, aud: Audience, iat: u64, write: bool) -> String {
+/// A token for `disk` issued at `iat_ms`, valid for ten minutes.
+fn token_for(disk: &str, aud: Audience, iat_ms: u64, write: bool) -> String {
     mint_token(
         TOKEN_SECRET.as_bytes(),
         &Claims {
             aud: aud,
             disk: disk.to_string(),
             exp: unix_now() + 600,
-            iat: iat,
+            iat_ms: iat_ms,
             write: write,
             sub: None,
             root: None,
@@ -199,7 +199,7 @@ fn core_path() {
             aud: Audience::Mount,
             disk: "main".to_string(),
             exp: 1,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: None,
             root: None,
@@ -213,7 +213,7 @@ fn core_path() {
             aud: Audience::Mount,
             disk: "main".to_string(),
             exp: u64::MAX,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: None,
             root: None,
@@ -771,7 +771,7 @@ fn expired_token_ends_the_connection() {
                 aud: Audience::Mount,
                 disk: "one".to_string(),
                 exp: exp,
-                iat: unix_now(),
+                iat_ms: unix_now_ms(),
                 write: write,
                 sub: None,
                 root: None,
@@ -1130,7 +1130,7 @@ fn n3_an_heir_outside_the_root_is_as_good_as_none() {
         aud: Audience::Mount,
         disk: "heir".to_string(),
         exp: now + 600,
-        iat: now,
+        iat_ms: unix_now_ms(),
         write: true,
         sub: None,
         root: Some("/jail".to_string()),
@@ -1764,7 +1764,7 @@ fn watchers_are_told_when_to_pull() {
             aud: Audience::Mount,
             disk: "told".to_string(),
             exp: unix_now() + 60,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: None,
             root: None,
@@ -2313,7 +2313,7 @@ fn serve_warns_about_unsafe_storage() {
 fn mount_port_takes_only_mount_tokens() {
     let server = Harness::start(&[]);
     assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
-    let files = token_for("main", Audience::Files, unix_now(), true);
+    let files = token_for("main", Audience::Files, unix_now_ms(), true);
     assert_eq!(server.connect(&files, "mount-a").err(), Some(libc::EACCES));
     assert!(matches!(
         server.watch(&files, "mount-a").listen(),
@@ -2334,7 +2334,7 @@ fn mount_port_takes_only_mount_tokens() {
         .to_string();
     let claims = read_claims(&minted).unwrap();
     assert_eq!(claims.aud, Audience::Mount);
-    assert!(claims.iat.abs_diff(unix_now()) <= 1, "{claims:?}");
+    assert!(claims.iat_ms.abs_diff(unix_now_ms()) <= 1000, "{claims:?}");
     assert_eq!(
         server.connect(&minted, "mount-a").unwrap().lease,
         Lease::Whole
@@ -2350,14 +2350,14 @@ fn revoked_tokens_are_refused_and_their_connections_end() {
     let mut server = Harness::start(&[]);
     assert_eq!(server.json("PUT", "/v1/disks/one", None).0, 201);
     assert_eq!(server.json("PUT", "/v1/disks/two", None).0, 201);
-    let now = unix_now();
-    let old = |disk: &str, write: bool| token_for(disk, Audience::Mount, now - 55, write);
+    let now = unix_now_ms();
+    let old = |disk: &str, write: bool| token_for(disk, Audience::Mount, now + 1, write);
     let mut writer = server.connect(&old("one", true), "writer").unwrap();
     let mut reader = server.connect(&old("one", false), "reader").unwrap();
     let mut watcher = server.watch(&old("one", true), "writer");
     let mut other = server.connect(&old("two", false), "other").unwrap();
 
-    let cut = json!({ "before": now - 50 });
+    let cut = json!({ "before": now + 2 });
     let revoked = server.json("POST", "/v1/disks/one/revoke", Some(cut.clone()));
     let revoked_at = Instant::now();
     assert_eq!(revoked, (200, cut.clone()));
@@ -2365,7 +2365,7 @@ fn revoked_tokens_are_refused_and_their_connections_end() {
         server.connect(&old("one", false), "late").err(),
         Some(libc::EACCES)
     );
-    let at_cut = token_for("one", Audience::Mount, now - 50, false);
+    let at_cut = token_for("one", Audience::Mount, now + 2, false);
     assert!(server.connect(&at_cut, "fresh").is_ok());
 
     let pull = Request::Pull {
@@ -2420,7 +2420,7 @@ fn revoked_tokens_are_refused_and_their_connections_end() {
     let (_, kept) = server.json(
         "POST",
         "/v1/disks/one/revoke",
-        Some(json!({ "before": now - 80 })),
+        Some(json!({ "before": now })),
     );
     assert_eq!(kept, cut);
 
@@ -2823,7 +2823,7 @@ fn status_lists_clients_leases_and_io() {
                 aud: Audience::Mount,
                 disk: "seen".to_string(),
                 exp: unix_now() + 600,
-                iat: unix_now(),
+                iat_ms: unix_now_ms(),
                 write: write,
                 sub: Some(sub.to_string()),
                 root: None,
@@ -3256,7 +3256,7 @@ fn subdir_token_cannot_reach_parent() {
             aud: Audience::Mount,
             disk: "sub".to_string(),
             exp: now + 600,
-            iat: now,
+            iat_ms: unix_now_ms(),
             write: true,
             sub: None,
             root: Some(root.to_string()),
@@ -3623,7 +3623,7 @@ fn token_with(disk: &str, sub: Option<&str>, once: bool, anywhere: bool) -> Stri
             aud: Audience::Mount,
             disk: disk.to_string(),
             exp: unix_now() + 600,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: sub.map(str::to_string),
             root: None,
@@ -3993,6 +3993,149 @@ fn store_ack_survives_losing_the_data_dir() {
             .0,
         404
     );
+}
+
+/// Switching a live disk between the two rules loses nothing that was acknowledged by either: the server
+/// is killed right after the switch is answered, and goes on with its store alone after the one to
+/// `store`.
+#[test]
+fn a_switch_of_ack_keeps_what_was_acknowledged() {
+    let mut server = Harness::start(&["--upload-delay-ms", "600000"]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let put = |server: &Harness, name: &str| {
+        let path = format!("/v1/disks/main/file?path=/{name}");
+        assert_eq!(server.http("PUT", &path, Some(name.as_bytes()), &[]).0, 200);
+    };
+    let switch = |server: &Harness, ack: &str| {
+        let body = json!({ "ack": ack });
+        assert_eq!(server.json("PATCH", "/v1/disks/main", Some(body)).0, 200);
+    };
+    let has = |server: &Harness, names: &[&str]| {
+        for name in names {
+            let path = format!("/v1/disks/main/file?path=/{name}");
+            let read = server.http("GET", &path, None, &[]);
+            assert_eq!(read, (200, name.as_bytes().to_vec()), "{name}");
+        }
+    };
+    put(&server, "local");
+    switch(&server, "store");
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    has(&server, &["local"]);
+    put(&server, "stored");
+    switch(&server, "local");
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    has(&server, &["local", "stored"]);
+    put(&server, "local again");
+    server.kill();
+    server.restart();
+    has(&server, &["local", "stored", "local again"]);
+}
+
+/// A switch to `ack: store` that was cut off is not answered when it is made again, until the store has
+/// what was acknowledged before the first.
+#[test]
+fn a_switch_made_again_waits_for_the_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
+    let put = "/v1/disks/main/file?path=/a";
+    assert_eq!(server.http("PUT", put, Some(b"one"), &[]).0, 200);
+    server.wait_uploaded("main");
+    assert_eq!(server.http("PUT", put, Some(b"two"), &[]).0, 200);
+    let store = std::path::PathBuf::from(server.store.strip_prefix("file://").unwrap());
+    let segments = store.join("disks/main/seg");
+    let allow = |mode| {
+        std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o555);
+    let to_store = json!({ "ack": "store" });
+    server.ask_and_hang_up("PATCH", "/v1/disks/main", &to_store);
+    let started = Instant::now();
+    while server.json("GET", "/v1/disks/main", None).1["ack"] != "store" {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.kill();
+    server.restart();
+    std::thread::scope(|scope| {
+        let again = scope.spawn(|| server.json("PATCH", "/v1/disks/main", Some(to_store.clone())));
+        std::thread::sleep(Duration::from_secs(2));
+        let early = again.is_finished();
+        allow(0o755);
+        assert_eq!(again.join().unwrap().0, 200);
+        assert!(!early, "answered while the store had not taken the commit");
+    });
+    server.kill();
+    std::fs::remove_dir_all(&server.data_dir).unwrap();
+    server.restart();
+    assert_eq!(server.http("GET", put, None, &[]), (200, b"two".to_vec()));
+}
+
+/// Another server takes the disk over while an upload that began under `ack: local` is under way: the
+/// switch to `store` is not answered ok, for the commit in it is in nobody's history. The
+/// `pause-segment` hook holds the upload before its put.
+#[test]
+fn a_switch_after_a_takeover_is_refused() {
+    let hold = [("FILE_SYSTEM_FAULT", "pause-segment")];
+    let first = Harness::start_with_env(&["--upload-delay-ms", "1"], &hold);
+    assert_eq!(first.json("PUT", "/v1/disks/main", None).0, 201);
+    let path = "/v1/disks/main/file?path=/a";
+    assert_eq!(first.http("PUT", path, Some(b"kept here"), &[]).0, 200);
+    std::thread::sleep(Duration::from_millis(500));
+    let second = Harness::start_at(&first.store, &[], &[]);
+    assert_eq!(second.http("GET", path, None, &[]).0, 404);
+    let switched = first.json("PATCH", "/v1/disks/main", Some(json!({ "ack": "store" })));
+    assert_eq!(second.http("GET", path, None, &[]).0, 404);
+    assert_ne!(switched.0, 200, "{}", switched.1);
+}
+
+/// Ten writers that wait for the store share its puts: with a bucket 90 ms away their durable writes take
+/// a few round trips, not ten each.
+#[test]
+fn writers_that_wait_for_the_store_share_its_puts() {
+    const WRITERS: usize = 10;
+    const WRITES: usize = 5;
+    let s3 = common::s3::FakeS3::start();
+    let env = s3.env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(name, at)| (*name, at.as_str())).collect();
+    let server = Harness::start_at("s3://bucket/disks", &["--upload-delay-ms", "600000"], &env);
+    let body = json!({ "ack": "store" });
+    assert_eq!(server.json("PUT", "/v1/disks/main", Some(body)).0, 201);
+    let put = |writer: usize, write: usize| {
+        let path = format!("/v1/disks/main/file?path=/{writer}-{write}");
+        assert_eq!(server.http("PUT", &path, Some(b"x"), &[]).0, 200);
+    };
+    s3.delay(Duration::from_millis(90));
+    let timed = |writers: usize| {
+        let before = s3.requests().len();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for writer in 0..writers {
+                scope.spawn(move || (0..WRITES).for_each(|write| put(writers + writer, write)));
+            }
+        });
+        let asked = s3.requests().split_off(before);
+        let puts = asked
+            .iter()
+            .filter(|request| request.method == "PUT" && request.key.contains("/seg/"))
+            .count();
+
+        (started.elapsed().as_millis() as usize / WRITES, puts)
+    };
+    let (alone_ms, alone_puts) = timed(1);
+    let (together_ms, together_puts) = timed(WRITERS);
+    println!(
+        "1 writer: {alone_ms} ms a write, {alone_puts} puts for {WRITES} writes; {WRITERS} writers: \
+         {together_ms} ms a write, {together_puts} puts for {} writes",
+        WRITERS * WRITES
+    );
+    assert_eq!(alone_puts, WRITES);
+    assert!(together_puts <= 3 * WRITES, "{together_puts} puts");
+    assert!(together_ms <= 3 * alone_ms, "{together_ms} ms a write");
 }
 
 /// Two servers on one store: once the second opened a disk with `ack: store`, the first
@@ -4661,7 +4804,7 @@ fn oidc_token_mounts_bound_disk_only() {
     let revoked = server.json(
         "POST",
         "/v1/disks/a/revoke",
-        Some(json!({ "before": now + 1 })),
+        Some(json!({ "before": now * 1000 + 1000 })),
     );
     assert_eq!(revoked.0, 200);
     assert_eq!(hello(&server, "a", &writer), Err(libc::EACCES));

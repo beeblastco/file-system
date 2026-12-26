@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use file_system::proto::{Audience, Claims, mint_token, unix_now};
+use file_system::proto::{Audience, Claims, mint_token, unix_now, unix_now_ms};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -611,7 +611,7 @@ impl Server {
                 aud: Audience::Mount,
                 disk: "main".to_string(),
                 exp: exp,
-                iat: unix_now(),
+                iat_ms: unix_now_ms(),
                 write: true,
                 sub: Some(sub.to_string()),
                 root: None,
@@ -633,7 +633,7 @@ impl Server {
                 aud: Audience::Mount,
                 disk: "main".to_string(),
                 exp: exp,
-                iat: unix_now(),
+                iat_ms: unix_now_ms(),
                 write: write,
                 sub: None,
                 root: root.map(str::to_string),

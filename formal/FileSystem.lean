@@ -23,6 +23,7 @@ import FileSystem.Security
 import FileSystem.S3
 import FileSystem.Access
 import FileSystem.StoreAck
+import FileSystem.Switch
 import FileSystem.Exclusive
 import FileSystem.Identity
 import FileSystem.Replace
@@ -30,6 +31,7 @@ import FileSystem.Hold
 import FileSystem.Turns
 import FileSystem.Session
 import FileSystem.Birth
+import FileSystem.Fence
 import FileSystem.Full
 import FileSystem.Hide
 import FileSystem.Refused

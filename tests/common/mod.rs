@@ -5,7 +5,7 @@ pub mod s3;
 
 use file_system::proto::{
     Audience, Changed, Claims, Greeting, Ino, Kind, Lease, Node, Op, Opened, Request, Response,
-    mint_token, read_frame, unix_now, write_frame,
+    mint_token, read_frame, unix_now, unix_now_ms, write_frame,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -581,7 +581,7 @@ impl Harness {
                 aud: Audience::Mount,
                 disk: disk.to_string(),
                 exp: unix_now() + 600,
-                iat: unix_now(),
+                iat_ms: unix_now_ms(),
                 write: write,
                 sub: None,
                 root: root,
@@ -641,6 +641,15 @@ pub fn create(parent: Ino, name: &str, ino: Ino, kind: Kind) -> Op {
 
 pub fn find(nodes: &[Node], ino: Ino) -> Option<&Node> {
     nodes.iter().find(|node| node.attr.ino == ino)
+}
+
+pub fn rename(parent: Ino, name: &str, new_parent: Ino, new_name: &str) -> Op {
+    Op::Rename {
+        parent: parent,
+        name: name.as_bytes().to_vec(),
+        new_parent: new_parent,
+        new_name: new_name.as_bytes().to_vec(),
+    }
 }
 
 pub fn write(ino: Ino, offset: u64, data: &[u8]) -> Op {

@@ -13,7 +13,7 @@ use crate::csi::{
 use anyhow::{Context, bail};
 use file_system::client::TokenSource;
 use file_system::proto::{
-    Audience, Claims, MIN_SECRET_BYTES, is_sub, mint_token, read_claims, unix_now,
+    Audience, Claims, MIN_SECRET_BYTES, is_sub, mint_token, read_claims, unix_now, unix_now_ms,
 };
 use std::collections::HashMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -136,7 +136,7 @@ impl NodeApi for Node {
         &self,
         request: Request<NodePublishVolumeRequest>,
     ) -> Result<Response<NodePublishVolumeResponse>, Status> {
-        let plan = plan(&request.into_inner(), unix_now())
+        let plan = plan(&request.into_inner(), unix_now_ms())
             .map_err(|error| Status::invalid_argument(format!("{error:#}")))?;
         self.inner
             .publish(plan)
@@ -232,10 +232,10 @@ impl Inner {
         let now = unix_now();
         let mut mounts = self.mounts.lock().unwrap();
         for mount in mounts.values_mut() {
-            if now < mount.claims.iat + RENEW_AFTER_SECONDS {
+            if now < mount.claims.iat_ms / 1000 + RENEW_AFTER_SECONDS {
                 continue;
             }
-            mount.claims.iat = now;
+            mount.claims.iat_ms = unix_now_ms();
             mount.claims.exp = now + TOKEN_TTL_SECONDS;
             if let Err(error) =
                 write_token(&mount.token_file, &mint_token(&self.secret, &mount.claims))
@@ -282,7 +282,7 @@ impl Inner {
         }
         if let Some(mut claims) = claims.filter(|claims| claims.sub.is_some()) {
             let now = unix_now();
-            claims.iat = now;
+            claims.iat_ms = unix_now_ms();
             claims.exp = now + REVOKE_TOKEN_TTL_SECONDS;
             let token = TokenSource::Fixed(mint_token(&self.secret, &claims));
             let (server, tls, ca) = (self.server.clone(), self.tls, self.ca.clone());
@@ -304,7 +304,7 @@ impl Inner {
 /// the pod or PV asks (`readOnly`), the access mode is a reader mode, or the volume attribute
 /// `readOnly` is "true". The volume attribute `subdir` confines the token to that directory of
 /// the disk, which the pod then sees as the volume.
-fn plan(request: &NodePublishVolumeRequest, now: u64) -> anyhow::Result<Plan> {
+fn plan(request: &NodePublishVolumeRequest, now_ms: u64) -> anyhow::Result<Plan> {
     if request.volume_id.is_empty() || request.target_path.is_empty() {
         bail!("volume id and target path are required");
     }
@@ -332,8 +332,8 @@ fn plan(request: &NodePublishVolumeRequest, now: u64) -> anyhow::Result<Plan> {
         claims: Claims {
             aud: Audience::Mount,
             disk: request.volume_id.clone(),
-            exp: now + TOKEN_TTL_SECONDS,
-            iat: now,
+            exp: now_ms / 1000 + TOKEN_TTL_SECONDS,
+            iat_ms: now_ms,
             write: !(request.readonly || reader || attribute),
             sub: sub,
             root: request

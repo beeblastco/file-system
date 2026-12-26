@@ -4,7 +4,7 @@
 
 use file_system::proto::{
     Audience, Claims, Greeting, Kind, Lease, Op, ROOT_INO, Request, Response, mint_token,
-    read_frame, unix_now, write_frame,
+    read_frame, unix_now, unix_now_ms, write_frame,
 };
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -136,7 +136,7 @@ fn mount_and_admin_over_tls() {
             aud: Audience::Mount,
             disk: "secure".to_string(),
             exp: unix_now() + 600,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: None,
             root: None,
@@ -318,7 +318,7 @@ fn system_trust_store_is_used() {
             aud: Audience::Mount,
             disk: "trusted".to_string(),
             exp: unix_now() + 600,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: Some("one".to_string()),
             root: None,

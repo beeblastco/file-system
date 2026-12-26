@@ -3581,7 +3581,7 @@ mod tests {
     use crate::client::link::TokenSource;
     use crate::proto::{
         Audience, Changed, Claims, Kind, Node, Opened, ROOT_INO, mint_token, read_frame, unix_now,
-        write_frame,
+        unix_now_ms, write_frame,
     };
     use std::net::TcpListener;
     use std::path::Path;
@@ -3787,7 +3787,7 @@ mod tests {
             aud: Audience::Mount,
             disk: "d".to_string(),
             exp: unix_now() + 60,
-            iat: unix_now(),
+            iat_ms: unix_now_ms(),
             write: true,
             sub: None,
             root: None,

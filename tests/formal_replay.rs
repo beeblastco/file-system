@@ -9,7 +9,7 @@ use common::s3::{Denies, FakeS3};
 use common::{ADMIN_SECRET, Harness, TOKEN_SECRET};
 use file_system::proto::{
     Audience, Claims, Greeting, Kind, Op, Request, Response, mint_token, read_frame, unix_now,
-    write_frame,
+    unix_now_ms, write_frame,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -202,8 +202,8 @@ impl Trace {
             other => json!({ "other": format!("{other:?}") }),
         };
         let step = json!({
-            "op": "hello", "conn": conn, "disk": claims.disk, "now": unix_now(), "signed": signed, "run": run,
-            "claims": { "aud": format!("{:?}", claims.aud), "exp": claims.exp, "iat": claims.iat, "write": claims.write },
+            "op": "hello", "conn": conn, "disk": claims.disk, "now": unix_now_ms(), "signed": signed, "run": run,
+            "claims": { "aud": format!("{:?}", claims.aud), "exp": claims.exp, "iat_ms": claims.iat_ms, "write": claims.write },
         });
         self.push(step, answer.clone());
 
@@ -232,7 +232,7 @@ impl Trace {
             other => json!({ "other": format!("{other:?}") }),
         };
         self.push(
-            json!({ "op": "tree", "conn": conn, "now": unix_now() }),
+            json!({ "op": "tree", "conn": conn, "now": unix_now_ms() }),
             answer.clone(),
         );
 
@@ -256,12 +256,12 @@ impl Trace {
     }
 }
 
-fn claims(disk: &str, exp: u64, iat: u64, write: bool) -> Claims {
+fn claims(disk: &str, exp: u64, iat_ms: u64, write: bool) -> Claims {
     Claims {
         aud: Audience::Mount,
         disk: disk.to_string(),
         exp: exp,
-        iat: iat,
+        iat_ms: iat_ms,
         write: write,
         sub: None,
         root: None,
@@ -504,7 +504,7 @@ fn restore(
 }
 
 fn revoke(trace: &mut Trace, server: &Harness, disk: &str, before: u64) -> Value {
-    let step = json!({ "op": "revoke", "disk": disk, "before": before, "now": unix_now() });
+    let step = json!({ "op": "revoke", "disk": disk, "before": before, "now": unix_now_ms() });
     let body = json!({ "before": before }).to_string();
     trace.api(
         server,
@@ -670,7 +670,12 @@ fn replay_if_version_across_inodes() {
     let mut trace = Trace::new("if_version_aba");
     create_disk(&mut trace, &server, "aba", None);
     let now = unix_now();
-    trace.hello(&server, "m1", &claims("aba", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m1",
+        &claims("aba", now + 600, unix_now_ms(), true),
+        true,
+    );
     trace.commit(
         "m1",
         1,
@@ -704,7 +709,12 @@ fn replay_if_version_across_inodes() {
         .as_str()
         .map(str::to_string);
     let now = unix_now();
-    trace.hello(&server, "m2", &claims("aba", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m2",
+        &claims("aba", now + 600, unix_now_ms(), true),
+        true,
+    );
     let atime_ns = 1_000_000_000 * now as i64;
     trace.commit("m2", 1, true, vec![Op::Accessed { ino: 4, atime_ns }]);
     trace.bye("m2");
@@ -753,8 +763,9 @@ fn replay_tokens() {
     let mut trace = Trace::new("tokens");
     create_disk(&mut trace, &server, "tok", None);
     let now = unix_now();
-    // A disk takes tokens from up to a minute before it was made.
-    let cut = now - 40;
+    // So that a token from just before the cut is not from before the disk.
+    std::thread::sleep(Duration::from_millis(20));
+    let cut = unix_now_ms();
     let live = claims("tok", now + 600, cut, true);
     trace.hello(&server, "live", &live, true);
     revoke(&mut trace, &server, "tok", cut);
@@ -781,28 +792,28 @@ fn replay_tokens() {
     trace.hello(
         &server,
         "expired",
-        &claims("tok", now - 30, now - 60, true),
+        &claims("tok", now - 30, cut, true),
         true,
     );
     trace.hello(
         &server,
         "forged",
-        &claims("tok", now + 600, now, true),
+        &claims("tok", now + 600, unix_now_ms(), true),
         false,
     );
     trace.hello(
         &server,
         "from-the-future",
-        &claims("tok", now + 700, now + 120, true),
+        &claims("tok", now + 700, (now + 120) * 1000, true),
         true,
     );
-    let mut files = claims("tok", now + 600, now, true);
+    let mut files = claims("tok", now + 600, unix_now_ms(), true);
     files.aud = Audience::Files;
     trace.hello(&server, "files-aud", &files, true);
     trace.hello(
         &server,
         "reader",
-        &claims("tok", now + 600, now, false),
+        &claims("tok", now + 600, unix_now_ms(), false),
         true,
     );
     trace.commit("reader", 1, false, vec![file_op(1, "nope")]);
@@ -825,8 +836,18 @@ fn replay_replace() {
     let now = unix_now();
     write_file(&mut trace, &server, "ed", "/f", "one", None);
     let first = read(&mut trace, &server, "ed", "/f");
-    trace.hello(&server, "m1", &claims("ed", now + 600, now, true), true);
-    trace.hello(&server, "ro", &claims("ed", now + 600, now, false), true);
+    trace.hello(
+        &server,
+        "m1",
+        &claims("ed", now + 600, unix_now_ms(), true),
+        true,
+    );
+    trace.hello(
+        &server,
+        "ro",
+        &claims("ed", now + 600, unix_now_ms(), false),
+        true,
+    );
     trace.commit("m1", 1, false, vec![file_op(1, "new")]);
     trace.replace("ro", 1, "new", "f", &first);
     trace.replace("m1", 2, "new", "f", &first);
@@ -834,14 +855,24 @@ fn replay_replace() {
     trace.commit("m1", 3, false, vec![file_op(1, "late")]);
     trace.bye("m1");
     write_file(&mut trace, &server, "ed", "/f", "api", None);
-    trace.hello(&server, "m2", &claims("ed", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m2",
+        &claims("ed", now + 600, unix_now_ms(), true),
+        true,
+    );
     trace.replace("m2", 1, "late", "f", &second);
     trace.replace("m2", 2, "late", "gone", &second);
     trace.bye("m2");
     let third = read(&mut trace, &server, "ed", "/f");
     delete_file(&mut trace, &server, "ed", "/f");
     write_file(&mut trace, &server, "ed", "/f", "api", None);
-    trace.hello(&server, "m3", &claims("ed", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m3",
+        &claims("ed", now + 600, unix_now_ms(), true),
+        true,
+    );
     trace.replace("m3", 1, "late", "f", &third);
     trace.bye("m3");
     read(&mut trace, &server, "ed", "/f");
@@ -857,7 +888,7 @@ fn replay_replace_beside_writers() {
     let mut trace = Trace::new("replace_beside_writers");
     create_disk(&mut trace, &server, "held", None);
     let now = unix_now();
-    let writes = claims("held", now + 600, now, true);
+    let writes = claims("held", now + 600, unix_now_ms(), true);
     write_file(&mut trace, &server, "held", "/f", "one", None);
     let first = read(&mut trace, &server, "held", "/f");
     let file = first["version"]
@@ -905,7 +936,12 @@ fn replay_crash_and_restart() {
     let mut trace = Trace::new("crash");
     create_disk(&mut trace, &server, "dur", None);
     let now = unix_now();
-    trace.hello(&server, "m1", &claims("dur", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m1",
+        &claims("dur", now + 600, unix_now_ms(), true),
+        true,
+    );
     trace.commit(
         "m1",
         1,
@@ -926,26 +962,51 @@ fn replay_crash_and_restart() {
     write_file(&mut trace, &server, "dur", "/g", "after", None);
     read(&mut trace, &server, "dur", "/f");
     // Its numbers are still its own, and the ones between them and the new run are nobody's.
-    trace.hello(&server, "m1", &claims("dur", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m1",
+        &claims("dur", now + 600, unix_now_ms(), true),
+        true,
+    );
     trace.commit("m1", 5, false, vec![numbered("again", first + 2)]);
     trace.commit("m1", 6, false, vec![numbered("lost", end + 1)]);
     trace.commit("m1", 7, true, vec![file_op(1, "new")]);
     // Twice more, the second time from a disk that is in the store. One mount misses a run of the two.
-    trace.hello(&server, "m2", &claims("dur", now + 600, now, false), true);
+    trace.hello(
+        &server,
+        "m2",
+        &claims("dur", now + 600, unix_now_ms(), false),
+        true,
+    );
     server.kill();
     trace.conns.clear();
     trace.push(json!({ "op": "restart" }), Value::Null);
     server.restart_with(&["--upload-delay-ms", "50"]);
     status(&mut trace, &server, "dur");
-    trace.hello(&server, "m1", &claims("dur", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m1",
+        &claims("dur", now + 600, unix_now_ms(), true),
+        true,
+    );
     server.wait_uploaded("dur");
     server.kill();
     trace.conns.clear();
     trace.push(json!({ "op": "restart" }), Value::Null);
     server.restart();
     status(&mut trace, &server, "dur");
-    trace.hello(&server, "m1", &claims("dur", now + 600, now, true), true);
-    trace.hello(&server, "m2", &claims("dur", now + 600, now, false), true);
+    trace.hello(
+        &server,
+        "m1",
+        &claims("dur", now + 600, unix_now_ms(), true),
+        true,
+    );
+    trace.hello(
+        &server,
+        "m2",
+        &claims("dur", now + 600, unix_now_ms(), false),
+        true,
+    );
     trace.commit("m1", 8, false, vec![file_op(1, "newer")]);
     trace.save();
 }
@@ -965,7 +1026,12 @@ fn replay_plain_exclude() {
         Some(json!({ "plain": { "store": url, "exclude": ["agent/"] } })),
     );
     let now = unix_now();
-    trace.hello(&server, "m1", &claims("base", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m1",
+        &claims("base", now + 600, unix_now_ms(), true),
+        true,
+    );
     trace.commit("m1", 1, false, vec![dir_op(1, "agent")]);
     trace.commit("m1", 2, false, vec![file_op(2, "y")]);
     trace.commit("m1", 3, false, vec![file_op(1, "x"), file_op(2, "evil")]);
@@ -1156,7 +1222,12 @@ fn replay_labels_and_exclude_changes() {
     rename(&mut trace, &server, "ex", "/fine", "/far");
     list(&mut trace, &server, "ex", "/");
     let now = unix_now();
-    trace.hello(&server, "m1", &claims("ex", now + 600, now, true), true);
+    trace.hello(
+        &server,
+        "m1",
+        &claims("ex", now + 600, unix_now_ms(), true),
+        true,
+    );
     trace.commit("m1", 1, false, vec![dir_op(1, "top")]);
     trace.commit("m1", 2, false, vec![file_op(1, "chat")]);
     list(&mut trace, &server, "ex", "/chat");
@@ -1524,6 +1595,215 @@ fn replay_import_cut_off() {
     imp.tree();
     imp.read(&["same", "added", "late", "dir/removed", ".private/secret"]);
     imp.trace.save();
+}
+
+/// Deletes, undeletes and purges of one disk with their fences: in order, late, twice, without a fence, cut
+/// off half way, and across a restart, with an upload, a read and a mount after each. Then a disk made
+/// again under the same id.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn replay_fence() {
+    let mut fenced = Fenced {
+        server: Harness::start(&[]),
+        trace: Trace::new("fence"),
+    };
+    fenced.create();
+    fenced.write("a");
+    let first = fenced.stamp();
+    fenced.looks(&[first]);
+    fenced.ask("delete", Some(1), None);
+    fenced.ask("delete", Some(1), None);
+    fenced.ask("delete", None, None);
+    fenced.looks(&[first]);
+    let second = fenced.stamp();
+    fenced.ask("undelete", Some(2), Some(second));
+    let third = fenced.stamp();
+    fenced.write("b");
+    fenced.looks(&[first, second, third]);
+    for act in ["delete", "purge", "undelete"] {
+        fenced.ask(act, Some(1), None);
+    }
+    fenced.looks(&[second, third]);
+    fenced.restart();
+    fenced.ask("delete", Some(1), None);
+    fenced.ask("undelete", Some(2), Some(second));
+    fenced.ask("undelete", None, None);
+    fenced.looks(&[third]);
+    // Up to a token's own millisecond, on a disk that is live.
+    let fourth = fenced.stamp();
+    fenced.ask("undelete", Some(3), Some(fourth));
+    fenced.looks(&[fourth, fourth + 1]);
+    fenced.half("delete", 4, None, "crash-before-trash");
+    fenced.looks(&[fourth + 1]);
+    fenced.ask("delete", Some(4), None);
+    let fifth = fenced.stamp();
+    fenced.half("undelete", 5, Some(fifth), "crash-before-undelete");
+    fenced.looks(&[fifth]);
+    fenced.ask("undelete", Some(5), Some(fifth));
+    let sixth = fenced.stamp();
+    fenced.looks(&[fifth, sixth]);
+    fenced.ask("delete", None, None);
+    fenced.ask("undelete", None, None);
+    fenced.ask("delete", Some(6), None);
+    fenced.half("purge", 7, None, "crash-mid-purge");
+    fenced.ask("undelete", Some(8), None);
+    fenced.ask("purge", Some(7), None);
+    fenced.ask("undelete", Some(8), None);
+    let seventh = fenced.stamp();
+    fenced.create();
+    fenced.looks(&[sixth, seventh]);
+    fenced.write("c");
+    fenced.ask("purge", None, None);
+    fenced.looks(&[seventh]);
+    fenced.trace.save();
+}
+
+/// One disk whose deletes and undeletes are recorded with the answers.
+struct Fenced {
+    server: Harness,
+    trace: Trace,
+}
+
+impl Fenced {
+    /// `act` with a fence, or as an operator does by hand.
+    fn ask(&mut self, act: &str, fence: Option<u64>, before: Option<u64>) {
+        let (method, path) = fenced_call(act, fence, before);
+        let step = json!({ "op": "fence_ask", "act": act, "fence": fence, "before": before, "now": unix_now_ms() });
+        self.trace.api(&self.server, step, method, &path, None);
+    }
+
+    fn create(&mut self) {
+        let step = json!({ "op": "fence_create", "now": unix_now_ms() });
+        self.trace
+            .api(&self.server, step, "PUT", "/v1/disks/f", None);
+    }
+
+    /// The same as `ask`, but the hook `point` ends the server on the way. It starts again.
+    fn half(&mut self, act: &str, fence: u64, before: Option<u64>, point: &str) {
+        if act == "delete" {
+            self.server.wait_uploaded("f");
+        }
+        self.server
+            .restart_with_env(&[("FILE_SYSTEM_FAULT", point)]);
+        let (method, path) = fenced_call(act, Some(fence), before);
+        let now = unix_now_ms();
+        self.server.ask_and_hang_up(method, &path, &Value::Null);
+        let started = Instant::now();
+        while !self.server.exited() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{point}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.server.restart_with_env(&[]);
+        let step =
+            json!({ "op": "fence_half", "act": act, "fence": fence, "before": before, "now": now });
+        self.trace.push(step, Value::Null);
+    }
+
+    /// Reads every file there may be, and mounts with a token of each of `stamps`.
+    fn looks(&mut self, stamps: &[u64]) {
+        for name in ["a", "b", "c"] {
+            let step = json!({ "op": "fence_read", "name": name });
+            let path = format!("/v1/disks/f/file?path=/{name}");
+            self.trace.api(&self.server, step, "GET", &path, None);
+        }
+        for stamp in stamps {
+            let claims = claims("f", unix_now() + 600, *stamp, false);
+            let token = mint_token(TOKEN_SECRET.as_bytes(), &claims);
+            let entered = self.server.connect(&token, "m").map(|client| client.bye());
+            let step = json!({ "op": "fence_open", "iat_ms": stamp });
+            self.trace.push(step, json!({ "in": entered.is_ok() }));
+        }
+    }
+
+    fn restart(&mut self) {
+        self.server.wait_uploaded("f");
+        self.server.kill();
+        std::fs::remove_dir_all(&self.server.data_dir).unwrap();
+        self.server.restart();
+        self.trace
+            .push(json!({ "op": "fence_restart" }), Value::Null);
+    }
+
+    /// A time of its own: nothing else was stamped in this millisecond.
+    fn stamp(&self) -> u64 {
+        std::thread::sleep(Duration::from_millis(3));
+        let stamp = unix_now_ms();
+        std::thread::sleep(Duration::from_millis(3));
+
+        stamp
+    }
+
+    fn write(&mut self, name: &str) {
+        let step = json!({ "op": "fence_write", "name": name });
+        let path = format!("/v1/disks/f/file?path=/{name}");
+        self.trace
+            .api(&self.server, step, "PUT", &path, Some(name.as_bytes()));
+    }
+}
+
+/// Method and path of a delete, a purge or an undelete.
+fn fenced_call(act: &str, fence: Option<u64>, before: Option<u64>) -> (&'static str, String) {
+    let mut query = String::new();
+    for (name, value) in [("fence", fence), ("before", before)] {
+        if let Some(value) = value {
+            query.push_str(&format!("{name}={value}&"));
+        }
+    }
+    match act {
+        "undelete" => ("POST", format!("/v1/disks/f/undelete?{query}")),
+        "purge" => ("DELETE", format!("/v1/disks/f?{query}purge=1")),
+        _ => ("DELETE", format!("/v1/disks/f?{query}")),
+    }
+}
+
+/// A live disk switched between the two rules for durable commits, and after each step a server that has
+/// nothing but the store: it has exactly what the rule in force put there, as uploads wait otherwise.
+#[test]
+fn replay_switch() {
+    let mut server = Harness::start(&["--upload-delay-ms", "600000"]);
+    let mut trace = Trace::new("switch");
+    let head = |server: &Harness| server.json("GET", "/v1/disks/s", None).1["head_seq"].clone();
+    assert_eq!(server.json("PUT", "/v1/disks/s", None).0, 201);
+    let mut written = 0;
+    let mut write = |trace: &mut Trace, server: &Harness| {
+        written += 1;
+        let path = format!("/v1/disks/s/file?path=/{written}");
+        assert_eq!(server.http("PUT", &path, Some(b"x"), &[]).0, 200);
+        trace.push(
+            json!({ "op": "switch_write" }),
+            json!({ "head": head(server) }),
+        );
+    };
+    let switch = |trace: &mut Trace, server: &Harness, ack: &str| {
+        let step = json!({ "op": "switch_ack", "ack": ack });
+        let body = json!({ "ack": ack }).to_string();
+        trace.api(server, step, "PATCH", "/v1/disks/s", Some(body.as_bytes()));
+    };
+    let lose = |trace: &mut Trace, server: &mut Harness| {
+        server.kill();
+        std::fs::remove_dir_all(&server.data_dir).unwrap();
+        server.restart();
+        trace.push(
+            json!({ "op": "switch_lose" }),
+            json!({ "head": head(server) }),
+        );
+    };
+    write(&mut trace, &server);
+    write(&mut trace, &server);
+    switch(&mut trace, &server, "store");
+    lose(&mut trace, &mut server);
+    write(&mut trace, &server);
+    lose(&mut trace, &mut server);
+    write(&mut trace, &server);
+    switch(&mut trace, &server, "local");
+    write(&mut trace, &server);
+    lose(&mut trace, &mut server);
+    write(&mut trace, &server);
+    write(&mut trace, &server);
+    switch(&mut trace, &server, "store");
+    switch(&mut trace, &server, "store");
+    lose(&mut trace, &mut server);
+    trace.save();
 }
 
 /// What a plain disk does at one key, for every pairing of what is there, what the disk knows of it,
