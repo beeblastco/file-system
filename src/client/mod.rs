@@ -80,7 +80,7 @@ use table::{DEFAULT_READ_AHEAD, Stale, Table};
 
 const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
 /// `statfs` type of ramfs, from linux/magic.h; libc does not name it.
-const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
+const RAMFS_MAGIC: u64 = 0x8584_58f6;
 const MAX_CONNECTIONS: usize = 16;
 /// How often a mount that was detached looks whether the server refuses it.
 const DETACHED_POLL: Duration = Duration::from_millis(200);
@@ -631,7 +631,7 @@ fn default_cache_limit(cache_dir: &std::path::Path) -> u64 {
         return u64::MAX;
     }
     let free = stat.f_bavail.saturating_mul(stat.f_bsize as u64) / 2;
-    let in_memory = [libc::TMPFS_MAGIC, RAMFS_MAGIC].contains(&stat.f_type);
+    let in_memory = [libc::TMPFS_MAGIC as u64, RAMFS_MAGIC].contains(&(stat.f_type as u64));
     let memory = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
     let memory = memory.and_then(|limit| limit.trim().parse::<u64>().ok());
     match (in_memory, memory) {

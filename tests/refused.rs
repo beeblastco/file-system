@@ -2011,7 +2011,7 @@ fn r10_a_lost_file_is_not_the_one_that_gets_its_number() {
         assert!(code == LOST && text.contains("/mine"), "{code}: {told}");
         let other = server.read("/other");
         assert_eq!(other.as_deref(), Some(&b"of someone else"[..]), "{unsent}");
-        assert!(!server.read("/mine").is_some_and(|mine| !mine.is_empty()));
+        assert!(server.read("/mine").is_none_or(|mine| mine.is_empty()));
     }
 }
 
@@ -2091,7 +2091,7 @@ fn r10_a_mount_that_missed_a_run_of_the_server_hits_no_other_file() {
         let (code, told) = mount.run("flush", &[]);
         let text = told["notice"].to_string();
         assert!(code == LOST && text.contains("/mine"), "{code}: {told}");
-        assert!(!server.read("/mine").is_some_and(|mine| !mine.is_empty()));
+        assert!(server.read("/mine").is_none_or(|mine| mine.is_empty()));
     }
 }
 

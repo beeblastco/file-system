@@ -119,7 +119,7 @@ const MAX_ID_BYTES: usize = 64;
 const SWITCHES: [&str; 3] = ["insecure", "allow-file-plain", "allow-private-endpoints"];
 /// `statfs` type of ramfs, from linux/magic.h; libc does not name it.
 #[cfg(target_os = "linux")]
-const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
+const RAMFS_MAGIC: u64 = 0x8584_58f6;
 const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
 const USAGE: &str = "usage: file-system serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
@@ -664,7 +664,7 @@ fn in_memory(path: &Path) -> bool {
         return false;
     }
 
-    [libc::TMPFS_MAGIC, RAMFS_MAGIC].contains(&stat.f_type)
+    [libc::TMPFS_MAGIC as u64, RAMFS_MAGIC].contains(&(stat.f_type as u64))
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -472,11 +472,12 @@ mod tests {
     fn a_pod_gets_a_day_long_token_for_its_own_session() {
         let plan = plan(
             &request(Mode::MultiNodeMultiWriter, false, &[(POD_UID, "0b1c-pod")]),
-            1000,
+            1_000_999,
         )
         .unwrap();
         assert_eq!(plan.claims.disk, "pvc-1");
         assert_eq!(plan.claims.sub.as_deref(), Some("0b1c-pod"));
+        assert_eq!(plan.claims.iat_ms, 1_000_999);
         assert_eq!(plan.claims.exp, 1000 + 24 * 3600);
         assert!(plan.claims.write);
     }

@@ -1469,7 +1469,8 @@ fn clear_leaves_nothing_behind() {
     let (code, answer) = all(&[]);
     assert_eq!(
         (code, answer["mounts"].as_array().unwrap().len()),
-        (IN_USE, 2)
+        (IN_USE, 2),
+        "{answer}"
     );
     assert!(sandbox.folder().exists());
     let used = &answer["mounts"].as_array().unwrap()[1]["in_use"][0];
