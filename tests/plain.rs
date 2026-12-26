@@ -3287,6 +3287,90 @@ fn import_never_reads_an_object_changed_before_its_copy() {
     );
 }
 
+/// An object changed before its copy holds an import up only while a file of the disk reads it. One
+/// that was written over whole or removed is left out: by name, never verified and never deleted.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn an_import_ends_without_an_object_that_no_file_reads() {
+    let bucket = Bucket::new();
+    let changed = ["again.txt", "gone.txt", "longer.txt"];
+    for key in changed.iter().chain(&["kept.txt"]) {
+        bucket.write(key, b"old");
+    }
+    let mut server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "hold-import")]);
+    create_import(&server, "imp", &bucket);
+    for key in changed {
+        bucket.write(key, b"changed too early");
+    }
+    let early = Some(json!({ "name": "early" }));
+    let snapshot = server.json("POST", "/v1/disks/imp/snapshots", early);
+    assert_eq!(snapshot.0, 201, "{}", snapshot.1);
+    release_import(&server, "imp", &bucket);
+    let status = || import_status(&server, "imp");
+    eventually("the errors", Duration::from_secs(20), || {
+        status()["error_count"] == 3 && status()["files_done"] == 1
+    });
+
+    put_file(&server, "imp", "/again.txt", b"by hand");
+    let gone = server.http("DELETE", "/v1/disks/imp/file?path=/gone.txt", None, &[]);
+    assert_eq!(gone.0, 200);
+    let append = "/v1/disks/imp/file?path=/longer.txt&append=1";
+    assert_eq!(server.http("POST", append, Some(b"er"), &[]).0, 200);
+    release_import(&server, "imp", &bucket);
+    eventually("one error left", Duration::from_secs(20), || {
+        status()["error_count"] == 1
+    });
+    let still = status();
+    assert_eq!(still["state"], "copying", "{still}");
+    assert_eq!(still["errors"][0]["key"], "longer.txt", "{still}");
+    assert_eq!(still["left_out_count"], 2, "{still}");
+    let refused = server.json("POST", "/v1/disks/imp/import/verify", None);
+    assert_eq!(refused.0, 409, "{}", refused.1);
+
+    put_file(&server, "imp", "/longer.txt", b"by hand too");
+    release_import(&server, "imp", &bucket);
+    eventually("the import complete", Duration::from_secs(20), || {
+        status()["state"] == "complete"
+    });
+    server.restart();
+    let status = import_status(&server, "imp");
+    let named = |list: &serde_json::Value| {
+        let names = list.as_array().unwrap().iter();
+        let mut names: Vec<_> = names.map(|file| file["key"].clone()).collect();
+        names.sort_by_key(ToString::to_string);
+
+        json!(names)
+    };
+    assert_eq!(named(&status["left_out"]), json!(changed), "{status}");
+    assert_eq!(status["error_count"], 0, "{status}");
+    assert_eq!(
+        (&status["files"], &status["files_done"]),
+        (&json!(4), &json!(1))
+    );
+    release_import(&server, "imp", &bucket);
+    let (_, report) = server.json("POST", "/v1/disks/imp/import/verify", None);
+    assert_eq!(named(&report["left_out"]), json!(changed), "{report}");
+    assert_eq!(report["verified"], true, "{report}");
+    assert_eq!(
+        (&report["files"], &report["matched"]),
+        (&json!(1), &json!(1))
+    );
+    let (_, deleted) = server.json("POST", "/v1/disks/imp/import/delete-source", None);
+    assert_eq!(deleted["deleted"], 1, "{deleted}");
+    let left = changed.map(|key| format!("{key}=changed too early"));
+    assert_eq!(bucket.objects(), left);
+
+    // The snapshot still names the old objects: they read as an error, as before, never as the new ones.
+    let branch = json!({ "new_disk": "early", "from_snapshot": "early" });
+    let branched = server.json("POST", "/v1/disks/imp/branches", Some(branch));
+    assert_eq!(branched.0, 201, "{}", branched.1);
+    assert_eq!(read_file(&server, "early", "/kept.txt").1, b"old");
+    for key in changed {
+        assert_ne!(read_file(&server, "early", &format!("/{key}")).0, 200);
+    }
+    assert_eq!(read_file(&server, "imp", "/again.txt").1, b"by hand");
+}
+
 /// Once copied, an object changed in the bucket fails verification, and the delete refuses and
 /// deletes nothing.
 #[test]

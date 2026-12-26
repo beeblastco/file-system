@@ -14,7 +14,8 @@ Claims:
    or else the listed object's byte: never a byte of another version of the object.
 2. `verify_means_copied`, `delete_only_when_verified`: the delete of the bucket objects goes
    ahead only when every file has a copy that hashes to a checksum taken from the listed object,
-   so every copy is the listed object.
+   so every copy is the listed object. A file without a copy that the disk wrote over whole is
+   left out of that, and `left_out_is_never_deleted`.
 3. `after_delete_reads_everything`: once the objects are deleted every byte still reads.
 -/
 
@@ -98,9 +99,15 @@ def verifyOk (b : Broken) (deleting : Bool) (fs : List File) : Bool :=
     | some h, some c => (b.verifyNoSum || c == h) && (f.bucket == some f.orig || (deleting && f.bucket == none))
     | _, _ => false
 
-/-- `delete_source`: the objects go only when `verify` passes; None is a refusal. -/
+/-- Never copied, and no byte is read from its object any more: the import ends without it. -/
+def leftOut (f : File) : Bool := f.sum.isNone && f.over.all (·.isSome)
+
+/-- `delete_source`: the objects of the files that were copied go, only when `verify` passes for
+all of them; None is a refusal. -/
 def deleteSource (b : Broken) (deleting : Bool) (fs : List File) : Option (List File) :=
-  if verifyOk b deleting fs then some (fs.map fun f => { f with bucket := none }) else none
+  if verifyOk b deleting (fs.filter (!leftOut ·)) then
+    some (fs.map fun f => if leftOut f then f else { f with bucket := none })
+  else none
 
 /-- The copy, if any, is the listed object. -/
 def CopyGood (f : File) : Prop := f.copy = none ∨ f.copy = some f.orig
@@ -220,12 +227,13 @@ theorem run_orig (f : File) (inputs : List Input) : (run {} f inputs).orig = f.o
 /-- Claim 2: when `verify` passes, every file's copy is its listed object, even if the store
 damaged copies on the way: the checksum was taken from the listed object only. -/
 theorem verify_means_copied (files : List (List Nat × List Input)) (deleting : Bool)
-    (h : verifyOk {} deleting (files.map fun p => run {} (init p.1) p.2) = true) :
-    ∀ f ∈ files.map (fun p => run {} (init p.1) p.2), f.copy = some f.orig := by
-  intro f hf
+    (h : verifyOk {} deleting ((files.map fun p => run {} (init p.1) p.2).filter (!leftOut ·)) = true) :
+    ∀ f ∈ files.map (fun p => run {} (init p.1) p.2), leftOut f = false → f.copy = some f.orig := by
+  intro f hf kept
+  have hv := List.all_eq_true.1 h f (List.mem_filter.2 ⟨hf, by simp [kept]⟩)
   obtain ⟨⟨orig, inputs⟩, _, rfl⟩ := List.mem_map.1 hf
   have hs := sum_run (init orig) (Or.inl rfl) inputs
-  have hv := List.all_eq_true.1 h _ hf
+  clear kept
   generalize run {} (init orig) inputs = g at hs hv ⊢
   revert hv
   rcases hs with hs | hs <;> simp only [hs]
@@ -239,22 +247,34 @@ theorem verify_means_copied (files : List (List Nat × List Input)) (deleting : 
       exact hc
     · intro hv; cases hv
 
-/-- Claim 2, the delete: it deletes only when every file's copy is its listed object, and
-otherwise it refuses and leaves every object in place. -/
+/-- Claim 2, the delete: it deletes only when every file's copy is its listed object, but for those
+left out, and otherwise it refuses and leaves every object in place. -/
 theorem delete_only_when_verified (files : List (List Nat × List Input)) (deleting : Bool)
     (after : List File)
     (h : deleteSource {} deleting (files.map fun p => run {} (init p.1) p.2) = some after) :
-    ∀ f ∈ files.map (fun p => run {} (init p.1) p.2), f.copy = some f.orig := by
+    ∀ f ∈ files.map (fun p => run {} (init p.1) p.2), leftOut f = false → f.copy = some f.orig := by
   unfold deleteSource at h
   split at h
   · rename_i hv
     exact verify_means_copied files deleting hv
   · cases h
 
-/-- Claim 3: after a delete every byte of every file reads, from its copy, whatever source the
-read tries first: the disk no longer needs the bucket. -/
+/-- Claim 2, what is left out: its object stays as it is in the bucket. -/
+theorem left_out_is_never_deleted (fs after : List File) (deleting : Bool)
+    (h : deleteSource {} deleting fs = some after) : ∀ f ∈ fs, leftOut f = true → f ∈ after := by
+  unfold deleteSource at h
+  split at h
+  · simp only [Option.some.injEq] at h
+    subst h
+    intro f hf out
+    exact List.mem_map.2 ⟨f, hf, by simp [out]⟩
+  · cases h
+
+/-- Claim 3: after a delete every byte of every file reads, from its copy or as the disk wrote it,
+whatever source the read tries first: the disk no longer needs the bucket. -/
 theorem after_delete_reads_everything (fs after : List File) (deleting : Bool)
-    (h : deleteSource {} deleting fs = some after) (copied : ∀ f ∈ fs, f.copy = some f.orig) :
+    (h : deleteSource {} deleting fs = some after) (long : ∀ f ∈ fs, f.over.length = f.orig.length)
+    (copied : ∀ f ∈ fs, leftOut f = false → f.copy = some f.orig) :
     ∀ g ∈ after, ∀ i < g.orig.length, ∀ c, readByte {} g i c = visible g i ∧
       (visible g i).isSome := by
   unfold deleteSource at h
@@ -263,13 +283,24 @@ theorem after_delete_reads_everything (fs after : List File) (deleting : Bool)
     subst h
     intro g hg i hi c
     obtain ⟨f, hf, rfl⟩ := List.mem_map.1 hg
-    have hc := copied f hf
-    have ho : f.orig[i]? = some f.orig[i] := List.getElem?_eq_getElem hi
-    unfold readByte visible
-    split
-    · simp
-    · simp only [hc, Option.bind_some, ho]
-      cases c <;> simp
+    cases out : leftOut f with
+    | true =>
+      simp only [out, ite_true] at hi ⊢
+      have hl : i < f.over.length := by rw [long f hf]; exact hi
+      have all := (Bool.and_eq_true _ _ ▸ out).2
+      have some_ := List.all_eq_true.1 all f.over[i] (List.getElem_mem hl)
+      obtain ⟨x, hx⟩ := Option.isSome_iff_exists.1 some_
+      have ho : f.over[i]? = some (some x) := by rw [List.getElem?_eq_getElem hl, hx]
+      simp [readByte, visible, ho]
+    | false =>
+      simp only [out, Bool.false_eq_true, ite_false] at hi ⊢
+      have hc := copied f hf out
+      have ho : f.orig[i]? = some f.orig[i] := List.getElem?_eq_getElem hi
+      unfold readByte visible
+      split
+      · simp
+      · simp only [hc, Option.bind_some, ho]
+        cases c <;> simp
   · cases h
 
 end Byeol.Import

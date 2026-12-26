@@ -1,4 +1,4 @@
-AUDIT PASSED: 5672 declarations, 2637 theorems, standard axioms only
+AUDIT PASSED: 5678 declarations, 2642 theorems, standard axioms only
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -146,6 +146,18 @@ Byeol.Controls.ID_role_by_name_lets_another_account_in
   have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
 have request := Byeol.Identity.Credential.aws 7 10 true (some (Byeol.Identity.Caller.session 2 5));
 Byeol.Identity.admit { anyAccount := true } p 7 10 request = some true ∧ Byeol.Identity.admit { } p 7 10 request = none
+
+Byeol.Controls.IM_a_partly_written_file_is_not_left_out
+  have copied := Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.copy];
+have file :=
+  Byeol.Import.run { } (Byeol.Import.init [1, 2])
+    [Byeol.Import.Input.put [9], Byeol.Import.Input.copy, Byeol.Import.Input.write 0 5];
+have whole := Byeol.Import.step { } file (Byeol.Import.Input.write 1 6);
+Byeol.Import.deleteSource { } false [copied, file] = none ∧
+  Byeol.Import.deleteSource { } false [copied, whole] =
+      some
+        [{ orig := copied.orig, bucket := none, copy := copied.copy, sum := copied.sum, over := copied.over }, whole] ∧
+    whole.bucket = some [9]
 
 Byeol.Controls.IM_copy_without_etag_passes_verify
   have fs :=
@@ -935,13 +947,14 @@ Byeol.Theorems.if_version_refuses_after_change
 Byeol.Theorems.import_after_delete_reads_everything
   ∀ (fs after : List Byeol.Import.File) (deleting : Bool),
   Byeol.Import.deleteSource { } deleting fs = some after →
-    (∀ (f : Byeol.Import.File), f ∈ fs → f.copy = some f.orig) →
-      ∀ (g : Byeol.Import.File),
-        g ∈ after →
-          ∀ (i : Nat),
-            i < g.orig.length →
-              ∀ (c : Bool),
-                Byeol.Import.readByte { } g i c = Byeol.Import.visible g i ∧ (Byeol.Import.visible g i).isSome = true
+    (∀ (f : Byeol.Import.File), f ∈ fs → f.over.length = f.orig.length) →
+      (∀ (f : Byeol.Import.File), f ∈ fs → Byeol.Import.leftOut f = false → f.copy = some f.orig) →
+        ∀ (g : Byeol.Import.File),
+          g ∈ after →
+            ∀ (i : Nat),
+              i < g.orig.length →
+                ∀ (c : Bool),
+                  Byeol.Import.readByte { } g i c = Byeol.Import.visible g i ∧ (Byeol.Import.visible g i).isSome = true
 
 Byeol.Theorems.import_delete_only_when_verified
   ∀ (files : List (List Nat × List Byeol.Import.Input)) (deleting : Bool) (after : List Byeol.Import.File),
@@ -949,13 +962,19 @@ Byeol.Theorems.import_delete_only_when_verified
         (List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files) =
       some after →
     ∀ (f : Byeol.Import.File),
-      f ∈ List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files → f.copy = some f.orig
+      f ∈ List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files →
+        Byeol.Import.leftOut f = false → f.copy = some f.orig
 
 Byeol.Theorems.import_failed_listing_can_be_retried
   ∀ (exclude bucket : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try)),
   (Byeol.Listing.create exclude bucket (Byeol.Listing.creates exclude Byeol.Listing.new tries)
         Byeol.Listing.Try.goesThrough).snd =
     true
+
+Byeol.Theorems.import_left_out_is_never_deleted
+  ∀ (fs after : List Byeol.Import.File) (deleting : Bool),
+  Byeol.Import.deleteSource { } deleting fs = some after →
+    ∀ (f : Byeol.Import.File), f ∈ fs → Byeol.Import.leftOut f = true → f ∈ after
 
 Byeol.Theorems.import_read_never_mixes
   ∀ (orig : List Nat) (inputs : List Byeol.Import.Input),

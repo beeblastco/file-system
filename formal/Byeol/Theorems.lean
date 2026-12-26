@@ -569,21 +569,30 @@ theorem import_read_never_mixes (orig : List Nat) (inputs : List Import.Input)
   Import.read_is_original_or_written orig inputs nd places r h
 
 /-- The delete of an import's bucket objects goes ahead only when every file's copy is its
-listed object, even after damage to copies. `Controls.IM_verify_without_checksum_*`,
-`Controls.IM_copy_without_etag_passes_verify`. -/
+listed object, even after damage to copies, but for files left out: never copied, and written over
+whole. `Controls.IM_verify_without_checksum_*`, `Controls.IM_copy_without_etag_passes_verify`. -/
 theorem import_delete_only_when_verified (files : List (List Nat × List Import.Input))
     (deleting : Bool) (after : List Import.File)
     (h : Import.deleteSource {} deleting (files.map fun p => Import.run {} (Import.init p.1) p.2) = some after) :
-    ∀ f ∈ files.map (fun p => Import.run {} (Import.init p.1) p.2), f.copy = some f.orig :=
+    ∀ f ∈ files.map (fun p => Import.run {} (Import.init p.1) p.2), Import.leftOut f = false →
+      f.copy = some f.orig :=
   Import.delete_only_when_verified files deleting after h
 
-/-- After that delete every byte of every file still reads, from its copy. -/
+/-- That delete leaves the object of a file that was left out as it is.
+`Controls.IM_a_partly_written_file_is_not_left_out`. -/
+theorem import_left_out_is_never_deleted (fs after : List Import.File) (deleting : Bool)
+    (h : Import.deleteSource {} deleting fs = some after) :
+    ∀ f ∈ fs, Import.leftOut f = true → f ∈ after :=
+  Import.left_out_is_never_deleted fs after deleting h
+
+/-- After that delete every byte of every file still reads, from its copy or as the disk wrote it. -/
 theorem import_after_delete_reads_everything (fs after : List Import.File) (deleting : Bool)
     (h : Import.deleteSource {} deleting fs = some after)
-    (copied : ∀ f ∈ fs, f.copy = some f.orig) :
+    (long : ∀ f ∈ fs, f.over.length = f.orig.length)
+    (copied : ∀ f ∈ fs, Import.leftOut f = false → f.copy = some f.orig) :
     ∀ g ∈ after, ∀ i < g.orig.length, ∀ c, Import.readByte {} g i c = Import.visible g i ∧
       (Import.visible g i).isSome = true :=
-  Import.after_delete_reads_everything fs after deleting h copied
+  Import.after_delete_reads_everything fs after deleting h long copied
 
 /-! ## Extended attributes (`Xattr.lean`) -/
 

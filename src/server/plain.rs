@@ -2942,7 +2942,7 @@ fn skipped_entry((key, reason): (String, String)) -> Skipped {
 }
 
 /// The files that read bucket bytes, by the key of the object they read them from.
-fn sources(table: &Table) -> HashMap<String, Vec<Ino>> {
+pub(super) fn sources(table: &Table) -> HashMap<String, Vec<Ino>> {
     let mut found: HashMap<String, Vec<Ino>> = HashMap::new();
     for ino in table.inodes.keys() {
         if let Some(source) = source_of(table, *ino) {

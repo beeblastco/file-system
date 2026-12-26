@@ -746,6 +746,17 @@ theorem IM_copy_without_etag_passes_verify :
     (Import.deleteSource {} false fs).isSome = true ∧ fs.map (·.copy) = [some [9]] := by
   decide
 
+/-- An object that changed before its copy refuses the delete while one byte of the file is still
+read from it. Written over whole it is left out: the delete goes, and leaves that object. -/
+theorem IM_a_partly_written_file_is_not_left_out :
+    let copied := Import.run {} (Import.init [1]) [.copy]
+    let file := Import.run {} (Import.init [1, 2]) [.put [9], .copy, .write 0 5]
+    let whole := Import.step {} file (.write 1 6)
+    Import.deleteSource {} false [copied, file] = none ∧
+      Import.deleteSource {} false [copied, whole] = some [{ copied with bucket := none }, whole] ∧
+      whole.bucket = some [9] := by
+  decide
+
 /-! ### Extended attributes -/
 
 /-- A commit that keeps the ops before the one refused: what the server answers then differs

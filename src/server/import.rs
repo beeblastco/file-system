@@ -26,6 +26,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 const CHANGED: &str = "changed or removed in the bucket before it was copied";
+const LEFT_OUT: &str =
+    "changed or removed in the bucket before it was copied, and no file of the disk reads it now";
 const COPIES_AT_ONCE: usize = 8;
 /// Bytes of parts one copy holds in memory at most, unless one part is larger.
 const COPY_BUFFER_BYTES: u64 = 64 << 20;
@@ -64,7 +66,8 @@ pub struct Listed {
 }
 
 /// What `verify` found: every file of the listing whose copy, checksum and bucket object agree
-/// is `matched`. `mismatched` lists at most `MAX_LISTED`, its count is whole.
+/// is `matched`. `mismatched` lists at most `MAX_LISTED`, its count is whole, as for `left_out`: the
+/// files that were never copied, which nothing here speaks for.
 #[derive(Serialize)]
 pub struct Report {
     pub verified: bool,
@@ -73,6 +76,8 @@ pub struct Report {
     pub matched: u64,
     pub mismatched: Vec<Skipped>,
     pub mismatched_count: usize,
+    pub left_out: Vec<Skipped>,
+    pub left_out_count: usize,
 }
 
 /// What a disk's status says about its import. `state` is `listing` until the create listed
@@ -95,6 +100,9 @@ pub struct Status {
     pub bytes_done: u64,
     pub errors: Vec<Skipped>,
     pub error_count: usize,
+    /// Files that cannot be copied and that no file of the disk reads any more.
+    pub left_out: Vec<Skipped>,
+    pub left_out_count: usize,
     pub not_imported: Vec<Skipped>,
     pub not_imported_count: usize,
     #[serde(flatten)]
@@ -106,7 +114,8 @@ pub struct Status {
 }
 
 /// What the copier knows: the listing once loaded, the copies with a checksum by copy name
-/// (`summed` once those of earlier runs are in), and the files it cannot copy, by key.
+/// (`summed` once those of earlier runs are in), and the files it cannot copy, by key, with those
+/// among them that no file of the disk read in the latest pass.
 #[derive(Default)]
 struct Progress {
     listing: Option<Arc<Vec<Listed>>>,
@@ -114,11 +123,13 @@ struct Progress {
     done: HashSet<String>,
     done_bytes: u64,
     failed: BTreeMap<String, String>,
+    left_out: Vec<Listed>,
 }
 
 /// The import as kept in the store. `committing` is set before the first commit of the listing,
 /// `listed` once the create committed all of it;
-/// `deleting` once `delete_source` started, and `source_deleted` counts what it deleted.
+/// `deleting` once `delete_source` started, and `source_deleted` counts what it deleted. `left_out` are
+/// the files it is complete without.
 #[derive(Clone, Deserialize, Serialize)]
 struct Record {
     source: Config,
@@ -133,6 +144,8 @@ struct Record {
     source_deleted: Option<u64>,
     #[serde(default)]
     hidden: Hidden,
+    #[serde(default)]
+    left_out: Vec<Listed>,
 }
 
 /// The SHA-256 of a copy as it came from the bucket, at `import/sum/<copy name>`.
@@ -282,10 +295,20 @@ impl Import {
     pub fn status(&self) -> Status {
         let record = lock(&self.record).clone();
         let progress = lock(&self.progress);
+        let left_out = match record.complete {
+            true => &record.left_out,
+            false => &progress.left_out,
+        };
         let (files_done, bytes_done) = match record.complete {
-            true => (record.files, record.bytes),
+            true => (
+                record.files - left_out.len() as u64,
+                record.bytes - left_out.iter().map(|file| file.size).sum::<u64>(),
+            ),
             false => (progress.done.len() as u64, progress.done_bytes),
         };
+        let unread: HashSet<&String> = left_out.iter().map(|file| &file.key).collect();
+        let failed = progress.failed.iter();
+        let errors: Vec<_> = failed.filter(|(key, _)| !unread.contains(key)).collect();
         let (not_imported, not_imported_count) = self.source.not_imported();
         let state = match (record.listed, record.complete) {
             (false, _) => "listing",
@@ -305,13 +328,14 @@ impl Import {
             bytes: record.bytes,
             files_done: files_done,
             bytes_done: bytes_done,
-            errors: progress
-                .failed
-                .iter()
+            error_count: errors.len(),
+            errors: errors
+                .into_iter()
                 .take(MAX_LISTED)
                 .map(|(key, why)| skipped(key, why))
                 .collect(),
-            error_count: progress.failed.len(),
+            left_out: named(left_out),
+            left_out_count: left_out.len(),
             not_imported: not_imported,
             not_imported_count: not_imported_count,
             hidden: record.hidden,
@@ -330,7 +354,7 @@ impl Import {
             return Err(Refusal::new(libc::EBUSY, "the import is not complete"));
         }
         let bucket = self.bucket()?;
-        let listing = self.listing(store.as_ref()).await.map_err(disk::storage)?;
+        let listing = self.copies(store.as_ref()).await.map_err(disk::storage)?;
         let (bucket, deleting) = (&bucket, record.deleting);
         let checks =
             futures_util::stream::iter(listing.iter().cloned())
@@ -347,6 +371,8 @@ impl Import {
             matched: (listing.len() - mismatched.len()) as u64,
             mismatched_count: mismatched.len(),
             mismatched: mismatched.into_iter().take(MAX_LISTED).collect(),
+            left_out: named(&record.left_out),
+            left_out_count: record.left_out.len(),
         };
         if report.verified {
             let mut record = record;
@@ -376,7 +402,7 @@ impl Import {
         self.save(store.as_ref(), record.clone())
             .await
             .map_err(disk::storage)?;
-        let listing = self.listing(store.as_ref()).await.map_err(disk::storage)?;
+        let listing = self.copies(store.as_ref()).await.map_err(disk::storage)?;
         let paths: Vec<object_store::Result<Path>> = listing
             .iter()
             .filter_map(|file| plain::object_path(&file.key).ok())
@@ -413,6 +439,16 @@ impl Import {
     /// its checksum are in the store.
     fn copied(&self, name: &str) -> bool {
         lock(&self.record).complete || lock(&self.progress).done.contains(name)
+    }
+
+    /// The files a complete import copied: the listing without those left out.
+    async fn copies(&self, store: &dyn ObjectStore) -> anyhow::Result<Vec<Listed>> {
+        let left_out = lock(&self.record).left_out.clone();
+        let left_out: HashSet<String> = left_out.into_iter().map(|file| file.key).collect();
+        let listing = self.listing(store).await?;
+        let copied = listing.iter().filter(|file| !left_out.contains(&file.key));
+
+        Ok(copied.cloned().collect())
     }
 
     /// The listing, from the store the first time.
@@ -493,13 +529,26 @@ impl Import {
         if let Some(why) = retry {
             anyhow::bail!("copying from the bucket: {}", bucket.scrub(why));
         }
-        let finished = {
+        let read = plain::sources(&disk.head().0);
+        let left_out: Vec<Listed> = {
             let progress = lock(&self.progress);
-            progress.failed.is_empty() && progress.done.len() == listing.len()
+            let failed = |file: &&Listed| progress.failed.contains_key(&file.key);
+            let failed = listing.iter().filter(failed);
+
+            failed
+                .filter(|file| !read.contains_key(&file.key))
+                .cloned()
+                .collect()
+        };
+        let finished = {
+            let mut progress = lock(&self.progress);
+            progress.left_out = left_out.clone();
+            progress.done.len() + left_out.len() == listing.len()
         };
         if finished && !stopped() {
             let mut record = record;
             record.complete = true;
+            record.left_out = left_out;
             self.save(store.as_ref(), record).await?;
             eprintln!(
                 "byeol: disk {}: import complete, the bucket is no longer read",
@@ -581,6 +630,7 @@ pub async fn prepare(
         deleting: false,
         source_deleted: None,
         hidden: Hidden::default(),
+        left_out: Vec::new(),
     };
 
     put_record(shared.store.as_ref(), id, &record).await
@@ -675,6 +725,12 @@ pub async fn run(disk: Arc<Disk>, store: Arc<dyn ObjectStore>) {
             _ = tokio::time::sleep(wait) => {}
         }
     }
+}
+
+fn named(left_out: &[Listed]) -> Vec<Skipped> {
+    let listed = left_out.iter().take(MAX_LISTED);
+
+    listed.map(|file| skipped(&file.key, LEFT_OUT)).collect()
 }
 
 /// Checks one file for `verify`; Err says what does not match.
