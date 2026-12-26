@@ -1,6 +1,7 @@
 //! The object store behind a deployment and the layout of a disk inside it:
 //! `disks/<disk>/{owner, revoked, access, ckpt/<seq>, seg/<first seq>, snap/<name>, children/<disk>}`.
 
+use super::line::Connector;
 use anyhow::{Context, bail};
 use futures_util::TryStreamExt;
 use object_store::aws::AmazonS3Builder;
@@ -74,11 +75,14 @@ pub fn open(
         }
         "gs" => Arc::new(
             GoogleCloudStorageBuilder::from_env()
+                .with_http_connector(Connector)
                 .with_url(bucket)
                 .build()?,
         ),
         "s3" => {
-            let builder = AmazonS3Builder::from_env().with_url(bucket);
+            let builder = AmazonS3Builder::from_env()
+                .with_http_connector(Connector)
+                .with_url(bucket);
             let builder = match sse_kms_key {
                 Some(key) => builder.with_sse_kms_encryption(key),
                 None => builder,

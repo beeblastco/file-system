@@ -26,6 +26,7 @@ use super::disk::{self, Change, Disk, FileView, Shared};
 use super::exclude::{Placed, Prefixes, is_pattern};
 use super::extent::{BUCKET, Extent, ExtentMap};
 use super::lease::LeaseTable;
+use super::line::{self, LINE, Line, Steady};
 use super::store;
 use super::table::{self, Body, LogOp, Owner, Place, PlainOp, Refusal, Source, Stored, Table};
 use crate::proto::{Ino, Kind, Op, ROOT_INO, unix_now};
@@ -67,7 +68,6 @@ use zeroize::{Zeroize, Zeroizing};
 /// The writer a listing commits as: what it brings in reflects the bucket, so no quota stops it.
 pub const BUCKET_WRITER: &str = "bucket:";
 const CONFIG_FILE: &str = "plain.json";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The region an `s3://` bucket is signed for when none is given and it names none itself.
 const DEFAULT_REGION: &str = "us-east-1";
 /// Where a `gs://` bucket is without an endpoint.
@@ -90,8 +90,6 @@ const MAX_PARTS: u64 = 10_000;
 const MAX_PART_BYTES: u64 = 5 << 30;
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MIRRORS_AT_ONCE: usize = 16;
-/// The longest one bucket request may take, its body included.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The smallest part of a multipart upload; larger files get larger parts, see `part_bytes`.
 const PART_BYTES: usize = 16 << 20;
 const PROBES_AT_ONCE: usize = 32;
@@ -175,6 +173,8 @@ pub struct Plain {
     gate: tokio::sync::Mutex<()>,
     hurry: AtomicBool,
     kick: Notify,
+    /// How the changes of the bucket are doing.
+    pub(super) line: Arc<Line>,
     listed_at: Mutex<Option<Instant>>,
     quiet: Duration,
     relist: AtomicBool,
@@ -612,12 +612,12 @@ impl Plain {
         let config: Config = serde_json::from_slice(&bytes).context("bad plain.json")?;
         check_exclude(&config.exclude, &config.exclude_patterns).map_err(refused)?;
 
-        Plain::build(shared, config, config_path(shared, id), false).map(Some)
+        Plain::build(shared, config, config_path(shared, id), Some(id)).map(Some)
     }
 
     /// The bucket an import reads from: it is only listed once and read, never mirrored to.
     pub fn import_source(shared: &Shared, config: Config) -> anyhow::Result<Plain> {
-        Plain::build(shared, config, PathBuf::new(), true)
+        Plain::build(shared, config, PathBuf::new(), None)
     }
 
     /// Leaves what `asked` excludes out of an import that has not listed its bucket yet.
@@ -1063,13 +1063,13 @@ impl Plain {
         }
     }
 
-    /// A plain disk's bucket side from its config, or with `import` an import's source. A
+    /// The bucket side of plain disk `id` from its config, or without one an import's source. A
     /// `file://` or anonymous bucket needs no credentials and opens at once.
     fn build(
         shared: &Shared,
         config: Config,
         config_path: PathBuf,
-        import: bool,
+        id: Option<&str>,
     ) -> anyhow::Result<Plain> {
         let prefixes = Arc::new(config.prefixes());
         let bucket = match config.store.starts_with("file://") || config.anonymous {
@@ -1091,6 +1091,7 @@ impl Plain {
             gate: tokio::sync::Mutex::new(()),
             hurry: AtomicBool::new(false),
             kick: Notify::new(),
+            line: Arc::new(Line::new(id.unwrap_or_default())),
             listed_at: Mutex::new(None),
             quiet: shared.plain_quiet,
             relist: AtomicBool::new(false),
@@ -1101,7 +1102,7 @@ impl Plain {
             hidden: Mutex::default(),
             unlisted: AtomicBool::new(unlisted),
             first_error: Mutex::default(),
-            import: import,
+            import: id.is_none(),
         })
     }
 
@@ -1122,6 +1123,16 @@ impl Plain {
             Ok(bucket) if bucket.rejected.load(Ordering::SeqCst) => "rejected",
             Ok(_) => "valid",
         }
+    }
+
+    /// Does one change of the bucket, noting on the line how it goes.
+    async fn sent(&self, change: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
+        let sent = LINE.scope(Arc::clone(&self.line), change).await;
+        if sent.is_ok() {
+            self.line.took();
+        }
+
+        sent
     }
 
     /// Logs each path once that cannot go between the tree and the bucket.
@@ -1385,10 +1396,13 @@ impl Plain {
             })
             .map_err(refused)?;
         }
+        if !plan.deletes.is_empty() || !plan.writes.is_empty() {
+            self.line.begins(0);
+        }
         let deletes: Vec<_> = plan
             .deletes
             .iter()
-            .map(|key| delete(disk, bucket, key, table.objects.get(key)))
+            .map(|key| self.sent(delete(disk, bucket, key, table.objects.get(key))))
             .collect();
         let deleted: Vec<anyhow::Result<()>> = futures_util::stream::iter(deletes)
             .buffered(MIRRORS_AT_ONCE)
@@ -1397,7 +1411,7 @@ impl Plain {
         let writes: Vec<_> = plan
             .writes
             .iter()
-            .map(|(key, want)| write(disk, bucket, table, key, want))
+            .map(|(key, want)| self.sent(write(disk, bucket, table, key, want)))
             .collect();
         let written: Vec<anyhow::Result<()>> = futures_util::stream::iter(writes)
             .buffered(MIRRORS_AT_ONCE)
@@ -1430,6 +1444,7 @@ impl Plain {
             go_on();
         }
         if failed > 0 {
+            self.line.failed();
             bail!("{failed} bucket changes failed, will retry");
         }
         if !outcomes.is_empty() {
@@ -1710,6 +1725,9 @@ pub async fn run(disk: Arc<Disk>) {
         let wait = match plain.bucket() {
             Err("missing") if first => MAX_BACKOFF,
             Err(why) => {
+                if plain.backlog() > 0 {
+                    plain.line.failed();
+                }
                 if paused != Some(why) {
                     eprintln!(
                         "file-system: disk {}: bucket uploads are paused: credentials are {why}",
@@ -3552,13 +3570,9 @@ struct NoRedirects {
 
 impl HttpConnector for NoRedirects {
     fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = line::client()
             .redirect(reqwest::redirect::Policy::none())
-            .https_only(!self.http)
-            .http1_only()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent(concat!("file-system/", env!("CARGO_PKG_VERSION")));
+            .https_only(!self.http);
         if !self.private {
             builder = builder.dns_resolver(Arc::new(PublicOnly));
         }
@@ -3570,8 +3584,8 @@ impl HttpConnector for NoRedirects {
             })?;
 
         let client = match self.private {
-            true => HttpClient::new(client),
-            false => HttpClient::new(PublicHosts(client)),
+            true => HttpClient::new(Steady(client)),
+            false => HttpClient::new(PublicHosts(Steady(client))),
         };
 
         Ok(HttpClient::new(Conditional {
@@ -3641,7 +3655,7 @@ impl HttpService for Conditional {
 /// A client that sends nothing to a private address its URL gives as an IP: those skip the
 /// resolver. It looks at the URL of each request, whatever that was put together from.
 #[derive(Debug)]
-struct PublicHosts(reqwest::Client);
+struct PublicHosts(Steady);
 
 #[async_trait::async_trait]
 impl HttpService for PublicHosts {

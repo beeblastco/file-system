@@ -16,6 +16,7 @@ mod grep;
 mod identity;
 mod import;
 mod lease;
+mod line;
 mod locks;
 mod metrics;
 mod orphans;
@@ -408,6 +409,7 @@ impl Server {
                 counters: &disk.counters,
                 upload_backlog_records: status.head_seq.saturating_sub(status.uploaded_seq),
                 plain_backlog_bytes: disk.plain.as_ref().map(|plain| plain.backlog()),
+                store_behind_secs: status.store_behind_secs,
             })
             .collect();
         let server = metrics::ServerSample {

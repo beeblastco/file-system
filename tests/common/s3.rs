@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,9 +24,14 @@ struct State {
     objects: BTreeMap<String, Vec<u8>>,
     requests: Vec<Recorded>,
     delay: Duration,
+    /// How many bytes of requests it takes in a second.
+    rate: Option<usize>,
+    /// It takes no more of a body after this many bytes, and no body at all when it has more already.
+    halt: Option<usize>,
     meddler: Option<Meddler>,
     parts: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
     refuses_conditions: bool,
+    refuses_puts: bool,
     denies: Denies,
     scope: Option<Scope>,
     sealed: BTreeSet<String>,
@@ -115,6 +121,20 @@ impl FakeS3 {
         self.state.lock().unwrap().delay = delay;
     }
 
+    /// From now on the line to the endpoint takes `rate` bytes in a second, over each connection.
+    pub fn throttle(&self, rate: usize) {
+        self.state.lock().unwrap().rate = Some(rate);
+    }
+
+    /// From now on the endpoint stops reading a request's body after `bytes`, until `go_on`.
+    pub fn stand_still(&self, bytes: usize) {
+        self.state.lock().unwrap().halt = Some(bytes);
+    }
+
+    pub fn go_on(&self) {
+        self.state.lock().unwrap().halt = None;
+    }
+
     /// Another tool puts `body` at `key` just before the next write to it by `method`: a PUT or a copy, a
     /// DELETE, or the POST that ends an upload in parts.
     pub fn meddle(&self, method: &'static str, key: &str, body: &[u8]) {
@@ -130,12 +150,18 @@ impl FakeS3 {
         self.state.lock().unwrap().refuses_conditions = true;
     }
 
+    /// Whether the endpoint answers every PUT with 503 once it has its body.
+    pub fn refuse_puts(&self, refuse: bool) {
+        self.state.lock().unwrap().refuses_puts = refuse;
+    }
+
     pub fn requests(&self) -> Vec<Recorded> {
         self.state.lock().unwrap().requests.clone()
     }
 
     pub fn start() -> FakeS3 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        take_little(&listener);
         let address = listener.local_addr().unwrap().to_string();
         let state = Arc::new(Mutex::new(State::default()));
         let shared = Arc::clone(&state);
@@ -151,6 +177,20 @@ impl FakeS3 {
             state: state,
         }
     }
+}
+
+/// Has the kernel hold little of what the endpoint has not read yet, so that a sender notices when it reads
+/// slowly.
+fn take_little(listener: &TcpListener) {
+    let bytes: libc::c_int = 128 << 10;
+    let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let at = std::ptr::from_ref(&bytes).cast();
+    // SAFETY: `at` points at an int that outlives the call, and `size` is its size.
+    let set = unsafe {
+        let (level, name) = (libc::SOL_SOCKET, libc::SO_RCVBUF);
+        libc::setsockopt(listener.as_raw_fd(), level, name, at, size)
+    };
+    assert_eq!(set, 0);
 }
 
 fn serve(stream: TcpStream, state: &Mutex<State>) {
@@ -181,7 +221,18 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             .get("content-length")
             .map_or(0, |length| length.parse().unwrap());
         let mut body = vec![0u8; length];
-        reader.read_exact(&mut body).unwrap();
+        for (at, piece) in body.chunks_mut(32 << 10).enumerate() {
+            while matches!(state.lock().unwrap().halt, Some(bytes) if at * (32 << 10) >= bytes) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let rate = state.lock().unwrap().rate;
+            if reader.read_exact(piece).is_err() {
+                return;
+            }
+            if let Some(rate) = rate {
+                std::thread::sleep(Duration::from_secs_f64(piece.len() as f64 / rate as f64));
+            }
+        }
         let url = url::Url::parse(&format!("http://fake{target}")).unwrap();
         let path = url.path().trim_start_matches('/');
         let key = path.split_once('/').map_or("", |(_, key)| key).to_string();
@@ -255,6 +306,9 @@ fn answer(
     let comes = |meddler: &mut Meddler| writes && meddler.method == method && meddler.key == key;
     if let Some(meddler) = state.meddler.take_if(comes) {
         state.objects.insert(meddler.key, meddler.body);
+    }
+    if method == "PUT" && state.refuses_puts {
+        return ("503 Slow Down", Vec::new(), Vec::new());
     }
     if writes {
         let current = state.objects.get(key).map(|data| etag(data));

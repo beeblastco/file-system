@@ -38,6 +38,8 @@ pub struct DiskSample<'a> {
     pub upload_backlog_records: u64,
     /// For a plain disk, bytes its bucket does not have yet.
     pub plain_backlog_bytes: Option<u64>,
+    /// For how long the store or bucket has taken nothing that waits for it.
+    pub store_behind_secs: u64,
 }
 
 /// The server-wide numbers for a scrape.
@@ -95,7 +97,7 @@ pub fn render(server: &ServerSample, disks: &[DiskSample]) -> String {
         "Free space in the data dir.",
         server.data_dir_free_bytes,
     );
-    let per_disk: [Series; 7] = [
+    let per_disk: [Series; 8] = [
         (
             "file_system_disk_bytes",
             "gauge",
@@ -137,6 +139,12 @@ pub fn render(server: &ServerSample, disks: &[DiskSample]) -> String {
             "gauge",
             "Bytes a plain disk's bucket does not have yet.",
             |d| d.plain_backlog_bytes,
+        ),
+        (
+            "file_system_disk_store_behind_seconds",
+            "gauge",
+            "Seconds the store or bucket has taken nothing that waits for it, 0 when nothing waits.",
+            |d| Some(d.store_behind_secs),
         ),
     ];
     for (name, kind, help, value) in per_disk {

@@ -20,6 +20,7 @@ use super::each::Room;
 use super::exclude::{Placed, below};
 use super::extent::{BUCKET, Extent, ExtentMap, Piece};
 use super::lease::{Join, LeaseTable, Resume, Settling};
+use super::line::{self, LINE, Line};
 use super::locks::{Denied, Held, Locks};
 use super::orphans::Orphans;
 use super::plain::{self, Plain};
@@ -64,7 +65,6 @@ const ANSWER_ENTRIES: usize = 50_000;
 const FREE_SPACE_EVERY: Duration = Duration::from_secs(1);
 /// How long the `pause-segment` test hook holds an upload before its put, to let another server act.
 const FAULT_PAUSE: Duration = Duration::from_secs(3);
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a change of a record in the store is tried while other servers write it.
 pub const RECORD_TRIES: usize = 5;
 const FORMAT: u32 = 11;
@@ -85,7 +85,9 @@ const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const LISTING: &str = "the disk is still listing its bucket";
 /// How often an API write that waits for a recalled delegation asks again, at the latest.
 const RECALL_POLL: Duration = Duration::from_millis(50);
-const ROLL_BYTES: u64 = 64 << 20;
+/// A log file is closed at this size. Its upload starts from the beginning when the connection breaks,
+/// and the commits in it count as stored together.
+const ROLL_BYTES: u64 = 16 << 20;
 /// How far ahead of its records the active log is zeroed. A commit then overwrites zeros: an
 /// fdatasync of it flushes the data alone, where one that grows the file also commits the size.
 const ZERO_AHEAD: u64 = 256 << 10;
@@ -178,6 +180,8 @@ pub struct Disk {
     /// True once the store has all that was acknowledged before `Ack::Store` took force. Held while the
     /// rule changes.
     all_stored: tokio::sync::Mutex<bool>,
+    /// How the uploads to the store are doing. A plain disk's own store is in the data dir.
+    line: Arc<Line>,
     pub birth: Birth,
     shared: Arc<Shared>,
     state: Mutex<State>,
@@ -432,6 +436,8 @@ pub struct Status {
     pub head_seq: u64,
     pub uploaded_seq: u64,
     pub in_store: bool,
+    /// For how long the store, or the bucket of a plain disk, has taken nothing that waits for it.
+    pub store_behind_secs: u64,
     pub gc_horizon: u64,
     pub inodes: usize,
     /// The sum of the file sizes.
@@ -1095,9 +1101,10 @@ impl Disk {
         if let Some(plain) = &self.plain {
             plain.hurry();
         }
-        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        let began = Instant::now();
         while !self.status().in_store || self.plain_pending() > 0 {
-            if Instant::now() > deadline || self.lock().fenced.is_some() {
+            let patient = self.lines().map(|line| line.patient_until(began)).max();
+            if patient < Some(Instant::now()) || self.lock().fenced.is_some() {
                 return Err(Refusal::new(
                     libc::EAGAIN,
                     "the store did not take everything in time",
@@ -1824,6 +1831,7 @@ impl Disk {
             revoking: tokio::sync::Mutex::new(()),
             access: watch::Sender::new(Arc::new(access)),
             all_stored: tokio::sync::Mutex::new(false),
+            line: Arc::new(Line::new(id)),
             birth: birth,
             shared: shared.clone(),
             sync: Mutex::new(SyncState {
@@ -2748,6 +2756,12 @@ impl Disk {
                 in_store: state.unpublished.is_none()
                     && state.lifecycle.is_empty()
                     && uploaded_seq == state.head.seq,
+                store_behind_secs: self
+                    .lines()
+                    .map(Line::behind)
+                    .max()
+                    .unwrap_or_default()
+                    .as_secs(),
                 gc_horizon: state.gc_horizon,
                 inodes: state.head.table.inodes.len(),
                 bytes: state.usage.bytes,
@@ -3253,6 +3267,13 @@ impl Disk {
         }
     }
 
+    /// How the uploads to the store and, for a plain disk, to its bucket are doing.
+    fn lines(&self) -> impl Iterator<Item = &Line> {
+        let bucket = self.plain.as_ref().map(|plain| plain.line.as_ref());
+
+        [Some(self.line.as_ref()), bucket].into_iter().flatten()
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -3503,13 +3524,18 @@ impl Disk {
                 );
             }
             if let Some(seed) = seed {
+                self.line.begins(0);
                 match self.publish(&seed).await {
-                    Ok(Some(true)) => self.lock().unpublished = None,
+                    Ok(Some(true)) => {
+                        self.line.took();
+                        self.lock().unpublished = None;
+                    }
                     Ok(Some(false)) => {
                         let _ = block_in_place(|| set_seed_aside(&self.shared, &self.id));
                         return self.fence(taken_over());
                     }
                     outcome => {
+                        self.line.failed();
                         if let Err(error) = outcome {
                             eprintln!(
                                 "file-system: disk {}: could not put the new disk in the store, will retry: {error:#}",
@@ -3545,8 +3571,11 @@ impl Disk {
                 let Some((obj, file, point)) = next else {
                     break;
                 };
+                self.line
+                    .begins(file.metadata().map_or(0, |held| held.len()));
                 match self.upload(obj, file).await {
                     Ok(true) => {
+                        self.line.took();
                         self.lock().sealed.pop_front();
                         self.mark_stored(point.seq);
                         self.uploaded.send_replace(point.seq);
@@ -3556,6 +3585,7 @@ impl Disk {
                     }
                     Ok(false) => return self.fence(taken_over()),
                     Err(error) => {
+                        self.line.failed();
                         if matches!(self.still_owner().await, Ok(false)) {
                             return self.fence(taken_over());
                         }
@@ -3569,12 +3599,14 @@ impl Disk {
                 }
             }
             if let Err(error) = self.settle_lifecycle().await {
+                self.line.failed();
                 eprintln!(
                     "file-system: disk {}: snapshot objects are behind, will retry: {error:#}",
                     self.id
                 );
                 continue;
             }
+            self.line.took();
             let due = since_checkpoint >= CHECKPOINT_SEGMENTS
                 || last_checkpoint.elapsed() >= self.shared.checkpoint_every;
             let Some(point) = uploaded_point.take_if(|_| due) else {
@@ -3817,10 +3849,8 @@ impl Disk {
         };
         if !linked {
             let bytes = bytes::Bytes::from(tokio::fs::read(&path).await?);
-            match store
-                .put_opts(&target, bytes.clone().into(), PutMode::Create.into())
-                .await
-            {
+            let sent = store.put_opts(&target, bytes.clone().into(), PutMode::Create.into());
+            match LINE.scope(Arc::clone(&self.line), sent).await {
                 Ok(_) => {}
                 Err(object_store::Error::AlreadyExists { .. }) => {
                     let found = store.get(&target).await?;
@@ -3910,11 +3940,11 @@ impl Disk {
 
     /// Blocks until commit `seq` is in a segment in the store, for a disk with `Ack::Store`.
     /// The uploader puts what the log holds at once, so one put answers every commit that
-    /// queued behind it. Fails when the disk stops taking commits or the store takes longer
-    /// than `FLUSH_TIMEOUT`; the commit then still goes to the store later.
+    /// queued behind it. Fails when the disk stops taking commits, or when no upload gets on for
+    /// `line::stall`; the commit then still goes to the store later.
     fn wait_stored(&self, seq: u64) -> Result<(), Refusal> {
         self.flush_kick.notify_one();
-        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        let began = Instant::now();
         loop {
             {
                 let state = self.lock();
@@ -3933,11 +3963,13 @@ impl Disk {
                 return Ok(());
             }
             let now = Instant::now();
+            let deadline = self.line.patient_until(began);
             if now >= deadline {
-                return Err(Refusal::new(
-                    libc::EIO,
-                    "the store did not take the commit in time",
-                ));
+                let message = format!(
+                    "the store has taken nothing for {} s: the commit is in the data dir alone",
+                    line::stall().as_secs()
+                );
+                return Err(Refusal::new(libc::EIO, &message));
             }
             let wait = (deadline - now).min(Duration::from_millis(100));
             drop(self.synced.wait_timeout(sync, wait));
