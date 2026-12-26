@@ -1,4 +1,4 @@
-//! `byeol session`: every state a sandbox's mount can be in times every command, against the
+//! `file-system session`: every state a sandbox's mount can be in times every command, against the
 //! real server through a proxy that can be cut, and the races between commands. The table in
 //! `every_state_times_every_command` is the one in docs/session.md.
 //! Needs /dev/fuse, curl, and fusermount3 when not run as root.
@@ -24,7 +24,7 @@ const RETRY: i32 = 5;
 const NEEDS_ROOT: i32 = 6;
 const FAILED: i32 = 7;
 fn far() -> u64 {
-    byeol::proto::unix_now() + 3600
+    file_system::proto::unix_now() + 3600
 }
 
 /// Forwards TCP to the server until it is cut, and again once it is joined.
@@ -107,7 +107,7 @@ impl<'a> Sandbox<'a> {
     }
 
     fn folder(&self) -> PathBuf {
-        self.dir.path().join(".work space.byeol")
+        self.dir.path().join(".work space.file-system")
     }
 
     /// Runs a session command on the mount point: its exit code and its JSON.
@@ -126,11 +126,11 @@ impl<'a> Sandbox<'a> {
     }
 
     fn command(&self, command: &str, sub: &str, extra: &[&str]) -> Command {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut run = Command::new(env!("CARGO_BIN_EXE_file-system"));
         run.args(["session", command, "--json", "--timeout", "2.5"]);
         if command == "up" {
             run.args(["--server", &self.proxy.address]);
-            run.env("BYEOL_TOKEN", self.server.token_for(sub, far()));
+            run.env("FILE_SYSTEM_TOKEN", self.server.token_for(sub, far()));
         }
         run.args(extra).arg(self.point());
 
@@ -744,7 +744,7 @@ fn what_may_come_back_is_not_given_up() {
     let file = hold("expired.txt");
     fs::write(
         sandbox.folder().join("token"),
-        server.token_for("one", byeol::proto::unix_now() - 1),
+        server.token_for("one", file_system::proto::unix_now() - 1),
     )
     .unwrap();
     sandbox.proxy.join();
@@ -826,15 +826,15 @@ fn an_idle_mount_of_a_disk_made_again_ends() {
     sandbox.up();
     fs::write(sandbox.point().join("a"), "old").unwrap();
     assert_eq!(sandbox.run("flush", &["--timeout", "20"]).0, DONE);
-    let byeol = |args: &[&str]| {
-        let run = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let file_system = |args: &[&str]| {
+        let run = Command::new(env!("CARGO_BIN_EXE_file-system"))
             .args(args)
             .output();
         run.unwrap()
     };
     let file = sandbox.point().join("a");
     let file = file.to_str().unwrap();
-    let version = String::from_utf8(byeol(&["file-version", file]).stdout).unwrap();
+    let version = String::from_utf8(file_system(&["file-version", file]).stdout).unwrap();
     let readers = [&[][..], &["--connections", "3"]]
         .map(|extra| support::Mount::start(&server.mounts, &server.read_token(), extra).unwrap());
     for reader in &readers {
@@ -861,7 +861,7 @@ fn an_idle_mount_of_a_disk_made_again_ends() {
     let next = sandbox.point().join("next");
     fs::write(&next, "stale edit").unwrap();
     let next = next.to_str().unwrap();
-    let edit = byeol(&["replace", "--if-version", version.trim(), next, file]);
+    let edit = file_system(&["replace", "--if-version", version.trim(), next, file]);
     assert!(!edit.status.success(), "{edit:?}");
     assert_eq!(fs::read(file).unwrap(), b"new");
 }
@@ -911,7 +911,7 @@ fn stop_users_spares_the_mount_itself() {
     let sandbox = Sandbox::new(&server);
     let mut up = sandbox.command("up", "one", &["--timeout", "20"]);
     assert!(
-        up.env("BYEOL_FAULT", "hang-syncfs")
+        up.env("FILE_SYSTEM_FAULT", "hang-syncfs")
             .status()
             .unwrap()
             .success()
@@ -1041,10 +1041,10 @@ fn a_clear_that_stopped_half_way_is_finished() {
     let server = Server::start(false);
     let sandbox = bring("restarted", &server, "saved.txt");
     assert_eq!(sandbox.run("down", &[]).0, DONE);
-    let left = sandbox.dir.path().join(".work space.byeol-gone");
+    let left = sandbox.dir.path().join(".work space.file-system-gone");
     fs::rename(sandbox.folder(), &left).unwrap();
     fs::remove_dir(sandbox.point()).unwrap();
-    let mut all = Command::new(env!("CARGO_BIN_EXE_byeol"));
+    let mut all = Command::new(env!("CARGO_BIN_EXE_file-system"));
     all.args(["session", "status", "--json", "--timeout", "5", "--all"]);
     let output = all.arg(sandbox.dir.path()).output().unwrap();
     let found = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1053,12 +1053,12 @@ fn a_clear_that_stopped_half_way_is_finished() {
     assert!(!left.exists() && !sandbox.folder().exists());
 }
 
-/// `--all` leaves a mount alone that `byeol session` did not start, names it, and counts it only
-/// below the root. A bind mount of one of ours counts nowhere: ours answers for it.
+/// `--all` leaves a mount alone that `file-system session` did not start, names it, and counts it
+/// only below the root. A bind mount of one of ours counts nowhere: ours answers for it.
 #[test]
 fn all_leaves_other_mounts_alone() {
     // See `clear_leaves_nothing_behind`.
-    if no_fuse() || std::env::var_os("BYEOL_TEST_ALONE").is_none() {
+    if no_fuse() || std::env::var_os("FILE_SYSTEM_TEST_ALONE").is_none() {
         return;
     }
     let server = Server::start(false);
@@ -1066,11 +1066,11 @@ fn all_leaves_other_mounts_alone() {
     sandbox.up();
     let by_hand = other.dir.path().join("by hand");
     fs::create_dir(&by_hand).unwrap();
-    let mut mount = Command::new(env!("CARGO_BIN_EXE_byeol"));
+    let mut mount = Command::new(env!("CARGO_BIN_EXE_file-system"));
     mount.args(["mount", "--server", &other.proxy.address, "--cache-dir"]);
     mount.arg(other.dir.path().join("cache")).arg(&by_hand);
     let token = server.token_for("two", far());
-    let mut mount = mount.env("BYEOL_TOKEN", token).spawn().unwrap();
+    let mut mount = mount.env("FILE_SYSTEM_TOKEN", token).spawn().unwrap();
     let mounted = |point: &Path| {
         let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
         let point = point.to_str().unwrap().replace(' ', "\\040");
@@ -1079,7 +1079,7 @@ fn all_leaves_other_mounts_alone() {
     };
     wait("the mount by hand", || mounted(&by_hand));
     let all = |command: &str, root: &Path| {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut run = Command::new(env!("CARGO_BIN_EXE_file-system"));
         run.args(["session", command, "--json", "--timeout", "5", "--all"]);
         let output = run.arg(root).output().unwrap();
         let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1131,14 +1131,14 @@ fn all_leaves_other_mounts_alone() {
 #[test]
 fn all_finds_every_mount_and_is_not_stopped_by_a_closed_folder() {
     // See `clear_leaves_nothing_behind`: it keeps other tests' commands from their mounts.
-    if no_fuse() || std::env::var_os("BYEOL_TEST_ALONE").is_none() {
+    if no_fuse() || std::env::var_os("FILE_SYSTEM_TEST_ALONE").is_none() {
         return;
     }
     let server = Server::start(false);
     let (outside, inside) = (Sandbox::new(&server), bring("restarted", &server, "a"));
     outside.up();
     let all = |root: &Path| {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut run = Command::new(env!("CARGO_BIN_EXE_file-system"));
         run.args(["session", "status", "--json", "--timeout", "5", "--all"]);
         let output = run.arg(root).output().unwrap();
         let answer: Value =
@@ -1271,7 +1271,7 @@ fn exec_makes_no_folder() {
     let server = Server::start(false);
     let sandbox = Sandbox::new(&server);
     let exec = || {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut run = Command::new(env!("CARGO_BIN_EXE_file-system"));
         run.args(["session", "exec"]).arg(sandbox.point());
         run.args(["--", "true"])
             .stderr(Stdio::null())
@@ -1309,7 +1309,7 @@ fn a_mount_killed_in_its_own_sync_is_gone() {
     let sandbox = Sandbox::new(&server);
     let mut up = sandbox.command("up", "one", &["--timeout", "20"]);
     assert!(
-        up.env("BYEOL_FAULT", "hang-opendir")
+        up.env("FILE_SYSTEM_FAULT", "hang-opendir")
             .status()
             .unwrap()
             .success()
@@ -1423,14 +1423,14 @@ fn a_loss_is_told_until_someone_read_it() {
 fn clear_leaves_nothing_behind() {
     // `--all` ends every mount of this user on the machine, other tests' and yours too: only
     // where nothing else runs, with `--test-threads 1`.
-    if no_fuse() || std::env::var_os("BYEOL_TEST_ALONE").is_none() {
+    if no_fuse() || std::env::var_os("FILE_SYSTEM_TEST_ALONE").is_none() {
         return;
     }
     let server = Server::start(false);
     let sandbox = bring("restarted", &server, "kept.txt");
     let root = sandbox.dir.path().to_str().unwrap();
     let all = |extra: &[&str]| {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut run = Command::new(env!("CARGO_BIN_EXE_file-system"));
         run.args(["session", "down", "--json", "--timeout", "5", "--clear"]);
         let output = run.args(extra).args(["--all", root]).output().unwrap();
         let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
@@ -1452,10 +1452,10 @@ fn clear_leaves_nothing_behind() {
     let mut up = sandbox.command("up", "one", &["--timeout", "20"]);
     let args: Vec<_> = up.get_args().map(|arg| arg.to_owned()).collect();
     let token = server.token_for("one", far());
-    up = Command::new(env!("CARGO_BIN_EXE_byeol"));
+    up = Command::new(env!("CARGO_BIN_EXE_file-system"));
     up.args(&args[..args.len() - 1]).arg(&deep);
     assert!(
-        up.env("BYEOL_TOKEN", token)
+        up.env("FILE_SYSTEM_TOKEN", token)
             .output()
             .unwrap()
             .status
@@ -1566,11 +1566,11 @@ fn the_socket_is_found_from_anywhere() {
     let sandbox = Sandbox::new(&server);
     let deep = sandbox.dir.path().join("a".repeat(120)).join("ws");
     let run = |command: &str, tmp: &str| {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut run = Command::new(env!("CARGO_BIN_EXE_file-system"));
         run.args(["session", command, "--json", "--timeout", "10"]);
         if command == "up" {
             run.args(["--server", &server.mounts]);
-            run.env("BYEOL_TOKEN", server.token_for("one", far()));
+            run.env("FILE_SYSTEM_TOKEN", server.token_for("one", far()));
         }
         let output = run
             .arg(&deep)
@@ -1585,7 +1585,7 @@ fn the_socket_is_found_from_anywhere() {
         )
     };
     assert_eq!(run("up", "/tmp").0, DONE);
-    let plain = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let plain = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .arg("status")
         .arg(&deep)
         .env("TMPDIR", "/nowhere")
@@ -1604,18 +1604,18 @@ fn what_the_caller_must_do_is_said() {
     }
     let server = Server::start(false);
     let up = |point: &str| {
-        Command::new(env!("CARGO_BIN_EXE_byeol"))
+        Command::new(env!("CARGO_BIN_EXE_file-system"))
             .args(["session", "up", "--json", "--server", &server.mounts, point])
-            .env("BYEOL_TOKEN", server.token_for("one", far()))
+            .env("FILE_SYSTEM_TOKEN", server.token_for("one", far()))
             .output()
             .unwrap()
     };
-    let refused = up("/byeol-nowhere/ws");
+    let refused = up("/file-system-nowhere/ws");
     let answer: Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(refused.status.code(), Some(NEEDS_ROOT), "{answer}");
     assert_eq!(
         answer["needs_root"],
-        serde_json::json!(["/byeol-nowhere/ws", "/byeol-nowhere"])
+        serde_json::json!(["/file-system-nowhere/ws", "/file-system-nowhere"])
     );
 }
 
@@ -1630,16 +1630,16 @@ fn exec_never_runs_on_the_bare_folder() {
     let sandbox = Sandbox::new(&server);
     fs::create_dir(sandbox.point()).unwrap();
     let exec = |script: &str| {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut run = Command::new(env!("CARGO_BIN_EXE_file-system"));
         run.args(["session", "exec"]).arg(sandbox.point());
         run.args(["--", "sh", "-c", script]);
-        run.env("BYEOL_TOKEN", "secret");
+        run.env("FILE_SYSTEM_TOKEN", "secret");
 
         run
     };
     assert_eq!(exec("echo x > file").status().unwrap().code(), Some(125));
     sandbox.up();
-    let ran = exec("echo \"$BYEOL_TOKEN\" > file; exit 41").status();
+    let ran = exec("echo \"$FILE_SYSTEM_TOKEN\" > file; exit 41").status();
     assert_eq!(ran.unwrap().code(), Some(41));
     assert_eq!(fs::read(sandbox.point().join("file")).unwrap(), b"\n");
     let mut away = exec("cd /; sleep 600").process_group(0).spawn().unwrap();

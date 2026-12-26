@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# pjdfstest on a real Byeol FUSE mount, one row per test file added to posix-results.tsv
-# (remove it before a fresh run). Fails on any failure not in known-skips.tsv.
+# pjdfstest on a real FUSE mount of the file system, one row per test file added to
+# posix-results.tsv (remove it before a fresh run). Fails on any failure not in known-skips.tsv.
 # Needs root, /dev/fuse, fusermount3, prove, curl and python3.
-# Usage: sudo tests/posix/run.sh. BYEOL: the binary (target/release/byeol).
+# Usage: sudo tests/posix/run.sh. FILE_SYSTEM: the binary (target/release/file-system).
 # PJDFSTEST_DIR: a built pjdfstest checkout; cloned and built here when missing.
 set -euo pipefail
 
@@ -11,8 +11,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 source "$here/lib.sh"
 [ "$(id -u)" = 0 ] || die "pjdfstest checks ownership and modes as other users: run it as root"
 RESULTS=$(realpath "${RESULTS:-posix-results.tsv}")
-WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/byeol-posix.XXXX")
-trap 'cd /; byeol_down; rm -rf "$WORK"' EXIT
+WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/file-system-posix.XXXX")
+trap 'cd /; file_system_down; rm -rf "$WORK"' EXIT
 
 PJDFSTEST_DIR=${PJDFSTEST_DIR:-$WORK/pjdfstest}
 if [ ! -x "$PJDFSTEST_DIR/pjdfstest" ]; then
@@ -22,7 +22,7 @@ if [ ! -x "$PJDFSTEST_DIR/pjdfstest" ]; then
 fi
 PJDFSTEST_DIR=$(realpath "$PJDFSTEST_DIR")
 
-byeol_up
+file_system_up
 mkdir "$MNT/pjdfstest"
 cd "$MNT/pjdfstest"
 for test in $(cd "$PJDFSTEST_DIR/tests" && find . -name '*.t' | sort); do

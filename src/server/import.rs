@@ -515,7 +515,7 @@ impl Import {
                 }
                 Err(Failed::Changed) => {
                     eprintln!(
-                        "byeol: disk {}: import of {} failed: {CHANGED}",
+                        "file-system: disk {}: import of {} failed: {CHANGED}",
                         self.disk, file.key
                     );
                     progress
@@ -551,7 +551,7 @@ impl Import {
             record.left_out = left_out;
             self.save(store.as_ref(), record).await?;
             eprintln!(
-                "byeol: disk {}: import complete, the bucket is no longer read",
+                "file-system: disk {}: import complete, the bucket is no longer read",
                 self.disk
             );
         }
@@ -669,7 +669,7 @@ pub async fn read(
         Err(object_store::Error::NotFound { .. }) => {
             return Err(failed.unwrap_or_else(|| {
                 eprintln!(
-                    "byeol: disk {origin}: {} is neither copied nor readable from the bucket",
+                    "file-system: disk {origin}: {} is neither copied nor readable from the bucket",
                     source.key
                 );
                 Refusal::new(libc::EIO, "storage error")
@@ -715,7 +715,7 @@ pub async fn run(disk: Arc<Disk>, store: Arc<dyn ObjectStore>) {
                 RECHECK
             }
             Err(error) => {
-                eprintln!("byeol: disk {}: import: {error:#}", disk.id);
+                eprintln!("file-system: disk {}: import: {error:#}", disk.id);
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 backoff
             }

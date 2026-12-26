@@ -1,4 +1,4 @@
-//! `byeol session`: the life of a sandbox's mount as commands that know its state instead of
+//! `file-system session`: the life of a sandbox's mount as commands that know its state instead of
 //! guessing it. The contract and the table of states are in docs/session.md.
 //!
 //! A mount is alive while the lock on `alive` is held: the mount process gets that lock as its
@@ -38,8 +38,7 @@ const TOKEN: &str = "token";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_NAP: Duration = Duration::from_millis(1);
 const LONGEST_NAP: Duration = Duration::from_millis(50);
-const BY_HAND: &str =
-    "a byeol mount is here that byeol session did not start or whose folder it cannot reach";
+const BY_HAND: &str = "a file-system mount is here that file-system session did not start or whose folder it cannot reach";
 const CUT_OFF: &str = "the server does not answer the mount";
 const SENDING: &str = "the mount is unmounted and still sending";
 const SILENT: &str = "the mount does not answer";
@@ -50,11 +49,11 @@ const DEEPEST: usize = 8;
 const LOG_LINES: usize = 5;
 /// `exec` did not run the command.
 const NOT_RUN: u8 = 125;
-const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol session up --server <host:port> [--tls] <mountpoint>\n\
-                     or: byeol session flush|status <mountpoint> | --all <root>\n\
-                     or: byeol session down [--stop-users <seconds>] [--discard] [--clear] <mountpoint> | --all <root>\n\
-                     or: byeol session exec <mountpoint> -- <command>...\n\
-                     options: --ack <notice id>, --timeout <seconds>, --json, --token-file <path> instead of BYEOL_TOKEN";
+const USAGE: &str = "usage: FILE_SYSTEM_TOKEN=<token> file-system session up --server <host:port> [--tls] <mountpoint>\n\
+                     or: file-system session flush|status <mountpoint> | --all <root>\n\
+                     or: file-system session down [--stop-users <seconds>] [--discard] [--clear] <mountpoint> | --all <root>\n\
+                     or: file-system session exec <mountpoint> -- <command>...\n\
+                     options: --ack <notice id>, --timeout <seconds>, --json, --token-file <path> instead of FILE_SYSTEM_TOKEN";
 
 /// How a command ended, by its exit code. The highest is what a caller of `--all` has to hear
 /// first: a loss is only the answer once nothing is left that may still be saved.
@@ -114,7 +113,7 @@ struct User {
     command: String,
 }
 
-/// A byeol mount in mountinfo. `device` is the same wherever it is bind mounted.
+/// A file-system mount in mountinfo. `device` is the same wherever it is bind mounted.
 struct Mount {
     device: String,
     /// This user's. All are root's.
@@ -152,7 +151,7 @@ impl From<std::io::Error> for Stop {
 pub fn main(args: &[String]) -> ExitCode {
     if let Some(args) = args.strip_prefix(&["exec".to_string()]) {
         let Err(Stop(_, _, why)) = exec(args);
-        eprintln!("byeol: not run: {why}");
+        eprintln!("file-system: not run: {why}");
         return ExitCode::from(NOT_RUN);
     }
     let answers = parse(args).and_then(|(command, options)| {
@@ -170,14 +169,14 @@ pub fn main(args: &[String]) -> ExitCode {
     let answers = match answers {
         Ok(answers) => answers,
         Err(error) => {
-            eprintln!("byeol: {error:#}");
+            eprintln!("file-system: {error:#}");
             return ExitCode::from(Outcome::Failed as u8);
         }
     };
     for answer in &answers {
         let notice = answer.notice.as_ref().map(|notice| &notice.text);
         for line in answer.error.iter().chain(notice) {
-            eprintln!("byeol: {}: {line}", answer.mount.display());
+            eprintln!("file-system: {}: {line}", answer.mount.display());
         }
     }
     let worst = answers.iter().map(|answer| answer.outcome).max();
@@ -348,22 +347,24 @@ impl Session {
                 }));
             }
             if !taken && !rest(deadline, &mut nap) {
-                let why = "another byeol session command still works on this mount point";
+                let why = "another file-system session command still works on this mount point";
                 return Err(Stop(Outcome::Retry, "unknown", why.to_string()));
             }
         }
     }
 
     fn up(&mut self, options: &Options) -> Result<&'static str, Stop> {
-        let token = match (std::env::var("BYEOL_TOKEN"), &options.token_file) {
+        let token = match (std::env::var("FILE_SYSTEM_TOKEN"), &options.token_file) {
             (Ok(token), None) => token,
             (Err(_), Some(path)) => std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?,
             _ => {
-                return Err(anyhow::anyhow!("set BYEOL_TOKEN or --token-file, one of them").into());
+                return Err(
+                    anyhow::anyhow!("set FILE_SYSTEM_TOKEN or --token-file, one of them").into(),
+                );
             }
         };
-        let claims = read_claims(token.trim()).context("that is no byeol token")?;
+        let claims = read_claims(token.trim()).context("that is no file-system token")?;
         // Another server, disk or sandbox needs another mount.
         let server = options.server.as_ref().context(USAGE)?;
         let made_for = serde_json::json!([
@@ -665,7 +666,7 @@ impl Session {
             .arg("--state-dir")
             .arg(&self.folder)
             .arg(&self.point)
-            .env_remove("BYEOL_TOKEN")
+            .env_remove("FILE_SYSTEM_TOKEN")
             .current_dir("/")
             // The lock that says it lives, held until the process is gone.
             .stdin(vacant)
@@ -685,7 +686,7 @@ impl Session {
                 Ok(())
             })
         };
-        let mut child = command.spawn().context("starting byeol mount")?;
+        let mut child = command.spawn().context("starting file-system mount")?;
         drop(command);
         loop {
             if let Some(status) = child.try_wait()? {
@@ -697,7 +698,7 @@ impl Session {
                     true => Outcome::Retry,
                     false => Outcome::Failed,
                 };
-                let why = format!("byeol mount ended ({status}): {last}");
+                let why = format!("file-system mount ended ({status}): {last}");
                 return Err(Stop(outcome, "down", why));
             }
             let there = self.folder.join(control::SOCKET).exists();
@@ -760,7 +761,7 @@ impl Session {
     }
 }
 
-/// `byeol session exec <mountpoint> -- <command>`: becomes the command, inside the workspace.
+/// `file-system session exec <mountpoint> -- <command>`: becomes the command, inside the workspace.
 /// The command holds the mount open wherever it goes, so `down` sees it as a user until it ends.
 fn exec(args: &[String]) -> Result<std::convert::Infallible, Stop> {
     let [given, dashes, program, rest @ ..] = args else {
@@ -787,7 +788,7 @@ fn exec(args: &[String]) -> Result<std::convert::Infallible, Stop> {
 
     Err(Command::new(program)
         .args(rest)
-        .env_remove("BYEOL_TOKEN")
+        .env_remove("FILE_SYSTEM_TOKEN")
         .exec()
         .into())
 }
@@ -841,7 +842,7 @@ fn cut_off(status: &serde_json::Value) -> String {
 
 /// Where `--clear` moves a state folder before it removes it.
 fn cleared(folder: &Path) -> PathBuf {
-    folder.with_extension("byeol-gone")
+    folder.with_extension("file-system-gone")
 }
 
 fn foreign() -> Stop {
@@ -858,11 +859,12 @@ fn needs_root(point: &Path) -> Stop {
     Stop(Outcome::NeedsRoot, "down", why)
 }
 
-/// Every byeol mount of this user, wherever it is, and every mount point down to `DEEPEST` below
-/// `root` with a folder of ours. Mounts are not entered: one may hang. A directory that cannot be
-/// listed is passed over when this user may not enter it either: then no mount of this user is in
-/// it. Otherwise it is an error. With each comes whether it counts when it proves `FOREIGN`: not
-/// outside `root`, nor when it is another place of a mount from here, which answers for both.
+/// Every file-system mount of this user, wherever it is, and every mount point down to `DEEPEST`
+/// below `root` with a folder of ours. Mounts are not entered: one may hang. A directory that
+/// cannot be listed is passed over when this user may not enter it either: then no mount of this
+/// user is in it. Otherwise it is an error. With each comes whether it counts when it proves
+/// `FOREIGN`: not outside `root`, nor when it is another place of a mount from here, which answers
+/// for both.
 fn find(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, bool>> {
     let mounts = mounts()?;
     let root = match std::fs::canonicalize(root) {
@@ -903,7 +905,7 @@ fn find(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, bool>> {
             let ours = name.as_bytes().strip_prefix(b".");
             // Also what a `--clear` left that stopped half-way.
             let ours = ours.map(|name| name.strip_suffix(b"-gone").unwrap_or(name));
-            match ours.and_then(|name| name.strip_suffix(b".byeol")) {
+            match ours.and_then(|name| name.strip_suffix(b".file-system")) {
                 Some(name) if !name.is_empty() => {
                     let point = dir.join(OsStr::from_bytes(name));
                     found.entry(point).or_insert(true);
@@ -917,7 +919,7 @@ fn find(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, bool>> {
     Ok(found)
 }
 
-/// True when a byeol mount, dead or alive, is on `point`. Does not touch it.
+/// True when a file-system mount, dead or alive, is on `point`. Does not touch it.
 fn mounted(point: &Path) -> anyhow::Result<bool> {
     let mounts = mounts()?;
 
@@ -926,7 +928,7 @@ fn mounted(point: &Path) -> anyhow::Result<bool> {
         .is_some_and(Option::is_some))
 }
 
-/// Every mount point as mountinfo writes it, and the byeol mount on top of it.
+/// Every mount point as mountinfo writes it, and the file-system mount on top of it.
 fn mounts() -> anyhow::Result<HashMap<String, Option<Mount>>> {
     let uid = unsafe { libc::geteuid() };
     let owner = format!("user_id={uid}");
@@ -937,7 +939,8 @@ fn mounts() -> anyhow::Result<HashMap<String, Option<Mount>>> {
         .filter_map(|line| {
             let (before, after) = line.split_once(" - ")?;
             // Plain `fuse` when root mounted it without fusermount3.
-            let byeol = after.starts_with("fuse.byeol ") || after.starts_with("fuse byeol ");
+            let file_system =
+                after.starts_with("fuse.file-system ") || after.starts_with("fuse file-system ");
 
             let mut before = before.split(' ').skip(2);
             let mount = Mount {
@@ -945,7 +948,7 @@ fn mounts() -> anyhow::Result<HashMap<String, Option<Mount>>> {
                 ours: uid == 0 || after.split([' ', ',']).any(|option| option == owner),
             };
 
-            Some((before.nth(1)?.to_string(), byeol.then_some(mount)))
+            Some((before.nth(1)?.to_string(), file_system.then_some(mount)))
         })
         .collect())
 }

@@ -79,7 +79,7 @@ pub struct Target {
     pub server: String,
     pub tls: bool,
     pub token: TokenSource,
-    /// A token given with `byeol update-token`, used instead of `token` from then on. Shared
+    /// A token given with `file-system update-token`, used instead of `token` from then on. Shared
     /// by the clones of one mount's target.
     pub given: Arc<Mutex<Option<String>>>,
     /// The token the mount uses, for one session as long as the mount lives. Shared like `given`.
@@ -92,7 +92,7 @@ pub struct Target {
 pub struct Session {
     /// The latest token of this session.
     token: Option<String>,
-    /// Why the token the source holds now is not used, for the log and `byeol status`.
+    /// Why the token the source holds now is not used, for the log and `file-system status`.
     refused: Option<String>,
     /// Set while the server refuses the mount, or there is no token to ask it with.
     no: Option<No>,
@@ -390,7 +390,7 @@ impl Link {
             let message = format!("{error:#}");
             if message != reported {
                 eprintln!(
-                    "byeol: connection to {} lost, retrying: {message}",
+                    "file-system: connection to {} lost, retrying: {message}",
                     self.target.server
                 );
                 reported = message;
@@ -453,7 +453,7 @@ impl Link {
         self.seen.load(Ordering::Relaxed)
     }
 
-    /// What `byeol status` shows of this link, read without waiting for a request on it.
+    /// What `file-system status` shows of this link, read without waiting for a request on it.
     pub fn shown(&self) -> (Arc<AtomicU64>, Target) {
         (Arc::clone(&self.seen), self.target.clone())
     }
@@ -505,7 +505,7 @@ impl Link {
                 Err(error) => format!("{error:#}"),
             };
             eprintln!(
-                "byeol: connection to {} lost, retrying: {why}",
+                "file-system: connection to {} lost, retrying: {why}",
                 self.target.server
             );
         }
@@ -530,7 +530,7 @@ impl Link {
     ) -> Result<Vec<Response>, Failure> {
         if self.stream.is_some() && self.renewal_due() {
             eprintln!(
-                "byeol: the token expires soon, reconnecting with the new one from the token file"
+                "file-system: the token expires soon, reconnecting with the new one from the token file"
             );
             self.stream = None;
         }
@@ -804,7 +804,7 @@ impl Target {
             refused.filter(|no| no.code == libc::EKEYEXPIRED || NO.contains(&no.code))
         else {
             if before.is_some_and(|no| no.told) && error.is_none() {
-                eprintln!("byeol: the server takes this mount again");
+                eprintln!("file-system: the server takes this mount again");
             }
             return;
         };
@@ -819,9 +819,12 @@ impl Target {
         if no.stands() && !no.told {
             no.told = true;
             match no.is_final() {
-                true => eprintln!("byeol: this mount has lost its workspace: {}", no.message),
+                true => eprintln!(
+                    "file-system: this mount has lost its workspace: {}",
+                    no.message
+                ),
                 false => eprintln!(
-                    "byeol: the server refuses this mount, changes not saved yet are kept and tried again: {}",
+                    "file-system: the server refuses this mount, changes not saved yet are kept and tried again: {}",
                     no.message
                 ),
             }
@@ -842,7 +845,7 @@ impl Target {
         };
         let why = format!("{error:#}");
         if session.refused.as_ref() != Some(&why) {
-            eprintln!("byeol: a new mount token is not used: {why}");
+            eprintln!("file-system: a new mount token is not used: {why}");
             session.refused = Some(why.clone());
         }
         match &session.token {
@@ -853,7 +856,8 @@ impl Target {
         }
     }
 
-    /// The token given with `byeol update-token`, else the source's. It must not have expired.
+    /// The token given with `file-system update-token`, else the source's. It must not have
+    /// expired.
     fn offered_token(&self) -> anyhow::Result<String> {
         let given = self
             .given
@@ -892,7 +896,9 @@ impl TokenSource {
         let path = match self {
             TokenSource::Fixed(token) => {
                 if read_claims(token).is_ok_and(|claims| claims.exp <= unix_now()) {
-                    bail!("the mount token in BYEOL_TOKEN has expired; mount again with a new one");
+                    bail!(
+                        "the mount token in FILE_SYSTEM_TOKEN has expired; mount again with a new one"
+                    );
                 }
                 return Ok(token.clone());
             }
@@ -910,8 +916,12 @@ impl TokenSource {
         let token = std::fs::read_to_string(path)
             .with_context(|| format!("reading the token file {}", path.display()))?;
         let token = token.trim().to_string();
-        let claims = read_claims(&token)
-            .with_context(|| format!("the token file {} holds no byeol token", path.display()))?;
+        let claims = read_claims(&token).with_context(|| {
+            format!(
+                "the token file {} holds no file-system token",
+                path.display()
+            )
+        })?;
         if claims.exp <= unix_now() {
             bail!("the token in {} has expired", path.display());
         }
@@ -956,13 +966,13 @@ fn unknown(ops: &[Op], short: &[Ino]) -> Response {
 fn explained(code: i32, message: String) -> String {
     match code == libc::EPROTO && message == BAD_FRAME {
         true => format!(
-            "the server is older than this byeol {VERSION} and speaks another protocol: upgrade the server"
+            "the server is older than this file-system {VERSION} and speaks another protocol: upgrade the server"
         ),
         false => message,
     }
 }
 
-/// Revokes the session of the token `target` holds, and only that one, for `byeol
+/// Revokes the session of the token `target` holds, and only that one, for `file-system
 /// revoke-self`. Returns the session, or None when the server has no such disk any more.
 pub fn revoke_self(target: &Target) -> anyhow::Result<Option<String>> {
     let token = target.read_token()?;
@@ -1005,7 +1015,7 @@ pub fn watch(target: &Target, closing: &AtomicBool, notified: impl Fn(u64, bool)
         let message = format!("{error:#}");
         if message != reported && !closing.load(Ordering::Relaxed) {
             eprintln!(
-                "byeol: notifications from {} stopped, retrying: {message}",
+                "file-system: notifications from {} stopped, retrying: {message}",
                 target.server
             );
             reported = message;
@@ -1093,7 +1103,7 @@ fn hello(
     write_frame(stream, &Greeting::new(&request))?;
     let (answer, warning) = read_frame_and::<Response, String>(stream)?;
     if let Some(warning) = &warning {
-        eprintln!("byeol: warning: {warning}");
+        eprintln!("file-system: warning: {warning}");
     }
     match answer {
         Response::Welcome {

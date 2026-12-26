@@ -2,22 +2,22 @@
 
 mod common;
 
-use byeol::proto::REVOKED_FOR_GOOD;
 use common::{ADMIN_SECRET, TOKEN_SECRET};
+use file_system::proto::REVOKED_FOR_GOOD;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Starts `byeol serve` with `args` on top of fresh stores, and returns it.
+/// Starts `file-system serve` with `args` on top of fresh stores, and returns it.
 fn serve(args: &[&str], dir: &tempfile::TempDir) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_byeol"))
+    Command::new(env!("CARGO_BIN_EXE_file-system"))
         .arg("serve")
         .args(args)
         .arg("--data-dir")
         .arg(dir.path().join("data"))
         .arg("--store")
         .arg(format!("file://{}", dir.path().join("store").display()))
-        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
-        .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+        .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
+        .env("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -156,9 +156,9 @@ impl Running {
 }
 
 fn token(disk: &str, write: bool) -> String {
-    let now = byeol::proto::unix_now();
-    let claims = byeol::proto::Claims {
-        aud: byeol::proto::Audience::Mount,
+    let now = file_system::proto::unix_now();
+    let claims = file_system::proto::Claims {
+        aud: file_system::proto::Audience::Mount,
         disk: disk.to_string(),
         exp: now + 600,
         iat: now,
@@ -169,7 +169,7 @@ fn token(disk: &str, write: bool) -> String {
         anywhere: false,
     };
 
-    byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
+    file_system::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
 }
 
 /// Says Hello on a new connection. The answer and the stream.
@@ -177,23 +177,24 @@ fn hello(
     mounts: &str,
     token: &str,
     client_id: &str,
-) -> (byeol::proto::Response, std::net::TcpStream) {
+) -> (file_system::proto::Response, std::net::TcpStream) {
     let mut stream = std::net::TcpStream::connect(mounts).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let hello = byeol::proto::Request::Hello {
+    let hello = file_system::proto::Request::Hello {
         token: token.to_string(),
         client_id: client_id.to_string(),
         identity: None,
         resume_at: None,
         delegated: Vec::new(),
-        mode: byeol::proto::WriteMode::Auto,
+        mode: file_system::proto::WriteMode::Auto,
         rules: Vec::new(),
         run: 0,
     };
-    byeol::proto::write_frame(&mut stream, &byeol::proto::Greeting::new(&hello)).unwrap();
-    let answer = byeol::proto::read_frame(&mut stream).unwrap();
+    file_system::proto::write_frame(&mut stream, &file_system::proto::Greeting::new(&hello))
+        .unwrap();
+    let answer = file_system::proto::read_frame(&mut stream).unwrap();
 
     (answer, stream)
 }
@@ -220,10 +221,10 @@ fn request_frames_are_capped_and_buffers_grow_with_bytes() {
     let server = Running::start(&[]);
     assert_eq!(server.http("PUT", "/v1/disks/big", None).0, 201);
     let (_, mut stream) = hello(&server.mounts, &token("big", true), "m");
-    let declared = (byeol::proto::MAX_COMMIT_BYTES + (2 << 20)) as u32;
+    let declared = (file_system::proto::MAX_COMMIT_BYTES + (2 << 20)) as u32;
     stream.write_all(&declared.to_le_bytes()).unwrap();
-    match byeol::proto::read_frame::<byeol::proto::Response>(&mut stream).unwrap() {
-        byeol::proto::Response::Error { code, .. } => assert_eq!(code, libc::EPROTO),
+    match file_system::proto::read_frame::<file_system::proto::Response>(&mut stream).unwrap() {
+        file_system::proto::Response::Error { code, .. } => assert_eq!(code, libc::EPROTO),
         other => panic!("{other:?}"),
     }
 
@@ -231,7 +232,7 @@ fn request_frames_are_capped_and_buffers_grow_with_bytes() {
     let mut stalled = Vec::new();
     for n in 0..40 {
         let (_, mut stream) = hello(&server.mounts, &token("big", false), &format!("r{n}"));
-        let declared = byeol::proto::MAX_COMMIT_BYTES as u32;
+        let declared = file_system::proto::MAX_COMMIT_BYTES as u32;
         stream.write_all(&declared.to_le_bytes()).unwrap();
         stream.write_all(&[0u8; 16]).unwrap();
         stalled.push(stream);
@@ -263,14 +264,14 @@ fn connections_are_capped_and_idle_ones_closed() {
     let (_, first) = hello(&server.mounts, &reader, "a");
     let (_, second) = hello(&server.mounts, &reader, "b");
     match hello(&server.mounts, &reader, "c").0 {
-        byeol::proto::Response::Error { code, .. } => assert_eq!(code, libc::EBUSY),
+        file_system::proto::Response::Error { code, .. } => assert_eq!(code, libc::EBUSY),
         other => panic!("a third connection to the disk got in: {other:?}"),
     }
     drop(first);
     std::thread::sleep(Duration::from_millis(200));
     let (welcome, third) = hello(&server.mounts, &reader, "d");
     assert!(
-        matches!(welcome, byeol::proto::Response::Welcome { .. }),
+        matches!(welcome, file_system::proto::Response::Welcome { .. }),
         "{welcome:?}"
     );
 
@@ -310,7 +311,7 @@ fn connections_are_capped_in_all() {
 /// are in the status, take a re-send, and survive a restart.
 #[test]
 fn quotas_refuse_growth_past_the_limit() {
-    use byeol::proto::{Kind, ROOT_INO};
+    use file_system::proto::{Kind, ROOT_INO};
     let mut server = common::Harness::start(&[]);
     let limits = serde_json::json!({ "limits": { "bytes": 10, "inodes": 4 } });
     let made = server.json("PUT", "/v1/disks/q", Some(limits));
@@ -478,15 +479,18 @@ fn idle_disks_close_and_reopen() {
     assert_eq!(read, "kept");
     let (welcome, _) = hello(&server.mounts, &token("sleepy", true), "m");
     assert!(
-        matches!(welcome, byeol::proto::Response::Welcome { head_seq: 1, .. }),
+        matches!(
+            welcome,
+            file_system::proto::Response::Welcome { head_seq: 1, .. }
+        ),
         "{welcome:?}"
     );
 }
 
 fn session_token(disk: &str, sub: &str) -> String {
-    let now = byeol::proto::unix_now();
-    let claims = byeol::proto::Claims {
-        aud: byeol::proto::Audience::Mount,
+    let now = file_system::proto::unix_now();
+    let claims = file_system::proto::Claims {
+        aud: file_system::proto::Audience::Mount,
         disk: disk.to_string(),
         exp: now + 600,
         iat: now,
@@ -497,7 +501,7 @@ fn session_token(disk: &str, sub: &str) -> String {
         anywhere: false,
     };
 
-    byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
+    file_system::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims)
 }
 
 /// 6: revoking a session cuts its new connections at once and its live ones within the grace,
@@ -505,17 +509,17 @@ fn session_token(disk: &str, sub: &str) -> String {
 /// another's, so a token cannot take over another session's resend state.
 #[test]
 fn sessions_are_revoked_and_kept_apart() {
-    use byeol::proto::Response;
+    use file_system::proto::Response;
     let mut server = common::Harness::start(&[]);
     assert_eq!(server.json("PUT", "/v1/disks/ses", None).0, 201);
     let (one, two) = (session_token("ses", "sbx-1"), session_token("ses", "sbx-2"));
     let mut first = server.connect(&one, "same-id").unwrap();
     first.commit(
         vec![common::create(
-            byeol::proto::ROOT_INO,
+            file_system::proto::ROOT_INO,
             "f",
             0,
-            byeol::proto::Kind::File,
+            file_system::proto::Kind::File,
         )],
         true,
     );
@@ -542,7 +546,7 @@ fn sessions_are_revoked_and_kept_apart() {
         "another session goes on"
     );
     std::thread::sleep(Duration::from_secs(6));
-    match live.try_request(&byeol::proto::Request::Tree) {
+    match live.try_request(&file_system::proto::Request::Tree) {
         Some(Response::Error { code, .. }) => assert_eq!(code, libc::EKEYEXPIRED),
         None => {}
         Some(other) => panic!("a revoked session's connection answered {other:?}"),
@@ -560,9 +564,9 @@ fn sessions_are_revoked_and_kept_apart() {
 #[test]
 fn token_life_is_capped_and_revocations_outlast_every_token() {
     let claims = |seconds: u64| {
-        let now = byeol::proto::unix_now();
-        byeol::proto::Claims {
-            aud: byeol::proto::Audience::Mount,
+        let now = file_system::proto::unix_now();
+        file_system::proto::Claims {
+            aud: file_system::proto::Audience::Mount,
             disk: "life".to_string(),
             exp: now + seconds,
             iat: now,
@@ -573,7 +577,8 @@ fn token_life_is_capped_and_revocations_outlast_every_token() {
             anywhere: false,
         }
     };
-    let life = |seconds: u64| byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims(seconds));
+    let life =
+        |seconds: u64| file_system::proto::mint_token(TOKEN_SECRET.as_bytes(), &claims(seconds));
     let server = common::Harness::start(&["--max-token-life", "2"]);
     assert_eq!(server.json("PUT", "/v1/disks/life", None).0, 201);
     assert_eq!(server.connect(&life(3), "long").err(), Some(libc::EACCES));
@@ -603,7 +608,7 @@ fn token_life_is_capped_and_revocations_outlast_every_token() {
     let mut ahead = claims(2);
     ahead.iat += 40;
     ahead.exp += 40;
-    let ahead = byeol::proto::mint_token(TOKEN_SECRET.as_bytes(), &ahead);
+    let ahead = file_system::proto::mint_token(TOKEN_SECRET.as_bytes(), &ahead);
     assert_eq!(
         server.connect(&ahead, "ahead").err(),
         Some(REVOKED_FOR_GOOD)
@@ -616,17 +621,17 @@ fn token_life_is_capped_and_revocations_outlast_every_token() {
     );
 }
 
-/// `byeol revoke-self` with a mount token ends that token's session, without the admin secret,
-/// and no other; again is fine; a token without a session cannot use it.
+/// `file-system revoke-self` with a mount token ends that token's session, without the admin
+/// secret, and no other; again is fine; a token without a session cannot use it.
 #[test]
 fn a_token_revokes_its_own_session_only() {
     let server = common::Harness::start(&[]);
     assert_eq!(server.json("PUT", "/v1/disks/ses", None).0, 201);
     let (one, two) = (session_token("ses", "sbx-1"), session_token("ses", "sbx-2"));
     let revoke_self = |token: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        let output = Command::new(env!("CARGO_BIN_EXE_file-system"))
             .args(["revoke-self", "--server", &server.mounts_address()])
-            .env("BYEOL_TOKEN", token)
+            .env("FILE_SYSTEM_TOKEN", token)
             .output()
             .unwrap();
         let printed = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -657,7 +662,7 @@ fn a_token_revokes_its_own_session_only() {
 /// `--evict-after-secs`, its commit ids are forgotten; a client still connected is kept.
 #[test]
 fn gone_clients_are_forgotten_after_a_checkpoint() {
-    use byeol::proto::{Kind, ROOT_INO};
+    use file_system::proto::{Kind, ROOT_INO};
     let server = common::Harness::start(&[
         "--checkpoint-secs",
         "1",
@@ -702,7 +707,7 @@ fn gone_clients_are_forgotten_after_a_checkpoint() {
 
 /// Starts a loopback server with these secrets. The child and the stdout line with addresses.
 fn serve_with_secrets(dir: &tempfile::TempDir, secrets: &[(&str, &str)]) -> (Child, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args([
             "serve",
             "--listen",
@@ -714,7 +719,7 @@ fn serve_with_secrets(dir: &tempfile::TempDir, secrets: &[(&str, &str)]) -> (Chi
         .arg(dir.path().join("data"))
         .arg("--store")
         .arg(format!("file://{}", dir.path().join("store").display()))
-        .env_remove("BYEOL_TOKEN_SECRET_PREVIOUS")
+        .env_remove("FILE_SYSTEM_TOKEN_SECRET_PREVIOUS")
         .envs(secrets.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -738,8 +743,8 @@ fn secrets_rotate_by_key_id() {
     let (mut short, _) = serve_with_secrets(
         &dir,
         &[
-            ("BYEOL_TOKEN_SECRET", &"s".repeat(31)),
-            ("BYEOL_ADMIN_SECRET", ADMIN_SECRET),
+            ("FILE_SYSTEM_TOKEN_SECRET", &"s".repeat(31)),
+            ("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET),
         ],
     );
     assert!(
@@ -751,9 +756,9 @@ fn secrets_rotate_by_key_id() {
     let (mut child, line) = serve_with_secrets(
         &dir,
         &[
-            ("BYEOL_TOKEN_SECRET", &current),
-            ("BYEOL_TOKEN_SECRET_PREVIOUS", &previous),
-            ("BYEOL_ADMIN_SECRET", ADMIN_SECRET),
+            ("FILE_SYSTEM_TOKEN_SECRET", &current),
+            ("FILE_SYSTEM_TOKEN_SECRET_PREVIOUS", &previous),
+            ("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET),
         ],
     );
     let words: Vec<&str> = line.split_whitespace().collect();
@@ -764,9 +769,9 @@ fn secrets_rotate_by_key_id() {
         .call();
     assert_eq!(made.unwrap().status(), 201);
     let mint = |secret: &str| {
-        let now = byeol::proto::unix_now();
-        let claims = byeol::proto::Claims {
-            aud: byeol::proto::Audience::Mount,
+        let now = file_system::proto::unix_now();
+        let claims = file_system::proto::Claims {
+            aud: file_system::proto::Audience::Mount,
             disk: "rot".to_string(),
             exp: now + 600,
             iat: now,
@@ -776,14 +781,14 @@ fn secrets_rotate_by_key_id() {
             once: false,
             anywhere: false,
         };
-        byeol::proto::mint_token(secret.as_bytes(), &claims)
+        file_system::proto::mint_token(secret.as_bytes(), &claims)
     };
-    let kid = byeol::proto::kid(current.as_bytes());
+    let kid = file_system::proto::kid(current.as_bytes());
     assert!(mint(&current).starts_with(&format!("v2.{kid}.")));
     let welcomed = |secret: &str| {
         matches!(
             hello(&mounts, &mint(secret), "m").0,
-            byeol::proto::Response::Welcome { .. }
+            file_system::proto::Response::Welcome { .. }
         )
     };
     assert!(welcomed(&current) && welcomed(&previous));
@@ -888,12 +893,16 @@ fn no_bucket_field_names_another_host() {
     }
 }
 
-/// 11: built without the `faults` feature, the binary holds no `BYEOL_FAULT` hook to set.
+/// 11: built without the `faults` feature, the binary holds no `FILE_SYSTEM_FAULT` hook to set.
 #[test]
 #[cfg_attr(feature = "faults", ignore = "the faults feature builds the hooks in")]
 fn binary_without_faults_has_no_hooks() {
-    let binary = std::fs::read(env!("CARGO_BIN_EXE_byeol")).unwrap();
-    assert!(!binary.windows(11).any(|window| window == b"BYEOL_FAULT"));
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_file-system")).unwrap();
+    assert!(
+        !binary
+            .windows(11)
+            .any(|window| window == b"FILE_SYSTEM_FAULT")
+    );
 }
 
 /// 12: a delete moves the disk to the trash: its tokens are cut, live connections included, it
@@ -911,7 +920,10 @@ fn deleted_disks_go_to_the_trash() {
     );
     assert_eq!(put.0, 200);
     let (welcome, mut live) = hello(&server.mounts_address(), &token("bin", true), "live");
-    assert!(matches!(welcome, byeol::proto::Response::Welcome { .. }));
+    assert!(matches!(
+        welcome,
+        file_system::proto::Response::Welcome { .. }
+    ));
 
     assert_eq!(server.json("DELETE", "/v1/disks/bin", None).0, 204);
     let started = Instant::now();
@@ -935,8 +947,8 @@ fn deleted_disks_go_to_the_trash() {
     assert!(
         matches!(
             refused,
-            byeol::proto::Response::Error {
-                code: byeol::proto::DISK_TRASHED,
+            file_system::proto::Response::Error {
+                code: file_system::proto::DISK_TRASHED,
                 ..
             }
         ),
@@ -957,7 +969,7 @@ fn deleted_disks_go_to_the_trash() {
     std::thread::sleep(Duration::from_millis(1100));
     let welcome = hello(&server.mounts_address(), &token("bin", false), "next").0;
     assert!(
-        matches!(welcome, byeol::proto::Response::Welcome { .. }),
+        matches!(welcome, file_system::proto::Response::Welcome { .. }),
         "{welcome:?}"
     );
 
@@ -1009,16 +1021,16 @@ fn metrics_cover_the_server_and_each_disk() {
             .unwrap_or_else(|| panic!("no {name} in\n{text}"));
         line.split_whitespace().nth(1).unwrap().parse().unwrap()
     };
-    assert_eq!(value("byeol_connections"), 1.0);
-    assert!(value("byeol_open_disks") >= 1.0);
-    assert!(value("byeol_data_dir_free_bytes") > 0.0);
-    assert_eq!(value("byeol_disk_bytes{disk=\"m\"}"), 5.0);
-    assert_eq!(value("byeol_disk_inodes{disk=\"m\"}"), 2.0);
-    assert_eq!(value("byeol_disk_writers{disk=\"m\"}"), 1.0);
-    assert_eq!(value("byeol_disk_connections{disk=\"m\"}"), 1.0);
-    assert!(value("byeol_disk_commits_total{disk=\"m\"}") >= 1.0);
-    assert!(value("byeol_disk_fsync_seconds_count{disk=\"m\"}") >= 1.0);
-    value("byeol_disk_upload_backlog_records{disk=\"m\"}");
+    assert_eq!(value("file_system_connections"), 1.0);
+    assert!(value("file_system_open_disks") >= 1.0);
+    assert!(value("file_system_data_dir_free_bytes") > 0.0);
+    assert_eq!(value("file_system_disk_bytes{disk=\"m\"}"), 5.0);
+    assert_eq!(value("file_system_disk_inodes{disk=\"m\"}"), 2.0);
+    assert_eq!(value("file_system_disk_writers{disk=\"m\"}"), 1.0);
+    assert_eq!(value("file_system_disk_connections{disk=\"m\"}"), 1.0);
+    assert!(value("file_system_disk_commits_total{disk=\"m\"}") >= 1.0);
+    assert!(value("file_system_disk_fsync_seconds_count{disk=\"m\"}") >= 1.0);
+    value("file_system_disk_upload_backlog_records{disk=\"m\"}");
     for line in text.lines().filter(|line| !line.starts_with('#')) {
         let labels = line
             .split_once('{')

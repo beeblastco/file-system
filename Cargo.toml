@@ -1,5 +1,5 @@
 [package]
-name = "byeol"
+name = "file-system"
 version = "0.2.0"
 edition = "2024"
 license-file = "LICENSE.md"
@@ -50,7 +50,7 @@ webpki-roots = "1"
 zeroize = "1"
 
 [features]
-# BYEOL_FAULT test hooks; tests that need them are ignored without it.
+# FILE_SYSTEM_FAULT test hooks; tests that need them are ignored without it.
 faults = []
 
 [profile.release]

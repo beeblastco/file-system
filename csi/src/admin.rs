@@ -1,4 +1,5 @@
-//! The Byeol admin API client of the controller plugin, which makes and deletes disks.
+//! The client of the file server's admin API of the controller plugin, which makes and deletes
+//! disks.
 
 use anyhow::Context;
 use reqwest::StatusCode;
@@ -13,12 +14,12 @@ pub struct Admin {
 }
 
 impl Admin {
-    /// Reads BYEOL_ADMIN_URL, BYEOL_ADMIN_SECRET and, for a private CA, BYEOL_CA.
+    /// Reads FILE_SYSTEM_ADMIN_URL, FILE_SYSTEM_ADMIN_SECRET and, for a private CA, FILE_SYSTEM_CA.
     pub fn from_env() -> anyhow::Result<Self> {
         Self::new(
-            &crate::env("BYEOL_ADMIN_URL")?,
-            crate::env("BYEOL_ADMIN_SECRET")?,
-            std::env::var("BYEOL_CA").ok().as_deref(),
+            &crate::env("FILE_SYSTEM_ADMIN_URL")?,
+            crate::env("FILE_SYSTEM_ADMIN_SECRET")?,
+            std::env::var("FILE_SYSTEM_CA").ok().as_deref(),
         )
     }
 

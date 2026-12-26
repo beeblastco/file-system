@@ -1,0 +1,94 @@
+# Secrets shared by the server and the CSI driver. Leave existingSecret empty to have the chart
+# make one with random values (kept across upgrades). An existing Secret needs the keys
+# token-secret and admin-secret, each at least 32 bytes, and may add token-secret-previous.
+secrets:
+  existingSecret: ""
+
+server:
+  enabled: true
+  image:
+    repository: ghcr.io/beeblastco/file-system
+    # Defaults to the chart's appVersion.
+    tag: ""
+    pullPolicy: IfNotPresent
+  # Required: s3://bucket/prefix or gs://bucket/prefix. file:// only for tests.
+  store: ""
+  # A Secret with tls.crt and tls.key for both ports, and ca.crt when the CA is private.
+  # Required unless insecure is true.
+  tls:
+    secretName: ""
+  # Serve without TLS. Tokens, the admin secret and file data then travel in the clear.
+  insecure: false
+  # More `file-system serve` flags, for example ["--sse-kms-key", "alias/file-system",
+  # "--trash-days", "14"].
+  extraArgs: []
+  # Store credentials and region: AWS_* for s3://, GOOGLE_* for gs://.
+  env: []
+  envFrom: []
+  persistence:
+    # Use a claim you made yourself instead of the chart's.
+    existingClaim: ""
+    storageClassName: ""
+    size: 20Gi
+  service:
+    type: ClusterIP
+    port: 7070
+    adminPort: 7071
+  # Lets only the CSI controller and what adminFrom names reach the admin port. The other ports stay
+  # open. It needs a network plugin that enforces NetworkPolicy.
+  networkPolicy:
+    enabled: true
+    # NetworkPolicy peers, for example [{ namespaceSelector: {}, podSelector: { matchLabels: { app: api } } }].
+    adminFrom: []
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  # SIGTERM gives the server up to 20 s to push what is left to the store.
+  terminationGracePeriodSeconds: 45
+
+csi:
+  enabled: true
+  image:
+    repository: ghcr.io/beeblastco/file-system-csi
+    tag: ""
+    pullPolicy: IfNotPresent
+  # host:port the nodes mount and the admin URL the controller calls. Empty means this
+  # release's server Service.
+  server: ""
+  adminUrl: ""
+  # Mount with TLS. Defaults to on when server.tls.secretName is set.
+  tls: null
+  # A Secret whose ca.crt is the CA of a private server certificate. Defaults to
+  # server.tls.secretName.
+  caSecretName: ""
+  kubeletDir: /var/lib/kubelet
+  storageClass:
+    create: true
+    name: file-system
+    isDefault: false
+    # Delete moves the disk to the server's trash, kept for --trash-days.
+    reclaimPolicy: Delete
+    volumeBindingMode: Immediate
+    # mode (octal), uid and gid of each new disk's root directory.
+    parameters: {}
+  controller:
+    enabled: true
+    resources: {}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+  node:
+    resources: {}
+    nodeSelector: {}
+    tolerations:
+      - operator: Exists
+    # OnDelete: a node plugin restart ends the mounts it runs, so pods keep a broken mount
+    # until restarted. Roll a node by draining it, then deleting its plugin pod.
+    updateStrategy: OnDelete
+  sidecars:
+    provisioner:
+      image: registry.k8s.io/sig-storage/csi-provisioner:v6.4.1
+    registrar:
+      image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1

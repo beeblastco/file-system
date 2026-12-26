@@ -1,16 +1,16 @@
-//! Records the real server for the Lean replay in `formal/`. Each test drives `byeol serve`
+//! Records the real server for the Lean replay in `formal/`. Each test drives `file-system serve`
 //! through its admin API and its wire protocol and writes what it asked and what came back to
 //! `formal/replay/traces/<scenario>.jsonl`, one step per line. `formal/scripts/replay.sh` then
 //! runs the Lean model over the same steps and compares.
 
 mod common;
 
-use byeol::proto::{
+use common::s3::{Denies, FakeS3};
+use common::{ADMIN_SECRET, Harness, TOKEN_SECRET};
+use file_system::proto::{
     Audience, Claims, Greeting, Kind, Op, Request, Response, mint_token, read_frame, unix_now,
     write_frame,
 };
-use common::s3::{Denies, FakeS3};
-use common::{ADMIN_SECRET, Harness, TOKEN_SECRET};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
@@ -61,7 +61,7 @@ impl Trace {
             Err(error) => panic!("{method} {url}: {error}"),
         };
         let status = response.status();
-        let version = response.header("x-byeol-version").map(str::to_string);
+        let version = response.header("x-file-system-version").map(str::to_string);
         let mut bytes = Vec::new();
         response.into_reader().read_to_end(&mut bytes).unwrap();
         let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -178,7 +178,7 @@ impl Trace {
                 identity: None,
                 resume_at: None,
                 delegated: Vec::new(),
-                mode: byeol::proto::WriteMode::Auto,
+                mode: file_system::proto::WriteMode::Auto,
                 rules: Vec::new(),
                 run: run,
             }),
@@ -1019,7 +1019,7 @@ fn evidence_resend_after_restart_fsync() {
     let mut traced = std::process::Command::new("strace")
         .args(["-f", "-e", "trace=openat,fsync,fdatasync,write", "-o"])
         .arg(&log)
-        .arg(env!("CARGO_BIN_EXE_byeol"))
+        .arg(env!("CARGO_BIN_EXE_file-system"))
         .args([
             "serve",
             "--listen",
@@ -1030,8 +1030,8 @@ fn evidence_resend_after_restart_fsync() {
         .args(["--store", &server.store, "--data-dir"])
         .arg(&server.data_dir)
         .args(["--upload-delay-ms", "600000"])
-        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
-        .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+        .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
+        .env("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -1190,7 +1190,7 @@ impl Imported {
     fn new(scenario: &str, fault: &str) -> Imported {
         Imported {
             s3: FakeS3::start(),
-            server: Harness::start_with_env(&ONE_LISTING, &[("BYEOL_FAULT", fault)]),
+            server: Harness::start_with_env(&ONE_LISTING, &[("FILE_SYSTEM_FAULT", fault)]),
             trace: Trace::new(scenario),
         }
     }

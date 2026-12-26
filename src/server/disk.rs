@@ -356,7 +356,7 @@ impl Shared {
         purged.insert(id.to_string(), now);
         let path = self.data_dir.join(PURGED);
         if let Err(error) = block_in_place(|| plain::write_config(&path, &*purged)) {
-            eprintln!("byeol: disk {id}: its purge is not known after a restart: {error:#}");
+            eprintln!("file-system: disk {id}: its purge is not known after a restart: {error:#}");
         }
     }
 
@@ -1198,7 +1198,10 @@ impl Disk {
                 let mut measured = self.measured.lock().unwrap_or_else(PoisonError::into_inner);
                 *measured = Some(now);
             }
-            Err(error) => eprintln!("byeol: disk {}: its usage was not kept: {error}", self.id),
+            Err(error) => eprintln!(
+                "file-system: disk {}: its usage was not kept: {error}",
+                self.id
+            ),
         }
     }
 
@@ -1730,7 +1733,7 @@ impl Disk {
             let Some((next, good)) = replayed.ok().filter(whole) else {
                 let aside = path.with_extension(format!("{mark}.stale"));
                 eprintln!(
-                    "byeol: disk {id}: local log {obj} does not follow seq {}, set aside as {}",
+                    "file-system: disk {id}: local log {obj} does not follow seq {}, set aside as {}",
                     recovered.head.seq,
                     aside.display()
                 );
@@ -3119,7 +3122,7 @@ impl Disk {
     /// each later commit.
     fn fence(&self, refusal: Refusal) {
         eprintln!(
-            "byeol: disk {}: {}, it takes no more commits",
+            "file-system: disk {}: {}, it takes no more commits",
             self.id, refusal.message
         );
         self.lock().fenced = Some(refusal);
@@ -3368,7 +3371,7 @@ impl Disk {
         match kept {
             Ok(()) => cache.insert_block(&self.id, id, bytes.len() as u64),
             Err(error) => eprintln!(
-                "byeol: disk {}: caching bucket bytes failed: {error:#}",
+                "file-system: disk {}: caching bucket bytes failed: {error:#}",
                 self.id
             ),
         }
@@ -3442,7 +3445,7 @@ impl Disk {
             };
             if let Err(error) = self.keep_mark_ahead().await {
                 eprintln!(
-                    "byeol: disk {}: could not set inode numbers aside, will retry: {error:#}",
+                    "file-system: disk {}: could not set inode numbers aside, will retry: {error:#}",
                     self.id
                 );
             }
@@ -3456,7 +3459,7 @@ impl Disk {
                     outcome => {
                         if let Err(error) = outcome {
                             eprintln!(
-                                "byeol: disk {}: could not put the new disk in the store, will retry: {error:#}",
+                                "file-system: disk {}: could not put the new disk in the store, will retry: {error:#}",
                                 self.id
                             );
                         }
@@ -3501,7 +3504,7 @@ impl Disk {
                     Ok(false) => return self.fence(taken_over()),
                     Err(error) => {
                         eprintln!(
-                            "byeol: disk {}: upload of segment {obj} failed, will retry: {error:#}",
+                            "file-system: disk {}: upload of segment {obj} failed, will retry: {error:#}",
                             self.id
                         );
                         tokio::time::sleep(backoff).await;
@@ -3511,7 +3514,7 @@ impl Disk {
             }
             if let Err(error) = self.settle_lifecycle().await {
                 eprintln!(
-                    "byeol: disk {}: snapshot objects are behind, will retry: {error:#}",
+                    "file-system: disk {}: snapshot objects are behind, will retry: {error:#}",
                     self.id
                 );
                 continue;
@@ -3531,7 +3534,7 @@ impl Disk {
                 Ok(None) => return self.fence(taken_over()),
                 Err(error) => {
                     eprintln!(
-                        "byeol: disk {}: checkpoint at seq {} failed, will retry: {error:#}",
+                        "file-system: disk {}: checkpoint at seq {} failed, will retry: {error:#}",
                         self.id, point.seq
                     );
                     uploaded_point = Some(point);
@@ -3545,7 +3548,7 @@ impl Disk {
             };
             if let Err(refusal) = self.sweep(maintenance).await {
                 eprintln!(
-                    "byeol: disk {}: garbage collection failed: {}",
+                    "file-system: disk {}: garbage collection failed: {}",
                     self.id, refusal.message
                 );
             }
@@ -4156,7 +4159,7 @@ fn local_logs(folder: &Path) -> std::io::Result<Vec<u64>> {
 /// Logs a storage or internal failure and turns it into the errno a caller sees. The detail
 /// stays in the server log.
 pub fn storage(error: impl Display) -> Refusal {
-    eprintln!("byeol: storage error: {error}");
+    eprintln!("file-system: storage error: {error}");
 
     Refusal::new(libc::EIO, "storage error")
 }
@@ -4324,7 +4327,7 @@ fn fill_cache(shared: &Arc<Shared>, store: &Arc<dyn ObjectStore>, disk: &str, ob
         let size = fetched.as_ref().ok().copied();
         let kept = shared.cache.end_fill(&disk, obj, &progress, size);
         if let Err(error) = fetched.and_then(|_| Ok(kept?)) {
-            eprintln!("byeol: disk {disk}: caching segment {obj} failed: {error:#}");
+            eprintln!("file-system: disk {disk}: caching segment {obj} failed: {error:#}");
         }
         progress.send_modify(|fill| fill.ended = true);
     });
@@ -4769,7 +4772,7 @@ async fn recover_from_store(
         (recovered, good) = block_in_place(|| replay(recovered, obj, &bytes))?;
         if recovered.latest.ends_at(&bytes[good..]) {
             eprintln!(
-                "byeol: disk {id}: segment {obj} has {} bytes that came after a later run began, left out",
+                "file-system: disk {id}: segment {obj} has {} bytes that came after a later run began, left out",
                 bytes.len() - good
             );
             if good == 0 {
@@ -4872,7 +4875,7 @@ fn seal(state: &mut State) {
     };
     if let Err(error) = active.file.set_len(active.len) {
         eprintln!(
-            "byeol: could not cut the zeros off log {}: {error}",
+            "file-system: could not cut the zeros off log {}: {error}",
             active.obj
         );
     }
@@ -4952,7 +4955,7 @@ fn exclusive_refusal() -> Refusal {
     Refusal::new(
         libc::EBUSY,
         "a mount holds this disk exclusively, or another mount writes to it: wait for it to \
-         leave, or release it (POST /v1/disks/{id}/leases/release, byeol mount --force)",
+         leave, or release it (POST /v1/disks/{id}/leases/release, file-system mount --force)",
     )
 }
 

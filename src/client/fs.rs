@@ -118,7 +118,7 @@ struct Born {
 /// The listing each open directory handle reads from.
 type DirHandles = Arc<Mutex<HashMap<u64, Vec<(Ino, Kind, Vec<u8>)>>>>;
 
-pub struct ByeolFs {
+pub struct MountFs {
     banner: Banner,
     dir_handles: DirHandles,
     jobs: Sender<Job>,
@@ -207,13 +207,13 @@ impl Born {
             .is_ok_and(|xattrs| xattrs.is_some_and(|xattrs| xattrs.is_empty()));
         for (name, value) in self.inherited.iter().filter(|_| new) {
             if let Err(code) = shared.set_xattr(ino, name, Some(value), 0) {
-                eprintln!("byeol: inode {ino} did not get its inherited ACL (errno {code})");
+                eprintln!("file-system: inode {ino} did not get its inherited ACL (errno {code})");
             }
         }
     }
 }
 
-impl ByeolFs {
+impl MountFs {
     pub fn new(
         shared: Arc<Shared>,
         banner: Banner,
@@ -221,7 +221,7 @@ impl ByeolFs {
         writeback: bool,
         xattrs: bool,
         mountpoint: PathBuf,
-    ) -> ByeolFs {
+    ) -> MountFs {
         let (jobs, queue) = channel();
         let queue = Arc::new(Mutex::new(queue));
         for _ in 0..WORKERS {
@@ -230,7 +230,7 @@ impl ByeolFs {
             std::thread::spawn(move || work(&shared, &queue));
         }
 
-        ByeolFs {
+        MountFs {
             banner: banner,
             dir_handles: Arc::default(),
             jobs: jobs,
@@ -433,7 +433,7 @@ impl Drop for OpTimer {
     }
 }
 
-impl Filesystem for ByeolFs {
+impl Filesystem for MountFs {
     fn init(&mut self, _request: &Request, config: &mut KernelConfig) -> Result<(), libc::c_int> {
         let mut wanted = vec![
             (FUSE_CACHE_SYMLINKS, "cache_symlinks"),
@@ -458,7 +458,7 @@ impl Filesystem for ByeolFs {
             }
         }
         eprintln!(
-            "byeol: mounted {} lease={} in {} ms ({})",
+            "file-system: mounted {} lease={} in {} ms ({})",
             self.banner.disk,
             self.banner.lease,
             self.banner.started.elapsed().as_millis(),
@@ -676,7 +676,7 @@ impl Filesystem for ByeolFs {
         );
     }
 
-    /// The requests of `byeol file-version` and `byeol replace` on an open file, see
+    /// The requests of `file-system file-version` and `file-system replace` on an open file, see
     /// `client::replace`. ENOTTY for any other.
     fn ioctl(
         &mut self,

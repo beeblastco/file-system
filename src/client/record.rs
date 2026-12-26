@@ -1,6 +1,6 @@
-//! The private folder `byeol session` keeps beside a mount point, `.<name>.byeol`, and what a
-//! mount writes down there for whoever comes after it: whether it holds changes the server has
-//! not confirmed (`mark`), and what it lost (`lost-<id>`), until someone has read that.
+//! The private folder `file-system session` keeps beside a mount point, `.<name>.file-system`, and
+//! what a mount writes down there for whoever comes after it: whether it holds changes the server
+//! has not confirmed (`mark`), and what it lost (`lost-<id>`), until someone has read that.
 
 use anyhow::{Context, bail};
 use std::ffi::OsString;
@@ -57,7 +57,7 @@ impl Record {
         *since = Some(Instant::now());
         let set = self.mark.write_all_at(UNSENT, 0);
         if let Err(error) = set.and_then(|()| self.mark.sync_data()) {
-            eprintln!("byeol: could not note that changes are not sent yet: {error}");
+            eprintln!("file-system: could not note that changes are not sent yet: {error}");
         }
     }
 
@@ -69,7 +69,9 @@ impl Record {
         }
         match self.mark.write_all_at(CLEAN, 0) {
             Ok(()) => *since = None,
-            Err(error) => eprintln!("byeol: could not note that all changes are sent: {error}"),
+            Err(error) => {
+                eprintln!("file-system: could not note that all changes are sent: {error}")
+            }
         }
     }
 
@@ -82,7 +84,7 @@ impl Record {
 
     pub fn lost(&self, what: &str) {
         if let Err(error) = add_loss(&self.dir, what) {
-            eprintln!("byeol: could not note what was lost: {error:#}");
+            eprintln!("file-system: could not note what was lost: {error:#}");
             self.untold.store(true, Ordering::SeqCst);
             self.hold();
         }
@@ -195,7 +197,7 @@ pub fn beside(mountpoint: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
         std::fs::canonicalize(parent).with_context(|| format!("finding {}", parent.display()))?;
     let mut folder = std::ffi::OsString::from(".");
     folder.push(name);
-    folder.push(".byeol");
+    folder.push(".file-system");
 
     Ok((parent.join(name), parent.join(folder)))
 }

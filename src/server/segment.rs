@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 
 pub const PREFIX_BYTES: usize = 20;
 
-/// "BYL3": the last letter is the layout, see `check_layout`.
-const MAGIC: u32 = 0x334c_5942;
-const OLD_MAGIC: [u32; 2] = [0x314c_5942, 0x324c_5942];
+/// "FSL3": the last letter is the layout, see `check_layout`.
+const MAGIC: u32 = 0x334c_5346;
+const OLD_MAGIC: [u32; 2] = [0x314c_5346, 0x324c_5346];
 
-/// A log or a checkpoint in the layout of another version of byeol: this one does not touch it.
+/// A log or a checkpoint in the layout of another version of the file server: this one does not
+/// touch it.
 #[derive(Debug)]
 pub struct OtherVersion;
 
@@ -20,7 +21,7 @@ impl std::fmt::Display for OtherVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the disk was written by another version of byeol, and only that one opens it"
+            "the disk was written by another version of the file server, and only that one opens it"
         )
     }
 }
@@ -85,7 +86,7 @@ pub fn encode(header: &Header, data: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Fails for a segment that another version of byeol wrote in a layout of its own.
+/// Fails for a segment that another version of the file server wrote in a layout of its own.
 pub fn check_layout(bytes: &[u8]) -> Result<(), OtherVersion> {
     match bytes.first_chunk().map(|first| u32::from_le_bytes(*first)) {
         Some(magic) if OLD_MAGIC.contains(&magic) => Err(OtherVersion),
@@ -140,10 +141,10 @@ mod tests {
     /// one of ours.
     #[test]
     fn l1_a_damaged_log_is_not_another_version() {
-        for ours in [&b""[..], b"BYL", b"BYL3", b"BYLx", b"\0\0\0\0"] {
+        for ours in [&b""[..], b"FSL", b"FSL3", b"FSLx", b"\0\0\0\0"] {
             assert!(check_layout(ours).is_ok(), "{ours:?}");
         }
-        for theirs in [b"BYL1", b"BYL2"] {
+        for theirs in [b"FSL1", b"FSL2"] {
             assert!(check_layout(theirs).is_err());
         }
     }

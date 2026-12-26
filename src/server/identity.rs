@@ -1,5 +1,5 @@
 //! Workload identity mounts: a disk trusts principals (`PUT /v1/disks/{id}/principals`), and a
-//! mount that presents one of them gets in without a Byeol token. An OIDC principal is an
+//! mount that presents one of them gets in without a mount token. An OIDC principal is an
 //! issuer, an audience and a subject, with the issuer's signing keys (RS256 or ES256); an AWS
 //! principal is an IAM role or user ARN, checked by sending the workload's signed
 //! `GetCallerIdentity` request to STS. What gets in is turned into mount token claims, so
@@ -269,7 +269,7 @@ pub async fn admit_aws(
         .await
         .map_err(|_| Refusal::new(libc::EAGAIN, "STS did not answer in time"))?
         .map_err(|error| {
-            eprintln!("byeol: STS refused an identity: {error:#}");
+            eprintln!("file-system: STS refused an identity: {error:#}");
             refused("STS did not accept the signed request")
         })?;
     let write = principals
@@ -484,8 +484,8 @@ mod tests {
     use super::*;
 
     /// An RS256 token made with openssl for this test, whose private key was thrown away.
-    const RS256_N: &str = "6NSIQkyZR5_ltHH98rYubZqyk5ernl4kiTsSyQv97vWqYBVkAj3Yr4TKs_OXJ-Tgrtd0ZdVfALwULx02X4qQQmy72_IIe4iOAD4dSyd5aYaQ2kvLX37UMpCIG-8yE7bQ2FD7EfsqUEvm9ddoDsVI6FuUns0Qw2Tjs41JQ90wh09vl5-V92lrgLQEKbhSRTfk56_ekLdHoCV-ed8OcFAM4r_bWUZ2n-wXv1R5XlEw_QFxyCNdRVKALgiyozNAOyq3cCCOXGFp7tc_Jz3a_lP5QuB3ZKjj1AUCP60HiYA1dSa0Wt3mj1h4irJuqVOvx6K84hufwYrBxko0H9DoaoqEgw";
-    const RS256_JWT: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InIxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0IiwiYXVkIjpbImJ5ZW9sIiwib3RoZXIiXSwic3ViIjoiYWdlbnQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.oMXl3akIapWCbgtkfthJCr7K07OyIqLhLaMbx0mNhzaM61Mcs1j6pMK5eetIEnjeSMm5SOtsdfhkkQ6fK9xAsCixyl4D96SGMp_9e6yH_IM77mIlLkNcQaQbc8ptR_meJiC6001H2WRbN5uxVNqN6YswDR1wkUJKECRRD5pkcH5ChGkiuWM7GyiGafoYBhyHH_vBFmO-6NklFY4u53BDlGCvNzL6mIMVXxgohA8aKWyt8mq2828M5Dcw0jF1mOHS5sqBSWqp02cXVvrdaoQJubKyjq-5iPkgt8jY8c4doI-Kgl7JoBgo_c-el-BcJjisMVaEh8ExaVl1DB1QDPCbNg";
+    const RS256_N: &str = "qTNQFI-vKEMpT6gZzdqdNbb6cq3jIop4TsKdi1QK6ARg75yAt-JxsubdopHMGU1LZQRbCEtVeBUvxOOyNLT6khmqUdyhy_xf8BjE_LJUjZJC1EabIH44Y4lcfl5Qg3WSrV5x0hQzyFP1nzEzwbkZuISmm0pfm_VJuR2WQEqDT6YW9OazVJWqnr5bf_ssUl8tyob8IgpOR7smSp74fn61VHw3DPNIXXvoTehzcK9Yo1JND_TGlwebw-uR-6CWY1lBnXngiTroMisgRjx_qTmlGgZp4vFr_KMD4EafuvdKEzRlE-YFJXUWKl_iFICmekFrai6rJi352YvWCkBMICKKdw";
+    const RS256_JWT: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InIxIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0IiwiYXVkIjpbImZpbGUtc3lzdGVtIiwib3RoZXIiXSwic3ViIjoiYWdlbnQiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.PGZZQlb7Pquv1A4PG0AywevbvX5oTz-AcZWWt8CQtW-S5BiKgd_jA7V_7UpHR_F2QHmWdJpL93r6tcW21idrtXmJI3Jj7QfIQiImxqaSi7gdmKjXDsw_aMV_glCJ61pJuxq0hNrovtnfILE9SMQJgiJ7Xz-mAI334uk4nCW8CF2ktPo4lVZY7jQUtoNPJVPW6xAXCc2NzWPGXnxx6mrJs_S2ZvNsuwIFCO3XiFpGaM8i3iCoQxUKrUiVTnxRppKBGk7TaI1QqDiKQeDhKGILtN_mLdMb1ufJ_zugbbEObP_dbfz9iJq1DBFAD82HpDWnFLMNKhswFcciK14_-mm-ig";
 
     fn rsa_principal(kid: &str, write: bool) -> Principal {
         let key = Jwk {
@@ -500,7 +500,7 @@ mod tests {
         Principal {
             trust: Trust::Oidc {
                 issuer: "https://issuer.test".to_string(),
-                audience: "byeol".to_string(),
+                audience: "file-system".to_string(),
                 subject: "agent".to_string(),
                 jwks: Jwks { keys: vec![key] },
             },

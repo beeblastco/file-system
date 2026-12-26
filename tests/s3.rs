@@ -5,8 +5,8 @@
 
 mod common;
 
-use byeol::proto::{Kind, ROOT_INO};
 use common::{Harness, free_address, write};
+use file_system::proto::{Kind, ROOT_INO};
 use hmac::{Hmac, Mac};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -182,7 +182,7 @@ fn objects_round_trip_with_ranges_conditions_and_copies() {
         "PUT",
         "/one/docs/a.txt",
         &[],
-        &[("x-byeol-mode", "600"), ("x-byeol-uid", "1000")],
+        &[("x-file-system-mode", "600"), ("x-file-system-uid", "1000")],
         b"hello world",
     );
     assert_eq!(put.status, 200, "{}", put.text());
@@ -263,7 +263,7 @@ fn objects_round_trip_with_ranges_conditions_and_copies() {
         s3.get(&key, "/one/empty/").header("content-type"),
         Some("application/x-directory")
     );
-    assert_eq!(s3.put(&key, "/one/.byeol/x", b"no").status, 403);
+    assert_eq!(s3.put(&key, "/one/.file-system/x", b"no").status, 403);
     assert_eq!(s3.put(&key, "/one/a//b", b"no").status, 400);
 
     let deleted = s3.call(&key, "DELETE", "/one/copy/b.txt", &[], &[], b"");
@@ -363,7 +363,7 @@ fn multipart_and_large_puts_land_whole() {
         "POST",
         "/d1/big/m.bin",
         &[("uploads", "")],
-        &[("x-byeol-mode", "640")],
+        &[("x-file-system-mode", "640")],
         b"",
     );
     assert_eq!(created.status, 200, "{}", created.text());
@@ -394,7 +394,7 @@ fn multipart_and_large_puts_land_whole() {
     let uploads = s3.call(&key, "GET", "/d1", &[("uploads", "")], &[], b"");
     assert_eq!(tags(&uploads.text(), "UploadId"), vec![upload.clone()]);
     let listed = s3.call(&key, "GET", "/d1", &[("list-type", "2")], &[], b"");
-    assert!(!listed.text().contains(".byeol"), "{}", listed.text());
+    assert!(!listed.text().contains(".file-system"), "{}", listed.text());
     let complete = format!(
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
         etags[0], etags[1]
@@ -680,7 +680,7 @@ fn a_disk_that_was_not_listed_serves_no_object() {
 }
 
 fn amz_date() -> String {
-    let now = chrono::DateTime::from_timestamp(byeol::proto::unix_now() as i64, 0).unwrap();
+    let now = chrono::DateTime::from_timestamp(file_system::proto::unix_now() as i64, 0).unwrap();
 
     now.format("%Y%m%dT%H%M%SZ").to_string()
 }
@@ -815,8 +815,8 @@ fn the_port_has_the_caps_of_the_mount_port() {
     assert!(closed(&mut mount), "a mount got in over the cap");
 }
 
-/// What the server keeps under `.byeol/` is not served: parts of uploads in progress and their
-/// records are read neither by GET and HEAD nor as the source of a copy.
+/// What the server keeps under `.file-system/` is not served: parts of uploads in progress and
+/// their records are read neither by GET and HEAD nor as the source of a copy.
 #[test]
 fn reserved_keys_are_not_read() {
     let s3 = S3::start();
@@ -827,10 +827,10 @@ fn reserved_keys_are_not_read() {
     let id = started.text();
     let id = id.split("<UploadId>").nth(1).unwrap();
     let id = id.split('<').next().unwrap();
-    let record = format!("/kept/.byeol/uploads/{id}/key");
+    let record = format!("/kept/.file-system/uploads/{id}/key");
     let (status, _) = s3.server.json(
         "GET",
-        &format!("/v1/disks/kept/file?path=/.byeol/uploads/{id}/key"),
+        &format!("/v1/disks/kept/file?path=/.file-system/uploads/{id}/key"),
         None,
     );
     assert_eq!(status, 200, "the record is not where this test looks");
@@ -861,9 +861,9 @@ fn bodies_wait_for_room_and_are_told_to_slow_down() {
     assert_eq!(posted.status, 400, "{}", posted.text());
 
     let mut slow = std::net::TcpStream::connect(s3.server.admin_address()).unwrap();
-    let length = byeol::proto::MAX_COMMIT_BYTES + (1 << 20) - 1;
+    let length = file_system::proto::MAX_COMMIT_BYTES + (1 << 20) - 1;
     let head = format!(
-        "PUT /v1/disks/full/file?path=/slow HTTP/1.1\r\nhost: byeol\r\nauthorization: Bearer {}\r\n\
+        "PUT /v1/disks/full/file?path=/slow HTTP/1.1\r\nhost: file-system\r\nauthorization: Bearer {}\r\n\
          content-length: {length}\r\n\r\n",
         common::ADMIN_SECRET
     );
@@ -921,7 +921,7 @@ fn an_object_of_unknown_length_takes_room_as_it_arrives() {
     let mut object = start();
     std::thread::sleep(Duration::from_millis(300));
     let path = "/v1/disks/d/file?path=/large";
-    let large = vec![1u8; byeol::proto::MAX_COMMIT_BYTES];
+    let large = vec![1u8; file_system::proto::MAX_COMMIT_BYTES];
     let put = s3.server.http("PUT", path, Some(&large), &[]);
     assert_eq!(put.0, 200, "3 bytes took the room of the disk");
     let rest = vec![b'd'; 20 << 20];
@@ -965,7 +965,7 @@ fn downloads_that_are_not_read_hold_little() {
     let metrics = String::from_utf8(s3.server.http("GET", "/metrics", None, &[]).1).unwrap();
     assert!(grown < 100, "{grown} MiB");
     assert!(
-        metrics.contains(&format!("byeol_sending_bytes {}", 32 << 20)),
+        metrics.contains(&format!("file_system_sending_bytes {}", 32 << 20)),
         "the pieces that wait to be sent have no room: {metrics}"
     );
     drop(stuck);

@@ -3,13 +3,13 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --locked
 
-# TLS and secrets come from flags and env: BYEOL_TOKEN_SECRET, BYEOL_TOKEN_SECRET_PREVIOUS and
-# BYEOL_ADMIN_SECRET, each at least 32 bytes. A non-loopback bind needs --tls-cert and --tls-key,
+# TLS and secrets come from flags and env: FILE_SYSTEM_TOKEN_SECRET, FILE_SYSTEM_TOKEN_SECRET_PREVIOUS and
+# FILE_SYSTEM_ADMIN_SECRET, each at least 32 bytes. A non-loopback bind needs --tls-cert and --tls-key,
 # or --insecure.
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
-COPY --from=build /src/target/release/byeol /usr/local/bin/byeol
+COPY --from=build /src/target/release/file-system /usr/local/bin/file-system
 USER nonroot
 VOLUME /data
 EXPOSE 7070 7071
-ENTRYPOINT ["/usr/local/bin/byeol"]
+ENTRYPOINT ["/usr/local/bin/file-system"]
 CMD ["serve"]

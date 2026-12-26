@@ -45,9 +45,9 @@ const COMMIT_BYTES: usize = 16 << 20;
 const COMMIT_OPS: usize = MAX_EACH_OPS;
 /// How many lost changes a mount that lost its lease lists one by one.
 const LOST_LINES: usize = 200;
-/// How many of them `byeol session` and `byeol status` tell.
+/// How many of them `file-system session` and `file-system status` tell.
 const TOLD_LINES: usize = 20;
-/// How long `byeol status` waits for a ship to let go of the changes it names.
+/// How long `file-system status` waits for a ship to let go of the changes it names.
 const NAMES_WAIT: Duration = Duration::from_millis(100);
 /// With less room than this on the disk, an empty file opened only to write goes past the kernel's
 /// writeback cache, so its writes hear that the disk is full.
@@ -64,7 +64,7 @@ const CATCH_UP_PULLS: usize = 3;
 /// writer's sign of life, so this stays well under the server's grace of 5 s.
 const PULL_INTERVAL: Duration = Duration::from_secs(1);
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long `byeol status` waits for the server to say how this mount stands with it.
+/// How long `file-system status` waits for the server to say how this mount stands with it.
 const CHECK_WAIT: Duration = Duration::from_secs(1);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// An unlock of every byte of a file.
@@ -127,7 +127,7 @@ pub struct Shared {
     /// Locks of released open files that the server may still hold. Every lock call gives
     /// them up first, so a lock asked after a close never meets one the close gave up.
     released: Mutex<Vec<(Ino, u64)>>,
-    /// The checks `byeol status` asked for, and the latest one that a pull answered.
+    /// The checks `file-system status` asked for, and the latest one that a pull answered.
     checks: AtomicU64,
     checked: AtomicU64,
     /// Set when the lease was lost while changes had not reached the server.
@@ -149,7 +149,8 @@ pub struct Shared {
     pull_wanted: AtomicBool,
     /// True for a read-only mount and after the lease was lost.
     read_only: AtomicBool,
-    /// Why the mount is read-only, for `byeol status`. Held while `read_only` and `lost` change.
+    /// Why the mount is read-only, for `file-system status`. Held while `read_only` and `lost`
+    /// change.
     read_only_reason: Mutex<Option<String>>,
     /// The mount's extra connections, which only read file data (`--connections`).
     readers: Vec<Mutex<Link>>,
@@ -157,10 +158,10 @@ pub struct Shared {
     reader_turn: AtomicUsize,
     /// Reads waiting for the connection. The shipper lets them go first between commits.
     readers_waiting: AtomicUsize,
-    /// What this mount writes down for `byeol session`, see `keep_record`.
+    /// What this mount writes down for `file-system session`, see `keep_record`.
     record: OnceLock<Record>,
     reload_wanted: AtomicBool,
-    /// The seq the link's table stands at, and the link's target, for `byeol status`.
+    /// The seq the link's table stands at, and the link's target, for `file-system status`.
     shown: (Arc<AtomicU64>, Target),
     ship_wanted: AtomicBool,
     pub stats: Arc<Stats>,
@@ -432,7 +433,7 @@ impl Shared {
     }
 
     /// Makes the next rename of file `ino`, while `by` is open, a `replace` that expects `expected`, for
-    /// `byeol replace`. `by` is the handle and the process.
+    /// `file-system replace`. `by` is the handle and the process.
     pub fn arm(&self, ino: Ino, by: (u64, u32), expected: (Ino, i64)) {
         let armed = Armed {
             by: by,
@@ -583,7 +584,9 @@ impl Shared {
         if let Some(record) = self.record.get() {
             record.settle();
         }
-        eprintln!("byeol: the disk was deleted and made again, this mount of the old one ends");
+        eprintln!(
+            "file-system: the disk was deleted and made again, this mount of the old one ends"
+        );
         self.leave();
         std::process::exit(1);
     }
@@ -608,7 +611,7 @@ impl Shared {
         }
     }
 
-    /// The directories this mount changes alone, with their paths, for `byeol delegations`.
+    /// The directories this mount changes alone, with their paths, for `file-system delegations`.
     pub fn delegated(&self) -> Vec<(Ino, String)> {
         let table = self.table();
         let mut held: Vec<(Ino, String)> = table
@@ -622,8 +625,8 @@ impl Shared {
     }
 
     /// Drops what the mount cached of file data and tells the kernel to drop its copies of
-    /// every inode, for `byeol invalidate`. What is not shipped yet is shipped first and kept.
-    /// In shared mode the table is loaded again from the server; under the whole lease it is
+    /// every inode, for `file-system invalidate`. What is not shipped yet is shipped first and
+    /// kept. In shared mode the table is loaded again from the server; under the whole lease it is
     /// the truth already. Returns how many inodes the kernel was told about.
     pub fn invalidate(&self) -> anyhow::Result<usize> {
         let mut backlog = lock(&self.backlog);
@@ -676,7 +679,7 @@ impl Shared {
     /// pages are taken in while this
     /// mount holds the connection, so no pull's answer comes in between, and only when they
     /// all show the directory as it was at one seq not older than the table's: a pull later
-    /// than that names every change the table has not taken in (Lean: `Byeol.Lazy`).
+    /// than that names every change the table has not taken in (Lean: `FileSystem.Lazy`).
     pub fn list(&self, dir: Ino) -> Result<(), Errno> {
         let whole = |table: Held| {
             Ok::<bool, Errno>(table.is_listed(dir)? && table.missing_in(&[dir]).is_empty())
@@ -796,7 +799,7 @@ impl Shared {
     }
 
     /// Times `rounds` round trips to the server, each a small `Nodes` request, for
-    /// `byeol speed-test`.
+    /// `file-system speed-test`.
     pub fn speed_test(&self, rounds: usize) -> anyhow::Result<Vec<Duration>> {
         let request = Request::Nodes {
             inos: vec![(ROOT_INO, false)],
@@ -812,7 +815,7 @@ impl Shared {
         Ok(times)
     }
 
-    /// Brings every file under `path`, a path on the disk, into the cache, for `byeol
+    /// Brings every file under `path`, a path on the disk, into the cache, for `file-system
     /// prefetch`: afterwards they read without the server, while the cache keeps them. Returns
     /// how many files and bytes it went through.
     pub fn prefetch(&self, path: &str) -> anyhow::Result<(u64, u64)> {
@@ -1043,8 +1046,8 @@ impl Shared {
         Ok(xattrs)
     }
 
-    /// What the mount is doing, for `byeol status`. A mount that was paused or cut off does not
-    /// know yet that another took its place, so the server is asked first, see `check`. Nothing
+    /// What the mount is doing, for `file-system status`. A mount that was paused or cut off does
+    /// not know yet that another took its place, so the server is asked first, see `check`. Nothing
     /// here waits for the link, which a request holds until the server is back.
     pub fn status(&self) -> serde_json::Value {
         let checked = self.check();
@@ -1098,12 +1101,12 @@ impl Shared {
         })
     }
 
-    /// Uses `token` from now on, for `byeol update-token`. It must be for this disk and for the
-    /// session the mount works under. A writable
+    /// Uses `token` from now on, for `file-system update-token`. It must be for this disk and for
+    /// the session the mount works under. A writable
     /// mount first ships what it kept back, as the switch gives its lease up. With a read-only
     /// token it turns read-only; a mount that is read-only stays so.
     pub fn update_token(&self, token: String) -> anyhow::Result<()> {
-        let claims = read_claims(&token).context("that is no byeol token")?;
+        let claims = read_claims(&token).context("that is no file-system token")?;
         lock(&self.link).check_session(&token)?;
         if claims.exp <= unix_now() {
             bail!("the token has expired");
@@ -1132,7 +1135,7 @@ impl Shared {
         }
         self.pull(&mut backlog, false);
         if to_read_only {
-            eprintln!("byeol: the token is read-only now, so is the mount");
+            eprintln!("file-system: the token is read-only now, so is the mount");
         }
 
         Ok(())
@@ -1207,7 +1210,7 @@ impl Shared {
         {
             let files = self.unsaved();
             for file in &files {
-                eprintln!("byeol: not saved: {file}");
+                eprintln!("file-system: not saved: {file}");
             }
             if let Some(record) = self.record.get() {
                 record.lost(&format!(
@@ -1598,7 +1601,7 @@ impl Shared {
         let message = message.unwrap_or_default();
         let before = std::mem::replace(&mut *lock(&self.ship_error), message.clone());
         if !message.is_empty() && before != message {
-            eprintln!("byeol: ship failed, will retry: {message}");
+            eprintln!("file-system: ship failed, will retry: {message}");
         }
         drop(backlog);
         self.release_parked();
@@ -2147,7 +2150,7 @@ impl Shared {
         let shipped = self.ship_backlog(backlog, false);
         self.release_parked();
         if let Err(error) = &shipped {
-            eprintln!("byeol: could not send what is kept back yet, will retry: {error:#}");
+            eprintln!("file-system: could not send what is kept back yet, will retry: {error:#}");
         }
 
         shipped.is_ok()
@@ -2248,15 +2251,15 @@ impl Shared {
             self.lost.store(true, Ordering::Relaxed);
             drop(reason);
             eprintln!(
-                "byeol: LEASE LOST: {why} while {} changes of this mount had \
+                "file-system: LEASE LOST: {why} while {} changes of this mount had \
                  not reached the server. They are dropped and the mount is now read-only:",
                 lost.len()
             );
             for line in lost.iter().take(LOST_LINES) {
-                eprintln!("byeol: lost: {line}");
+                eprintln!("file-system: lost: {line}");
             }
             if lost.len() > LOST_LINES {
-                eprintln!("byeol: lost: and {} more", lost.len() - LOST_LINES);
+                eprintln!("file-system: lost: and {} more", lost.len() - LOST_LINES);
             }
         }
         drop(link);
@@ -2451,7 +2454,7 @@ impl Shared {
                  that is dropped",
                 table.path(*ino)
             );
-            eprintln!("byeol: lost: {what}");
+            eprintln!("file-system: lost: {what}");
             if let Some(record) = self.record.get() {
                 record.lost(&what);
             }
@@ -2530,7 +2533,7 @@ impl Shared {
                     false => "",
                 };
                 eprintln!(
-                    "byeol: the disk was restored at seq {}{mending}: {} files replaced",
+                    "file-system: the disk was restored at seq {}{mending}: {} files replaced",
                     restored.seq,
                     replaced.len()
                 );
@@ -2737,7 +2740,7 @@ impl Shared {
                         of: of,
                     });
                 }
-                eprintln!("byeol: a change did not reach the server: {error:#}");
+                eprintln!("file-system: a change did not reach the server: {error:#}");
                 self.reload_soon();
                 Err(self.no_answer())
             }
@@ -2758,14 +2761,14 @@ impl Shared {
             backlog.items.extend(items);
         }
         if let Err(error) = self.ship_backlog(backlog, false) {
-            eprintln!("byeol: could not flush for another writer yet, will retry: {error:#}");
+            eprintln!("file-system: could not flush for another writer yet, will retry: {error:#}");
             return;
         }
         lock(&self.link).set_lease(Lease::Shared);
         self.pull(backlog, true);
         self.release_parked();
         eprintln!(
-            "byeol: another writer joined: lease is now shared, flushed in {} ms",
+            "file-system: another writer joined: lease is now shared, flushed in {} ms",
             started.elapsed().as_millis()
         );
     }
@@ -2915,8 +2918,8 @@ impl Shared {
         Ok(())
     }
 
-    /// Names the files that were dropped: in the log, in `byeol status` and, for `byeol session`, in
-    /// a notice.
+    /// Names the files that were dropped: in the log, in `file-system status` and, for `file-system
+    /// session`, in a notice.
     fn tell_refused(&self, backlog: &mut Backlog) {
         let mut files = std::mem::take(&mut backlog.refused);
         files.sort();
@@ -2941,9 +2944,9 @@ impl Shared {
             "{why}: the last changes of {} files were not saved",
             files.len()
         );
-        eprintln!("byeol: {what}:");
+        eprintln!("file-system: {what}:");
         for file in files.iter().take(LOST_LINES) {
-            eprintln!("byeol: not saved: {file}");
+            eprintln!("file-system: not saved: {file}");
         }
         if let Some(record) = self.record.get() {
             record.lost(&format!("{what}:\n{}", names(&files)));
@@ -3147,7 +3150,9 @@ impl Shared {
                     return Err(code);
                 }
                 Err(Failed::Broken(error)) => {
-                    eprintln!("byeol: nobody knows whether a replace went through: {error:#}");
+                    eprintln!(
+                        "file-system: nobody knows whether a replace went through: {error:#}"
+                    );
                     self.reload_soon();
                     return Err(self.no_answer());
                 }
@@ -3214,7 +3219,7 @@ impl Shared {
         let responses = link.call_many(&requests, Some(Instant::now() + READ_TIMEOUT));
         drop(link);
         let responses = responses.map_err(|error| {
-            eprintln!("byeol: read of inode {} failed: {error:#}", keep.0);
+            eprintln!("file-system: read of inode {} failed: {error:#}", keep.0);
             self.no_answer()
         })?;
         for (index, ((wanted, start, length), response)) in
@@ -3384,7 +3389,7 @@ impl Shared {
         drop(link);
         self.works_ahead.store(true, Ordering::Relaxed);
         if before != Lease::Whole {
-            eprintln!("byeol: the other writers left: lease is now whole");
+            eprintln!("file-system: the other writers left: lease is now whole");
         }
     }
 }
@@ -3478,7 +3483,7 @@ fn names(files: &[String]) -> String {
     lines
 }
 
-/// How `byeol status` and the mount line name a lease.
+/// How `file-system status` and the mount line name a lease.
 pub fn lease_name(lease: Lease) -> &'static str {
     match lease {
         Lease::Whole => "whole",
@@ -3520,7 +3525,7 @@ fn read_listing(link: &mut Link, dir: Ino, give_up: Instant) -> Result<Listing, 
             after: after.take(),
         };
         let response = link.call(&request, Some(give_up)).map_err(|error| {
-            eprintln!("byeol: listing inode {dir} failed: {error:#}");
+            eprintln!("file-system: listing inode {dir} failed: {error:#}");
             None
         })?;
         let (head_seq, restored, attr, entries, next) = match response {

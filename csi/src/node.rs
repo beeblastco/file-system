@@ -1,5 +1,5 @@
-//! The node plugin: each pod's volume is its own `byeol mount` at the pod's target path, with a
-//! token minted for that pod (`sub` is the pod uid) that lasts 24 h and is renewed after 12 h.
+//! The node plugin: each pod's volume is its own `file-system mount` at the pod's target path, with
+//! a token minted for that pod (`sub` is the pod uid) that lasts 24 h and is renewed after 12 h.
 //! Unpublishing revokes that session on the disk with the pod's own token (`RevokeSelf`, no
 //! admin secret), so a copy of the token is worth nothing.
 
@@ -11,8 +11,10 @@ use crate::csi::{
     NodeUnpublishVolumeRequest, NodeUnpublishVolumeResponse,
 };
 use anyhow::{Context, bail};
-use byeol::client::TokenSource;
-use byeol::proto::{Audience, Claims, MIN_SECRET_BYTES, is_sub, mint_token, read_claims, unix_now};
+use file_system::client::TokenSource;
+use file_system::proto::{
+    Audience, Claims, MIN_SECRET_BYTES, is_sub, mint_token, read_claims, unix_now,
+};
 use std::collections::HashMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -29,7 +31,7 @@ const POD_UID: &str = "csi.storage.k8s.io/pod.uid";
 const RENEW_AFTER_SECONDS: u64 = 12 * 3600;
 const RENEW_EVERY: Duration = Duration::from_secs(600);
 const TOKEN_TTL_SECONDS: u64 = 24 * 3600;
-/// How long `byeol mount` may take to ship what it holds after SIGTERM before it is killed.
+/// How long `file-system mount` may take to ship what it holds after SIGTERM before it is killed.
 const UNMOUNT_WAIT: Duration = Duration::from_secs(25);
 /// Life of the token minted only to revoke a session.
 const REVOKE_TOKEN_TTL_SECONDS: u64 = 300;
@@ -39,7 +41,7 @@ pub struct Node {
 }
 
 struct Inner {
-    byeol: PathBuf,
+    file_system: PathBuf,
     ca: Option<PathBuf>,
     cache_dir: PathBuf,
     mounts: Mutex<HashMap<PathBuf, Mount>>,
@@ -50,7 +52,7 @@ struct Inner {
     token_dir: PathBuf,
 }
 
-/// One pod's mount: its `byeol mount` process and the token file that process reads.
+/// One pod's mount: its `file-system mount` process and the token file that process reads.
 struct Mount {
     child: Child,
     claims: Claims,
@@ -58,7 +60,7 @@ struct Mount {
     token_file: PathBuf,
 }
 
-/// What `byeol mount` runs with for one publish.
+/// What `file-system mount` runs with for one publish.
 #[derive(Debug, PartialEq)]
 struct Plan {
     claims: Claims,
@@ -66,31 +68,33 @@ struct Plan {
 }
 
 impl Node {
-    /// Reads BYEOL_SERVER, BYEOL_TOKEN_SECRET, BYEOL_TLS, BYEOL_CA, BYEOL_BIN, BYEOL_CSI_TOKEN_DIR,
-    /// and BYEOL_CSI_CACHE_DIR, and starts renewing tokens. It needs no admin secret.
+    /// Reads FILE_SYSTEM_SERVER, FILE_SYSTEM_TOKEN_SECRET, FILE_SYSTEM_TLS, FILE_SYSTEM_CA,
+    /// FILE_SYSTEM_BIN, FILE_SYSTEM_CSI_TOKEN_DIR, and FILE_SYSTEM_CSI_CACHE_DIR, and starts
+    /// renewing tokens. It needs no admin secret.
     pub fn from_env(node_id: String) -> anyhow::Result<Self> {
-        let secret = crate::env("BYEOL_TOKEN_SECRET")?;
+        let secret = crate::env("FILE_SYSTEM_TOKEN_SECRET")?;
         if secret.len() < MIN_SECRET_BYTES {
-            bail!("BYEOL_TOKEN_SECRET is shorter than {MIN_SECRET_BYTES} bytes");
+            bail!("FILE_SYSTEM_TOKEN_SECRET is shorter than {MIN_SECRET_BYTES} bytes");
         }
         let token_dir = PathBuf::from(
-            std::env::var("BYEOL_CSI_TOKEN_DIR").unwrap_or_else(|_| "/run/byeol-csi".into()),
+            std::env::var("FILE_SYSTEM_CSI_TOKEN_DIR")
+                .unwrap_or_else(|_| "/run/file-system-csi".into()),
         );
         std::fs::create_dir_all(&token_dir)?;
         std::fs::set_permissions(&token_dir, std::fs::Permissions::from_mode(0o700))?;
         let inner = Arc::new(Inner {
-            byeol: std::env::var("BYEOL_BIN")
-                .unwrap_or_else(|_| "byeol".into())
+            file_system: std::env::var("FILE_SYSTEM_BIN")
+                .unwrap_or_else(|_| "file-system".into())
                 .into(),
-            ca: std::env::var("BYEOL_CA").ok().map(PathBuf::from),
-            cache_dir: std::env::var("BYEOL_CSI_CACHE_DIR")
-                .unwrap_or_else(|_| "/var/cache/byeol-csi".into())
+            ca: std::env::var("FILE_SYSTEM_CA").ok().map(PathBuf::from),
+            cache_dir: std::env::var("FILE_SYSTEM_CSI_CACHE_DIR")
+                .unwrap_or_else(|_| "/var/cache/file-system-csi".into())
                 .into(),
             mounts: Mutex::new(HashMap::new()),
             node_id: node_id,
             secret: Zeroizing::new(secret.into_bytes()),
-            server: crate::env("BYEOL_SERVER")?,
-            tls: std::env::var("BYEOL_TLS").is_ok_and(|tls| tls == "true" || tls == "1"),
+            server: crate::env("FILE_SYSTEM_SERVER")?,
+            tls: std::env::var("FILE_SYSTEM_TLS").is_ok_and(|tls| tls == "true" || tls == "1"),
             token_dir: token_dir,
         });
         let renewer = Arc::clone(&inner);
@@ -178,14 +182,14 @@ impl Inner {
         std::fs::create_dir_all(&self.cache_dir)?;
         let token_file = self.token_dir.join(token_name(&plan.target));
         write_token(&token_file, &mint_token(&self.secret, &plan.claims))?;
-        let mut command = Command::new(&self.byeol);
+        let mut command = Command::new(&self.file_system);
         command.args(mount_args(self, &plan, &token_file));
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
-        let mut child = command.spawn().context("starting byeol mount")?;
+        let mut child = command.spawn().context("starting file-system mount")?;
         let last_error = Arc::new(Mutex::new(String::new()));
         forward_log(&mut child, &plan.target, Arc::clone(&last_error));
         let deadline = tokio::time::Instant::now() + MOUNT_WAIT;
@@ -194,7 +198,7 @@ impl Inner {
                 let _ = std::fs::remove_file(&token_file);
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 bail!(
-                    "byeol mount exited with {status}: {}",
+                    "file-system mount exited with {status}: {}",
                     last_error.lock().unwrap()
                 );
             }
@@ -202,7 +206,7 @@ impl Inner {
                 let _ = child.kill().await;
                 let _ = std::fs::remove_file(&token_file);
                 bail!(
-                    "byeol mount did not come up in {MOUNT_WAIT:?}: {}",
+                    "file-system mount did not come up in {MOUNT_WAIT:?}: {}",
                     last_error.lock().unwrap()
                 );
             }
@@ -222,7 +226,8 @@ impl Inner {
     }
 
     /// Writes a fresh token for every mount whose token is older than RENEW_AFTER_SECONDS.
-    /// `byeol mount` reads the file again when the server drops it for the old token's expiry.
+    /// `file-system mount` reads the file again when the server drops it for the old token's
+    /// expiry.
     fn renew(&self) {
         let now = unix_now();
         let mut mounts = self.mounts.lock().unwrap();
@@ -236,15 +241,15 @@ impl Inner {
                 write_token(&mount.token_file, &mint_token(&self.secret, &mount.claims))
             {
                 eprintln!(
-                    "byeol-csi: renewing a token for disk {}: {error:#}",
+                    "file-system-csi: renewing a token for disk {}: {error:#}",
                     mount.claims.disk
                 );
             }
         }
     }
 
-    /// Stops the mount at the target, letting `byeol mount` ship what it holds, revokes the pod's
-    /// session on the disk and removes the target. A target this plugin does not know (it
+    /// Stops the mount at the target, letting `file-system mount` ship what it holds, revokes the
+    /// pod's session on the disk and removes the target. A target this plugin does not know (it
     /// restarted) is unmounted lazily, its session found in the token file it left. The token
     /// file goes only once the revoke succeeded, so a retry still finds the session.
     async fn unpublish(&self, target: &Path) -> anyhow::Result<()> {
@@ -260,7 +265,7 @@ impl Inner {
                     .is_err()
                 {
                     eprintln!(
-                        "byeol-csi: byeol mount at {} did not stop: {}",
+                        "file-system-csi: file-system mount at {} did not stop: {}",
                         target.display(),
                         mount.last_error.lock().unwrap()
                     );
@@ -282,7 +287,7 @@ impl Inner {
             let token = TokenSource::Fixed(mint_token(&self.secret, &claims));
             let (server, tls, ca) = (self.server.clone(), self.tls, self.ca.clone());
             tokio::task::spawn_blocking(move || {
-                byeol::client::revoke_self(&server, tls, ca, token)
+                file_system::client::revoke_self(&server, tls, ca, token)
             })
             .await?
             .with_context(|| format!("revoking session {}", claims.sub.unwrap_or_default()))?;
@@ -376,7 +381,7 @@ fn forward_log(child: &mut Child, target: &Path, last: Arc<Mutex<String>>) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            eprintln!("byeol-csi: {target}: {line}");
+            eprintln!("file-system-csi: {target}: {line}");
             *last.lock().unwrap() = line;
         }
     });
@@ -532,28 +537,28 @@ mod tests {
     #[test]
     fn mount_arguments_carry_tls_and_read_only() {
         let inner = Inner {
-            byeol: "byeol".into(),
+            file_system: "file-system".into(),
             ca: Some("/tls/ca.crt".into()),
             cache_dir: "/cache".into(),
             mounts: Mutex::new(HashMap::new()),
             node_id: "n".to_string(),
             secret: Zeroizing::new(vec![0; 32]),
-            server: "byeol.ns.svc:7070".to_string(),
+            server: "file-system.ns.svc:7070".to_string(),
             tls: true,
-            token_dir: "/run/byeol-csi".into(),
+            token_dir: "/run/file-system-csi".into(),
         };
         let plan = plan(&request(Mode::MultiNodeReaderOnly, false, &[]), 0).unwrap();
-        let args = mount_args(&inner, &plan, Path::new("/run/byeol-csi/t.token"));
+        let args = mount_args(&inner, &plan, Path::new("/run/file-system-csi/t.token"));
         assert_eq!(
             args.join(" "),
-            "mount --server byeol.ns.svc:7070 --token-file /run/byeol-csi/t.token --cache-dir /cache \
+            "mount --server file-system.ns.svc:7070 --token-file /run/file-system-csi/t.token --cache-dir /cache \
              --tls --ca /tls/ca.crt --read-only /var/lib/kubelet/pods/u/volumes/kubernetes.io~csi/pvc-1/mount"
         );
     }
 
     #[tokio::test]
     async fn unpublish_revokes_the_session_of_the_token_file_left_behind() {
-        use byeol::proto::{
+        use file_system::proto::{
             GREETING, PROTOCOL, Request as Frame, Response as Answer, read_frame, verify_token,
             write_frame,
         };
@@ -575,7 +580,7 @@ mod tests {
         let target = dir.path().join("pods/u/mount");
         std::fs::create_dir_all(&target).unwrap();
         let inner = Inner {
-            byeol: "byeol".into(),
+            file_system: "file-system".into(),
             ca: None,
             cache_dir: dir.path().join("cache"),
             mounts: Mutex::new(HashMap::new()),

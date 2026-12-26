@@ -4,10 +4,10 @@
 
 mod common;
 
-use byeol::proto::{
+use common::{Harness, create, write};
+use file_system::proto::{
     Greeting, Kind, Lease, Op, ROOT_INO, Request, Response, read_frame, write_frame,
 };
-use common::{Harness, create, write};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ fn hello_resuming(
         identity: None,
         resume_at: Some(resume_at),
         delegated: delegated,
-        mode: byeol::proto::WriteMode::Auto,
+        mode: file_system::proto::WriteMode::Auto,
         rules: Vec::new(),
         run: 0,
     };
@@ -58,7 +58,10 @@ fn version_of(server: &Harness, disk: &str, path: &str) -> String {
         .call()
         .unwrap();
 
-    response.header("x-byeol-version").unwrap().to_string()
+    response
+        .header("x-file-system-version")
+        .unwrap()
+        .to_string()
 }
 
 /// Two mounts share `disk`: the first had the whole lease and shares it when the second joins.
@@ -182,7 +185,7 @@ fn f4_set_exclude_waits_for_the_round_in_flight() {
     let bucket = tempfile::tempdir().unwrap();
     let root = bucket.path().join("p");
     let url = format!("file://{}", root.display());
-    let server = Harness::start_with_env(&FAST_PLAIN, &[("BYEOL_FAULT", "pause-upload")]);
+    let server = Harness::start_with_env(&FAST_PLAIN, &[("FILE_SYSTEM_FAULT", "pause-upload")]);
     let open = json!({ "plain": { "store": url, "exclude": [] } });
     assert_eq!(server.json("PUT", "/v1/disks/base", Some(open)).0, 201);
     let put = server.http(
@@ -235,7 +238,7 @@ fn f5_clock_restarts_after_the_latest_record() {
     let created = chrono::DateTime::parse_from_rfc3339(&created).unwrap();
     let created = created.timestamp_nanos_opt().unwrap();
     server.kill();
-    server.restart_with_env(&[("BYEOL_FAULT", "clock-behind")]);
+    server.restart_with_env(&[("FILE_SYSTEM_FAULT", "clock-behind")]);
     let put = server.json("PUT", "/v1/disks/clk/file?path=/b", None);
     assert_eq!(put.0, 200);
     let version = put.1["version"].as_str().unwrap().to_string();
@@ -278,7 +281,7 @@ fn f6_resume_cannot_nest_delegations() {
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn f7_restore_with_save_as_is_all_or_nothing() {
-    let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "restore-append")]);
+    let server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "restore-append")]);
     assert_eq!(server.json("PUT", "/v1/disks/rs", None).0, 201);
     assert_eq!(
         server

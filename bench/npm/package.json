@@ -1,5 +1,5 @@
 {
-  "name": "byeol-bench-next-app",
+  "name": "file-system-bench-next-app",
   "private": true,
   "dependencies": {
     "next": "16.5.1",

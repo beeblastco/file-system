@@ -23,11 +23,11 @@ const RETRY: i32 = 5;
 /// answer, and a loaded machine.
 const SAYS_NO: Duration = Duration::from_secs(20);
 
-/// One mount behind a proxy: of `byeol session`, or of `byeol mount` in the foreground, which
-/// keeps the kernel's writeback cache. Dropping it kills the mount, so nothing stays hung.
+/// One mount behind a proxy: of `file-system session`, or of `file-system mount` in the foreground,
+/// which keeps the kernel's writeback cache. Dropping it kills the mount, so nothing stays hung.
 struct Bay<'a> {
     dir: tempfile::TempDir,
-    /// A test hook that the mount of `byeol session` starts with.
+    /// A test hook that the mount of `file-system session` starts with.
     fault: Option<&'static str>,
     foreground: Option<Child>,
     proxy: Proxy,
@@ -66,7 +66,7 @@ impl<'a> Bay<'a> {
     fn mount(&mut self, extra: &[&str], cap: Option<u64>) {
         fs::create_dir_all(self.point()).unwrap();
         let log = File::create(self.log()).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_file-system"));
         command
             .args(["mount", "--server", &self.proxy.address, "--cache-dir"])
             .arg(self.dir.path().join("cache"))
@@ -74,7 +74,7 @@ impl<'a> Bay<'a> {
             .arg(self.point())
             .stderr(log);
         if !extra.contains(&"--token-file") {
-            command.env("BYEOL_TOKEN", self.server.token_for("one", far()));
+            command.env("FILE_SYSTEM_TOKEN", self.server.token_for("one", far()));
         }
         if let Some(cap) = cap {
             let limit = libc::rlimit {
@@ -91,7 +91,7 @@ impl<'a> Bay<'a> {
             unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, cap) };
         }
         self.foreground = Some(command.spawn().unwrap());
-        wait("the mount", || self.said().contains("byeol: mounted"));
+        wait("the mount", || self.said().contains("file-system: mounted"));
         self.list();
     }
 
@@ -128,12 +128,12 @@ impl<'a> Bay<'a> {
     }
 
     fn run(&self, command: &str, extra: &[&str]) -> (i32, Value) {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut run = Command::new(env!("CARGO_BIN_EXE_file-system"));
         run.args(["session", command, "--json", "--timeout", "20"]);
         if command == "up" {
             run.args(["--server", &self.proxy.address]);
-            run.env("BYEOL_TOKEN", self.server.token_for("one", far()));
-            run.envs(self.fault.map(|fault| ("BYEOL_FAULT", fault)));
+            run.env("FILE_SYSTEM_TOKEN", self.server.token_for("one", far()));
+            run.envs(self.fault.map(|fault| ("FILE_SYSTEM_FAULT", fault)));
         }
         let output = run.args(extra).arg(self.point()).output().unwrap();
         let printed = String::from_utf8_lossy(&output.stdout);
@@ -145,7 +145,7 @@ impl<'a> Bay<'a> {
     }
 
     fn status(&self) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        let output = Command::new(env!("CARGO_BIN_EXE_file-system"))
             .arg("status")
             .arg(self.point())
             .output()
@@ -213,7 +213,7 @@ impl Drop for Bay<'_> {
 }
 
 fn far() -> u64 {
-    byeol::proto::unix_now() + 3600
+    file_system::proto::unix_now() + 3600
 }
 
 fn no_fuse() -> bool {
@@ -684,8 +684,8 @@ fn an_undeleted_workspace_goes_on() {
     assert_eq!(server.read("/after").as_deref(), Some(&b"after"[..]));
 }
 
-/// N1: a session that was revoked never comes back. `byeol mount` stays and says so to every program, so
-/// nothing lands in the folder below it with an ok.
+/// N1: a session that was revoked never comes back. `file-system mount` stays and says so to every
+/// program, so nothing lands in the folder below it with an ok.
 #[test]
 fn a_revoked_mount_in_the_foreground_stays_and_answers_with_errors() {
     if no_fuse() {
@@ -1595,7 +1595,7 @@ fn w12_an_expired_token_ends_no_mount_that_still_holds_changes() {
     open.sync_all().unwrap();
     mount.proxy.cut();
     open.write_all(b"held").unwrap();
-    fs::write(&file, token(byeol::proto::unix_now() - 1)).unwrap();
+    fs::write(&file, token(file_system::proto::unix_now() - 1)).unwrap();
     let mut child = mount.foreground.take().unwrap();
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     mount.proxy.join();
@@ -1608,9 +1608,9 @@ fn w12_an_expired_token_ends_no_mount_that_still_holds_changes() {
     in_time("the end", move || child.wait().unwrap());
 }
 
-/// What `byeol file-version` prints for `file`.
+/// What `file-system file-version` prints for `file`.
 fn version(file: &Path) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let output = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .arg("file-version")
         .arg(file)
         .output()
@@ -1631,7 +1631,7 @@ fn x1_what_follows_a_broken_replace_is_not_lost() {
     let seen = version(&mount.at("file"));
     fs::write(mount.at("next"), b"two").unwrap();
     File::open(mount.at("next")).unwrap().sync_all().unwrap();
-    let mut replace = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let mut replace = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(["replace", "--if-version", &seen])
         .args([mount.at("next"), mount.at("file")])
         .stderr(Stdio::null())

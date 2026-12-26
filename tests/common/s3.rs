@@ -48,7 +48,7 @@ pub struct FakeS3 {
 }
 
 impl FakeS3 {
-    /// The environment a `byeol serve` needs to use this endpoint as `s3://bucket/...`.
+    /// The environment a `file-system serve` needs to use this endpoint as `s3://bucket/...`.
     pub fn env(&self) -> Vec<(&'static str, String)> {
         vec![
             ("AWS_ENDPOINT", format!("http://{}", self.address)),

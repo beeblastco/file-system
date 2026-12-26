@@ -238,76 +238,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
-name = "byeol"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bincode",
- "bytes",
- "chrono",
- "crc32fast",
- "fuser",
- "futures-util",
- "globset",
- "hmac 0.12.1",
- "hyper",
- "hyper-util",
- "ignore",
- "imbl",
- "ipnet",
- "libc",
- "mime_guess",
- "object_store",
- "percent-encoding",
- "regex",
- "reqwest",
- "ring",
- "rustls",
- "rustls-native-certs",
- "rustls-pemfile",
- "s3s",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2 0.10.9",
- "signal-hook",
- "similar",
- "subtle",
- "sync_wrapper",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "ureq",
- "url",
- "webpki-roots 1.0.12",
- "zeroize",
-]
-
-[[package]]
-name = "byeol-csi"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "byeol",
- "libc",
- "prost",
- "prost-types",
- "protox",
- "reqwest",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
- "zeroize",
-]
-
-[[package]]
 name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -605,6 +535,76 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "file-system"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bincode",
+ "bytes",
+ "chrono",
+ "crc32fast",
+ "fuser",
+ "futures-util",
+ "globset",
+ "hmac 0.12.1",
+ "hyper",
+ "hyper-util",
+ "ignore",
+ "imbl",
+ "ipnet",
+ "libc",
+ "mime_guess",
+ "object_store",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pemfile",
+ "s3s",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.10.9",
+ "signal-hook",
+ "similar",
+ "subtle",
+ "sync_wrapper",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "ureq",
+ "url",
+ "webpki-roots 1.0.12",
+ "zeroize",
+]
+
+[[package]]
+name = "file-system-csi"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "file-system",
+ "libc",
+ "prost",
+ "prost-types",
+ "protox",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "zeroize",
+]
 
 [[package]]
 name = "find-msvc-tools"

@@ -1,16 +1,16 @@
 import Lean.Data.Json
-import Byeol.Admin
-import Byeol.Snapshot
-import Byeol.Token
-import Byeol.Replace
-import Byeol.Hold
-import Byeol.Numbers
-import Byeol.Import
-import Byeol.Listing
-import Byeol.Absent
+import FileSystem.Admin
+import FileSystem.Snapshot
+import FileSystem.Token
+import FileSystem.Replace
+import FileSystem.Hold
+import FileSystem.Numbers
+import FileSystem.Import
+import FileSystem.Listing
+import FileSystem.Absent
 
 /-!
-`lake exe byeol-replay [--fault <name>]... <trace.jsonl>...` runs the model over steps the real
+`lake exe file-system-replay [--fault <name>]... <trace.jsonl>...` runs the model over steps the real
 server answered (`tests/formal_replay.rs`) and prints every place they disagree.
 
 Times are bound, not predicted: the model numbers records by seq, and the first answer that
@@ -22,7 +22,7 @@ finding was fixed; `scripts/replay.sh` requires
 each to disagree with the recording somewhere.
 -/
 
-open Lean Byeol
+open Lean FileSystem
 
 structure Faults where
   revocationLe : Bool := false
@@ -57,7 +57,7 @@ structure DiskM where
   table : Table
   seq : Nat
   snaps : List (String × Table)
-  exclude : Option (List (List Byeol.Name))
+  exclude : Option (List (List FileSystem.Name))
   /-- The exclude list as the server answers it. -/
   excludeKeys : List String
   label : Option String
@@ -324,7 +324,7 @@ def excludeOk (e : String) : Bool :=
     (splitSlash (e.dropRightWhile (· == '/')).toList).all (fun n => (checkName n).toOption.isSome)
 
 /-- An exclude list as prefixes of names. -/
-def prefixesOf (keys : List String) : List (List Byeol.Name) :=
+def prefixesOf (keys : List String) : List (List FileSystem.Name) :=
   keys.map (fun k => splitSlash (k.dropRightWhile (· == '/')).toList)
 
 /-- Sorted without repeats, as the code's `BTreeSet` keeps an exclude list. -/

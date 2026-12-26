@@ -3,11 +3,11 @@
 
 mod common;
 
-use byeol::proto::{
+use common::{Client, Harness, write};
+use file_system::proto::{
     Audience, Claims, DISK_REPLACED, Greeting, Kind, ROOT_INO, Request, Response, WriteMode,
     mint_token, read_frame, unix_now, write_frame,
 };
-use common::{Client, Harness, write};
 use serde_json::{Value, json};
 use std::time::Duration;
 

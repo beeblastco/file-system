@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Application workloads on a Byeol mount and on a local-disk directory, three runs each, written
-# to a dated TSV with the median. The method follows Archil's: public interfaces and standard
-# tools only, every sample kept, losses kept. Not as root.
+# Application workloads on a mount of the file system and on a local-disk directory, three runs
+# each, written to a dated TSV with the median. The method follows Archil's: public interfaces and
+# standard tools only, every sample kept, losses kept. Not as root.
 # Needs what tests/posix/apps.sh needs, plus network once to fill $BENCH_CACHE.
-# Usage: bench/workloads.sh [out.tsv]. BYEOL: the binary (target/release/byeol).
+# Usage: bench/workloads.sh [out.tsv]. FILE_SYSTEM: the binary (target/release/file-system).
 # BENCH_REPO: the repository to clone (react). BENCH_TAG: an old tag to check out.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/../tests/posix/lib.sh"
 OUT=$(realpath -m "${1:-bench/results/$(date +%F).tsv}")
-CACHE=${BENCH_CACHE:-$HOME/.cache/byeol-bench}
+CACHE=${BENCH_CACHE:-$HOME/.cache/file-system-bench}
 REPO=${BENCH_REPO:-https://github.com/facebook/react.git}
 TAG=${BENCH_TAG:-v15.0.0}
 RUNS=${BENCH_RUNS:-3}
-WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/byeol-bench.XXXX")
-trap 'cd /; byeol_down; rm -rf "$WORK"' EXIT
+WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/file-system-bench.XXXX")
+trap 'cd /; file_system_down; rm -rf "$WORK"' EXIT
 
 # Seconds `$@` takes.
 seconds() {
@@ -96,9 +96,9 @@ run_once() {
 	took=$(seconds dd if=/dev/zero of=big bs=1M count=1024 conv=fsync)
 	echo "seq_write_1gib_fsync MB/s $(printf '%.0f' "$(echo "1073.741824 / $took" | bc -l)")"
 	cd /
-	if [ "$target" = byeol ]; then
-		byeol_unmount
-		byeol_mount
+	if [ "$target" = file-system ]; then
+		file_system_unmount
+		file_system_mount
 		took=$(seconds dd if="$dir/big" of=/dev/null bs=1M)
 	else
 		took=$(seconds dd if="$dir/big" of=/dev/null bs=1M iflag=direct)
@@ -116,19 +116,19 @@ run_once() {
 }
 
 prepare
-byeol_up
+file_system_up
 mkdir -p "$(dirname "$OUT")"
-version=$("$BYEOL" --version 2>/dev/null || git -C "$here" describe --always --dirty)
+version=$("$FILE_SYSTEM" --version 2>/dev/null || git -C "$here" describe --always --dirty)
 date=$(date -u +%FT%TZ)
 machine="$(nproc) cpu, $(free -g | awk '/Mem/ { print $2 }') GiB, linux $(uname -r)"
 : >"$OUT.rows"
-for target in local byeol; do
+for target in local file-system; do
 	declare -A samples=()
 	declare -A units=()
 	for run in $(seq "$RUNS"); do
 		case $target in
 		local) dir=$WORK/local/$run ;;
-		byeol) dir=$MNT/$run ;;
+		file-system) dir=$MNT/$run ;;
 		esac
 		run_once "$dir" "$target" >"$WORK/run.txt"
 		while read -r name unit value; do

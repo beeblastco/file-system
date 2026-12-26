@@ -1,0 +1,22 @@
+# One file-system mount per instance: file-system-mount@<name>.service reads
+# /etc/file-system/<name>.env, which sets FILE_SYSTEM_SERVER, FILE_SYSTEM_MOUNTPOINT,
+# FILE_SYSTEM_TOKEN_FILE and optionally FILE_SYSTEM_MOUNT_FLAGS (such as --tls or --exclusive).
+# Stopping it unmounts after everything reached the server.
+[Unit]
+Description=file-system mount %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/file-system/%i.env
+ExecStartPre=/usr/bin/mkdir -p ${FILE_SYSTEM_MOUNTPOINT}
+ExecStart=/usr/bin/file-system mount --server ${FILE_SYSTEM_SERVER} --token-file ${FILE_SYSTEM_TOKEN_FILE} --cache-dir /var/cache/file-system/%i $FILE_SYSTEM_MOUNT_FLAGS ${FILE_SYSTEM_MOUNTPOINT}
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

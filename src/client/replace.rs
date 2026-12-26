@@ -1,7 +1,7 @@
-//! `byeol file-version` and `byeol replace`: an edit through a mount that never loses another
-//! writer's. An editor asks for the version of a file, reads it, writes the new content beside
-//! it, and has that renamed over the file only while the file still has the version. The server
-//! checks that in the commit, so it holds against other mounts, the API and deletes too.
+//! `file-system file-version` and `file-system replace`: an edit through a mount that never loses
+//! another writer's. An editor asks for the version of a file, reads it, writes the new content
+//! beside it, and has that renamed over the file only while the file still has the version. The
+//! server checks that in the commit, so it holds against other mounts, the API and deletes too.
 //!
 //! The commands reach the mount by `ioctl` on the files themselves, so whoever may use the files
 //! may use them, from any user, container or mount namespace that sees the mount. `REPLACE_IF`
@@ -23,12 +23,12 @@ pub const REPLACE_IF: u32 = request(WRITE, 2);
 /// How often a file that another writer replaced while it was opened is opened again.
 const OPEN_TRIES: usize = 50;
 const READ: u32 = 2;
-const USAGE: &str = "usage: byeol file-version <file>\n\
-                     or: byeol replace --if-version <version> <new file> <file>";
+const USAGE: &str = "usage: file-system file-version <file>\n\
+                     or: file-system replace --if-version <version> <new file> <file>";
 const VERSION_BYTES: usize = 64;
 const WRITE: u32 = 1;
 
-/// Why `byeol replace` changed nothing: the file no longer has the version, or is gone. The
+/// Why `file-system replace` changed nothing: the file no longer has the version, or is gone. The
 /// command then exits with `Changed::EXIT_CODE`.
 #[derive(Debug)]
 pub struct Changed {
@@ -51,7 +51,7 @@ impl std::fmt::Display for Changed {
 
 impl std::error::Error for Changed {}
 
-/// Runs `byeol file-version` or `byeol replace` with the arguments after it.
+/// Runs `file-system file-version` or `file-system replace` with the arguments after it.
 pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
     match (command, args) {
         ("file-version", [file]) => {
@@ -139,7 +139,7 @@ fn replace(version: &str, new: &Path, file: &Path) -> anyhow::Result<()> {
 fn asked_of(error: io::Error, file: &Path) -> anyhow::Error {
     let what = match error.raw_os_error() {
         Some(libc::ENOTTY | libc::ENOSYS) => {
-            "it is not on a byeol mount, or on one of an older version"
+            "it is not on a file-system mount, or on one of an older version"
         }
         _ => return refused(error, file),
     };

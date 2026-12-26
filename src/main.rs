@@ -1,4 +1,4 @@
-use byeol::client::{Unreachable, replace};
+use file_system::client::{Unreachable, replace};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -10,33 +10,33 @@ fn main() -> ExitCode {
     let program = std::env::args().next().unwrap_or_default();
     let helper = std::path::Path::new(&program)
         .file_name()
-        .is_some_and(|name| name == "mount.byeol" || name == "mount.fuse.byeol");
+        .is_some_and(|name| name == "mount.file-system" || name == "mount.fuse.file-system");
     if !helper && args.first().is_some_and(|command| command == "session") {
-        return byeol::client::session::main(&args[1..]);
+        return file_system::client::session::main(&args[1..]);
     }
     let result = match args.first().map(String::as_str) {
-        _ if helper => byeol::client::helper::main(&args),
-        Some("serve") => byeol::server::main(&args[1..]),
-        Some("mount") => byeol::client::main(&args[1..]),
-        Some("token") => byeol::proto::token_main(&args[1..]),
-        Some("revoke-self") => byeol::client::revoke_self_main(&args[1..]),
+        _ if helper => file_system::client::helper::main(&args),
+        Some("serve") => file_system::server::main(&args[1..]),
+        Some("mount") => file_system::client::main(&args[1..]),
+        Some("token") => file_system::proto::token_main(&args[1..]),
+        Some("revoke-self") => file_system::client::revoke_self_main(&args[1..]),
         Some("--version" | "version") => {
-            println!("byeol {}", env!("CARGO_PKG_VERSION"));
+            println!("file-system {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some(
             command @ ("status" | "delegations" | "update-token" | "invalidate" | "speed-test"
             | "prefetch"),
-        ) => byeol::client::control::main(command, &args[1..]),
+        ) => file_system::client::control::main(command, &args[1..]),
         Some(command @ ("file-version" | "replace")) => replace::main(command, &args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: byeol serve|mount|session|token|status|delegations|update-token|invalidate|speed-test|prefetch|file-version|replace|revoke-self|--version [options]"
+            "usage: file-system serve|mount|session|token|status|delegations|update-token|invalidate|speed-test|prefetch|file-version|replace|revoke-self|--version [options]"
         )),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("byeol: {error:#}");
+            eprintln!("file-system: {error:#}");
             match error.is::<replace::Changed>() {
                 true => ExitCode::from(replace::Changed::EXIT_CODE),
                 false if error.is::<Unreachable>() => ExitCode::from(Unreachable::EXIT_CODE),

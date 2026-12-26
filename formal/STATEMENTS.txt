@@ -1,1476 +1,1476 @@
 AUDIT PASSED: 5915 declarations, 2750 theorems, standard axioms only
-Byeol.Controls.AB_a_forbidden_file_hides_behind_its_folder_object
-  Byeol.Absent.probe { } true Byeol.Absent.Answer.denied = Byeol.Absent.Found.folder ∧
-  Byeol.Absent.probe { } true (Byeol.Absent.Answer.object []) = Byeol.Absent.Found.file
+FileSystem.Controls.AB_a_forbidden_file_hides_behind_its_folder_object
+  FileSystem.Absent.probe { } true FileSystem.Absent.Answer.denied = FileSystem.Absent.Found.folder ∧
+  FileSystem.Absent.probe { } true (FileSystem.Absent.Answer.object []) = FileSystem.Absent.Found.file
 
-Byeol.Controls.AB_a_listing_from_one_key_too_far_loses_a_forbidden_object
-  have listing := fun far => List.map some (List.filter (fun x => decide (Byeol.Absent.offset [120] far < x)) [[120]]);
-(Byeol.Absent.put { } false Byeol.Controls.theirs [120] none [1] Byeol.Absent.Answer.denied (listing true)).snd [120] =
+FileSystem.Controls.AB_a_listing_from_one_key_too_far_loses_a_forbidden_object
+  have listing := fun far => List.map some (List.filter (fun x => decide (FileSystem.Absent.offset [120] far < x)) [[120]]);
+(FileSystem.Absent.put { } false FileSystem.Controls.theirs [120] none [1] FileSystem.Absent.Answer.denied (listing true)).snd [120] =
     some [1] ∧
-  (Byeol.Absent.put { } false Byeol.Controls.theirs [120] none [1] Byeol.Absent.Answer.denied (listing false)).fst =
-    Byeol.Absent.Look.error
+  (FileSystem.Absent.put { } false FileSystem.Controls.theirs [120] none [1] FileSystem.Absent.Answer.denied (listing false)).fst =
+    FileSystem.Absent.Look.error
 
-Byeol.Controls.AB_every_403_as_absent_loses_a_forbidden_object
+FileSystem.Controls.AB_every_403_as_absent_loses_a_forbidden_object
   have listing := [some [120]];
-(Byeol.Absent.put { deniedIsAbsent := true } false Byeol.Controls.theirs [120] none [1] Byeol.Absent.Answer.denied
+(FileSystem.Absent.put { deniedIsAbsent := true } false FileSystem.Controls.theirs [120] none [1] FileSystem.Absent.Answer.denied
           listing).snd
       [120] =
     some [1] ∧
-  (Byeol.Absent.delete { deniedIsAbsent := true } Byeol.Controls.theirs [120] (some [1]) Byeol.Absent.Answer.denied
+  (FileSystem.Absent.delete { deniedIsAbsent := true } FileSystem.Controls.theirs [120] (some [1]) FileSystem.Absent.Answer.denied
             listing).snd
         [120] =
       none ∧
-    (Byeol.Absent.put { } false Byeol.Controls.theirs [120] none [1] Byeol.Absent.Answer.denied listing).fst =
-        Byeol.Absent.Look.error ∧
-      (Byeol.Absent.delete { } Byeol.Controls.theirs [120] (some [1]) Byeol.Absent.Answer.denied listing).fst =
-        Byeol.Absent.Look.error
+    (FileSystem.Absent.put { } false FileSystem.Controls.theirs [120] none [1] FileSystem.Absent.Answer.denied listing).fst =
+        FileSystem.Absent.Look.error ∧
+      (FileSystem.Absent.delete { } FileSystem.Controls.theirs [120] (some [1]) FileSystem.Absent.Answer.denied listing).fst =
+        FileSystem.Absent.Look.error
 
-Byeol.Controls.AB_every_403_as_absent_makes_a_folder_of_a_file
-  Byeol.Absent.probe { deniedIsAbsent := true } false Byeol.Absent.Answer.denied = Byeol.Absent.Found.folder ∧
-  Byeol.Absent.probe { } false Byeol.Absent.Answer.denied = Byeol.Absent.Found.error
+FileSystem.Controls.AB_every_403_as_absent_makes_a_folder_of_a_file
+  FileSystem.Absent.probe { deniedIsAbsent := true } false FileSystem.Absent.Answer.denied = FileSystem.Absent.Found.folder ∧
+  FileSystem.Absent.probe { } false FileSystem.Absent.Answer.denied = FileSystem.Absent.Found.error
 
-Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
+FileSystem.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
-  [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
-(Byeol.Exclusive.run false inputs).exclusive = some 1 ∧
-  (Byeol.Exclusive.run false inputs).writers = [2, 1] ∧ (Byeol.Exclusive.run true inputs).writers = [1]
+  [FileSystem.Exclusive.Input.join 1 FileSystem.Exclusive.Mode.exclusive, FileSystem.Exclusive.Input.join 2 FileSystem.Exclusive.Mode.auto];
+(FileSystem.Exclusive.run false inputs).exclusive = some 1 ∧
+  (FileSystem.Exclusive.run false inputs).writers = [2, 1] ∧ (FileSystem.Exclusive.run true inputs).writers = [1]
 
-Byeol.Controls.F1_was_acked_survives_fails
-  ¬∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
-    (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs).acked ≤
-      (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty inputs) keep).log.length
+FileSystem.Controls.F1_was_acked_survives_fails
+  ¬∀ (inputs : List FileSystem.Wal.Input) (keep : Nat),
+    (FileSystem.Wal.run { syncAtOpen := false } FileSystem.Wal.empty inputs).acked ≤
+      (FileSystem.Wal.recoverAfterPowerLoss (FileSystem.Wal.run { syncAtOpen := false } FileSystem.Wal.empty inputs) keep).log.length
 
-Byeol.Controls.F1_was_resend_after_restart_not_durable
+FileSystem.Controls.F1_was_resend_after_restart_not_durable
   have w :=
-  Byeol.Wal.run { syncAtOpen := false } Byeol.Wal.empty
-    [Byeol.Wal.Input.commit 7 false, Byeol.Wal.Input.processCrash, Byeol.Wal.Input.resend true];
-w.acked = 1 ∧ (Byeol.Wal.recoverAfterPowerLoss w 0).log = []
+  FileSystem.Wal.run { syncAtOpen := false } FileSystem.Wal.empty
+    [FileSystem.Wal.Input.commit 7 false, FileSystem.Wal.Input.processCrash, FileSystem.Wal.Input.resend true];
+w.acked = 1 ∧ (FileSystem.Wal.recoverAfterPowerLoss w 0).log = []
 
-Byeol.Controls.F2_was_if_version_accepts_another_file
-  Byeol.Reach { table := Byeol.Controls.abaT1, seq := 1 } { table := Byeol.Controls.abaT3, seq := 3 } ∧
-  Byeol.versionCtimeOnly Byeol.Controls.abaT1 [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] = some 1 ∧
-    Byeol.versionCtimeOnly Byeol.Controls.abaT3 [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] = some 1 ∧
-      Byeol.Controls.abaT1.resolve [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] = Except.ok 4 ∧
-        Byeol.Controls.abaT3.resolve [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] = Except.ok 5 ∧
-          Option.map (fun x => x.data) (Byeol.Controls.abaT3.get 5) = some [66] ∧
-            Option.map (fun x => x.data) (Byeol.Controls.abaT1.get 4) = some [65] ∧
-              Byeol.version Byeol.Controls.abaT1 [Byeol.Controls.nm "d", Byeol.Controls.nm "f"] ≠
-                Byeol.version Byeol.Controls.abaT3 [Byeol.Controls.nm "d", Byeol.Controls.nm "f"]
+FileSystem.Controls.F2_was_if_version_accepts_another_file
+  FileSystem.Reach { table := FileSystem.Controls.abaT1, seq := 1 } { table := FileSystem.Controls.abaT3, seq := 3 } ∧
+  FileSystem.versionCtimeOnly FileSystem.Controls.abaT1 [FileSystem.Controls.nm "d", FileSystem.Controls.nm "f"] = some 1 ∧
+    FileSystem.versionCtimeOnly FileSystem.Controls.abaT3 [FileSystem.Controls.nm "d", FileSystem.Controls.nm "f"] = some 1 ∧
+      FileSystem.Controls.abaT1.resolve [FileSystem.Controls.nm "d", FileSystem.Controls.nm "f"] = Except.ok 4 ∧
+        FileSystem.Controls.abaT3.resolve [FileSystem.Controls.nm "d", FileSystem.Controls.nm "f"] = Except.ok 5 ∧
+          Option.map (fun x => x.data) (FileSystem.Controls.abaT3.get 5) = some [66] ∧
+            Option.map (fun x => x.data) (FileSystem.Controls.abaT1.get 4) = some [65] ∧
+              FileSystem.version FileSystem.Controls.abaT1 [FileSystem.Controls.nm "d", FileSystem.Controls.nm "f"] ≠
+                FileSystem.version FileSystem.Controls.abaT3 [FileSystem.Controls.nm "d", FileSystem.Controls.nm "f"]
 
-Byeol.Controls.F3_was_exclude_bypass
-  Byeol.Plain.checkBefore Byeol.Controls.exT1 [Byeol.Op.create 2 (Byeol.Controls.nm "y") 0 Byeol.Kind.file 420 none]
-      [[Byeol.Controls.nm "agent"]] =
-    Except.error Byeol.Errno.EACCES ∧
-  Byeol.Plain.checkBefore Byeol.Controls.exT1
-        [Byeol.Op.create 1 (Byeol.Controls.nm "x") 0 Byeol.Kind.file 420 none,
-          Byeol.Op.create 2 (Byeol.Controls.nm "evil") 0 Byeol.Kind.file 420 none]
-        [[Byeol.Controls.nm "agent"]] =
+FileSystem.Controls.F3_was_exclude_bypass
+  FileSystem.Plain.checkBefore FileSystem.Controls.exT1 [FileSystem.Op.create 2 (FileSystem.Controls.nm "y") 0 FileSystem.Kind.file 420 none]
+      [[FileSystem.Controls.nm "agent"]] =
+    Except.error FileSystem.Errno.EACCES ∧
+  FileSystem.Plain.checkBefore FileSystem.Controls.exT1
+        [FileSystem.Op.create 1 (FileSystem.Controls.nm "x") 0 FileSystem.Kind.file 420 none,
+          FileSystem.Op.create 2 (FileSystem.Controls.nm "evil") 0 FileSystem.Kind.file 420 none]
+        [[FileSystem.Controls.nm "agent"]] =
       Except.ok () ∧
-    Byeol.Plain.checkNamespace Byeol.Controls.exT1
-        [Byeol.Op.create 1 (Byeol.Controls.nm "x") 0 Byeol.Kind.file 420 none,
-          Byeol.Op.create 2 (Byeol.Controls.nm "evil") 0 Byeol.Kind.file 420 none]
-        [[Byeol.Controls.nm "agent"]] =
-      Except.error Byeol.Errno.EACCES
+    FileSystem.Plain.checkNamespace FileSystem.Controls.exT1
+        [FileSystem.Op.create 1 (FileSystem.Controls.nm "x") 0 FileSystem.Kind.file 420 none,
+          FileSystem.Op.create 2 (FileSystem.Controls.nm "evil") 0 FileSystem.Kind.file 420 none]
+        [[FileSystem.Controls.nm "agent"]] =
+      Except.error FileSystem.Errno.EACCES
 
-Byeol.Controls.F4_gate_holds_the_exclude
-  (Byeol.Plain.mrun true
-      [Byeol.Plain.MInput.plan ["agent/x".toList], Byeol.Plain.MInput.setExclude ["agent/".toList],
-        Byeol.Plain.MInput.act]).exclude =
+FileSystem.Controls.F4_gate_holds_the_exclude
+  (FileSystem.Plain.mrun true
+      [FileSystem.Plain.MInput.plan ["agent/x".toList], FileSystem.Plain.MInput.setExclude ["agent/".toList],
+        FileSystem.Plain.MInput.act]).exclude =
   []
 
-Byeol.Controls.F4_was_mirror_writes_newly_excluded_key
+FileSystem.Controls.F4_was_mirror_writes_newly_excluded_key
   have m :=
-  Byeol.Plain.mrun false
-    [Byeol.Plain.MInput.plan ["agent/x".toList], Byeol.Plain.MInput.setExclude ["agent/".toList],
-      Byeol.Plain.MInput.act];
-∃ p, p ∈ m.done ∧ Byeol.Plain.hidden p.snd p.fst = true
+  FileSystem.Plain.mrun false
+    [FileSystem.Plain.MInput.plan ["agent/x".toList], FileSystem.Plain.MInput.setExclude ["agent/".toList],
+      FileSystem.Plain.MInput.act];
+∃ p, p ∈ m.done ∧ FileSystem.Plain.hidden p.snd p.fst = true
 
-Byeol.Controls.F5_was_record_time_repeats_after_restart
+FileSystem.Controls.F5_was_record_time_repeats_after_restart
   List.map (fun x => x.time)
-      (Byeol.Clock.run false
-          [Byeol.Clock.Input.record 5 true, Byeol.Clock.Input.record 6 false, Byeol.Clock.Input.restart,
-            Byeol.Clock.Input.record 0 true]).recs =
+      (FileSystem.Clock.run false
+          [FileSystem.Clock.Input.record 5 true, FileSystem.Clock.Input.record 6 false, FileSystem.Clock.Input.restart,
+            FileSystem.Clock.Input.record 0 true]).recs =
     [5, 6, 6] ∧
   List.map (fun x => x.time)
-      (Byeol.Clock.run true
-          [Byeol.Clock.Input.record 5 true, Byeol.Clock.Input.record 6 false, Byeol.Clock.Input.restart,
-            Byeol.Clock.Input.record 0 true]).recs =
+      (FileSystem.Clock.run true
+          [FileSystem.Clock.Input.record 5 true, FileSystem.Clock.Input.record 6 false, FileSystem.Clock.Input.restart,
+            FileSystem.Clock.Input.record 0 true]).recs =
     [5, 6, 7]
 
-Byeol.Controls.F6_was_blind_resume_nests_delegations
-  have s := (Byeol.Controls.nestBefore.join 1 10 (Byeol.Lease.Resume.delegations [3]) false 0).fst;
+FileSystem.Controls.F6_was_blind_resume_nests_delegations
+  have s := (FileSystem.Controls.nestBefore.join 1 10 (FileSystem.Lease.Resume.delegations [3]) false 0).fst;
 { dir := 3, holder := 1, recalled := false } ∈ s.delegs ∧
   { dir := 2, holder := 2, recalled := false } ∈ s.delegs ∧
-    Byeol.Lease.Leases.inside (Byeol.Lease.parentIn Byeol.Controls.nestTree) 3 2 Byeol.Lease.FUEL = true ∧
-      Byeol.Controls.nestBefore.nests (Byeol.Lease.parentIn Byeol.Controls.nestTree) Byeol.Lease.FUEL 1 [3] = true ∧
-        (Byeol.Controls.nestBefore.join 1 10 (Byeol.Lease.Resume.delegations [3]) true 0).snd =
-          Byeol.Lease.Join.lease Byeol.Lease.Lease.readOnly
+    FileSystem.Lease.Leases.inside (FileSystem.Lease.parentIn FileSystem.Controls.nestTree) 3 2 FileSystem.Lease.FUEL = true ∧
+      FileSystem.Controls.nestBefore.nests (FileSystem.Lease.parentIn FileSystem.Controls.nestTree) FileSystem.Lease.FUEL 1 [3] = true ∧
+        (FileSystem.Controls.nestBefore.join 1 10 (FileSystem.Lease.Resume.delegations [3]) true 0).snd =
+          FileSystem.Lease.Join.lease FileSystem.Lease.Lease.readOnly
 
-Byeol.Controls.F6_was_disjointness_fails
-  ¬Byeol.Lease.Disjoint (Byeol.Lease.parentIn Byeol.Controls.nestTree)
-    (Byeol.Controls.nestBefore.join 1 10 (Byeol.Lease.Resume.delegations [3]) false 0).fst
+FileSystem.Controls.F6_was_disjointness_fails
+  ¬FileSystem.Lease.Disjoint (FileSystem.Lease.parentIn FileSystem.Controls.nestTree)
+    (FileSystem.Controls.nestBefore.join 1 10 (FileSystem.Lease.Resume.delegations [3]) false 0).fst
 
-Byeol.Controls.F6_was_stale_misses_an_earlier_foreign_change
-  Byeol.Stale.code [(6, some 1), (5, some 2)] 4 1 = false ∧
-  Byeol.Stale.spec [(6, some 1), (5, some 2)] 4 1 = true ∧ Byeol.Stale.fixed [(6, some 1), (5, some 2)] 4 1 = true
+FileSystem.Controls.F6_was_stale_misses_an_earlier_foreign_change
+  FileSystem.Stale.code [(6, some 1), (5, some 2)] 4 1 = false ∧
+  FileSystem.Stale.spec [(6, some 1), (5, some 2)] 4 1 = true ∧ FileSystem.Stale.fixed [(6, some 1), (5, some 2)] 4 1 = true
 
-Byeol.Controls.F7_was_restore_half_done
+FileSystem.Controls.F7_was_restore_half_done
   have first :=
-  Byeol.Controls.restoreTwoRecords Byeol.Controls.restDisk (Byeol.Controls.nm "s") (Byeol.Controls.nm "keep") true;
-first.snd = Byeol.Errno.EIO ∧
-  (first.fst.snaps (Byeol.Controls.nm "keep")).isSome = true ∧
+  FileSystem.Controls.restoreTwoRecords FileSystem.Controls.restDisk (FileSystem.Controls.nm "s") (FileSystem.Controls.nm "keep") true;
+first.snd = FileSystem.Errno.EIO ∧
+  (first.fst.snaps (FileSystem.Controls.nm "keep")).isSome = true ∧
     first.fst.head.seq = 1 ∧
-      (Byeol.Snap.step first.fst
-              (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) false)).snd =
-          Byeol.Errno.EEXIST ∧
+      (FileSystem.Snap.step first.fst
+              (FileSystem.Snap.Input.restore (FileSystem.Controls.nm "s") (some (FileSystem.Controls.nm "keep")) false)).snd =
+          FileSystem.Errno.EEXIST ∧
         have now :=
-          Byeol.Snap.step Byeol.Controls.restDisk
-            (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) true);
-        (now.fst.snaps (Byeol.Controls.nm "keep")).isSome = false ∧
-          (Byeol.Snap.step now.fst
-                (Byeol.Snap.Input.restore (Byeol.Controls.nm "s") (some (Byeol.Controls.nm "keep")) false)).snd =
+          FileSystem.Snap.step FileSystem.Controls.restDisk
+            (FileSystem.Snap.Input.restore (FileSystem.Controls.nm "s") (some (FileSystem.Controls.nm "keep")) true);
+        (now.fst.snaps (FileSystem.Controls.nm "keep")).isSome = false ∧
+          (FileSystem.Snap.step now.fst
+                (FileSystem.Snap.Input.restore (FileSystem.Controls.nm "s") (some (FileSystem.Controls.nm "keep")) false)).snd =
             0
 
-Byeol.Controls.G_listing_over_a_partial_one_takes_keys_twice
-  have bucket := [Byeol.Controls.nm "a", Byeol.Controls.nm "b"];
-have half := (Byeol.Listing.create [] bucket Byeol.Listing.new (Byeol.Listing.Try.stopsAfter 1)).fst;
-(Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough true).fst.taken =
-    [Byeol.Controls.nm "a", Byeol.Controls.nm "a", Byeol.Controls.nm "b"] ∧
-  (Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough).fst.taken = bucket ∧
-    half.taken = [Byeol.Controls.nm "a"] ∧ Byeol.Listing.served half = none
+FileSystem.Controls.G_listing_over_a_partial_one_takes_keys_twice
+  have bucket := [FileSystem.Controls.nm "a", FileSystem.Controls.nm "b"];
+have half := (FileSystem.Listing.create [] bucket FileSystem.Listing.new (FileSystem.Listing.Try.stopsAfter 1)).fst;
+(FileSystem.Listing.create [] bucket half FileSystem.Listing.Try.goesThrough true).fst.taken =
+    [FileSystem.Controls.nm "a", FileSystem.Controls.nm "a", FileSystem.Controls.nm "b"] ∧
+  (FileSystem.Listing.create [] bucket half FileSystem.Listing.Try.goesThrough).fst.taken = bucket ∧
+    half.taken = [FileSystem.Controls.nm "a"] ∧ FileSystem.Listing.served half = none
 
-Byeol.Controls.G_the_root_object_is_no_file
-  (Byeol.Listing.create [] [[], Byeol.Controls.nm "a"] Byeol.Listing.new Byeol.Listing.Try.goesThrough false
+FileSystem.Controls.G_the_root_object_is_no_file
+  (FileSystem.Listing.create [] [[], FileSystem.Controls.nm "a"] FileSystem.Listing.new FileSystem.Listing.Try.goesThrough false
           true).fst.taken =
-    [[], Byeol.Controls.nm "a"] ∧
-  (Byeol.Listing.create [] [[], Byeol.Controls.nm "a"] Byeol.Listing.new Byeol.Listing.Try.goesThrough).fst.taken =
-    [Byeol.Controls.nm "a"]
+    [[], FileSystem.Controls.nm "a"] ∧
+  (FileSystem.Listing.create [] [[], FileSystem.Controls.nm "a"] FileSystem.Listing.new FileSystem.Listing.Try.goesThrough).fst.taken =
+    [FileSystem.Controls.nm "a"]
 
-Byeol.Controls.H_sending_without_holding_back_loses_a_line
+FileSystem.Controls.H_sending_without_holding_back_loses_a_line
   have inputs :=
-  [Byeol.Hold.Input.join 1, Byeol.Hold.Input.join 2, Byeol.Hold.Input.ask, Byeol.Hold.Input.flush 2,
-    Byeol.Hold.Input.write 2 7];
-Byeol.Hold.goes (Byeol.Hold.run { } inputs false) 1 0 = true ∧
-  (Byeol.Hold.run { } inputs false).answered = [7] ∧
-    (Byeol.Hold.run { } inputs false).file = [] ∧
-      Byeol.Hold.goes (Byeol.Hold.run { } inputs) 1 0 = true ∧ (Byeol.Hold.run { } inputs).answered = []
+  [FileSystem.Hold.Input.join 1, FileSystem.Hold.Input.join 2, FileSystem.Hold.Input.ask, FileSystem.Hold.Input.flush 2,
+    FileSystem.Hold.Input.write 2 7];
+FileSystem.Hold.goes (FileSystem.Hold.run { } inputs false) 1 0 = true ∧
+  (FileSystem.Hold.run { } inputs false).answered = [7] ∧
+    (FileSystem.Hold.run { } inputs false).file = [] ∧
+      FileSystem.Hold.goes (FileSystem.Hold.run { } inputs) 1 0 = true ∧ (FileSystem.Hold.run { } inputs).answered = []
 
-Byeol.Controls.H_was_the_version_check_alone_loses_an_unsent_line
-  have s := Byeol.Hold.run { } [Byeol.Hold.Input.join 1, Byeol.Hold.Input.join 2, Byeol.Hold.Input.write 2 7];
+FileSystem.Controls.H_was_the_version_check_alone_loses_an_unsent_line
+  have s := FileSystem.Hold.run { } [FileSystem.Hold.Input.join 1, FileSystem.Hold.Input.join 2, FileSystem.Hold.Input.write 2 7];
 (s.version == 0) = true ∧
   s.answered = [7] ∧
     s.file = [] ∧
-      Byeol.Hold.goes s 1 0 = false ∧
-        Byeol.Hold.goes (Byeol.Hold.run s [Byeol.Hold.Input.ask, Byeol.Hold.Input.flush 2]) 1 0 = false ∧
-          (Byeol.Hold.run s [Byeol.Hold.Input.ask, Byeol.Hold.Input.flush 2]).file = [7]
+      FileSystem.Hold.goes s 1 0 = false ∧
+        FileSystem.Hold.goes (FileSystem.Hold.run s [FileSystem.Hold.Input.ask, FileSystem.Hold.Input.flush 2]) 1 0 = false ∧
+          (FileSystem.Hold.run s [FileSystem.Hold.Input.ask, FileSystem.Hold.Input.flush 2]).file = [7]
 
-Byeol.Controls.ID_any_headers_sends_a_changed_request_on
-  have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
-have request := Byeol.Identity.Credential.aws 7 10 false (some (Byeol.Identity.Caller.session 1 5));
-Byeol.Identity.admit { anyHeaders := true } p 7 10 request = some true ∧ Byeol.Identity.admit { } p 7 10 request = none
+FileSystem.Controls.ID_any_headers_sends_a_changed_request_on
+  have p := [FileSystem.Identity.Principal.aws 1 FileSystem.Identity.Kind.role 5 true];
+have request := FileSystem.Identity.Credential.aws 7 10 false (some (FileSystem.Identity.Caller.session 1 5));
+FileSystem.Identity.admit { anyHeaders := true } p 7 10 request = some true ∧ FileSystem.Identity.admit { } p 7 10 request = none
 
-Byeol.Controls.ID_no_audience_check_lets_another_services_token_in
-  have p := [Byeol.Identity.Principal.oidc 1 2 3 4 true];
-have token := Byeol.Identity.Credential.oidc 1 [9] 3 4 (some 10) 100;
-Byeol.Identity.admit { anyAudience := true } p 7 10 token = some true ∧ Byeol.Identity.admit { } p 7 10 token = none
+FileSystem.Controls.ID_no_audience_check_lets_another_services_token_in
+  have p := [FileSystem.Identity.Principal.oidc 1 2 3 4 true];
+have token := FileSystem.Identity.Credential.oidc 1 [9] 3 4 (some 10) 100;
+FileSystem.Identity.admit { anyAudience := true } p 7 10 token = some true ∧ FileSystem.Identity.admit { } p 7 10 token = none
 
-Byeol.Controls.ID_no_disk_binding_opens_a_disk_not_named
-  have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
-have request := Byeol.Identity.Credential.aws 7 10 true (some (Byeol.Identity.Caller.session 1 5));
-Byeol.Identity.admit { anyDisk := true } p 8 10 request = some true ∧ Byeol.Identity.admit { } p 8 10 request = none
+FileSystem.Controls.ID_no_disk_binding_opens_a_disk_not_named
+  have p := [FileSystem.Identity.Principal.aws 1 FileSystem.Identity.Kind.role 5 true];
+have request := FileSystem.Identity.Credential.aws 7 10 true (some (FileSystem.Identity.Caller.session 1 5));
+FileSystem.Identity.admit { anyDisk := true } p 8 10 request = some true ∧ FileSystem.Identity.admit { } p 8 10 request = none
 
-Byeol.Controls.ID_role_by_name_lets_another_account_in
-  have p := [Byeol.Identity.Principal.aws 1 Byeol.Identity.Kind.role 5 true];
-have request := Byeol.Identity.Credential.aws 7 10 true (some (Byeol.Identity.Caller.session 2 5));
-Byeol.Identity.admit { anyAccount := true } p 7 10 request = some true ∧ Byeol.Identity.admit { } p 7 10 request = none
+FileSystem.Controls.ID_role_by_name_lets_another_account_in
+  have p := [FileSystem.Identity.Principal.aws 1 FileSystem.Identity.Kind.role 5 true];
+have request := FileSystem.Identity.Credential.aws 7 10 true (some (FileSystem.Identity.Caller.session 2 5));
+FileSystem.Identity.admit { anyAccount := true } p 7 10 request = some true ∧ FileSystem.Identity.admit { } p 7 10 request = none
 
-Byeol.Controls.IM_a_partly_written_file_is_not_left_out
-  have copied := Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.copy];
+FileSystem.Controls.IM_a_partly_written_file_is_not_left_out
+  have copied := FileSystem.Import.run { } (FileSystem.Import.init [1]) [FileSystem.Import.Input.copy];
 have file :=
-  Byeol.Import.run { } (Byeol.Import.init [1, 2])
-    [Byeol.Import.Input.put [9], Byeol.Import.Input.copy, Byeol.Import.Input.write 0 5];
-have whole := Byeol.Import.step { } file (Byeol.Import.Input.write 1 6);
-Byeol.Import.deleteSource { } false [copied, file] = none ∧
-  Byeol.Import.deleteSource { } false [copied, whole] =
+  FileSystem.Import.run { } (FileSystem.Import.init [1, 2])
+    [FileSystem.Import.Input.put [9], FileSystem.Import.Input.copy, FileSystem.Import.Input.write 0 5];
+have whole := FileSystem.Import.step { } file (FileSystem.Import.Input.write 1 6);
+FileSystem.Import.deleteSource { } false [copied, file] = none ∧
+  FileSystem.Import.deleteSource { } false [copied, whole] =
       some
         [{ orig := copied.orig, bucket := none, copy := copied.copy, sum := copied.sum, over := copied.over }, whole] ∧
     whole.bucket = some [9]
 
-Byeol.Controls.IM_complete_too_early_leaves_a_file_without_its_bytes
-  have fs := [Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.put [9], Byeol.Import.Input.copy]];
-Byeol.Import.complete { completeEarly := true } fs = true ∧
-  Byeol.Import.complete { } fs = false ∧ List.map (fun x => Byeol.Import.readByte { } x 0 true) fs = [none]
+FileSystem.Controls.IM_complete_too_early_leaves_a_file_without_its_bytes
+  have fs := [FileSystem.Import.run { } (FileSystem.Import.init [1]) [FileSystem.Import.Input.put [9], FileSystem.Import.Input.copy]];
+FileSystem.Import.complete { completeEarly := true } fs = true ∧
+  FileSystem.Import.complete { } fs = false ∧ List.map (fun x => FileSystem.Import.readByte { } x 0 true) fs = [none]
 
-Byeol.Controls.IM_copy_without_etag_passes_verify
+FileSystem.Controls.IM_copy_without_etag_passes_verify
   have fs :=
-  [Byeol.Import.run { copyAny := true } (Byeol.Import.init [1])
-      [Byeol.Import.Input.put [9], Byeol.Import.Input.copy, Byeol.Import.Input.put [1]]];
-(Byeol.Import.deleteSource { } false fs).isSome = true ∧ List.map (fun x => x.copy) fs = [some [9]]
+  [FileSystem.Import.run { copyAny := true } (FileSystem.Import.init [1])
+      [FileSystem.Import.Input.put [9], FileSystem.Import.Input.copy, FileSystem.Import.Input.put [1]]];
+(FileSystem.Import.deleteSource { } false fs).isSome = true ∧ List.map (fun x => x.copy) fs = [some [9]]
 
-Byeol.Controls.IM_copy_without_etag_shows_a_later_version
+FileSystem.Controls.IM_copy_without_etag_shows_a_later_version
   have f :=
-  Byeol.Import.run { copyAny := true } (Byeol.Import.init [1, 2])
-    [Byeol.Import.Input.put [9, 9], Byeol.Import.Input.copy];
-Byeol.Import.read { } f [(0, true), (1, true)] = some [9, 9] ∧ Byeol.Import.visible f 0 = some 1
+  FileSystem.Import.run { copyAny := true } (FileSystem.Import.init [1, 2])
+    [FileSystem.Import.Input.put [9, 9], FileSystem.Import.Input.copy];
+FileSystem.Import.read { } f [(0, true), (1, true)] = some [9, 9] ∧ FileSystem.Import.visible f 0 = some 1
 
-Byeol.Controls.IM_deleting_what_was_left_out_loses_the_newer_object
+FileSystem.Controls.IM_deleting_what_was_left_out_loses_the_newer_object
   have whole :=
-  Byeol.Import.run { } (Byeol.Import.init [1])
-    [Byeol.Import.Input.put [9], Byeol.Import.Input.copy, Byeol.Import.Input.write 0 5];
+  FileSystem.Import.run { } (FileSystem.Import.init [1])
+    [FileSystem.Import.Input.put [9], FileSystem.Import.Input.copy, FileSystem.Import.Input.write 0 5];
 Option.map (fun x => List.map (fun x => x.bucket) x)
-      (Byeol.Import.deleteSource { deleteLeftOut := true } false [whole]) =
+      (FileSystem.Import.deleteSource { deleteLeftOut := true } false [whole]) =
     some [none] ∧
-  Byeol.Import.deleteSource { } false [whole] = some [whole] ∧ whole.bucket = some [9]
+  FileSystem.Import.deleteSource { } false [whole] = some [whole] ∧ whole.bucket = some [9]
 
-Byeol.Controls.IM_read_without_etag_mixes_two_versions
-  have f := Byeol.Import.run { } (Byeol.Import.init [1, 2]) [Byeol.Import.Input.copy, Byeol.Import.Input.put [9, 9]];
-Byeol.Import.read { readAny := true } f [(0, true), (1, false)] = some [1, 9] ∧
-  Byeol.Import.read { } f [(0, true), (1, false)] = some [1, 2]
+FileSystem.Controls.IM_read_without_etag_mixes_two_versions
+  have f := FileSystem.Import.run { } (FileSystem.Import.init [1, 2]) [FileSystem.Import.Input.copy, FileSystem.Import.Input.put [9, 9]];
+FileSystem.Import.read { readAny := true } f [(0, true), (1, false)] = some [1, 9] ∧
+  FileSystem.Import.read { } f [(0, true), (1, false)] = some [1, 2]
 
-Byeol.Controls.IM_verify_without_checksum_deletes_over_a_damaged_copy
-  have fs := [Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.copy, Byeol.Import.Input.damage [5]]];
-(Byeol.Import.deleteSource { verifyNoSum := true } false fs).isSome = true ∧
+FileSystem.Controls.IM_verify_without_checksum_deletes_over_a_damaged_copy
+  have fs := [FileSystem.Import.run { } (FileSystem.Import.init [1]) [FileSystem.Import.Input.copy, FileSystem.Import.Input.damage [5]]];
+(FileSystem.Import.deleteSource { verifyNoSum := true } false fs).isSome = true ∧
   List.map (fun x => x.copy) fs = [some [5]] ∧
-    Byeol.Import.deleteSource { } false fs = none ∧
-      Byeol.Import.deleteSource { } false
-          [Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.copy], Byeol.Import.init [2]] =
+    FileSystem.Import.deleteSource { } false fs = none ∧
+      FileSystem.Import.deleteSource { } false
+          [FileSystem.Import.run { } (FileSystem.Import.init [1]) [FileSystem.Import.Input.copy], FileSystem.Import.init [2]] =
         none
 
-Byeol.Controls.K1_ack_before_sync_loses_commit
-  have w := Byeol.Wal.run { syncAtOpen := true, ackEarly := true } Byeol.Wal.empty [Byeol.Wal.Input.commit 7 true];
-w.acked = 1 ∧ (Byeol.Wal.recoverAfterPowerLoss w 0).log = []
+FileSystem.Controls.K1_ack_before_sync_loses_commit
+  have w := FileSystem.Wal.run { syncAtOpen := true, ackEarly := true } FileSystem.Wal.empty [FileSystem.Wal.Input.commit 7 true];
+w.acked = 1 ∧ (FileSystem.Wal.recoverAfterPowerLoss w 0).log = []
 
-Byeol.Controls.K2_without_intents_own_upload_wins
-  Byeol.Controls.takesBucketNoIntent { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } =
+FileSystem.Controls.K2_without_intents_own_upload_wins
+  FileSystem.Controls.takesBucketNoIntent { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } =
     true ∧
-  Byeol.Plain.takesBucket { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } = false
+  FileSystem.Plain.takesBucket { dirty := true, ctime := 6, localTag := 2, modified := 8, intent := some 1 } = false
 
-Byeol.Controls.K3_revocation_or_equal_refuses_a_valid_token
-  Byeol.Token.admit true { aud := Byeol.Token.Aud.mount, exp := 100, iat := 50, write := true } 10 50 true = 13 ∧
-  Byeol.Token.admit true { aud := Byeol.Token.Aud.mount, exp := 100, iat := 50, write := true } 10 50 = 0
+FileSystem.Controls.K3_revocation_or_equal_refuses_a_valid_token
+  FileSystem.Token.admit true { aud := FileSystem.Token.Aud.mount, exp := 100, iat := 50, write := true } 10 50 true = 13 ∧
+  FileSystem.Token.admit true { aud := FileSystem.Token.Aud.mount, exp := 100, iat := 50, write := true } 10 50 = 0
 
-Byeol.Controls.K4_no_recall_breaks_whole_exclusivity
-  ¬(Byeol.Controls.joinNoRecall (Byeol.Controls.joinNoRecall Byeol.Lease.empty 1 1 0) 2 2 0).Inv
+FileSystem.Controls.K4_no_recall_breaks_whole_exclusivity
+  ¬(FileSystem.Controls.joinNoRecall (FileSystem.Controls.joinNoRecall FileSystem.Lease.empty 1 1 0) 2 2 0).Inv
 
-Byeol.Controls.K5_silent_holder_keeps_writing
-  have s := (Byeol.Lease.empty.join 1 1 Byeol.Lease.Resume.nothing false 0).fst;
-(Byeol.Controls.recallForever s 60000).fst.writes 1 1 = true ∧ (s.recall 60000).fst.writes 1 1 = false
+FileSystem.Controls.K5_silent_holder_keeps_writing
+  have s := (FileSystem.Lease.empty.join 1 1 FileSystem.Lease.Resume.nothing false 0).fst;
+(FileSystem.Controls.recallForever s 60000).fst.writes 1 1 = true ∧ (s.recall 60000).fst.writes 1 1 = false
 
-Byeol.Controls.K6_read_only_commit_without_check
-  (Byeol.Controls.serveAll (Byeol.Token.open_ { aud := Byeol.Token.Aud.mount, exp := 100, iat := 0, write := false } 0 0)
-        (Byeol.Token.Input.request Byeol.Token.Kind.commit)).served =
-    [(Byeol.Token.Kind.commit, 0)] ∧
-  (Byeol.Token.step (Byeol.Token.open_ { aud := Byeol.Token.Aud.mount, exp := 100, iat := 0, write := false } 0 0)
-        (Byeol.Token.Input.request Byeol.Token.Kind.commit)).served =
+FileSystem.Controls.K6_read_only_commit_without_check
+  (FileSystem.Controls.serveAll (FileSystem.Token.open_ { aud := FileSystem.Token.Aud.mount, exp := 100, iat := 0, write := false } 0 0)
+        (FileSystem.Token.Input.request FileSystem.Token.Kind.commit)).served =
+    [(FileSystem.Token.Kind.commit, 0)] ∧
+  (FileSystem.Token.step (FileSystem.Token.open_ { aud := FileSystem.Token.Aud.mount, exp := 100, iat := 0, write := false } 0 0)
+        (FileSystem.Token.Input.request FileSystem.Token.Kind.commit)).served =
     []
 
-Byeol.Controls.K7_prune_frees_a_held_file
+FileSystem.Controls.K7_prune_frees_a_held_file
   have s :=
   { files := [(5, 3)], mounts := [{ client := 1, connections := 1, holding := [5], left := none, since := 4 }] };
-¬(5, 3) ∈ (Byeol.Controls.pruneIgnoringHolding s 0).files ∧ (5, 3) ∈ (s.prune 0).files
+¬(5, 3) ∈ (FileSystem.Controls.pruneIgnoringHolding s 0).files ∧ (5, 3) ∈ (s.prune 0).files
 
-Byeol.Controls.K8_unchecked_path_has_dotdot
-  ['.', '.'] ∈ Byeol.Controls.componentsUnchecked "/a/../b".toList ∧
-  Byeol.components "/a/../b".toList = Except.error Byeol.Errno.EINVAL
+FileSystem.Controls.K8_unchecked_path_has_dotdot
+  ['.', '.'] ∈ FileSystem.Controls.componentsUnchecked "/a/../b".toList ∧
+  FileSystem.components "/a/../b".toList = Except.error FileSystem.Errno.EINVAL
 
-Byeol.Controls.K9_overwrite_changes_a_snapshot
+FileSystem.Controls.K9_overwrite_changes_a_snapshot
   have d1 :=
-  (Byeol.Snap.step Byeol.Controls.restDisk
-      (Byeol.Snap.Input.commit [Byeol.Op.create 1 (Byeol.Controls.nm "n") 2 Byeol.Kind.file 420 none])).fst;
+  (FileSystem.Snap.step FileSystem.Controls.restDisk
+      (FileSystem.Snap.Input.commit [FileSystem.Op.create 1 (FileSystem.Controls.nm "n") 2 FileSystem.Kind.file 420 none])).fst;
 Option.map (fun t => (t.get 2).isSome)
-      ((Byeol.Controls.snapshotOverwrite d1 (Byeol.Controls.nm "s")).snaps (Byeol.Controls.nm "s")) =
+      ((FileSystem.Controls.snapshotOverwrite d1 (FileSystem.Controls.nm "s")).snaps (FileSystem.Controls.nm "s")) =
     some true ∧
   Option.map (fun t => (t.get 2).isSome)
-      ((Byeol.Snap.step d1 (Byeol.Snap.Input.snapshot (Byeol.Controls.nm "s"))).fst.snaps (Byeol.Controls.nm "s")) =
+      ((FileSystem.Snap.step d1 (FileSystem.Snap.Input.snapshot (FileSystem.Controls.nm "s"))).fst.snaps (FileSystem.Controls.nm "s")) =
     some false
 
-Byeol.Controls.K_Access_empty_list_refuses_without_the_empty_case
-  Byeol.Controls.admitsListed [] 9 false = false ∧ Byeol.Access.admits [] 9 false = true
+FileSystem.Controls.K_Access_empty_list_refuses_without_the_empty_case
+  FileSystem.Controls.admitsListed [] 9 false = false ∧ FileSystem.Access.admits [] 9 false = true
 
-Byeol.Controls.K_Access_grace_serves_after_the_list_left_it_out
-  (Byeol.Controls.stepGrace
-        (Byeol.Controls.stepGrace Byeol.Controls.liveConn (Byeol.Access.Event.setAllowed [{ lo := 1, hi := 2 }]))
-        Byeol.Access.Event.request).served =
+FileSystem.Controls.K_Access_grace_serves_after_the_list_left_it_out
+  (FileSystem.Controls.stepGrace
+        (FileSystem.Controls.stepGrace FileSystem.Controls.liveConn (FileSystem.Access.Event.setAllowed [{ lo := 1, hi := 2 }]))
+        FileSystem.Access.Event.request).served =
     [0] ∧
-  (Byeol.Access.steps (Byeol.Access.step Byeol.Controls.liveConn (Byeol.Access.Event.setAllowed [{ lo := 1, hi := 2 }]))
-        [Byeol.Access.Event.request]).served =
+  (FileSystem.Access.steps (FileSystem.Access.step FileSystem.Controls.liveConn (FileSystem.Access.Event.setAllowed [{ lo := 1, hi := 2 }]))
+        [FileSystem.Access.Event.request]).served =
     []
 
-Byeol.Controls.K_Access_no_owner_check_lets_a_second_mount_in
-  (Byeol.Access.runWith Byeol.Controls.admitAlways Byeol.Access.restart { consumed := fun x => none }
-      [Byeol.Access.Input.hello "s" "a", Byeol.Access.Input.hello "s" "b"]).snd =
+FileSystem.Controls.K_Access_no_owner_check_lets_a_second_mount_in
+  (FileSystem.Access.runWith FileSystem.Controls.admitAlways FileSystem.Access.restart { consumed := fun x => none }
+      [FileSystem.Access.Input.hello "s" "a", FileSystem.Access.Input.hello "s" "b"]).snd =
   [("s", "a", true), ("s", "b", true)]
 
-Byeol.Controls.K_Access_volatile_record_lets_a_second_mount_in
-  (Byeol.Access.runWith Byeol.Access.consume Byeol.Controls.forgetOnRestart { consumed := fun x => none }
-        Byeol.Controls.oneUseRun).snd =
+FileSystem.Controls.K_Access_volatile_record_lets_a_second_mount_in
+  (FileSystem.Access.runWith FileSystem.Access.consume FileSystem.Controls.forgetOnRestart { consumed := fun x => none }
+        FileSystem.Controls.oneUseRun).snd =
     [("s", "a", true), ("s", "b", true)] ∧
-  (Byeol.Access.run { consumed := fun x => none } Byeol.Controls.oneUseRun).snd = [("s", "a", true), ("s", "b", false)]
+  (FileSystem.Access.run { consumed := fun x => none } FileSystem.Controls.oneUseRun).snd = [("s", "a", true), ("s", "b", false)]
 
-Byeol.Controls.K_S3_any_disk_lets_a_key_reach_another_disk
-  Byeol.Controls.admitsAnyDisk [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key true)
+FileSystem.Controls.K_S3_any_disk_lets_a_key_reach_another_disk
+  FileSystem.Controls.admitsAnyDisk [7] { before := 0, subs := [] } 50 (FileSystem.Controls.s3Key true)
       { bucket := some "d2", write := false } =
     true ∧
-  Byeol.S3.admits [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key true)
+  FileSystem.S3.admits [7] { before := 0, subs := [] } 50 (FileSystem.Controls.s3Key true)
       { bucket := some "d2", write := false } =
     false
 
-Byeol.Controls.K_S3_any_mode_lets_a_read_only_key_write
-  Byeol.Controls.admitsAnyMode [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key false)
+FileSystem.Controls.K_S3_any_mode_lets_a_read_only_key_write
+  FileSystem.Controls.admitsAnyMode [7] { before := 0, subs := [] } 50 (FileSystem.Controls.s3Key false)
       { bucket := some "d1", write := true } =
     true ∧
-  Byeol.S3.admits [7] { before := 0, subs := [] } 50 (Byeol.Controls.s3Key false)
+  FileSystem.S3.admits [7] { before := 0, subs := [] } 50 (FileSystem.Controls.s3Key false)
       { bucket := some "d1", write := true } =
     false
 
-Byeol.Controls.K_S3_unexpiring_lets_an_expired_key_in
-  Byeol.Controls.admitsUnexpiring [7] { before := 0, subs := [] } 101 (Byeol.Controls.s3Key true)
+FileSystem.Controls.K_S3_unexpiring_lets_an_expired_key_in
+  FileSystem.Controls.admitsUnexpiring [7] { before := 0, subs := [] } 101 (FileSystem.Controls.s3Key true)
       { bucket := some "d1", write := false } =
     true ∧
-  Byeol.S3.admits [7] { before := 0, subs := [] } 101 (Byeol.Controls.s3Key true)
+  FileSystem.S3.admits [7] { before := 0, subs := [] } 101 (FileSystem.Controls.s3Key true)
       { bucket := some "d1", write := false } =
     false
 
-Byeol.Controls.K_S3_unrevoked_lets_a_revoked_key_in
-  Byeol.Controls.admitsUnrevoked [7] 50 (Byeol.Controls.s3Key true) { bucket := some "d1", write := false } = true ∧
-  Byeol.S3.admits [7] (Byeol.Security.revoke { before := 0, subs := [] } none (some "s3-a")) 50
-      (Byeol.Controls.s3Key true) { bucket := some "d1", write := false } =
+FileSystem.Controls.K_S3_unrevoked_lets_a_revoked_key_in
+  FileSystem.Controls.admitsUnrevoked [7] 50 (FileSystem.Controls.s3Key true) { bucket := some "d1", write := false } = true ∧
+  FileSystem.S3.admits [7] (FileSystem.Security.revoke { before := 0, subs := [] } none (some "s3-a")) 50
+      (FileSystem.Controls.s3Key true) { bucket := some "d1", write := false } =
     false
 
-Byeol.Controls.K_accessed_stamping_breaks_if_version
-  (match Byeol.Controls.atimeDisk.setattr 2 none none (some 9) 2 with
-    | Except.ok t => Byeol.version t [['f']]
+FileSystem.Controls.K_accessed_stamping_breaks_if_version
+  (match FileSystem.Controls.atimeDisk.setattr 2 none none (some 9) 2 with
+    | Except.ok t => FileSystem.version t [['f']]
     | Except.error a => none) ≠
-    Byeol.version Byeol.Controls.atimeDisk [['f']] ∧
-  Byeol.version (Byeol.Controls.atimeDisk.accessed 2 9) [['f']] = Byeol.version Byeol.Controls.atimeDisk [['f']]
+    FileSystem.version FileSystem.Controls.atimeDisk [['f']] ∧
+  FileSystem.version (FileSystem.Controls.atimeDisk.accessed 2 9) [['f']] = FileSystem.version FileSystem.Controls.atimeDisk [['f']]
 
-Byeol.Controls.K_append_at_the_end_a_mount_saw_overwrites
-  Byeol.Append.serveAt [] [(0, [1]), (1, [2])] 0 = [2] ∧ Byeol.Append.serve [] [(0, [1]), (1, [2])] = [1, 2]
+FileSystem.Controls.K_append_at_the_end_a_mount_saw_overwrites
+  FileSystem.Append.serveAt [] [(0, [1]), (1, [2])] 0 = [2] ∧ FileSystem.Append.serve [] [(0, [1]), (1, [2])] = [1, 2]
 
-Byeol.Controls.K_append_in_two_requests_is_torn
-  Byeol.Append.serve [] [(0, [1]), (1, [9]), (0, [2])] = [1, 9, 2] ∧
-  Byeol.Append.serve [] [(0, [1, 2]), (1, [9])] = [1, 2, 9]
+FileSystem.Controls.K_append_in_two_requests_is_torn
+  FileSystem.Append.serve [] [(0, [1]), (1, [9]), (0, [2])] = [1, 9, 2] ∧
+  FileSystem.Append.serve [] [(0, [1, 2]), (1, [9])] = [1, 2, 9]
 
-Byeol.Controls.K_bucket_clock_ahead_loses_local_write
-  Byeol.Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true
+FileSystem.Controls.K_bucket_clock_ahead_loses_local_write
+  FileSystem.Plain.takesBucket { dirty := true, ctime := 10, localTag := 1, modified := 9 + 3, intent := none } = true
 
-Byeol.Controls.K_confine_link_checked_at_inode_reaches_out
-  have op := Byeol.Op.link 3 ['g'] 4;
-Byeol.Controls.confineInside 4 = true ∧
-  Byeol.Controls.changesOut op = true ∧ Byeol.Confine.opInside Byeol.Controls.confineInside op = false
+FileSystem.Controls.K_confine_link_checked_at_inode_reaches_out
+  have op := FileSystem.Op.link 3 ['g'] 4;
+FileSystem.Controls.confineInside 4 = true ∧
+  FileSystem.Controls.changesOut op = true ∧ FileSystem.Confine.opInside FileSystem.Controls.confineInside op = false
 
-Byeol.Controls.K_confine_rename_checked_at_source_moves_out
-  have op := Byeol.Op.rename 2 ['f'] 3 ['f'];
-Byeol.Controls.confineInside 2 = true ∧
-  Byeol.Controls.changesOut op = true ∧
-    (Byeol.Controls.confineDisk.get 3).isSome = true ∧ Byeol.Confine.opInside Byeol.Controls.confineInside op = false
+FileSystem.Controls.K_confine_rename_checked_at_source_moves_out
+  have op := FileSystem.Op.rename 2 ['f'] 3 ['f'];
+FileSystem.Controls.confineInside 2 = true ∧
+  FileSystem.Controls.changesOut op = true ∧
+    (FileSystem.Controls.confineDisk.get 3).isSome = true ∧ FileSystem.Confine.opInside FileSystem.Controls.confineInside op = false
 
-Byeol.Controls.K_delete_at_now_admits_its_second
-  Byeol.Security.refuses (Byeol.Security.revoke { before := 0, subs := [] } (some 10) none) 10 none = false ∧
-  Byeol.Security.refuses (Byeol.Security.delete { before := 0, subs := [] } 10) 10 none = true
+FileSystem.Controls.K_delete_at_now_admits_its_second
+  FileSystem.Security.refuses (FileSystem.Security.revoke { before := 0, subs := [] } (some 10) none) 10 none = false ∧
+  FileSystem.Security.refuses (FileSystem.Security.delete { before := 0, subs := [] } 10) 10 none = true
 
-Byeol.Controls.K_evict_keeps_the_whole_lease
-  Byeol.Controls.soleHolder.Inv ∧
-  ¬(Byeol.Controls.evictWriterOnly Byeol.Controls.soleHolder 1).Inv ∧
-    (Byeol.Lease.step (fun x => none) Byeol.Controls.soleHolder (Byeol.Lease.Input.evict 1 5)).Inv
+FileSystem.Controls.K_evict_keeps_the_whole_lease
+  FileSystem.Controls.soleHolder.Inv ∧
+  ¬(FileSystem.Controls.evictWriterOnly FileSystem.Controls.soleHolder 1).Inv ∧
+    (FileSystem.Lease.step (fun x => none) FileSystem.Controls.soleHolder (FileSystem.Lease.Input.evict 1 5)).Inv
 
-Byeol.Controls.K_guarding_only_dirty_bytes_loses_them
-  have inputs := [Byeol.Unsent.Input.write 0 1, Byeol.Unsent.Input.take, Byeol.Unsent.Input.drop 0];
-(Byeol.Unsent.run (fun s i => s.dirty i) inputs).cache 0 = none ∧
-  (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).cache 0 = some 1
+FileSystem.Controls.K_guarding_only_dirty_bytes_loses_them
+  have inputs := [FileSystem.Unsent.Input.write 0 1, FileSystem.Unsent.Input.take, FileSystem.Unsent.Input.drop 0];
+(FileSystem.Unsent.run (fun s i => s.dirty i) inputs).cache 0 = none ∧
+  (FileSystem.Unsent.run FileSystem.Unsent.State.unsent inputs).cache 0 = some 1
 
-Byeol.Controls.K_guarding_only_dirty_bytes_ships_anothers
+FileSystem.Controls.K_guarding_only_dirty_bytes_ships_anothers
   have inputs :=
-  [Byeol.Unsent.Input.write 0 1, Byeol.Unsent.Input.take, Byeol.Unsent.Input.drop 0, Byeol.Unsent.Input.fill 0 2];
-(Byeol.Unsent.run (fun s i => s.dirty i) inputs).cache 0 = some 2 ∧
-  (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).cache 0 = some 1
+  [FileSystem.Unsent.Input.write 0 1, FileSystem.Unsent.Input.take, FileSystem.Unsent.Input.drop 0, FileSystem.Unsent.Input.fill 0 2];
+(FileSystem.Unsent.run (fun s i => s.dirty i) inputs).cache 0 = some 2 ∧
+  (FileSystem.Unsent.run FileSystem.Unsent.State.unsent inputs).cache 0 = some 1
 
-Byeol.Controls.K_heartbeat_holds_edits_up
+FileSystem.Controls.K_heartbeat_holds_edits_up
   have s :=
-  have __src := Byeol.Lease.empty;
+  have __src := FileSystem.Lease.empty;
   {
     writers :=
       [{ client := 1, conn := 1, connected := true, seen := 200000, asked := 1, flushed := 0, owes := some 0 }],
     whole := __src.whole, delegs := __src.delegs, recalled := __src.recalled, guarded := __src.guarded,
     flushes := __src.flushes, otherAt := __src.otherAt, recallDeadline := __src.recallDeadline, away := __src.away };
-(Byeol.Controls.expireWithoutDeadline s 200000).writes 1 1 = true ∧
+(FileSystem.Controls.expireWithoutDeadline s 200000).writes 1 1 = true ∧
   (s.expire 200000).writes 1 1 = false ∧
     (s.expire 119999).writes 1 1 = true ∧ ((s.shipped 1 100000).expire 200000).writes 1 1 = true
 
-Byeol.Controls.K_lazy_kept_unsent_key_goes_stale
-  have c := Byeol.Lazy.take Byeol.Controls.lazyS true (Byeol.Lazy.start 0) (Byeol.Lazy.Answer.fetch 0 fun k => k == 0);
-Byeol.Lazy.Sound Byeol.Controls.lazyS c (Byeol.Lazy.Answer.pull 1 (fun x => true) fun x => false) ∧
-  ¬Byeol.Lazy.Inv Byeol.Controls.lazyS
-        (Byeol.Controls.keepUnsent Byeol.Controls.lazyS c 1 (fun x => true) fun x => false) ∧
-    (Byeol.Lazy.take Byeol.Controls.lazyS true c (Byeol.Lazy.Answer.pull 1 (fun x => true) fun x => false)).table 0 =
+FileSystem.Controls.K_lazy_kept_unsent_key_goes_stale
+  have c := FileSystem.Lazy.take FileSystem.Controls.lazyS true (FileSystem.Lazy.start 0) (FileSystem.Lazy.Answer.fetch 0 fun k => k == 0);
+FileSystem.Lazy.Sound FileSystem.Controls.lazyS c (FileSystem.Lazy.Answer.pull 1 (fun x => true) fun x => false) ∧
+  ¬FileSystem.Lazy.Inv FileSystem.Controls.lazyS
+        (FileSystem.Controls.keepUnsent FileSystem.Controls.lazyS c 1 (fun x => true) fun x => false) ∧
+    (FileSystem.Lazy.take FileSystem.Controls.lazyS true c (FileSystem.Lazy.Answer.pull 1 (fun x => true) fun x => false)).table 0 =
       none
 
-Byeol.Controls.K_lazy_unchecked_fetch_misses_a_change
-  have c := Byeol.Lazy.run Byeol.Controls.lazyS false (Byeol.Lazy.start 0) Byeol.Controls.lazyAnswers;
-Byeol.Lazy.AllSound Byeol.Controls.lazyS false (Byeol.Lazy.start 0) Byeol.Controls.lazyAnswers ∧
-  Byeol.Lazy.Sound Byeol.Controls.lazyS c (Byeol.Lazy.Answer.pull 1 (fun x => false) fun x => true) ∧
+FileSystem.Controls.K_lazy_unchecked_fetch_misses_a_change
+  have c := FileSystem.Lazy.run FileSystem.Controls.lazyS false (FileSystem.Lazy.start 0) FileSystem.Controls.lazyAnswers;
+FileSystem.Lazy.AllSound FileSystem.Controls.lazyS false (FileSystem.Lazy.start 0) FileSystem.Controls.lazyAnswers ∧
+  FileSystem.Lazy.Sound FileSystem.Controls.lazyS c (FileSystem.Lazy.Answer.pull 1 (fun x => false) fun x => true) ∧
     c.last ≤ 1 ∧
-      (Byeol.Lazy.take Byeol.Controls.lazyS false c (Byeol.Lazy.Answer.pull 1 (fun x => false) fun x => true)).table 0 =
+      (FileSystem.Lazy.take FileSystem.Controls.lazyS false c (FileSystem.Lazy.Answer.pull 1 (fun x => false) fun x => true)).table 0 =
           some 0 ∧
-        Byeol.Controls.lazyS 1 0 = 1 ∧
-          (Byeol.Lazy.take Byeol.Controls.lazyS true
-                  (Byeol.Lazy.run Byeol.Controls.lazyS true (Byeol.Lazy.start 0) Byeol.Controls.lazyAnswers)
-                  (Byeol.Lazy.Answer.pull 1 (fun x => false) fun x => true)).table
+        FileSystem.Controls.lazyS 1 0 = 1 ∧
+          (FileSystem.Lazy.take FileSystem.Controls.lazyS true
+                  (FileSystem.Lazy.run FileSystem.Controls.lazyS true (FileSystem.Lazy.start 0) FileSystem.Controls.lazyAnswers)
+                  (FileSystem.Lazy.Answer.pull 1 (fun x => false) fun x => true)).table
               0 =
             none
 
-Byeol.Controls.K_listing_without_version_check
+FileSystem.Controls.K_listing_without_version_check
   have pages := [(0, fun n => n == 0), (1, fun n => n == 1)];
-Byeol.Lazy.Stamped Byeol.Controls.renamedDir id ∧
-  id 0 ≠ id 1 ∧ ∀ (s : Nat), ∃ n, Byeol.Lazy.assemble Byeol.Controls.renamedDir pages n ≠ Byeol.Controls.renamedDir s n
+FileSystem.Lazy.Stamped FileSystem.Controls.renamedDir id ∧
+  id 0 ≠ id 1 ∧ ∀ (s : Nat), ∃ n, FileSystem.Lazy.assemble FileSystem.Controls.renamedDir pages n ≠ FileSystem.Controls.renamedDir s n
 
-Byeol.Controls.K_prune_forgets_a_revoked_key
+FileSystem.Controls.K_prune_forgets_a_revoked_key
   have r := { before := 0, subs := [("s3-k", 10)] };
-Byeol.Security.refusesTimed (Byeol.Controls.pruneEverySession 1 20 r) 5 (some "s3-k") = false ∧
-  Byeol.Security.refusesTimed (Byeol.Security.prune 1 20 r) 5 (some "s3-k") = true
+FileSystem.Security.refusesTimed (FileSystem.Controls.pruneEverySession 1 20 r) 5 (some "s3-k") = false ∧
+  FileSystem.Security.refusesTimed (FileSystem.Security.prune 1 20 r) 5 (some "s3-k") = true
 
-Byeol.Controls.K_prune_without_life_cap_admits_a_revoked_token
+FileSystem.Controls.K_prune_without_life_cap_admits_a_revoked_token
   have r := { before := 0, subs := [("s", 10)] };
-have pruned := Byeol.Security.prune 1 20 r;
-(decide (20 ≤ 100) && !Byeol.Security.refusesTimed pruned 5 (some "s")) = true ∧
-  Byeol.Security.admitTimed 1 pruned 5 100 20 (some "s") = false
+have pruned := FileSystem.Security.prune 1 20 r;
+(decide (20 ≤ 100) && !FileSystem.Security.refusesTimed pruned 5 (some "s")) = true ∧
+  FileSystem.Security.admitTimed 1 pruned 5 100 20 (some "s") = false
 
-Byeol.Controls.K_prune_without_the_stamp_ahead_admits_a_revoked_token
+FileSystem.Controls.K_prune_without_the_stamp_ahead_admits_a_revoked_token
   have r := { before := 0, subs := [("s", 100)] };
-Byeol.Security.admitTimed 100 (Byeol.Security.prune (100 + 5) 206 r) 160 260 206 (some "s") = true ∧
-  Byeol.Security.admitTimed 100 (Byeol.Security.prune (100 + 60 + 5) 206 r) 160 260 206 (some "s") = false
+FileSystem.Security.admitTimed 100 (FileSystem.Security.prune (100 + 5) 206 r) 160 260 206 (some "s") = true ∧
+  FileSystem.Security.admitTimed 100 (FileSystem.Security.prune (100 + 60 + 5) 206 r) 160 260 206 (some "s") = false
 
-Byeol.Controls.K_quota_one_late_breaks_the_limit
-  Byeol.Controls.usageLate 10 0 [11] > 10 ∧ Byeol.Security.usageAfter (some 10) 0 [11] ≤ 10
+FileSystem.Controls.K_quota_one_late_breaks_the_limit
+  FileSystem.Controls.usageLate 10 0 [11] > 10 ∧ FileSystem.Security.usageAfter (some 10) 0 [11] ≤ 10
 
-Byeol.Controls.K_revoke_by_request_reaches_another_session
+FileSystem.Controls.K_revoke_by_request_reaches_another_session
   have r := { before := 0, subs := [] };
-Byeol.Security.refuses (Byeol.Security.revoke r none (some "b")) 5 (some "b") = true ∧
-  Byeol.Security.refuses (Byeol.Security.revokeSelf r "a") 5 (some "b") = false
+FileSystem.Security.refuses (FileSystem.Security.revoke r none (some "b")) 5 (some "b") = true ∧
+  FileSystem.Security.refuses (FileSystem.Security.revokeSelf r "a") 5 (some "b") = false
 
-Byeol.Controls.K_revoke_forgets_breaks_monotone
-  Byeol.Security.refuses { before := 0, subs := ["a"] } 5 (some "a") = true ∧
-  Byeol.Security.refuses (Byeol.Controls.revokeForgets { before := 0, subs := ["a"] } "b") 5 (some "a") = false
+FileSystem.Controls.K_revoke_forgets_breaks_monotone
+  FileSystem.Security.refuses { before := 0, subs := ["a"] } 5 (some "a") = true ∧
+  FileSystem.Security.refuses (FileSystem.Controls.revokeForgets { before := 0, subs := ["a"] } "b") 5 (some "a") = false
 
-Byeol.Controls.K_skipping_recovery_leaves_a_hole
-  have after := [Byeol.Prealloc.Cell.record 1, Byeol.Prealloc.Cell.bad, Byeol.Prealloc.Cell.record 3];
-Byeol.Prealloc.Survives 1 (Byeol.Prealloc.file [1, 2, 3] 0) after ∧
-  Byeol.Prealloc.recoverSkipping after = [1, 3] ∧ Byeol.Prealloc.recover after = [1]
+FileSystem.Controls.K_skipping_recovery_leaves_a_hole
+  have after := [FileSystem.Prealloc.Cell.record 1, FileSystem.Prealloc.Cell.bad, FileSystem.Prealloc.Cell.record 3];
+FileSystem.Prealloc.Survives 1 (FileSystem.Prealloc.file [1, 2, 3] 0) after ∧
+  FileSystem.Prealloc.recoverSkipping after = [1, 3] ∧ FileSystem.Prealloc.recover after = [1]
 
-Byeol.Controls.K_unconditional_put_loses_an_object
-  (Byeol.Plain.prun false
-        [Byeol.Plain.PInput.other, Byeol.Plain.PInput.list, Byeol.Plain.PInput.other, Byeol.Plain.PInput.put]).lost =
+FileSystem.Controls.K_unconditional_put_loses_an_object
+  (FileSystem.Plain.prun false
+        [FileSystem.Plain.PInput.other, FileSystem.Plain.PInput.list, FileSystem.Plain.PInput.other, FileSystem.Plain.PInput.put]).lost =
     [1] ∧
-  (Byeol.Plain.prun true
-        [Byeol.Plain.PInput.other, Byeol.Plain.PInput.list, Byeol.Plain.PInput.other, Byeol.Plain.PInput.put]).object =
+  (FileSystem.Plain.prun true
+        [FileSystem.Plain.PInput.other, FileSystem.Plain.PInput.list, FileSystem.Plain.PInput.other, FileSystem.Plain.PInput.put]).object =
     some 1
 
-Byeol.Controls.K_unzeroed_tail_replays_a_stale_record
-  have stale := [Byeol.Prealloc.Cell.record 1, Byeol.Prealloc.Cell.record 99];
-Byeol.Prealloc.Survives 1 stale stale ∧
-  Byeol.Prealloc.recover stale = [1, 99] ∧
-    (¬∃ k, List.take k [1] = [1, 99]) ∧ Byeol.Prealloc.recover (Byeol.Prealloc.file [1] 1) = [1]
+FileSystem.Controls.K_unzeroed_tail_replays_a_stale_record
+  have stale := [FileSystem.Prealloc.Cell.record 1, FileSystem.Prealloc.Cell.record 99];
+FileSystem.Prealloc.Survives 1 stale stale ∧
+  FileSystem.Prealloc.recover stale = [1, 99] ∧
+    (¬∃ k, List.take k [1] = [1, 99]) ∧ FileSystem.Prealloc.recover (FileSystem.Prealloc.file [1] 1) = [1]
 
-Byeol.Controls.L_check_by_mount_lets_two_owners_of_one_mount_in
-  Byeol.Controls.conflictsByMount (Byeol.Controls.lk 1 0 0 0 true) (Byeol.Controls.lk 1 1 0 0 true) = false ∧
-  Byeol.Locks.conflicts (Byeol.Controls.lk 1 0 0 0 true) (Byeol.Controls.lk 1 1 0 0 true) = true
+FileSystem.Controls.L_check_by_mount_lets_two_owners_of_one_mount_in
+  FileSystem.Controls.conflictsByMount (FileSystem.Controls.lk 1 0 0 0 true) (FileSystem.Controls.lk 1 1 0 0 true) = false ∧
+  FileSystem.Locks.conflicts (FileSystem.Controls.lk 1 0 0 0 true) (FileSystem.Controls.lk 1 1 0 0 true) = true
 
-Byeol.Controls.L_grant_without_the_check_lets_two_writers_in
+FileSystem.Controls.L_grant_without_the_check_lets_two_writers_in
   have inputs :=
-  [Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 9 true) false 0,
-    Byeol.Locks.Input.set (Byeol.Controls.lk 2 0 0 0 true) false 0];
-(List.foldl Byeol.Controls.grantAlways { held := [], left := [], waiting := [] } inputs).held =
-    [Byeol.Controls.lk 1 0 0 9 true, Byeol.Controls.lk 2 0 0 0 true] ∧
-  (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs).held = [Byeol.Controls.lk 1 0 0 9 true]
+  [FileSystem.Locks.Input.set (FileSystem.Controls.lk 1 0 0 9 true) false 0,
+    FileSystem.Locks.Input.set (FileSystem.Controls.lk 2 0 0 0 true) false 0];
+(List.foldl FileSystem.Controls.grantAlways { held := [], left := [], waiting := [] } inputs).held =
+    [FileSystem.Controls.lk 1 0 0 9 true, FileSystem.Controls.lk 2 0 0 0 true] ∧
+  (FileSystem.Locks.run { held := [], left := [], waiting := [] } inputs).held = [FileSystem.Controls.lk 1 0 0 9 true]
 
-Byeol.Controls.L_ignored_cancel_grants_a_cancelled_waiter
+FileSystem.Controls.L_ignored_cancel_grants_a_cancelled_waiter
   have inputs :=
-  [Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 9 true) false 0,
-    Byeol.Locks.Input.wait 7 (Byeol.Controls.lk 2 0 0 9 true), Byeol.Locks.Input.cancel 7,
-    Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 9 true) true 1, Byeol.Locks.Input.retry 7 1];
-(List.foldl Byeol.Controls.stepNoCancel { held := [], left := [], waiting := [] } inputs).held =
-    [Byeol.Controls.lk 2 0 0 9 true] ∧
-  (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs).held = []
+  [FileSystem.Locks.Input.set (FileSystem.Controls.lk 1 0 0 9 true) false 0,
+    FileSystem.Locks.Input.wait 7 (FileSystem.Controls.lk 2 0 0 9 true), FileSystem.Locks.Input.cancel 7,
+    FileSystem.Locks.Input.set (FileSystem.Controls.lk 1 0 0 9 true) true 1, FileSystem.Locks.Input.retry 7 1];
+(List.foldl FileSystem.Controls.stepNoCancel { held := [], left := [], waiting := [] } inputs).held =
+    [FileSystem.Controls.lk 2 0 0 9 true] ∧
+  (FileSystem.Locks.run { held := [], left := [], waiting := [] } inputs).held = []
 
-Byeol.Controls.L_locks_of_a_dead_mount_kept_block_for_good
+FileSystem.Controls.L_locks_of_a_dead_mount_kept_block_for_good
   have inputs :=
-  [Byeol.Locks.Input.set (Byeol.Controls.lk 1 0 0 0 true) false 0, Byeol.Locks.Input.leave 1 false 1,
-    Byeol.Locks.Input.set (Byeol.Controls.lk 2 0 0 0 true) false 6];
-(List.foldl Byeol.Controls.stepKeep { held := [], left := [], waiting := [] } inputs).held =
-    [Byeol.Controls.lk 1 0 0 0 true] ∧
-  (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs).held = [Byeol.Controls.lk 2 0 0 0 true]
+  [FileSystem.Locks.Input.set (FileSystem.Controls.lk 1 0 0 0 true) false 0, FileSystem.Locks.Input.leave 1 false 1,
+    FileSystem.Locks.Input.set (FileSystem.Controls.lk 2 0 0 0 true) false 6];
+(List.foldl FileSystem.Controls.stepKeep { held := [], left := [], waiting := [] } inputs).held =
+    [FileSystem.Controls.lk 1 0 0 0 true] ∧
+  (FileSystem.Locks.run { held := [], left := [], waiting := [] } inputs).held = [FileSystem.Controls.lk 2 0 0 0 true]
 
-Byeol.Controls.L_splits_grow_past_a_cap
-  have held := { held := [Byeol.Controls.lk 1 0 0 9 true], left := [], waiting := [] };
-(Byeol.Locks.setLock held (Byeol.Controls.lk 1 0 4 5 true) true 0).held.length = 2 ∧
-  (Byeol.Locks.request 1 10 false held (Byeol.Controls.lk 1 0 4 5 true) true 0).held = held.held ∧
-    (Byeol.Locks.request 1 10 false held (Byeol.Controls.lk 1 0 0 9 true) true 0).held = []
+FileSystem.Controls.L_splits_grow_past_a_cap
+  have held := { held := [FileSystem.Controls.lk 1 0 0 9 true], left := [], waiting := [] };
+(FileSystem.Locks.setLock held (FileSystem.Controls.lk 1 0 4 5 true) true 0).held.length = 2 ∧
+  (FileSystem.Locks.request 1 10 false held (FileSystem.Controls.lk 1 0 4 5 true) true 0).held = held.held ∧
+    (FileSystem.Locks.request 1 10 false held (FileSystem.Controls.lk 1 0 0 9 true) true 0).held = []
 
-Byeol.Controls.MP_complete_early_shows_a_part
+FileSystem.Controls.MP_complete_early_shows_a_part
   have k :=
-  Byeol.Plain.urun { early := true } { object := [1], inflight := none }
-    [Byeol.Plain.UInput.begin [2, 3, 4], Byeol.Plain.UInput.part 1, Byeol.Plain.UInput.finish];
+  FileSystem.Plain.urun { early := true } { object := [1], inflight := none }
+    [FileSystem.Plain.UInput.begin [2, 3, 4], FileSystem.Plain.UInput.part 1, FileSystem.Plain.UInput.finish];
 k.object = [2] ∧ k.object ≠ [1] ∧ k.object ≠ [2, 3, 4]
 
-Byeol.Controls.MP_parts_in_place_crash_leaves_a_part
-  (Byeol.Plain.urun { inPlace := true } { object := [1], inflight := none }
-      [Byeol.Plain.UInput.begin [2, 3], Byeol.Plain.UInput.part 1, Byeol.Plain.UInput.crash]).object =
+FileSystem.Controls.MP_parts_in_place_crash_leaves_a_part
+  (FileSystem.Plain.urun { inPlace := true } { object := [1], inflight := none }
+      [FileSystem.Plain.UInput.begin [2, 3], FileSystem.Plain.UInput.part 1, FileSystem.Plain.UInput.crash]).object =
   [2]
 
-Byeol.Controls.M_without_a_mark_a_kill_looks_saved
+FileSystem.Controls.M_without_a_mark_a_kill_looks_saved
   have inputs :=
-  [Byeol.Session.Input.start, Byeol.Session.Input.write, Byeol.Session.Input.die, Byeol.Session.Input.settle];
-have without := List.foldl Byeol.Controls.markless { } inputs;
-(Byeol.Session.saved without = true ∧ without.gone = true) ∧
-  Byeol.Session.saved (Byeol.Session.run { } inputs) = false ∧ (Byeol.Session.run { } inputs).notice = true
+  [FileSystem.Session.Input.start, FileSystem.Session.Input.write, FileSystem.Session.Input.die, FileSystem.Session.Input.settle];
+have without := List.foldl FileSystem.Controls.markless { } inputs;
+(FileSystem.Session.saved without = true ∧ without.gone = true) ∧
+  FileSystem.Session.saved (FileSystem.Session.run { } inputs) = false ∧ (FileSystem.Session.run { } inputs).notice = true
 
-Byeol.Controls.N2_was_live_holder_keeps_lease
+FileSystem.Controls.N2_was_live_holder_keeps_lease
   have s :=
-  have __src := Byeol.Lease.empty;
+  have __src := FileSystem.Lease.empty;
   { writers := [{ client := 1, conn := 1, connected := true, seen := 6000, asked := 0, flushed := 0 }], whole := some 1,
     delegs := __src.delegs, recalled := true, guarded := __src.guarded, flushes := __src.flushes,
-    otherAt := __src.otherAt, recallDeadline := some (0, Byeol.Lease.GRACE), away := __src.away };
-(Byeol.Controls.expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false
+    otherAt := __src.otherAt, recallDeadline := some (0, FileSystem.Lease.GRACE), away := __src.away };
+(FileSystem.Controls.expireWithoutDeadline s 6000).writes 1 1 = true ∧ (s.expire 6000).writes 1 1 = false
 
-Byeol.Controls.N_by_id_alone_old_writes_land_on_the_new_disk
+FileSystem.Controls.N_by_id_alone_old_writes_land_on_the_new_disk
   have inputs :=
-  [Byeol.Birth.Input.create, Byeol.Birth.Input.purge, Byeol.Birth.Input.create, Byeol.Birth.Input.comeBack 0];
-(List.foldl Byeol.Controls.byId { } inputs).took = [0] ∧
-  (List.foldl Byeol.Controls.byId { } inputs).disk = some 1 ∧ (Byeol.Birth.run { } inputs).took = []
+  [FileSystem.Birth.Input.create, FileSystem.Birth.Input.purge, FileSystem.Birth.Input.create, FileSystem.Birth.Input.comeBack 0];
+(List.foldl FileSystem.Controls.byId { } inputs).took = [0] ∧
+  (List.foldl FileSystem.Controls.byId { } inputs).disk = some 1 ∧ (FileSystem.Birth.run { } inputs).took = []
 
-Byeol.Controls.O_a_change_after_a_refused_one_hits_another_file
+FileSystem.Controls.O_a_change_after_a_refused_one_hits_another_file
   have s :=
   { used := 15,
     queue :=
-      [Byeol.Full.Op.data 1 9, Byeol.Full.Op.rename 1 1 4 4 0, Byeol.Full.Op.link 5 1, Byeol.Full.Op.unlink 4 1 1],
+      [FileSystem.Full.Op.data 1 9, FileSystem.Full.Op.rename 1 1 4 4 0, FileSystem.Full.Op.link 5 1, FileSystem.Full.Op.unlink 4 1 1],
     names := [(1, 1), (4, 4)], files := [1, 4] };
-have was := List.foldl (fun s x => Byeol.Controls.byName 20 s) s (List.range 4);
-Byeol.Full.leads was.names 4 = 0 ∧
-  Byeol.Full.leads (Byeol.Full.run 20 4 s).names 4 = 4 ∧ (Byeol.Full.run 20 4 s).named = [1, 1, 1]
+have was := List.foldl (fun s x => FileSystem.Controls.byName 20 s) s (List.range 4);
+FileSystem.Full.leads was.names 4 = 0 ∧
+  FileSystem.Full.leads (FileSystem.Full.run 20 4 s).names 4 = 4 ∧ (FileSystem.Full.run 20 4 s).named = [1, 1, 1]
 
-Byeol.Controls.O_a_refused_change_at_the_head_stops_all
+FileSystem.Controls.O_a_refused_change_at_the_head_stops_all
   have s :=
   { used := 15,
     queue :=
-      [Byeol.Full.Op.data 1 9, Byeol.Full.Op.rename 1 1 4 4 0, Byeol.Full.Op.data 2 1, Byeol.Full.Op.free 15,
-        Byeol.Full.Op.data 3 9],
+      [FileSystem.Full.Op.data 1 9, FileSystem.Full.Op.rename 1 1 4 4 0, FileSystem.Full.Op.data 2 1, FileSystem.Full.Op.free 15,
+        FileSystem.Full.Op.data 3 9],
     names := [(1, 1), (4, 4)], files := [1, 2, 3, 4] };
-have was := List.foldl (fun s x => Byeol.Controls.stuck 20 s) s (List.range 9);
+have was := List.foldl (fun s x => FileSystem.Controls.stuck 20 s) s (List.range 9);
 was = s ∧
-  (Byeol.Full.run 20 9 s).queue = [] ∧
-    (Byeol.Full.run 20 9 s).named = [1, 1] ∧
-      (Byeol.Full.run 20 9 s).saved = [Byeol.Full.Op.data 3 9, Byeol.Full.Op.free 15, Byeol.Full.Op.data 2 1] ∧
-        Byeol.Full.leads (Byeol.Full.run 20 9 s).names 4 = 4
+  (FileSystem.Full.run 20 9 s).queue = [] ∧
+    (FileSystem.Full.run 20 9 s).named = [1, 1] ∧
+      (FileSystem.Full.run 20 9 s).saved = [FileSystem.Full.Op.data 3 9, FileSystem.Full.Op.free 15, FileSystem.Full.Op.data 2 1] ∧
+        FileSystem.Full.leads (FileSystem.Full.run 20 9 s).names 4 = 4
 
-Byeol.Controls.O_a_rename_without_its_data_harms
+FileSystem.Controls.O_a_rename_without_its_data_harms
   have s :=
-  { used := 15, queue := [Byeol.Full.Op.data 1 9, Byeol.Full.Op.rename 1 1 4 4 0], names := [(1, 1), (4, 4)],
+  { used := 15, queue := [FileSystem.Full.Op.data 1 9, FileSystem.Full.Op.rename 1 1 4 4 0], names := [(1, 1), (4, 4)],
     files := [1, 4] };
-(Byeol.Controls.careless 20 (Byeol.Controls.careless 20 s)).harmed = true ∧ (Byeol.Full.run 20 2 s).harmed = false
+(FileSystem.Controls.careless 20 (FileSystem.Controls.careless 20 s)).harmed = true ∧ (FileSystem.Full.run 20 2 s).harmed = false
 
-Byeol.Controls.O_without_an_heir_the_only_copy_goes
+FileSystem.Controls.O_without_an_heir_the_only_copy_goes
   have git :=
-  { used := 15, queue := [Byeol.Full.Op.link 2 1, Byeol.Full.Op.unlink 1 1 1], names := [(1, 1), (2, 7)],
+  { used := 15, queue := [FileSystem.Full.Op.link 2 1, FileSystem.Full.Op.unlink 1 1 1], names := [(1, 1), (2, 7)],
     files := [1] };
 have save :=
   { used := 15,
     queue :=
-      [Byeol.Full.Op.rename 1 1 3 0 0, Byeol.Full.Op.create 1 2, Byeol.Full.Op.data 2 9, Byeol.Full.Op.unlink 3 1 2],
+      [FileSystem.Full.Op.rename 1 1 3 0 0, FileSystem.Full.Op.create 1 2, FileSystem.Full.Op.data 2 9, FileSystem.Full.Op.unlink 3 1 2],
     names := [(1, 1)], files := [1] };
 have was := fun s =>
-  Byeol.Full.run 20 4
-    { used := s.used, queue := List.map Byeol.Controls.heirless s.queue, names := s.names, files := s.files,
+  FileSystem.Full.run 20 4
+    { used := s.used, queue := List.map FileSystem.Controls.heirless s.queue, names := s.names, files := s.files,
       saved := s.saved, named := s.named, short := s.short, harmed := s.harmed };
-Byeol.Full.leads (was git).names 1 = 0 ∧
-  Byeol.Full.leads (Byeol.Full.run 20 4 git).names 1 = 1 ∧
-    Byeol.Full.leads (was save).names 3 = 0 ∧
-      (was save).short = [2] ∧ Byeol.Full.leads (Byeol.Full.run 20 4 save).names 3 = 1
+FileSystem.Full.leads (was git).names 1 = 0 ∧
+  FileSystem.Full.leads (FileSystem.Full.run 20 4 git).names 1 = 1 ∧
+    FileSystem.Full.leads (was save).names 3 = 0 ∧
+      (was save).short = [2] ∧ FileSystem.Full.leads (FileSystem.Full.run 20 4 save).names 3 = 1
 
-Byeol.Controls.P_a_no_taken_for_silence_hangs
+FileSystem.Controls.P_a_no_taken_for_silence_hangs
   have inputs :=
-  [Byeol.Refused.Input.write, Byeol.Refused.Input.no, Byeol.Refused.Input.tick, Byeol.Refused.Input.tick,
-    Byeol.Refused.Input.no, Byeol.Refused.Input.tick, Byeol.Refused.Input.no];
-Byeol.Refused.stands 2 (List.foldl (Byeol.Controls.deaf 2) { } inputs) = false ∧
-  Byeol.Refused.stands 2 (Byeol.Refused.run 2 { } inputs) = true ∧ (Byeol.Refused.run 2 { } inputs).held = true
+  [FileSystem.Refused.Input.write, FileSystem.Refused.Input.no, FileSystem.Refused.Input.tick, FileSystem.Refused.Input.tick,
+    FileSystem.Refused.Input.no, FileSystem.Refused.Input.tick, FileSystem.Refused.Input.no];
+FileSystem.Refused.stands 2 (List.foldl (FileSystem.Controls.deaf 2) { } inputs) = false ∧
+  FileSystem.Refused.stands 2 (FileSystem.Refused.run 2 { } inputs) = true ∧ (FileSystem.Refused.run 2 { } inputs).held = true
 
-Byeol.Controls.P_one_no_and_silence_ends_nothing
+FileSystem.Controls.P_one_no_and_silence_ends_nothing
   have inputs :=
-  [Byeol.Refused.Input.write, Byeol.Refused.Input.no, Byeol.Refused.Input.tick, Byeol.Refused.Input.tick,
-    Byeol.Refused.Input.tick];
-Byeol.Controls.impatient 2 (Byeol.Refused.run 2 { } inputs) = true ∧
-  Byeol.Refused.stands 2 (Byeol.Refused.run 2 { } inputs) = false ∧
-    Byeol.Refused.stands 2 (Byeol.Refused.run 2 { } (inputs ++ [Byeol.Refused.Input.no])) = true ∧
-      Byeol.Refused.stands 2
-          (Byeol.Refused.run 2 { } (inputs ++ [Byeol.Refused.Input.silence, Byeol.Refused.Input.no])) =
+  [FileSystem.Refused.Input.write, FileSystem.Refused.Input.no, FileSystem.Refused.Input.tick, FileSystem.Refused.Input.tick,
+    FileSystem.Refused.Input.tick];
+FileSystem.Controls.impatient 2 (FileSystem.Refused.run 2 { } inputs) = true ∧
+  FileSystem.Refused.stands 2 (FileSystem.Refused.run 2 { } inputs) = false ∧
+    FileSystem.Refused.stands 2 (FileSystem.Refused.run 2 { } (inputs ++ [FileSystem.Refused.Input.no])) = true ∧
+      FileSystem.Refused.stands 2
+          (FileSystem.Refused.run 2 { } (inputs ++ [FileSystem.Refused.Input.silence, FileSystem.Refused.Input.no])) =
         false
 
-Byeol.Controls.P_rename_above_brings_a_file_to_the_prefix
-  have op := Byeol.Op.rename 1 (Byeol.Controls.nm "other") 1 (Byeol.Controls.nm "chat");
-Byeol.Plain.intoPrefix Byeol.Controls.exT2 [Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"] op = false ∧
-  ((Byeol.Controls.exT2.applyOps [op] 2).toOption.bind fun t =>
-        (t.resolve [Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"]).toOption) =
+FileSystem.Controls.P_rename_above_brings_a_file_to_the_prefix
+  have op := FileSystem.Op.rename 1 (FileSystem.Controls.nm "other") 1 (FileSystem.Controls.nm "chat");
+FileSystem.Plain.intoPrefix FileSystem.Controls.exT2 [FileSystem.Controls.nm "chat", FileSystem.Controls.nm "k1"] op = false ∧
+  ((FileSystem.Controls.exT2.applyOps [op] 2).toOption.bind fun t =>
+        (t.resolve [FileSystem.Controls.nm "chat", FileSystem.Controls.nm "k1"]).toOption) =
       some 3 ∧
-    Byeol.Plain.checkNamespace Byeol.Controls.exT2 [op] [[Byeol.Controls.nm "chat", Byeol.Controls.nm "k1"]] =
-      Except.error Byeol.Errno.EACCES
+    FileSystem.Plain.checkNamespace FileSystem.Controls.exT2 [op] [[FileSystem.Controls.nm "chat", FileSystem.Controls.nm "k1"]] =
+      Except.error FileSystem.Errno.EACCES
 
-Byeol.Controls.Q_a_writer_works_ahead_by_old_rules
+FileSystem.Controls.Q_a_writer_works_ahead_by_old_rules
   have inputs :=
-  [Byeol.Rules.Input.join 1, Byeol.Rules.Input.join 2, Byeol.Rules.Input.change, Byeol.Rules.Input.told 1,
-    Byeol.Rules.Input.says 1, Byeol.Rules.Input.grant 2];
-(List.foldl Byeol.Controls.hasty { } inputs).ahead = [2] ∧
-  (List.foldl Byeol.Controls.hasty { } inputs).knows = [1] ∧
-    (Byeol.Rules.run { } inputs).ahead = [] ∧
-      (Byeol.Rules.run { }
-            (inputs ++ [Byeol.Rules.Input.told 2, Byeol.Rules.Input.says 2, Byeol.Rules.Input.grant 2])).ahead =
+  [FileSystem.Rules.Input.join 1, FileSystem.Rules.Input.join 2, FileSystem.Rules.Input.change, FileSystem.Rules.Input.told 1,
+    FileSystem.Rules.Input.says 1, FileSystem.Rules.Input.grant 2];
+(List.foldl FileSystem.Controls.hasty { } inputs).ahead = [2] ∧
+  (List.foldl FileSystem.Controls.hasty { } inputs).knows = [1] ∧
+    (FileSystem.Rules.run { } inputs).ahead = [] ∧
+      (FileSystem.Rules.run { }
+            (inputs ++ [FileSystem.Rules.Input.told 2, FileSystem.Rules.Input.says 2, FileSystem.Rules.Input.grant 2])).ahead =
         [2]
 
-Byeol.Controls.R_a_rule_stored_first_shows_what_it_hides
-  (List.foldl Byeol.Controls.eager { } [Byeol.Hide.Input.store]).stored = true ∧
-  (List.foldl Byeol.Controls.eager { } [Byeol.Hide.Input.store]).shown = true ∧
-    List.foldl Byeol.Controls.eager { } [Byeol.Hide.Input.write 7, Byeol.Hide.Input.send, Byeol.Hide.Input.hide] =
+FileSystem.Controls.R_a_rule_stored_first_shows_what_it_hides
+  (List.foldl FileSystem.Controls.eager { } [FileSystem.Hide.Input.store]).stored = true ∧
+  (List.foldl FileSystem.Controls.eager { } [FileSystem.Hide.Input.store]).shown = true ∧
+    List.foldl FileSystem.Controls.eager { } [FileSystem.Hide.Input.write 7, FileSystem.Hide.Input.send, FileSystem.Hide.Input.hide] =
         { shown := false } ∧
-      (Byeol.Hide.run { }
-              [Byeol.Hide.Input.write 7, Byeol.Hide.Input.send, Byeol.Hide.Input.hide, Byeol.Hide.Input.store]).tree =
+      (FileSystem.Hide.run { }
+              [FileSystem.Hide.Input.write 7, FileSystem.Hide.Input.send, FileSystem.Hide.Input.hide, FileSystem.Hide.Input.store]).tree =
           [7] ∧
-        (Byeol.Hide.run { }
-                [Byeol.Hide.Input.write 7, Byeol.Hide.Input.send, Byeol.Hide.Input.hide,
-                  Byeol.Hide.Input.store]).stored =
+        (FileSystem.Hide.run { }
+                [FileSystem.Hide.Input.write 7, FileSystem.Hide.Input.send, FileSystem.Hide.Input.hide,
+                  FileSystem.Hide.Input.store]).stored =
             false ∧
-          Byeol.Hide.run { }
-              [Byeol.Hide.Input.write 7, Byeol.Hide.Input.send, Byeol.Hide.Input.upload, Byeol.Hide.Input.write 8,
-                Byeol.Hide.Input.hide, Byeol.Hide.Input.store, Byeol.Hide.Input.send] =
+          FileSystem.Hide.run { }
+              [FileSystem.Hide.Input.write 7, FileSystem.Hide.Input.send, FileSystem.Hide.Input.upload, FileSystem.Hide.Input.write 8,
+                FileSystem.Hide.Input.hide, FileSystem.Hide.Input.store, FileSystem.Hide.Input.send] =
             { stored := true, shown := false, bucket := [7], named := [8] }
 
-Byeol.Controls.R_was_rename_after_the_check_loses_a_write
-  ((Byeol.Controls.edited.snd.applyOps [Byeol.Op.rename 1 (Byeol.Controls.nm "new") 1 (Byeol.Controls.nm "f")]
+FileSystem.Controls.R_was_rename_after_the_check_loses_a_write
+  ((FileSystem.Controls.edited.snd.applyOps [FileSystem.Op.rename 1 (FileSystem.Controls.nm "new") 1 (FileSystem.Controls.nm "f")]
             3).toOption.bind
-      fun t => (t.resolve [Byeol.Controls.nm "f"]).toOption) =
+      fun t => (t.resolve [FileSystem.Controls.nm "f"]).toOption) =
     some 3 ∧
-  Byeol.Controls.refusal
-        (Byeol.Replace.ops Byeol.Controls.edited.snd 1 (Byeol.Controls.nm "new") 1 (Byeol.Controls.nm "f") 2 1) =
-      Byeol.Errno.ECANCELED ∧
-    Byeol.Controls.refusal
-        (Byeol.Replace.ops Byeol.Controls.edited.fst 1 (Byeol.Controls.nm "new") 1 (Byeol.Controls.nm "f") 2 1) =
+  FileSystem.Controls.refusal
+        (FileSystem.Replace.ops FileSystem.Controls.edited.snd 1 (FileSystem.Controls.nm "new") 1 (FileSystem.Controls.nm "f") 2 1) =
+      FileSystem.Errno.ECANCELED ∧
+    FileSystem.Controls.refusal
+        (FileSystem.Replace.ops FileSystem.Controls.edited.fst 1 (FileSystem.Controls.nm "new") 1 (FileSystem.Controls.nm "f") 2 1) =
       0
 
-Byeol.Controls.SA_local_ack_loses_with_the_data_dir
-  have inputs := [Byeol.StoreAck.Input.open 0, Byeol.StoreAck.Input.commit 0 7, Byeol.StoreAck.Input.lose 0];
-(Byeol.StoreAck.run { storeAck := false } Byeol.StoreAck.init inputs).acked = [(0, 7)] ∧
-  (Byeol.StoreAck.run { storeAck := false } Byeol.StoreAck.init inputs).log = [] ∧
-    (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs).acked = []
+FileSystem.Controls.SA_local_ack_loses_with_the_data_dir
+  have inputs := [FileSystem.StoreAck.Input.open 0, FileSystem.StoreAck.Input.commit 0 7, FileSystem.StoreAck.Input.lose 0];
+(FileSystem.StoreAck.run { storeAck := false } FileSystem.StoreAck.init inputs).acked = [(0, 7)] ∧
+  (FileSystem.StoreAck.run { storeAck := false } FileSystem.StoreAck.init inputs).log = [] ∧
+    (FileSystem.StoreAck.run FileSystem.StoreAck.code FileSystem.StoreAck.init inputs).acked = []
 
-Byeol.Controls.SA_owner_read_first_acks_two_records_at_one_seq
+FileSystem.Controls.SA_owner_read_first_acks_two_records_at_one_seq
   have inputs :=
-  [Byeol.StoreAck.Input.open 0, Byeol.StoreAck.Input.commit 0 1, Byeol.StoreAck.Input.check 0,
-    Byeol.StoreAck.Input.open 1, Byeol.StoreAck.Input.commit 1 2, Byeol.StoreAck.Input.check 1,
-    Byeol.StoreAck.Input.put 1, Byeol.StoreAck.Input.checkpoint 1, Byeol.StoreAck.Input.gc, Byeol.StoreAck.Input.put 0];
-(Byeol.StoreAck.run { checkFirst := true } Byeol.StoreAck.init inputs).acked = [(0, 2), (0, 1)] ∧
-  (Byeol.StoreAck.run { checkFirst := true } Byeol.StoreAck.init inputs).log = [2]
+  [FileSystem.StoreAck.Input.open 0, FileSystem.StoreAck.Input.commit 0 1, FileSystem.StoreAck.Input.check 0,
+    FileSystem.StoreAck.Input.open 1, FileSystem.StoreAck.Input.commit 1 2, FileSystem.StoreAck.Input.check 1,
+    FileSystem.StoreAck.Input.put 1, FileSystem.StoreAck.Input.checkpoint 1, FileSystem.StoreAck.Input.gc, FileSystem.StoreAck.Input.put 0];
+(FileSystem.StoreAck.run { checkFirst := true } FileSystem.StoreAck.init inputs).acked = [(0, 2), (0, 1)] ∧
+  (FileSystem.StoreAck.run { checkFirst := true } FileSystem.StoreAck.init inputs).log = [2]
 
-Byeol.Controls.SA_unconditional_put_overwrites_an_acked_record
+FileSystem.Controls.SA_unconditional_put_overwrites_an_acked_record
   have inputs :=
-  [Byeol.StoreAck.Input.open 0, Byeol.StoreAck.Input.open 1, Byeol.StoreAck.Input.commit 1 2,
-    Byeol.StoreAck.Input.put 1, Byeol.StoreAck.Input.check 1, Byeol.StoreAck.Input.commit 0 1,
-    Byeol.StoreAck.Input.put 0];
-(Byeol.StoreAck.run { blind := true } Byeol.StoreAck.init inputs).acked = [(0, 2)] ∧
-  (Byeol.StoreAck.run { blind := true } Byeol.StoreAck.init inputs).log = [1]
+  [FileSystem.StoreAck.Input.open 0, FileSystem.StoreAck.Input.open 1, FileSystem.StoreAck.Input.commit 1 2,
+    FileSystem.StoreAck.Input.put 1, FileSystem.StoreAck.Input.check 1, FileSystem.StoreAck.Input.commit 0 1,
+    FileSystem.StoreAck.Input.put 0];
+(FileSystem.StoreAck.run { blind := true } FileSystem.StoreAck.init inputs).acked = [(0, 2)] ∧
+  (FileSystem.StoreAck.run { blind := true } FileSystem.StoreAck.init inputs).log = [1]
 
-Byeol.Controls.S_a_late_hello_took_the_place_of_the_live_one
+FileSystem.Controls.S_a_late_hello_took_the_place_of_the_live_one
   have s :=
-  ((Byeol.Lease.empty.join 1 1 Byeol.Lease.Resume.nothing false 0).fst.join 1 3 Byeol.Lease.Resume.whole false 10).fst;
-(Byeol.Controls.anyHello s 1 2 Byeol.Lease.Resume.whole 20).writes 1 3 = false ∧
-  (s.join 1 2 Byeol.Lease.Resume.whole true 20).snd = Byeol.Lease.Join.late ∧
-    (s.join 1 2 Byeol.Lease.Resume.whole true 20).fst.writes 1 3 = true
+  ((FileSystem.Lease.empty.join 1 1 FileSystem.Lease.Resume.nothing false 0).fst.join 1 3 FileSystem.Lease.Resume.whole false 10).fst;
+(FileSystem.Controls.anyHello s 1 2 FileSystem.Lease.Resume.whole 20).writes 1 3 = false ∧
+  (s.join 1 2 FileSystem.Lease.Resume.whole true 20).snd = FileSystem.Lease.Join.late ∧
+    (s.join 1 2 FileSystem.Lease.Resume.whole true 20).fst.writes 1 3 = true
 
-Byeol.Controls.S_a_lost_number_is_given_out_again
-  have inputs := [Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.restart 0, Byeol.Numbers.Input.commit 1];
-(List.foldl (Byeol.Numbers.reusing 9) (Byeol.Numbers.fresh 9) inputs).given = [2, 2] ∧
-  (Byeol.Numbers.run 9 (Byeol.Numbers.fresh 9) inputs).given = [12, 2]
+FileSystem.Controls.S_a_lost_number_is_given_out_again
+  have inputs := [FileSystem.Numbers.Input.commit 1, FileSystem.Numbers.Input.restart 0, FileSystem.Numbers.Input.commit 1];
+(List.foldl (FileSystem.Numbers.reusing 9) (FileSystem.Numbers.fresh 9) inputs).given = [2, 2] ∧
+  (FileSystem.Numbers.run 9 (FileSystem.Numbers.fresh 9) inputs).given = [12, 2]
 
-Byeol.Controls.S_the_latest_run_alone_hides_a_loss
+FileSystem.Controls.S_the_latest_run_alone_hides_a_loss
   have s :=
-  Byeol.Numbers.run 9 (Byeol.Numbers.fresh 9)
-    [Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.commit 1];
+  FileSystem.Numbers.run 9 (FileSystem.Numbers.fresh 9)
+    [FileSystem.Numbers.Input.commit 1, FileSystem.Numbers.Input.commit 1, FileSystem.Numbers.Input.commit 1];
 have now :=
-  Byeol.Numbers.run 9 s
-    [Byeol.Numbers.Input.restart 1, Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.commit 1,
-      Byeol.Numbers.Input.commit 1, Byeol.Numbers.Input.restart 4];
-now.began = 4 ∧ List.take 3 now.records ≠ List.take 3 s.records ∧ Byeol.Numbers.opened now s.run = some 1
+  FileSystem.Numbers.run 9 s
+    [FileSystem.Numbers.Input.restart 1, FileSystem.Numbers.Input.commit 1, FileSystem.Numbers.Input.commit 1,
+      FileSystem.Numbers.Input.commit 1, FileSystem.Numbers.Input.restart 4];
+now.began = 4 ∧ List.take 3 now.records ≠ List.take 3 s.records ∧ FileSystem.Numbers.opened now s.run = some 1
 
-Byeol.Controls.T_was_future_token_outlives_a_revocation
-  have ahead := { aud := Byeol.Token.Aud.mount, exp := 5000, iat := 4000, write := true };
-(decide (ahead.exp < 100) || Byeol.Token.revoked ahead.iat 101) = false ∧ Byeol.Token.admit true ahead 100 101 = 13
+FileSystem.Controls.T_was_future_token_outlives_a_revocation
+  have ahead := { aud := FileSystem.Token.Aud.mount, exp := 5000, iat := 4000, write := true };
+(decide (ahead.exp < 100) || FileSystem.Token.revoked ahead.iat 101) = false ∧ FileSystem.Token.admit true ahead 100 101 = 13
 
-Byeol.Controls.U_was_one_lock_holds_up_every_disk
+FileSystem.Controls.U_was_one_lock_holds_up_every_disk
   have listing := [{ call := 1, disk := 7, alone := true }];
 have put := [{ call := 2, disk := 8, alone := false }];
-Byeol.Turns.step (Byeol.Controls.oneLock listing) (Byeol.Turns.Input.take (Byeol.Controls.oneLock put)) =
-    Byeol.Controls.oneLock listing ∧
-  Byeol.Turns.step listing (Byeol.Turns.Input.take put) = put ++ listing ∧
-    Byeol.Turns.step listing (Byeol.Turns.Input.take [{ call := 3, disk := 7, alone := false }]) = listing
+FileSystem.Turns.step (FileSystem.Controls.oneLock listing) (FileSystem.Turns.Input.take (FileSystem.Controls.oneLock put)) =
+    FileSystem.Controls.oneLock listing ∧
+  FileSystem.Turns.step listing (FileSystem.Turns.Input.take put) = put ++ listing ∧
+    FileSystem.Turns.step listing (FileSystem.Turns.Input.take [{ call := 3, disk := 7, alone := false }]) = listing
 
-Byeol.Controls.X_create_without_the_check_lets_the_second_win
-  have both := [[Byeol.Xattr.Op.set 1 5 true false], [Byeol.Xattr.Op.set 1 6 true false]];
-List.foldl (fun a c => (List.foldlM Byeol.Controls.stepNoCreate a c).getD a) [] both = [(1, 6)] ∧
-  Byeol.Xattr.get (Byeol.Xattr.serve [] both) 1 = some 5
+FileSystem.Controls.X_create_without_the_check_lets_the_second_win
+  have both := [[FileSystem.Xattr.Op.set 1 5 true false], [FileSystem.Xattr.Op.set 1 6 true false]];
+List.foldl (fun a c => (List.foldlM FileSystem.Controls.stepNoCreate a c).getD a) [] both = [(1, 6)] ∧
+  FileSystem.Xattr.get (FileSystem.Xattr.serve [] both) 1 = some 5
 
-Byeol.Controls.X_partial_commit_keeps_half_a_refused_commit
-  have c := [Byeol.Xattr.Op.set 1 5 false false, Byeol.Xattr.Op.set 1 6 true false];
-Byeol.Controls.partialCommit [] c = [(1, 5)] ∧ Byeol.Xattr.serve [] [c] = []
+FileSystem.Controls.X_partial_commit_keeps_half_a_refused_commit
+  have c := [FileSystem.Xattr.Op.set 1 5 false false, FileSystem.Xattr.Op.set 1 6 true false];
+FileSystem.Controls.partialCommit [] c = [(1, 5)] ∧ FileSystem.Xattr.serve [] [c] = []
 
-Byeol.Controls.aba_ok1
-  Byeol.Controls.abaT0.applyOps Byeol.Controls.abaOps 1 = Except.ok Byeol.Controls.abaT1
+FileSystem.Controls.aba_ok1
+  FileSystem.Controls.abaT0.applyOps FileSystem.Controls.abaOps 1 = Except.ok FileSystem.Controls.abaT1
 
-Byeol.Controls.aba_ok2
-  Byeol.Controls.abaT1.applyOps [Byeol.Op.rename 1 (Byeol.Controls.nm "d") 1 (Byeol.Controls.nm "x")] 2 =
-  Except.ok Byeol.Controls.abaT2
+FileSystem.Controls.aba_ok2
+  FileSystem.Controls.abaT1.applyOps [FileSystem.Op.rename 1 (FileSystem.Controls.nm "d") 1 (FileSystem.Controls.nm "x")] 2 =
+  Except.ok FileSystem.Controls.abaT2
 
-Byeol.Controls.aba_ok3
-  Byeol.Controls.abaT2.applyOps [Byeol.Op.rename 1 (Byeol.Controls.nm "e") 1 (Byeol.Controls.nm "d")] 3 =
-  Except.ok Byeol.Controls.abaT3
+FileSystem.Controls.aba_ok3
+  FileSystem.Controls.abaT2.applyOps [FileSystem.Op.rename 1 (FileSystem.Controls.nm "e") 1 (FileSystem.Controls.nm "d")] 3 =
+  Except.ok FileSystem.Controls.abaT3
 
-Byeol.Theorems.a_disk_takes_only_its_own_writes
-  ∀ (inputs : List Byeol.Birth.Input) (w : Nat),
-  w ∈ (Byeol.Birth.run { } inputs).took → (Byeol.Birth.run { } inputs).disk = some w
+FileSystem.Theorems.a_disk_takes_only_its_own_writes
+  ∀ (inputs : List FileSystem.Birth.Input) (w : Nat),
+  w ∈ (FileSystem.Birth.run { } inputs).took → (FileSystem.Birth.run { } inputs).disk = some w
 
-Byeol.Theorems.a_folder_is_taken_only_from_its_object
-  ∀ (s : Byeol.Absent.Store) (path : Byeol.Absent.Key) (answer : Byeol.Absent.Answer) (holds : Bool),
-  (s path).isSome = true ∨ (s (path ++ [Byeol.Absent.slash])).isSome = true →
-    Byeol.Absent.Honest s path answer →
-      (holds = true → (s (path ++ [Byeol.Absent.slash])).isSome = true) →
-        Byeol.Absent.probe { } holds answer = Byeol.Absent.Found.folder →
-          (s (path ++ [Byeol.Absent.slash])).isSome = true
+FileSystem.Theorems.a_folder_is_taken_only_from_its_object
+  ∀ (s : FileSystem.Absent.Store) (path : FileSystem.Absent.Key) (answer : FileSystem.Absent.Answer) (holds : Bool),
+  (s path).isSome = true ∨ (s (path ++ [FileSystem.Absent.slash])).isSome = true →
+    FileSystem.Absent.Honest s path answer →
+      (holds = true → (s (path ++ [FileSystem.Absent.slash])).isSome = true) →
+        FileSystem.Absent.probe { } holds answer = FileSystem.Absent.Found.folder →
+          (s (path ++ [FileSystem.Absent.slash])).isSome = true
 
-Byeol.Theorems.a_forbidden_object_stays_an_error
-  ∀ (checks : Bool) (s : Byeol.Absent.Store) (o path : Byeol.Absent.Key) (known : Option Byeol.Absent.Content)
-  (body c : Byeol.Absent.Content) (listing : List (Option Byeol.Absent.Key)),
-  Byeol.Absent.shown path = path →
+FileSystem.Theorems.a_forbidden_object_stays_an_error
+  ∀ (checks : Bool) (s : FileSystem.Absent.Store) (o path : FileSystem.Absent.Key) (known : Option FileSystem.Absent.Content)
+  (body c : FileSystem.Absent.Content) (listing : List (Option FileSystem.Absent.Key)),
+  FileSystem.Absent.shown path = path →
     o < path →
-      Byeol.Absent.Lists s o listing →
+      FileSystem.Absent.Lists s o listing →
         s path = some c →
           (checks = true → known ≠ some c) →
-            Byeol.Absent.put { } checks s path known body Byeol.Absent.Answer.denied listing =
-                (Byeol.Absent.Look.error, s) ∧
-              Byeol.Absent.delete { } s path known Byeol.Absent.Answer.denied listing = (Byeol.Absent.Look.error, s)
+            FileSystem.Absent.put { } checks s path known body FileSystem.Absent.Answer.denied listing =
+                (FileSystem.Absent.Look.error, s) ∧
+              FileSystem.Absent.delete { } s path known FileSystem.Absent.Answer.denied listing = (FileSystem.Absent.Look.error, s)
 
-Byeol.Theorems.a_full_disk_holds_nothing_up
-  ∀ (limit : Nat) (s : Byeol.Full.State),
+FileSystem.Theorems.a_full_disk_holds_nothing_up
+  ∀ (limit : Nat) (s : FileSystem.Full.State),
   s.harmed = false →
-    have after := Byeol.Full.run limit s.queue.length s;
+    have after := FileSystem.Full.run limit s.queue.length s;
     after.queue = [] ∧
-      (∀ (op : Byeol.Full.Op), op ∈ s.queue → op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named) ∧
-        (∀ (bytes : Nat), Byeol.Full.Op.free bytes ∈ s.queue → Byeol.Full.Op.free bytes ∈ after.saved) ∧
+      (∀ (op : FileSystem.Full.Op), op ∈ s.queue → op ∈ after.saved ∨ ∃ file, op.file = some file ∧ file ∈ after.named) ∧
+        (∀ (bytes : Nat), FileSystem.Full.Op.free bytes ∈ s.queue → FileSystem.Full.Op.free bytes ∈ after.saved) ∧
           after.used ≤ max limit s.used ∧
             after.harmed = false ∧
               ∀ (name file : Nat),
-                Byeol.Full.leads s.names name = file →
+                FileSystem.Full.leads s.names name = file →
                   file ≠ 0 →
-                    (∀ (op : Byeol.Full.Op), op ∈ s.queue → ¬file ∈ op.on) → Byeol.Full.leads after.names name = file
+                    (∀ (op : FileSystem.Full.Op), op ∈ s.queue → ¬file ∈ op.on) → FileSystem.Full.leads after.names name = file
 
-Byeol.Theorems.a_late_hello_takes_no_place
-  ∀ (s : Byeol.Lease.Leases) (c conn : Nat) (r : Byeol.Lease.Resume) (st : Bool) (now : Nat),
-  (s.expire now).late c conn = true → s.join c conn r st now = (s.expire now, Byeol.Lease.Join.late)
+FileSystem.Theorems.a_late_hello_takes_no_place
+  ∀ (s : FileSystem.Lease.Leases) (c conn : Nat) (r : FileSystem.Lease.Resume) (st : Bool) (now : Nat),
+  (s.expire now).late c conn = true → s.join c conn r st now = (s.expire now, FileSystem.Lease.Join.late)
 
-Byeol.Theorems.a_missing_key_is_found_out
-  ∀ (s : Byeol.Absent.Store) (path : Byeol.Absent.Key) (keys : List Byeol.Absent.Key),
-  (∀ (key : Byeol.Absent.Key), key ∈ keys → (s key).isSome = true) →
+FileSystem.Theorems.a_missing_key_is_found_out
+  ∀ (s : FileSystem.Absent.Store) (path : FileSystem.Absent.Key) (keys : List FileSystem.Absent.Key),
+  (∀ (key : FileSystem.Absent.Key), key ∈ keys → (s key).isSome = true) →
     s path = none →
-      s (path ++ [Byeol.Absent.slash]) = none →
-        Byeol.Absent.orAbsent { } path (List.map some keys) Byeol.Absent.Answer.denied = Byeol.Absent.Answer.missing
+      s (path ++ [FileSystem.Absent.slash]) = none →
+        FileSystem.Absent.orAbsent { } path (List.map some keys) FileSystem.Absent.Answer.denied = FileSystem.Absent.Answer.missing
 
-Byeol.Theorems.a_mount_is_told_exactly_when_it_lost
-  ∀ (stride : Byeol.Numbers.Stride) (before after : List Byeol.Numbers.Input) (known : Nat),
-  have s := Byeol.Numbers.run stride (Byeol.Numbers.fresh stride) before;
-  have now := Byeol.Numbers.run stride s after;
+FileSystem.Theorems.a_mount_is_told_exactly_when_it_lost
+  ∀ (stride : FileSystem.Numbers.Stride) (before after : List FileSystem.Numbers.Input) (known : Nat),
+  have s := FileSystem.Numbers.run stride (FileSystem.Numbers.fresh stride) before;
+  have now := FileSystem.Numbers.run stride s after;
   known ≤ s.records.length →
-    ((∃ began, Byeol.Numbers.opened now s.run = some began ∧ began < known) ↔
+    ((∃ began, FileSystem.Numbers.opened now s.run = some began ∧ began < known) ↔
       List.take known now.records ≠ List.take known s.records)
 
-Byeol.Theorems.a_no_is_heard_and_silence_waited_for
-  ∀ (grace since : Nat) (inputs : List Byeol.Refused.Input) (s : Byeol.Refused.State),
-  ((∀ (i : Byeol.Refused.Input),
-        i ∈ inputs → i = Byeol.Refused.Input.tick ∨ i = Byeol.Refused.Input.silence ∨ i = Byeol.Refused.Input.write) →
-      Byeol.Refused.stands grace (Byeol.Refused.run grace s inputs) = Byeol.Refused.stands grace s) ∧
+FileSystem.Theorems.a_no_is_heard_and_silence_waited_for
+  ∀ (grace since : Nat) (inputs : List FileSystem.Refused.Input) (s : FileSystem.Refused.State),
+  ((∀ (i : FileSystem.Refused.Input),
+        i ∈ inputs → i = FileSystem.Refused.Input.tick ∨ i = FileSystem.Refused.Input.silence ∨ i = FileSystem.Refused.Input.write) →
+      FileSystem.Refused.stands grace (FileSystem.Refused.run grace s inputs) = FileSystem.Refused.stands grace s) ∧
     (s.since = some since →
-        (∀ (i : Byeol.Refused.Input),
-            i ∈ inputs → i = Byeol.Refused.Input.tick ∨ i = Byeol.Refused.Input.no ∨ i = Byeol.Refused.Input.write) →
-          since + grace ≤ (Byeol.Refused.run grace s inputs).now →
-            Byeol.Refused.stands grace (Byeol.Refused.run grace s (inputs ++ [Byeol.Refused.Input.no])) = true) ∧
-      (¬Byeol.Refused.Input.noForGood ∈ inputs → s.lost = false → (Byeol.Refused.run grace s inputs).lost = false)
+        (∀ (i : FileSystem.Refused.Input),
+            i ∈ inputs → i = FileSystem.Refused.Input.tick ∨ i = FileSystem.Refused.Input.no ∨ i = FileSystem.Refused.Input.write) →
+          since + grace ≤ (FileSystem.Refused.run grace s inputs).now →
+            FileSystem.Refused.stands grace (FileSystem.Refused.run grace s (inputs ++ [FileSystem.Refused.Input.no])) = true) ∧
+      (¬FileSystem.Refused.Input.noForGood ∈ inputs → s.lost = false → (FileSystem.Refused.run grace s inputs).lost = false)
 
-Byeol.Theorems.a_rule_hides_all_and_loses_nothing_unsaid
-  ∀ (inputs : List Byeol.Hide.Input),
-  have after := Byeol.Hide.run { } inputs;
+FileSystem.Theorems.a_rule_hides_all_and_loses_nothing_unsaid
+  ∀ (inputs : List FileSystem.Hide.Input),
+  have after := FileSystem.Hide.run { } inputs;
   (after.stored = true → after.shown = false) ∧
     ∀ (line : Nat),
-      Byeol.Hide.Input.write line ∈ inputs →
+      FileSystem.Hide.Input.write line ∈ inputs →
         line ∈ after.pending ∨ after.shown = true ∧ line ∈ after.tree ∨ line ∈ after.bucket ∨ line ∈ after.named
 
-Byeol.Theorems.absent_only_when_absent
-  ∀ (s : Byeol.Absent.Store) (o path : Byeol.Absent.Key) (listing : List (Option Byeol.Absent.Key))
-  (answer : Byeol.Absent.Answer),
-  Byeol.Absent.shown path = path →
+FileSystem.Theorems.absent_only_when_absent
+  ∀ (s : FileSystem.Absent.Store) (o path : FileSystem.Absent.Key) (listing : List (Option FileSystem.Absent.Key))
+  (answer : FileSystem.Absent.Answer),
+  FileSystem.Absent.shown path = path →
     o < path →
-      Byeol.Absent.Lists s o listing →
-        Byeol.Absent.Honest s path answer →
-          Byeol.Absent.orAbsent { } path listing answer = Byeol.Absent.Answer.missing → s path = none
+      FileSystem.Absent.Lists s o listing →
+        FileSystem.Absent.Honest s path answer →
+          FileSystem.Absent.orAbsent { } path listing answer = FileSystem.Absent.Answer.missing → s path = none
 
-Byeol.Theorems.acked_fsync_survives_crash
-  ∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
-  (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs).acked ≤
-      (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs) keep).log.length ∧
+FileSystem.Theorems.acked_fsync_survives_crash
+  ∀ (inputs : List FileSystem.Wal.Input) (keep : Nat),
+  (FileSystem.Wal.run { syncAtOpen := true } FileSystem.Wal.empty inputs).acked ≤
+      (FileSystem.Wal.recoverAfterPowerLoss (FileSystem.Wal.run { syncAtOpen := true } FileSystem.Wal.empty inputs) keep).log.length ∧
     ∃ n,
-      (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs) keep).log =
-        List.take n (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs).log
+      (FileSystem.Wal.recoverAfterPowerLoss (FileSystem.Wal.run { syncAtOpen := true } FileSystem.Wal.empty inputs) keep).log =
+        List.take n (FileSystem.Wal.run { syncAtOpen := true } FileSystem.Wal.empty inputs).log
 
-Byeol.Theorems.allowlist_change_ends_outside_connection
-  ∀ (c : Byeol.Access.Conn) (allowed : List Byeol.Access.Net) (events : List Byeol.Access.Event),
-  Byeol.Access.admits allowed c.peer c.anywhere = false →
-    (Byeol.Access.steps (Byeol.Access.step c (Byeol.Access.Event.setAllowed allowed)) events).served = c.served
+FileSystem.Theorems.allowlist_change_ends_outside_connection
+  ∀ (c : FileSystem.Access.Conn) (allowed : List FileSystem.Access.Net) (events : List FileSystem.Access.Event),
+  FileSystem.Access.admits allowed c.peer c.anywhere = false →
+    (FileSystem.Access.steps (FileSystem.Access.step c (FileSystem.Access.Event.setAllowed allowed)) events).served = c.served
 
-Byeol.Theorems.allowlist_empty_admits_any
-  ∀ (peer : Nat) (anywhere : Bool), Byeol.Access.admits [] peer anywhere = true
+FileSystem.Theorems.allowlist_empty_admits_any
+  ∀ (peer : Nat) (anywhere : Bool), FileSystem.Access.admits [] peer anywhere = true
 
-Byeol.Theorems.allowlist_refuses_outside
-  ∀ (allowed : List Byeol.Access.Net) (peer : Nat),
+FileSystem.Theorems.allowlist_refuses_outside
+  ∀ (allowed : List FileSystem.Access.Net) (peer : Nat),
   allowed ≠ [] →
-    (∀ (n : Byeol.Access.Net), n ∈ allowed → n.holds peer = false) → Byeol.Access.admits allowed peer false = false
+    (∀ (n : FileSystem.Access.Net), n ∈ allowed → n.holds peer = false) → FileSystem.Access.admits allowed peer false = false
 
-Byeol.Theorems.an_appended_write_lands_whole
+FileSystem.Theorems.an_appended_write_lands_whole
   ∀ {α : Type} (f : List α) (commits : List (Nat × List α)) (i : Nat) (h : i < commits.length)
   (before write after : List α),
   commits[i].snd = before ++ write ++ after →
     List.take write.length
-        (List.drop (Byeol.Append.offset f commits i + before.length) (Byeol.Append.serve f commits)) =
+        (List.drop (FileSystem.Append.offset f commits i + before.length) (FileSystem.Append.serve f commits)) =
       write
 
-Byeol.Theorems.an_inode_number_is_given_out_once
-  ∀ (stride : Byeol.Numbers.Stride) (inputs : List Byeol.Numbers.Input),
-  (Byeol.Numbers.run stride (Byeol.Numbers.fresh stride) inputs).given.Nodup
+FileSystem.Theorems.an_inode_number_is_given_out_once
+  ∀ (stride : FileSystem.Numbers.Stride) (inputs : List FileSystem.Numbers.Input),
+  (FileSystem.Numbers.run stride (FileSystem.Numbers.fresh stride) inputs).given.Nodup
 
-Byeol.Theorems.api_paths_stay_inside
-  ∀ {path : List Char} {names : List Byeol.Name},
-  Byeol.components path = Except.ok names →
+FileSystem.Theorems.api_paths_stay_inside
+  ∀ {path : List Char} {names : List FileSystem.Name},
+  FileSystem.components path = Except.ok names →
     names ≠ [] →
-      Byeol.splitSlash (Byeol.joinSlash names) = names ∧
-        ∀ (n : Byeol.Name),
+      FileSystem.splitSlash (FileSystem.joinSlash names) = names ∧
+        ∀ (n : FileSystem.Name),
           n ∈ names →
             n ≠ [] ∧
               n ≠ ['.'] ∧
                 n ≠ ['.', '.'] ∧
-                  List.contains n '/' = false ∧ List.contains n (Char.ofNat 0) = false ∧ Byeol.utf8Len n ≤ 255
+                  List.contains n '/' = false ∧ List.contains n (Char.ofNat 0) = false ∧ FileSystem.utf8Len n ≤ 255
 
-Byeol.Theorems.appends_land_whole_in_serial_order
+FileSystem.Theorems.appends_land_whole_in_serial_order
   ∀ {α : Type} (f : List α) (commits : List (Nat × List α)) (i : Nat) (h : i < commits.length),
-  List.take commits[i].snd.length (List.drop (Byeol.Append.offset f commits i) (Byeol.Append.serve f commits)) =
+  List.take commits[i].snd.length (List.drop (FileSystem.Append.offset f commits i) (FileSystem.Append.serve f commits)) =
       commits[i].snd ∧
-    (Byeol.Append.serve f commits).length = f.length + (List.map (fun c => c.snd.length) commits).sum
+    (FileSystem.Append.serve f commits).length = f.length + (List.map (fun c => c.snd.length) commits).sum
 
-Byeol.Theorems.branch_never_affects_source
-  ∀ (f : Byeol.Snap.Fleet) (src : Nat) (inputs : List Byeol.Snap.FleetInput),
-  (∀ (i : Byeol.Snap.FleetInput),
+FileSystem.Theorems.branch_never_affects_source
+  ∀ (f : FileSystem.Snap.Fleet) (src : Nat) (inputs : List FileSystem.Snap.FleetInput),
+  (∀ (i : FileSystem.Snap.FleetInput),
       i ∈ inputs →
         match i with
-        | Byeol.Snap.FleetInput.on k i => k ≠ src
-        | Byeol.Snap.FleetInput.branch src_1 dst fromSnap => dst ≠ src) →
-    (Byeol.Snap.fleetRun f inputs).disks src = f.disks src
+        | FileSystem.Snap.FleetInput.on k i => k ≠ src
+        | FileSystem.Snap.FleetInput.branch src_1 dst fromSnap => dst ≠ src) →
+    (FileSystem.Snap.fleetRun f inputs).disks src = f.disks src
 
-Byeol.Theorems.calls_on_one_disk_take_turns
-  ∀ (inputs : List Byeol.Turns.Input),
-  (∀ (i : Byeol.Turns.Input), i ∈ inputs → Byeol.Turns.OneCall i) → Byeol.Turns.Apart (Byeol.Turns.run [] inputs)
+FileSystem.Theorems.calls_on_one_disk_take_turns
+  ∀ (inputs : List FileSystem.Turns.Input),
+  (∀ (i : FileSystem.Turns.Input), i ∈ inputs → FileSystem.Turns.OneCall i) → FileSystem.Turns.Apart (FileSystem.Turns.run [] inputs)
 
-Byeol.Theorems.calls_on_other_disks_never_wait
-  ∀ (held wanted : List Byeol.Turns.Turn),
-  (∀ (a : Byeol.Turns.Turn), a ∈ wanted → ∀ (b : Byeol.Turns.Turn), b ∈ held → a.disk ≠ b.disk) →
-    Byeol.Turns.step held (Byeol.Turns.Input.take wanted) = wanted ++ held
+FileSystem.Theorems.calls_on_other_disks_never_wait
+  ∀ (held wanted : List FileSystem.Turns.Turn),
+  (∀ (a : FileSystem.Turns.Turn), a ∈ wanted → ∀ (b : FileSystem.Turns.Turn), b ∈ held → a.disk ≠ b.disk) →
+    FileSystem.Turns.step held (FileSystem.Turns.Input.take wanted) = wanted ++ held
 
-Byeol.Theorems.cancelled_waiter_never_granted
-  ∀ (s : Byeol.Locks.State) (w now : Nat) (inputs : List Byeol.Locks.Input),
-  (∀ (i : Byeol.Locks.Input), i ∈ inputs → ∀ (l : Byeol.Locks.Lock), i ≠ Byeol.Locks.Input.wait w l) →
-    have t := Byeol.Locks.run (Byeol.Locks.step s (Byeol.Locks.Input.cancel w)) inputs;
-    Byeol.Locks.step t (Byeol.Locks.Input.retry w now) = t
+FileSystem.Theorems.cancelled_waiter_never_granted
+  ∀ (s : FileSystem.Locks.State) (w now : Nat) (inputs : List FileSystem.Locks.Input),
+  (∀ (i : FileSystem.Locks.Input), i ∈ inputs → ∀ (l : FileSystem.Locks.Lock), i ≠ FileSystem.Locks.Input.wait w l) →
+    have t := FileSystem.Locks.run (FileSystem.Locks.step s (FileSystem.Locks.Input.cancel w)) inputs;
+    FileSystem.Locks.step t (FileSystem.Locks.Input.retry w now) = t
 
-Byeol.Theorems.checkpoint_immutable
-  ∀ (d : Byeol.Snap.Disk) (n : Byeol.Name) (t : Byeol.Table),
+FileSystem.Theorems.checkpoint_immutable
+  ∀ (d : FileSystem.Snap.Disk) (n : FileSystem.Name) (t : FileSystem.Table),
   d.snaps n = some t →
-    ∀ (inputs : List Byeol.Snap.Input),
-      (∀ (i : Byeol.Snap.Input),
+    ∀ (inputs : List FileSystem.Snap.Input),
+      (∀ (i : FileSystem.Snap.Input),
           i ∈ inputs →
-            ∀ (m : Byeol.Name),
+            ∀ (m : FileSystem.Name),
               (match i, m with
-                | Byeol.Snap.Input.drop m', m => m' = m
+                | FileSystem.Snap.Input.drop m', m => m' = m
                 | x, m => False) →
                 m ≠ n) →
-        (Byeol.Snap.run d inputs).snaps n = some t
+        (FileSystem.Snap.run d inputs).snaps n = some t
 
-Byeol.Theorems.commit_clock_beats_every_ctime
-  ∀ (inputs : List Byeol.Clock.Input) (now : Nat) (stamps : Bool) (r : Byeol.Clock.Rec),
-  r ∈ (Byeol.Clock.run false inputs).recs →
+FileSystem.Theorems.commit_clock_beats_every_ctime
+  ∀ (inputs : List FileSystem.Clock.Input) (now : Nat) (stamps : Bool) (r : FileSystem.Clock.Rec),
+  r ∈ (FileSystem.Clock.run false inputs).recs →
     r.stamps = true →
-      r.time < (Byeol.Clock.step false (Byeol.Clock.run false inputs) (Byeol.Clock.Input.record now stamps)).clock
+      r.time < (FileSystem.Clock.step false (FileSystem.Clock.run false inputs) (FileSystem.Clock.Input.record now stamps)).clock
 
-Byeol.Theorems.commit_clock_strictly_monotonic
-  ∀ (inputs : List Byeol.Clock.Input) (now : Nat) (stamps : Bool) (r : Byeol.Clock.Rec),
-  r ∈ (Byeol.Clock.run true inputs).recs →
-    r.time < (Byeol.Clock.step true (Byeol.Clock.run true inputs) (Byeol.Clock.Input.record now stamps)).clock
+FileSystem.Theorems.commit_clock_strictly_monotonic
+  ∀ (inputs : List FileSystem.Clock.Input) (now : Nat) (stamps : Bool) (r : FileSystem.Clock.Rec),
+  r ∈ (FileSystem.Clock.run true inputs).recs →
+    r.time < (FileSystem.Clock.step true (FileSystem.Clock.run true inputs) (FileSystem.Clock.Input.record now stamps)).clock
 
-Byeol.Theorems.confined_op_stays_inside
-  ∀ {t t' : Byeol.Table} {inside : Byeol.Ino → Bool},
-  Byeol.Confine.Closed t inside →
-    ∀ {op : Byeol.Op} {time : Nat},
-      Byeol.Confine.opInside inside op = true →
-        t.applyOp op time = Except.ok t' → ∀ (j : Byeol.Ino), t'.get j ≠ t.get j → inside j = true ∨ t.get j = none
+FileSystem.Theorems.confined_op_stays_inside
+  ∀ {t t' : FileSystem.Table} {inside : FileSystem.Ino → Bool},
+  FileSystem.Confine.Closed t inside →
+    ∀ {op : FileSystem.Op} {time : Nat},
+      FileSystem.Confine.opInside inside op = true →
+        t.applyOp op time = Except.ok t' → ∀ (j : FileSystem.Ino), t'.get j ≠ t.get j → inside j = true ∨ t.get j = none
 
-Byeol.Theorems.dead_mount_locks_go
-  ∀ (s : Byeol.Locks.State) (c t now : Nat),
+FileSystem.Theorems.dead_mount_locks_go
+  ∀ (s : FileSystem.Locks.State) (c t now : Nat),
   (c, t) ∈ s.left →
-    t + Byeol.Locks.grace ≤ now → ∀ (l : Byeol.Locks.Lock), l ∈ (Byeol.Locks.expire s now).held → l.client ≠ c
+    t + FileSystem.Locks.grace ≤ now → ∀ (l : FileSystem.Locks.Lock), l ∈ (FileSystem.Locks.expire s now).held → l.client ≠ c
 
-Byeol.Theorems.delegation_blocks_foreign_commits
-  ∀ {s s' : Byeol.Lease.Leases} {cl : Option Nat} {parent : Nat → Option Nat} {fuel : Nat} {dirs subs : List Nat}
+FileSystem.Theorems.delegation_blocks_foreign_commits
+  ∀ {s s' : FileSystem.Lease.Leases} {cl : Option Nat} {parent : Nat → Option Nat} {fuel : Nat} {dirs subs : List Nat}
   {now : Nat},
   s.conflicts cl parent fuel dirs subs now = (s', false) →
-    ∀ (d : Byeol.Lease.Deleg), d ∈ s'.delegs → ¬d.dir ∈ s.wanted cl parent fuel dirs subs
+    ∀ (d : FileSystem.Lease.Deleg), d ∈ s'.delegs → ¬d.dir ∈ s.wanted cl parent fuel dirs subs
 
-Byeol.Theorems.delegations_disjoint
-  ∀ (tree : List (Nat × Nat)) (inputs : List Byeol.Lease.TInput),
-  Byeol.Lease.Disjoint (Byeol.Lease.parentIn tree) (List.foldl (Byeol.Lease.tstep tree) Byeol.Lease.empty inputs)
+FileSystem.Theorems.delegations_disjoint
+  ∀ (tree : List (Nat × Nat)) (inputs : List FileSystem.Lease.TInput),
+  FileSystem.Lease.Disjoint (FileSystem.Lease.parentIn tree) (List.foldl (FileSystem.Lease.tstep tree) FileSystem.Lease.empty inputs)
 
-Byeol.Theorems.delete_cuts_every_issued_token
-  ∀ (r : Byeol.Security.Revocation) (now iat : Nat) (sub : Option String),
-  iat ≤ now → Byeol.Security.refuses (Byeol.Security.delete r now) iat sub = true
+FileSystem.Theorems.delete_cuts_every_issued_token
+  ∀ (r : FileSystem.Security.Revocation) (now iat : Nat) (sub : Option String),
+  iat ≤ now → FileSystem.Security.refuses (FileSystem.Security.delete r now) iat sub = true
 
-Byeol.Theorems.edit_loses_no_unsent_line
-  ∀ (before after : List Byeol.Hold.Input) (editor : Nat),
-  have read := Byeol.Hold.run { } before;
-  have now := Byeol.Hold.run read after;
-  Byeol.Hold.goes now editor read.version = true →
+FileSystem.Theorems.edit_loses_no_unsent_line
+  ∀ (before after : List FileSystem.Hold.Input) (editor : Nat),
+  have read := FileSystem.Hold.run { } before;
+  have now := FileSystem.Hold.run read after;
+  FileSystem.Hold.goes now editor read.version = true →
     ∀ (l : Nat), l ∈ now.answered → l ∈ read.file ∨ l ∈ now.away ∨ ∃ m, m ∈ now.mounts ∧ m.id = editor ∧ l ∈ m.unsent
 
-Byeol.Theorems.exclude_change_members
-  ∀ {cur add remove : List Byeol.Plain.Key} {k : Byeol.Plain.Key},
-  k ∈ Byeol.Plain.changeExclude cur add remove ↔ (k ∈ cur ∨ k ∈ add) ∧ ¬k ∈ remove
+FileSystem.Theorems.exclude_change_members
+  ∀ {cur add remove : List FileSystem.Plain.Key} {k : FileSystem.Plain.Key},
+  k ∈ FileSystem.Plain.changeExclude cur add remove ↔ (k ∈ cur ∨ k ∈ add) ∧ ¬k ∈ remove
 
-Byeol.Theorems.exclude_changes_commute
-  ∀ {cur a1 r1 a2 r2 : List Byeol.Plain.Key},
-  (∀ (k : Byeol.Plain.Key), k ∈ a1 → ¬k ∈ r2) →
-    (∀ (k : Byeol.Plain.Key), k ∈ a2 → ¬k ∈ r1) →
-      ∀ (k : Byeol.Plain.Key),
-        k ∈ Byeol.Plain.changeExclude (Byeol.Plain.changeExclude cur a1 r1) a2 r2 ↔
-          k ∈ Byeol.Plain.changeExclude (Byeol.Plain.changeExclude cur a2 r2) a1 r1
+FileSystem.Theorems.exclude_changes_commute
+  ∀ {cur a1 r1 a2 r2 : List FileSystem.Plain.Key},
+  (∀ (k : FileSystem.Plain.Key), k ∈ a1 → ¬k ∈ r2) →
+    (∀ (k : FileSystem.Plain.Key), k ∈ a2 → ¬k ∈ r1) →
+      ∀ (k : FileSystem.Plain.Key),
+        k ∈ FileSystem.Plain.changeExclude (FileSystem.Plain.changeExclude cur a1 r1) a2 r2 ↔
+          k ∈ FileSystem.Plain.changeExclude (FileSystem.Plain.changeExclude cur a2 r2) a1 r1
 
-Byeol.Theorems.exclusive_mount_keeps_others_out
-  ∀ (inputs : List Byeol.Exclusive.Input) (h c : Nat),
+FileSystem.Theorems.exclusive_mount_keeps_others_out
+  ∀ (inputs : List FileSystem.Exclusive.Input) (h c : Nat),
   c ≠ h →
-    (Byeol.Exclusive.run true inputs).exclusive = some h →
-      Byeol.Exclusive.api (Byeol.Exclusive.run true inputs) = false ∧
-        (Byeol.Exclusive.join true (Byeol.Exclusive.run true inputs) c Byeol.Exclusive.Mode.auto).fst =
-          Byeol.Exclusive.Answer.readOnly
+    (FileSystem.Exclusive.run true inputs).exclusive = some h →
+      FileSystem.Exclusive.api (FileSystem.Exclusive.run true inputs) = false ∧
+        (FileSystem.Exclusive.join true (FileSystem.Exclusive.run true inputs) c FileSystem.Exclusive.Mode.auto).fst =
+          FileSystem.Exclusive.Answer.readOnly
 
-Byeol.Theorems.exclusive_mount_writes_alone
-  ∀ (inputs : List Byeol.Exclusive.Input) (h : Nat),
-  (Byeol.Exclusive.run true inputs).exclusive = some h →
-    ∀ (w : Nat), w ∈ (Byeol.Exclusive.run true inputs).writers → w = h
+FileSystem.Theorems.exclusive_mount_writes_alone
+  ∀ (inputs : List FileSystem.Exclusive.Input) (h : Nat),
+  (FileSystem.Exclusive.run true inputs).exclusive = some h →
+    ∀ (w : Nat), w ∈ (FileSystem.Exclusive.run true inputs).writers → w = h
 
-Byeol.Theorems.file_locks_exclude
-  ∀ (inputs : List Byeol.Locks.Input),
-  Byeol.Locks.Exclusive (Byeol.Locks.run { held := [], left := [], waiting := [] } inputs)
+FileSystem.Theorems.file_locks_exclude
+  ∀ (inputs : List FileSystem.Locks.Input),
+  FileSystem.Locks.Exclusive (FileSystem.Locks.run { held := [], left := [], waiting := [] } inputs)
 
-Byeol.Theorems.held_edit_goes_ahead
-  ∀ (s : Byeol.Hold.State) (editor : Nat),
-  (∀ (m : Byeol.Hold.Mount), m ∈ s.mounts → m.settled = true) →
-    s.holding = true → Byeol.Hold.goes s editor s.version = true
+FileSystem.Theorems.held_edit_goes_ahead
+  ∀ (s : FileSystem.Hold.State) (editor : Nat),
+  (∀ (m : FileSystem.Hold.Mount), m ∈ s.mounts → m.settled = true) →
+    s.holding = true → FileSystem.Hold.goes s editor s.version = true
 
-Byeol.Theorems.identity_admits_only_trusted
-  ∀ (principals : List Byeol.Identity.Principal) (disk now : Nat) (cred : Byeol.Identity.Credential) (w : Bool),
-  Byeol.Identity.admit { } principals disk now cred = some w →
+FileSystem.Theorems.identity_admits_only_trusted
+  ∀ (principals : List FileSystem.Identity.Principal) (disk now : Nat) (cred : FileSystem.Identity.Credential) (w : Bool),
+  FileSystem.Identity.admit { } principals disk now cred = some w →
     ∃ p,
       p ∈ principals ∧
-        Byeol.Identity.trusts { } disk now p cred = true ∧
+        FileSystem.Identity.trusts { } disk now p cred = true ∧
           (w = true →
-            ∃ q, q ∈ principals ∧ Byeol.Identity.trusts { } disk now q cred = true ∧ Byeol.Identity.write q = true)
+            ∃ q, q ∈ principals ∧ FileSystem.Identity.trusts { } disk now q cred = true ∧ FileSystem.Identity.write q = true)
 
-Byeol.Theorems.identity_bound_to_its_disk
-  ∀ (principals : List Byeol.Identity.Principal) (disk named at_ now : Nat) (plain : Bool)
-  (caller : Option Byeol.Identity.Caller) (cred : Byeol.Identity.Credential),
+FileSystem.Theorems.identity_bound_to_its_disk
+  ∀ (principals : List FileSystem.Identity.Principal) (disk named at_ now : Nat) (plain : Bool)
+  (caller : Option FileSystem.Identity.Caller) (cred : FileSystem.Identity.Credential),
   named ≠ disk →
-    Byeol.Identity.admit { } [] disk now cred = none ∧
-      Byeol.Identity.admit { } principals disk now (Byeol.Identity.Credential.aws named at_ plain caller) = none
+    FileSystem.Identity.admit { } [] disk now cred = none ∧
+      FileSystem.Identity.admit { } principals disk now (FileSystem.Identity.Credential.aws named at_ plain caller) = none
 
-Byeol.Theorems.identity_trusted_gets_in
-  ∀ (principals : List Byeol.Identity.Principal) (disk now : Nat) (cred : Byeol.Identity.Credential)
-  (p : Byeol.Identity.Principal),
+FileSystem.Theorems.identity_trusted_gets_in
+  ∀ (principals : List FileSystem.Identity.Principal) (disk now : Nat) (cred : FileSystem.Identity.Credential)
+  (p : FileSystem.Identity.Principal),
   p ∈ principals →
-    Byeol.Identity.trusts { } disk now p cred = true → (Byeol.Identity.admit { } principals disk now cred).isSome = true
+    FileSystem.Identity.trusts { } disk now p cred = true → (FileSystem.Identity.admit { } principals disk now cred).isSome = true
 
-Byeol.Theorems.identity_undated_refused
-  ∀ (principals : List Byeol.Identity.Principal) (disk now issuer subject key exp : Nat) (audiences : List Nat),
-  Byeol.Identity.admit { } principals disk now (Byeol.Identity.Credential.oidc issuer audiences subject key none exp) =
+FileSystem.Theorems.identity_undated_refused
+  ∀ (principals : List FileSystem.Identity.Principal) (disk now issuer subject key exp : Nat) (audiences : List Nat),
+  FileSystem.Identity.admit { } principals disk now (FileSystem.Identity.Credential.oidc issuer audiences subject key none exp) =
     none
 
-Byeol.Theorems.if_version_ctime_only_refuses_change_to_same_inode
-  ∀ {a b : Byeol.Head},
-  Byeol.Reach a b →
+FileSystem.Theorems.if_version_ctime_only_refuses_change_to_same_inode
+  ∀ {a b : FileSystem.Head},
+  FileSystem.Reach a b →
     a.table.CtimeLe a.seq →
-      ∀ {names : List Byeol.Name} {x : Byeol.Ino} {v : Nat},
+      ∀ {names : List FileSystem.Name} {x : FileSystem.Ino} {v : Nat},
         a.table.resolve names = Except.ok x →
           b.table.resolve names = Except.ok x →
-            Byeol.versionCtimeOnly a.table names = some v →
-              Byeol.versionCtimeOnly b.table names = some v →
-                Option.map Byeol.Inode.sansAtime (b.table.get x) = Option.map Byeol.Inode.sansAtime (a.table.get x)
+            FileSystem.versionCtimeOnly a.table names = some v →
+              FileSystem.versionCtimeOnly b.table names = some v →
+                Option.map FileSystem.Inode.sansAtime (b.table.get x) = Option.map FileSystem.Inode.sansAtime (a.table.get x)
 
-Byeol.Theorems.if_version_refuses_after_change
-  ∀ {a b : Byeol.Head},
-  Byeol.Reach a b →
+FileSystem.Theorems.if_version_refuses_after_change
+  ∀ {a b : FileSystem.Head},
+  FileSystem.Reach a b →
     a.table.CtimeLe a.seq →
-      ∀ {names : List Byeol.Name} {v : Byeol.Ino × Nat},
-        Byeol.version a.table names = some v →
-          Byeol.version b.table names = some v →
+      ∀ {names : List FileSystem.Name} {v : FileSystem.Ino × Nat},
+        FileSystem.version a.table names = some v →
+          FileSystem.version b.table names = some v →
             ∃ x,
               a.table.resolve names = Except.ok x ∧
                 b.table.resolve names = Except.ok x ∧
-                  Option.map Byeol.Inode.sansAtime (b.table.get x) = Option.map Byeol.Inode.sansAtime (a.table.get x)
+                  Option.map FileSystem.Inode.sansAtime (b.table.get x) = Option.map FileSystem.Inode.sansAtime (a.table.get x)
 
-Byeol.Theorems.import_after_delete_reads_everything
-  ∀ (fs after : List Byeol.Import.File) (deleting : Bool),
-  Byeol.Import.deleteSource { } deleting fs = some after →
-    (∀ (f : Byeol.Import.File), f ∈ fs → f.over.length = f.orig.length) →
-      (∀ (f : Byeol.Import.File), f ∈ fs → Byeol.Import.leftOut f = false → f.copy = some f.orig) →
-        ∀ (g : Byeol.Import.File),
+FileSystem.Theorems.import_after_delete_reads_everything
+  ∀ (fs after : List FileSystem.Import.File) (deleting : Bool),
+  FileSystem.Import.deleteSource { } deleting fs = some after →
+    (∀ (f : FileSystem.Import.File), f ∈ fs → f.over.length = f.orig.length) →
+      (∀ (f : FileSystem.Import.File), f ∈ fs → FileSystem.Import.leftOut f = false → f.copy = some f.orig) →
+        ∀ (g : FileSystem.Import.File),
           g ∈ after →
             ∀ (i : Nat),
               i < g.orig.length →
                 ∀ (c : Bool),
-                  Byeol.Import.readByte { } g i c = Byeol.Import.visible g i ∧ (Byeol.Import.visible g i).isSome = true
+                  FileSystem.Import.readByte { } g i c = FileSystem.Import.visible g i ∧ (FileSystem.Import.visible g i).isSome = true
 
-Byeol.Theorems.import_complete_needs_no_bucket
-  ∀ (files : List (List Nat × List Byeol.Import.Input)),
-  Byeol.Import.complete { } (List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files) = true →
-    ∀ (p : List Nat × List Byeol.Import.Input),
+FileSystem.Theorems.import_complete_needs_no_bucket
+  ∀ (files : List (List Nat × List FileSystem.Import.Input)),
+  FileSystem.Import.complete { } (List.map (fun p => FileSystem.Import.run { } (FileSystem.Import.init p.fst) p.snd) files) = true →
+    ∀ (p : List Nat × List FileSystem.Import.Input),
       p ∈ files →
-        ∀ (after : List Byeol.Import.Input),
-          (∀ (c : List Nat), ¬Byeol.Import.Input.damage c ∈ p.snd ∧ ¬Byeol.Import.Input.damage c ∈ after) →
-            have f := Byeol.Import.run { } (Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) after;
+        ∀ (after : List FileSystem.Import.Input),
+          (∀ (c : List Nat), ¬FileSystem.Import.Input.damage c ∈ p.snd ∧ ¬FileSystem.Import.Input.damage c ∈ after) →
+            have f := FileSystem.Import.run { } (FileSystem.Import.run { } (FileSystem.Import.init p.fst) p.snd) after;
             ∀ (i : Nat),
               i < f.orig.length →
                 ∀ (c : Bool),
-                  Byeol.Import.readByte { }
+                  FileSystem.Import.readByte { }
                         { orig := f.orig, bucket := none, copy := f.copy, sum := f.sum, over := f.over } i c =
-                      Byeol.Import.visible f i ∧
-                    (Byeol.Import.visible f i).isSome = true
+                      FileSystem.Import.visible f i ∧
+                    (FileSystem.Import.visible f i).isSome = true
 
-Byeol.Theorems.import_delete_only_when_verified
-  ∀ (files : List (List Nat × List Byeol.Import.Input)) (deleting : Bool) (after : List Byeol.Import.File),
-  Byeol.Import.deleteSource { } deleting
-        (List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files) =
+FileSystem.Theorems.import_delete_only_when_verified
+  ∀ (files : List (List Nat × List FileSystem.Import.Input)) (deleting : Bool) (after : List FileSystem.Import.File),
+  FileSystem.Import.deleteSource { } deleting
+        (List.map (fun p => FileSystem.Import.run { } (FileSystem.Import.init p.fst) p.snd) files) =
       some after →
-    ∀ (f : Byeol.Import.File),
-      f ∈ List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files →
-        Byeol.Import.leftOut f = false → f.copy = some f.orig
+    ∀ (f : FileSystem.Import.File),
+      f ∈ List.map (fun p => FileSystem.Import.run { } (FileSystem.Import.init p.fst) p.snd) files →
+        FileSystem.Import.leftOut f = false → f.copy = some f.orig
 
-Byeol.Theorems.import_failed_listing_can_be_retried
-  ∀ (exclude bucket : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try)),
-  (Byeol.Listing.create exclude bucket (Byeol.Listing.creates exclude Byeol.Listing.new tries)
-        Byeol.Listing.Try.goesThrough).snd =
+FileSystem.Theorems.import_failed_listing_can_be_retried
+  ∀ (exclude bucket : List FileSystem.Plain.Key) (tries : List (List FileSystem.Plain.Key × FileSystem.Listing.Try)),
+  (FileSystem.Listing.create exclude bucket (FileSystem.Listing.creates exclude FileSystem.Listing.new tries)
+        FileSystem.Listing.Try.goesThrough).snd =
     true
 
-Byeol.Theorems.import_left_out_is_never_deleted
-  ∀ (fs after : List Byeol.Import.File) (deleting : Bool),
-  Byeol.Import.deleteSource { } deleting fs = some after →
-    ∀ (f : Byeol.Import.File), f ∈ fs → Byeol.Import.leftOut f = true → f ∈ after
+FileSystem.Theorems.import_left_out_is_never_deleted
+  ∀ (fs after : List FileSystem.Import.File) (deleting : Bool),
+  FileSystem.Import.deleteSource { } deleting fs = some after →
+    ∀ (f : FileSystem.Import.File), f ∈ fs → FileSystem.Import.leftOut f = true → f ∈ after
 
-Byeol.Theorems.import_read_never_mixes
-  ∀ (orig : List Nat) (inputs : List Byeol.Import.Input),
-  (∀ (c : List Nat), ¬Byeol.Import.Input.damage c ∈ inputs) →
+FileSystem.Theorems.import_read_never_mixes
+  ∀ (orig : List Nat) (inputs : List FileSystem.Import.Input),
+  (∀ (c : List Nat), ¬FileSystem.Import.Input.damage c ∈ inputs) →
     ∀ (places : List (Nat × Bool)) (r : List Nat),
-      Byeol.Import.read { } (Byeol.Import.run { } (Byeol.Import.init orig) inputs) places = some r →
+      FileSystem.Import.read { } (FileSystem.Import.run { } (FileSystem.Import.init orig) inputs) places = some r →
         List.map some r =
-          List.map (fun p => Byeol.Import.visible (Byeol.Import.run { } (Byeol.Import.init orig) inputs) p.fst) places
+          List.map (fun p => FileSystem.Import.visible (FileSystem.Import.run { } (FileSystem.Import.init orig) inputs) p.fst) places
 
-Byeol.Theorems.import_takes_one_whole_listing
-  ∀ (exclude : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try)),
-  (Byeol.Listing.creates exclude Byeol.Listing.new tries).listed = true →
+FileSystem.Theorems.import_takes_one_whole_listing
+  ∀ (exclude : List FileSystem.Plain.Key) (tries : List (List FileSystem.Plain.Key × FileSystem.Listing.Try)),
+  (FileSystem.Listing.creates exclude FileSystem.Listing.new tries).listed = true →
     ∃ bucket,
-      (Byeol.Listing.creates exclude Byeol.Listing.new tries).taken = Byeol.Listing.wanted exclude bucket ∧
-        ∀ (key : Byeol.Plain.Key),
-          key ∈ (Byeol.Listing.creates exclude Byeol.Listing.new tries).taken →
-            key ≠ [] ∧ Byeol.Plain.hidden exclude key = false
+      (FileSystem.Listing.creates exclude FileSystem.Listing.new tries).taken = FileSystem.Listing.wanted exclude bucket ∧
+        ∀ (key : FileSystem.Plain.Key),
+          key ∈ (FileSystem.Listing.creates exclude FileSystem.Listing.new tries).taken →
+            key ≠ [] ∧ FileSystem.Plain.hidden exclude key = false
 
-Byeol.Theorems.lazy_equals_eager_after_pull
-  ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)) (h : Nat)
+FileSystem.Theorems.lazy_equals_eager_after_pull
+  ∀ {K V : Type} (S : FileSystem.Lazy.History K V) (s : Nat) (answers : List (FileSystem.Lazy.Answer K)) (h : Nat)
   (named sent : K → Bool),
-  Byeol.Lazy.AllSound S true (Byeol.Lazy.start s) answers →
-    Byeol.Lazy.Sound S (Byeol.Lazy.run S true (Byeol.Lazy.start s) answers) (Byeol.Lazy.Answer.pull h named sent) →
-      (Byeol.Lazy.run S true (Byeol.Lazy.start s) answers).last ≤ h →
+  FileSystem.Lazy.AllSound S true (FileSystem.Lazy.start s) answers →
+    FileSystem.Lazy.Sound S (FileSystem.Lazy.run S true (FileSystem.Lazy.start s) answers) (FileSystem.Lazy.Answer.pull h named sent) →
+      (FileSystem.Lazy.run S true (FileSystem.Lazy.start s) answers).last ≤ h →
         ∀ (k : K) (v : V),
-          (Byeol.Lazy.take S true (Byeol.Lazy.run S true (Byeol.Lazy.start s) answers)
-                    (Byeol.Lazy.Answer.pull h named sent)).table
+          (FileSystem.Lazy.take S true (FileSystem.Lazy.run S true (FileSystem.Lazy.start s) answers)
+                    (FileSystem.Lazy.Answer.pull h named sent)).table
                 k =
               some v →
             v = S h k
 
-Byeol.Theorems.lazy_fetch_keeps_what_it_holds
-  ∀ {K V : Type} (S : Byeol.Lazy.History K V) (c : Byeol.Lazy.Client K V) (t : Nat) (keys : K → Bool) (k : K) (v : V),
-  c.table k = some v → (Byeol.Lazy.take S true c (Byeol.Lazy.Answer.fetch t keys)).table k = some v
+FileSystem.Theorems.lazy_fetch_keeps_what_it_holds
+  ∀ {K V : Type} (S : FileSystem.Lazy.History K V) (c : FileSystem.Lazy.Client K V) (t : Nat) (keys : K → Bool) (k : K) (v : V),
+  c.table k = some v → (FileSystem.Lazy.take S true c (FileSystem.Lazy.Answer.fetch t keys)).table k = some v
 
-Byeol.Theorems.lazy_never_misses_a_change
-  ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)),
-  Byeol.Lazy.AllSound S true (Byeol.Lazy.start s) answers →
-    Byeol.Lazy.Inv S (Byeol.Lazy.run S true (Byeol.Lazy.start s) answers)
+FileSystem.Theorems.lazy_never_misses_a_change
+  ∀ {K V : Type} (S : FileSystem.Lazy.History K V) (s : Nat) (answers : List (FileSystem.Lazy.Answer K)),
+  FileSystem.Lazy.AllSound S true (FileSystem.Lazy.start s) answers →
+    FileSystem.Lazy.Inv S (FileSystem.Lazy.run S true (FileSystem.Lazy.start s) answers)
 
-Byeol.Theorems.listing_pages_are_one_seq
+FileSystem.Theorems.listing_pages_are_one_seq
   ∀ (D : Nat → Nat → Option Nat) (ver : Nat → Nat),
-  Byeol.Lazy.Stamped D ver →
+  FileSystem.Lazy.Stamped D ver →
     ∀ (t0 : Nat) (pages : List (Nat × (Nat → Bool))),
       (∀ (p : Nat × (Nat → Bool)), p ∈ pages → t0 ≤ p.fst ∧ ver p.fst = ver t0) →
-        (∀ (n : Nat), ∃ p, p ∈ pages ∧ p.snd n = true) → ∀ (n : Nat), Byeol.Lazy.assemble D pages n = D t0 n
+        (∀ (n : Nat), ∃ p, p ∈ pages ∧ p.snd n = true) → ∀ (n : Nat), FileSystem.Lazy.assemble D pages n = D t0 n
 
-Byeol.Theorems.live_connection_bounded
-  ∀ (c : Byeol.Token.Claims) (now before : Nat) (inputs : List Byeol.Token.Input) (k : Byeol.Token.Kind) (t : Nat),
-  (k, t) ∈ (Byeol.Token.run (Byeol.Token.open_ c now before) inputs).served →
-    t < c.exp + Byeol.Token.GRACE ∧
-      (k = Byeol.Token.Kind.commit → c.write = true) ∧
+FileSystem.Theorems.live_connection_bounded
+  ∀ (c : FileSystem.Token.Claims) (now before : Nat) (inputs : List FileSystem.Token.Input) (k : FileSystem.Token.Kind) (t : Nat),
+  (k, t) ∈ (FileSystem.Token.run (FileSystem.Token.open_ c now before) inputs).served →
+    t < c.exp + FileSystem.Token.GRACE ∧
+      (k = FileSystem.Token.Kind.commit → c.write = true) ∧
         ∀ (r : Nat),
-          (Byeol.Token.run (Byeol.Token.open_ c now before) inputs).revokedAt = some r → t < r + Byeol.Token.GRACE
+          (FileSystem.Token.run (FileSystem.Token.open_ c now before) inputs).revokedAt = some r → t < r + FileSystem.Token.GRACE
 
-Byeol.Theorems.localize_writes_only_unchanged_file
-  ∀ {a b : Byeol.Head},
-  Byeol.Reach a b →
+FileSystem.Theorems.localize_writes_only_unchanged_file
+  ∀ {a b : FileSystem.Head},
+  FileSystem.Reach a b →
     a.table.CtimeLe a.seq →
-      ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
+      ∀ {x : FileSystem.Ino} {n n' : FileSystem.Inode},
         a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n'.sansAtime = n.sansAtime
 
-Byeol.Theorems.locks_stay_capped_and_exclusive
-  ∀ (maxClient maxDisk : Nat) (readOnly : Bool) (s : Byeol.Locks.State) (l : Byeol.Locks.Lock) (unlock : Bool)
+FileSystem.Theorems.locks_stay_capped_and_exclusive
+  ∀ (maxClient maxDisk : Nat) (readOnly : Bool) (s : FileSystem.Locks.State) (l : FileSystem.Locks.Lock) (unlock : Bool)
   (now : Nat),
-  Byeol.Locks.Exclusive s →
+  FileSystem.Locks.Exclusive s →
     s.held.length ≤ maxDisk →
-      have after := Byeol.Locks.request maxClient maxDisk readOnly s l unlock now;
-      Byeol.Locks.Exclusive after ∧
+      have after := FileSystem.Locks.request maxClient maxDisk readOnly s l unlock now;
+      FileSystem.Locks.Exclusive after ∧
         after.held.length ≤ maxDisk ∧
-          (s.held.length < after.held.length → Byeol.Locks.countOf after l.client ≤ maxClient) ∧
-            (l.write = true → Byeol.Locks.request maxClient maxDisk true s l false now = s)
+          (s.held.length < after.held.length → FileSystem.Locks.countOf after l.client ≤ maxClient) ∧
+            (l.write = true → FileSystem.Locks.request maxClient maxDisk true s l false now = s)
 
-Byeol.Theorems.no_object_is_lost_to_a_wrong_answer
-  ∀ (checks : Bool) (s : Byeol.Absent.Store) (o path : Byeol.Absent.Key) (known : Option Byeol.Absent.Content)
-  (body : Byeol.Absent.Content) (answer : Byeol.Absent.Answer) (listing : List (Option Byeol.Absent.Key)),
-  Byeol.Absent.shown path = path →
+FileSystem.Theorems.no_object_is_lost_to_a_wrong_answer
+  ∀ (checks : Bool) (s : FileSystem.Absent.Store) (o path : FileSystem.Absent.Key) (known : Option FileSystem.Absent.Content)
+  (body : FileSystem.Absent.Content) (answer : FileSystem.Absent.Answer) (listing : List (Option FileSystem.Absent.Key)),
+  FileSystem.Absent.shown path = path →
     o < path →
-      Byeol.Absent.Lists s o listing →
-        Byeol.Absent.Honest s path answer →
-          Byeol.Absent.Kept s (Byeol.Absent.put { } checks s path known body answer listing).snd path known ∧
-            Byeol.Absent.Kept s (Byeol.Absent.delete { } s path known answer listing).snd path known
+      FileSystem.Absent.Lists s o listing →
+        FileSystem.Absent.Honest s path answer →
+          FileSystem.Absent.Kept s (FileSystem.Absent.put { } checks s path known body answer listing).snd path known ∧
+            FileSystem.Absent.Kept s (FileSystem.Absent.delete { } s path known answer listing).snd path known
 
-Byeol.Theorems.nobody_sees_half_a_listing
-  ∀ (exclude : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try))
-  (seen : List Byeol.Plain.Key),
-  Byeol.Listing.served (Byeol.Listing.creates exclude Byeol.Listing.new tries) = some seen →
-    ∃ bucket, seen = Byeol.Listing.wanted exclude bucket
+FileSystem.Theorems.nobody_sees_half_a_listing
+  ∀ (exclude : List FileSystem.Plain.Key) (tries : List (List FileSystem.Plain.Key × FileSystem.Listing.Try))
+  (seen : List FileSystem.Plain.Key),
+  FileSystem.Listing.served (FileSystem.Listing.creates exclude FileSystem.Listing.new tries) = some seen →
+    ∃ bucket, seen = FileSystem.Listing.wanted exclude bucket
 
-Byeol.Theorems.one_use_token_mounts_one_client
-  ∀ (s0 : Byeol.Access.Server) (inputs : List Byeol.Access.Input) (sub a b : String),
-  (sub, a, true) ∈ (Byeol.Access.run s0 inputs).snd → (sub, b, true) ∈ (Byeol.Access.run s0 inputs).snd → a = b
+FileSystem.Theorems.one_use_token_mounts_one_client
+  ∀ (s0 : FileSystem.Access.Server) (inputs : List FileSystem.Access.Input) (sub a b : String),
+  (sub, a, true) ∈ (FileSystem.Access.run s0 inputs).snd → (sub, b, true) ∈ (FileSystem.Access.run s0 inputs).snd → a = b
 
-Byeol.Theorems.orphan_freed_when_released
-  ∀ (s : Byeol.Orphans.State) (now ino r : Nat),
-  (∀ (m : Byeol.Orphans.Mount), m ∈ s.mounts → Byeol.Orphans.alive now m = true → Byeol.Orphans.holds ino r m = false) →
+FileSystem.Theorems.orphan_freed_when_released
+  ∀ (s : FileSystem.Orphans.State) (now ino r : Nat),
+  (∀ (m : FileSystem.Orphans.Mount), m ∈ s.mounts → FileSystem.Orphans.alive now m = true → FileSystem.Orphans.holds ino r m = false) →
     ¬(ino, r) ∈ (s.prune now).files
 
-Byeol.Theorems.orphan_readable_while_held
-  ∀ (s : Byeol.Orphans.State) (m : Byeol.Orphans.Mount),
+FileSystem.Theorems.orphan_readable_while_held
+  ∀ (s : FileSystem.Orphans.State) (m : FileSystem.Orphans.Mount),
   m ∈ s.mounts →
     m.left = none →
       ∀ (ino r : Nat),
         (ino, r) ∈ s.files →
-          Byeol.Orphans.holds ino r m = true →
-            ∀ (i : Byeol.Orphans.Input) (other : Byeol.Orphans.client i ≠ some m.client),
+          FileSystem.Orphans.holds ino r m = true →
+            ∀ (i : FileSystem.Orphans.Input) (other : FileSystem.Orphans.client i ≠ some m.client),
               (match i, other with
-                | Byeol.Orphans.Input.removed ino' seq now, other => ino' ≠ ino
+                | FileSystem.Orphans.Input.removed ino' seq now, other => ino' ≠ ino
                 | x, other => True) →
-                (ino, r) ∈ (Byeol.Orphans.step s i).files ∧ m ∈ (Byeol.Orphans.step s i).mounts
+                (ino, r) ∈ (FileSystem.Orphans.step s i).files ∧ m ∈ (FileSystem.Orphans.step s i).mounts
 
-Byeol.Theorems.owing_writer_is_out
-  ∀ {s : Byeol.Lease.Leases} {w : Byeol.Lease.Writer} {t now : Nat},
+FileSystem.Theorems.owing_writer_is_out
+  ∀ {s : FileSystem.Lease.Leases} {w : FileSystem.Lease.Writer} {t now : Nat},
   w ∈ s.writers →
-    w.owes = some t → t + Byeol.Lease.OWED_LIMIT ≤ now → ∀ (conn : Nat), (s.expire now).writes w.client conn = false
+    w.owes = some t → t + FileSystem.Lease.OWED_LIMIT ≤ now → ∀ (conn : Nat), (s.expire now).writes w.client conn = false
 
-Byeol.Theorems.plain_conflict_keeps_both
-  ∀ (s : Byeol.Plain.Seen), s.dirty = true → s.intent = none → Byeol.Plain.kept s = (true, true)
+FileSystem.Theorems.plain_conflict_keeps_both
+  ∀ (s : FileSystem.Plain.Seen), s.dirty = true → s.intent = none → FileSystem.Plain.kept s = (true, true)
 
-Byeol.Theorems.plain_crash_mid_upload_keeps_object
-  ∀ (k : Byeol.Plain.Slot),
+FileSystem.Theorems.plain_crash_mid_upload_keeps_object
+  ∀ (k : FileSystem.Plain.Slot),
   k.inflight = none →
-    ∀ (c parts : List Nat) (stop : Byeol.Plain.UInput),
-      stop = Byeol.Plain.UInput.crash ∨ stop = Byeol.Plain.UInput.fail →
-        (Byeol.Plain.urun { } k
-              (Byeol.Plain.UInput.begin c :: List.map Byeol.Plain.UInput.part parts ++ [stop])).object =
+    ∀ (c parts : List Nat) (stop : FileSystem.Plain.UInput),
+      stop = FileSystem.Plain.UInput.crash ∨ stop = FileSystem.Plain.UInput.fail →
+        (FileSystem.Plain.urun { } k
+              (FileSystem.Plain.UInput.begin c :: List.map FileSystem.Plain.UInput.part parts ++ [stop])).object =
           k.object
 
-Byeol.Theorems.plain_exclude_check_sees_every_op
-  ∀ {prefixes : List Byeol.Plain.Prefix} {bs : List (Option Byeol.Ino)} {t : Byeol.Table} {ops : List Byeol.Op},
-  Byeol.Plain.checkLoop false prefixes bs t ops = Except.ok () →
+FileSystem.Theorems.plain_exclude_check_sees_every_op
+  ∀ {prefixes : List FileSystem.Plain.Prefix} {bs : List (Option FileSystem.Ino)} {t : FileSystem.Table} {ops : List FileSystem.Op},
+  FileSystem.Plain.checkLoop false prefixes bs t ops = Except.ok () →
     ∀ (k : Nat) (hk : k < ops.length),
       ∃ tk,
         t.applyOps (List.take k ops) 0 = Except.ok tk ∧
-          (prefixes.all fun pre => !Byeol.Plain.intoPrefix tk pre ops[k]) = true
+          (prefixes.all fun pre => !FileSystem.Plain.intoPrefix tk pre ops[k]) = true
 
-Byeol.Theorems.plain_import_keeps_newer_local
-  ∀ (s : Byeol.Plain.Seen), Byeol.Plain.takesBucket s = true → s.dirty = true → s.stranded = false → s.ctime ≤ s.modified
+FileSystem.Theorems.plain_import_keeps_newer_local
+  ∀ (s : FileSystem.Plain.Seen), FileSystem.Plain.takesBucket s = true → s.dirty = true → s.stranded = false → s.ctime ≤ s.modified
 
-Byeol.Theorems.plain_multipart_never_shows_a_part
-  ∀ (k : Byeol.Plain.Slot),
+FileSystem.Theorems.plain_multipart_never_shows_a_part
+  ∀ (k : FileSystem.Plain.Slot),
   k.inflight = none →
-    ∀ (inputs : List Byeol.Plain.UInput),
-      (Byeol.Plain.urun { } k inputs).object = k.object ∨
-        ∃ c, Byeol.Plain.UInput.begin c ∈ inputs ∧ (Byeol.Plain.urun { } k inputs).object = c
+    ∀ (inputs : List FileSystem.Plain.UInput),
+      (FileSystem.Plain.urun { } k inputs).object = k.object ∨
+        ∃ c, FileSystem.Plain.UInput.begin c ∈ inputs ∧ (FileSystem.Plain.urun { } k inputs).object = c
 
-Byeol.Theorems.plain_never_touches_excluded
-  ∀ (inputs : List Byeol.Plain.MInput) (p : Byeol.Plain.Key × List Byeol.Plain.Key),
-  p ∈ (Byeol.Plain.mrun true inputs).done → Byeol.Plain.hidden p.snd p.fst = false
+FileSystem.Theorems.plain_never_touches_excluded
+  ∀ (inputs : List FileSystem.Plain.MInput) (p : FileSystem.Plain.Key × List FileSystem.Plain.Key),
+  p ∈ (FileSystem.Plain.mrun true inputs).done → FileSystem.Plain.hidden p.snd p.fst = false
 
-Byeol.Theorems.plain_own_upload_never_wins
-  ∀ (s : Byeol.Plain.Seen) (t : Nat), s.intent = some t → s.localTag ≠ t → Byeol.Plain.takesBucket s = false
+FileSystem.Theorems.plain_own_upload_never_wins
+  ∀ (s : FileSystem.Plain.Seen) (t : Nat), s.intent = some t → s.localTag ≠ t → FileSystem.Plain.takesBucket s = false
 
-Byeol.Theorems.plain_put_replaces_only_what_it_saw
-  ∀ (inputs : List Byeol.Plain.PInput), (Byeol.Plain.prun true inputs).lost = []
+FileSystem.Theorems.plain_put_replaces_only_what_it_saw
+  ∀ (inputs : List FileSystem.Plain.PInput), (FileSystem.Plain.prun true inputs).lost = []
 
-Byeol.Theorems.plaintext_needs_loopback_or_insecure
+FileSystem.Theorems.plaintext_needs_loopback_or_insecure
   ∀ (tls loopback insecure : Bool),
-  Byeol.Security.refusesBind tls loopback insecure = false → tls = true ∨ loopback = true ∨ insecure = true
+  FileSystem.Security.refusesBind tls loopback insecure = false → tls = true ∨ loopback = true ∨ insecure = true
 
-Byeol.Theorems.pruned_revocation_admits_no_older_token
-  ∀ (life ahead grace now now' iat exp t : Nat) (r : Byeol.Security.Timed) (s : String),
+FileSystem.Theorems.pruned_revocation_admits_no_older_token
+  ∀ (life ahead grace now now' iat exp t : Nat) (r : FileSystem.Security.Timed) (s : String),
   (s, t) ∈ r.subs →
     iat ≤ t + ahead →
       now ≤ now' →
-        Byeol.Security.admitTimed life (Byeol.Security.prune (life + ahead + grace) now r) iat exp now' (some s) = false
+        FileSystem.Security.admitTimed life (FileSystem.Security.prune (life + ahead + grace) now r) iat exp now' (some s) = false
 
-Byeol.Theorems.pruned_revocation_keeps_key_sessions
-  ∀ (keep now iat t : Nat) (r : Byeol.Security.Timed) (s : String),
+FileSystem.Theorems.pruned_revocation_keeps_key_sessions
+  ∀ (keep now iat t : Nat) (r : FileSystem.Security.Timed) (s : String),
   (s, t) ∈ r.subs →
-    Byeol.Security.keySession s = true →
-      Byeol.Security.refusesTimed (Byeol.Security.prune keep now r) iat (some s) = true
+    FileSystem.Security.keySession s = true →
+      FileSystem.Security.refusesTimed (FileSystem.Security.prune keep now r) iat (some s) = true
 
-Byeol.Theorems.quota_never_exceeded
-  ∀ (max usage : Nat) (changes : List Nat), usage ≤ max → Byeol.Security.usageAfter (some max) usage changes ≤ max
+FileSystem.Theorems.quota_never_exceeded
+  ∀ (max usage : Nat) (changes : List Nat), usage ≤ max → FileSystem.Security.usageAfter (some max) usage changes ≤ max
 
-Byeol.Theorems.read_keeps_version
-  ∀ (t : Byeol.Table) (i : Byeol.Ino) (atime : Nat) (names : List Byeol.Name),
-  Byeol.version (t.accessed i atime) names = Byeol.version t names
+FileSystem.Theorems.read_keeps_version
+  ∀ (t : FileSystem.Table) (i : FileSystem.Ino) (atime : Nat) (names : List FileSystem.Name),
+  FileSystem.version (t.accessed i atime) names = FileSystem.version t names
 
-Byeol.Theorems.recalled_holder_bounded
-  ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h r d now : Nat},
-  (Byeol.Lease.run parent inputs).whole = some h →
-    (Byeol.Lease.run parent inputs).recallDeadline = some (r, d) →
-      r + Byeol.Lease.SHIP_LIMIT ≤ now →
-        ∀ (conn : Nat), ((Byeol.Lease.run parent inputs).expire now).writes h conn = false
+FileSystem.Theorems.recalled_holder_bounded
+  ∀ (parent : Nat → Option Nat) (inputs : List FileSystem.Lease.Input) {h r d now : Nat},
+  (FileSystem.Lease.run parent inputs).whole = some h →
+    (FileSystem.Lease.run parent inputs).recallDeadline = some (r, d) →
+      r + FileSystem.Lease.SHIP_LIMIT ≤ now →
+        ∀ (conn : Nat), ((FileSystem.Lease.run parent inputs).expire now).writes h conn = false
 
-Byeol.Theorems.recalled_holder_loses_at_deadline
-  ∀ {s : Byeol.Lease.Leases} {h r d now : Nat},
+FileSystem.Theorems.recalled_holder_loses_at_deadline
+  ∀ {s : FileSystem.Lease.Leases} {h r d now : Nat},
   s.whole = some h → s.recallDeadline = some (r, d) → d ≤ now → ∀ (conn : Nat), (s.expire now).writes h conn = false
 
-Byeol.Theorems.recalled_lease_commits_nothing_after_it_is_taken
-  ∀ {s : Byeol.Lease.Leases},
+FileSystem.Theorems.recalled_lease_commits_nothing_after_it_is_taken
+  ∀ {s : FileSystem.Lease.Leases},
   s.Inv →
     ∀ {h now : Nat},
       s.whole = some h → (s.recall now).snd = none → ∀ (conn : Nat), (s.recall now).fst.writes h conn = false
 
-Byeol.Theorems.recovery_reachable_without_crash
-  ∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
+FileSystem.Theorems.recovery_reachable_without_crash
+  ∀ (inputs : List FileSystem.Wal.Input) (keep : Nat),
   ∃ plain,
-    (∀ (i : Byeol.Wal.Input), i ∈ plain → ∃ r, i = Byeol.Wal.Input.commit r false) ∧
-      (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty plain).log =
-        (Byeol.Wal.recoverAfterPowerLoss (Byeol.Wal.run { syncAtOpen := true } Byeol.Wal.empty inputs) keep).log
+    (∀ (i : FileSystem.Wal.Input), i ∈ plain → ∃ r, i = FileSystem.Wal.Input.commit r false) ∧
+      (FileSystem.Wal.run { syncAtOpen := true } FileSystem.Wal.empty plain).log =
+        (FileSystem.Wal.recoverAfterPowerLoss (FileSystem.Wal.run { syncAtOpen := true } FileSystem.Wal.empty inputs) keep).log
 
-Byeol.Theorems.replace_never_loses_a_write
-  ∀ {a b : Byeol.Head},
-  Byeol.Reach a b →
+FileSystem.Theorems.replace_never_loses_a_write
+  ∀ {a b : FileSystem.Head},
+  FileSystem.Reach a b →
     a.table.CtimeLe a.seq →
-      ∀ {parent newParent ino ctime : Nat} {name newName : Byeol.Name} {n : Byeol.Inode} {made : List Byeol.Op},
+      ∀ {parent newParent ino ctime : Nat} {name newName : FileSystem.Name} {n : FileSystem.Inode} {made : List FileSystem.Op},
         a.table.get ino = some n →
           n.ctime = ctime →
-            Byeol.Replace.ops b.table parent name newParent newName ino ctime = Except.ok made →
-              made = [Byeol.Op.rename parent name newParent newName] ∧
-                (∃ es, b.table.dir newParent = Except.ok es ∧ Byeol.lookup es newName = some ino) ∧
-                  Option.map Byeol.Inode.sansAtime (b.table.get ino) = some n.sansAtime
+            FileSystem.Replace.ops b.table parent name newParent newName ino ctime = Except.ok made →
+              made = [FileSystem.Op.rename parent name newParent newName] ∧
+                (∃ es, b.table.dir newParent = Except.ok es ∧ FileSystem.lookup es newName = some ino) ∧
+                  Option.map FileSystem.Inode.sansAtime (b.table.get ino) = some n.sansAtime
 
-Byeol.Theorems.restore_all_or_nothing
-  ∀ (d : Byeol.Snap.Disk) (n : Byeol.Name) (saveAs : Option Byeol.Name),
-  (Byeol.Snap.step d (Byeol.Snap.Input.restore n saveAs true)).fst.head.seq = d.head.seq ∧
-    ∀ (m : Byeol.Name), (Byeol.Snap.step d (Byeol.Snap.Input.restore n saveAs true)).fst.snaps m = d.snaps m
+FileSystem.Theorems.restore_all_or_nothing
+  ∀ (d : FileSystem.Snap.Disk) (n : FileSystem.Name) (saveAs : Option FileSystem.Name),
+  (FileSystem.Snap.step d (FileSystem.Snap.Input.restore n saveAs true)).fst.head.seq = d.head.seq ∧
+    ∀ (m : FileSystem.Name), (FileSystem.Snap.step d (FileSystem.Snap.Input.restore n saveAs true)).fst.snaps m = d.snaps m
 
-Byeol.Theorems.restore_save_as_existing_refused
-  ∀ (d : Byeol.Snap.Disk) (n m : Byeol.Name) (fail : Bool) (snap t : Byeol.Table),
+FileSystem.Theorems.restore_save_as_existing_refused
+  ∀ (d : FileSystem.Snap.Disk) (n m : FileSystem.Name) (fail : Bool) (snap t : FileSystem.Table),
   d.snaps n = some snap →
-    d.snaps m = some t → Byeol.Snap.step d (Byeol.Snap.Input.restore n (some m) fail) = (d, Byeol.Errno.EEXIST)
+    d.snaps m = some t → FileSystem.Snap.step d (FileSystem.Snap.Input.restore n (some m) fail) = (d, FileSystem.Errno.EEXIST)
 
-Byeol.Theorems.restore_save_as_keeps_head
-  ∀ (d : Byeol.Snap.Disk) (n m : Byeol.Name) (snap : Byeol.Table),
+FileSystem.Theorems.restore_save_as_keeps_head
+  ∀ (d : FileSystem.Snap.Disk) (n m : FileSystem.Name) (snap : FileSystem.Table),
   d.snaps n = some snap →
-    d.snaps m = none → (Byeol.Snap.step d (Byeol.Snap.Input.restore n (some m) false)).fst.snaps m = some d.head.table
+    d.snaps m = none → (FileSystem.Snap.step d (FileSystem.Snap.Input.restore n (some m) false)).fst.snaps m = some d.head.table
 
-Byeol.Theorems.restore_yields_checkpoint
-  ∀ (d : Byeol.Snap.Disk) (n : Byeol.Name) (snap : Byeol.Table),
+FileSystem.Theorems.restore_yields_checkpoint
+  ∀ (d : FileSystem.Snap.Disk) (n : FileSystem.Name) (snap : FileSystem.Table),
   d.snaps n = some snap →
-    ∀ (j : Byeol.Ino),
-      Option.map Byeol.Snap.erase ((Byeol.Snap.step d (Byeol.Snap.Input.restore n none false)).fst.head.table.get j) =
-        Option.map Byeol.Snap.erase (snap.get j)
+    ∀ (j : FileSystem.Ino),
+      Option.map FileSystem.Snap.erase ((FileSystem.Snap.step d (FileSystem.Snap.Input.restore n none false)).fst.head.table.get j) =
+        Option.map FileSystem.Snap.erase (snap.get j)
 
-Byeol.Theorems.revocation_only_grows
-  ∀ (r : Byeol.Security.Revocation) (b : Option Nat) (s : Option String) (iat : Nat) (sub : Option String),
-  Byeol.Security.refuses r iat sub = true → Byeol.Security.refuses (Byeol.Security.revoke r b s) iat sub = true
+FileSystem.Theorems.revocation_only_grows
+  ∀ (r : FileSystem.Security.Revocation) (b : Option Nat) (s : Option String) (iat : Nat) (sub : Option String),
+  FileSystem.Security.refuses r iat sub = true → FileSystem.Security.refuses (FileSystem.Security.revoke r b s) iat sub = true
 
-Byeol.Theorems.s3_delete_ends_keys
-  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now t : Nat) (k : Byeol.S3.Key) (q : Byeol.S3.Request),
-  k.iat ≤ now → Byeol.S3.admits kids (Byeol.Security.delete r now) t k q = false
+FileSystem.Theorems.s3_delete_ends_keys
+  ∀ (kids : List Nat) (r : FileSystem.Security.Revocation) (now t : Nat) (k : FileSystem.S3.Key) (q : FileSystem.S3.Request),
+  k.iat ≤ now → FileSystem.S3.admits kids (FileSystem.Security.delete r now) t k q = false
 
-Byeol.Theorems.s3_expired_key_refused
-  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now e : Nat) (k : Byeol.S3.Key) (q : Byeol.S3.Request),
-  k.exp = some e → e < now → Byeol.S3.admits kids r now k q = false
+FileSystem.Theorems.s3_expired_key_refused
+  ∀ (kids : List Nat) (r : FileSystem.Security.Revocation) (now e : Nat) (k : FileSystem.S3.Key) (q : FileSystem.S3.Request),
+  k.exp = some e → e < now → FileSystem.S3.admits kids r now k q = false
 
-Byeol.Theorems.s3_read_only_never_writes
-  ∀ (held : List Byeol.S3.Key) (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key)
-  (q : Byeol.S3.Request),
-  (∀ (x : Byeol.S3.Key), x ∈ held → x.write = false) →
-    q.write = true → Byeol.S3.signedAdmits held kids r now k q = false
+FileSystem.Theorems.s3_read_only_never_writes
+  ∀ (held : List FileSystem.S3.Key) (kids : List Nat) (r : FileSystem.Security.Revocation) (now : Nat) (k : FileSystem.S3.Key)
+  (q : FileSystem.S3.Request),
+  (∀ (x : FileSystem.S3.Key), x ∈ held → x.write = false) →
+    q.write = true → FileSystem.S3.signedAdmits held kids r now k q = false
 
-Byeol.Theorems.s3_revoke_keeps_other_keys
-  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key) (s : String) (q : Byeol.S3.Request),
+FileSystem.Theorems.s3_revoke_keeps_other_keys
+  ∀ (kids : List Nat) (r : FileSystem.Security.Revocation) (now : Nat) (k : FileSystem.S3.Key) (s : String) (q : FileSystem.S3.Request),
   k.session ≠ s →
-    Byeol.S3.admits kids r now k q = true → Byeol.S3.admits kids (Byeol.Security.revoke r none (some s)) now k q = true
+    FileSystem.S3.admits kids r now k q = true → FileSystem.S3.admits kids (FileSystem.Security.revoke r none (some s)) now k q = true
 
-Byeol.Theorems.s3_revoked_key_never_admitted
-  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key) (q : Byeol.S3.Request),
-  Byeol.S3.admits kids (Byeol.Security.revoke r none (some k.session)) now k q = false
+FileSystem.Theorems.s3_revoked_key_never_admitted
+  ∀ (kids : List Nat) (r : FileSystem.Security.Revocation) (now : Nat) (k : FileSystem.S3.Key) (q : FileSystem.S3.Request),
+  FileSystem.S3.admits kids (FileSystem.Security.revoke r none (some k.session)) now k q = false
 
-Byeol.Theorems.s3_valid_key_admitted
-  ∀ (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key) (q : Byeol.S3.Request),
-  (Byeol.Security.secretFor kids k.kid).isSome = true →
+FileSystem.Theorems.s3_valid_key_admitted
+  ∀ (kids : List Nat) (r : FileSystem.Security.Revocation) (now : Nat) (k : FileSystem.S3.Key) (q : FileSystem.S3.Request),
+  (FileSystem.Security.secretFor kids k.kid).isSome = true →
     (∀ (b : String), q.bucket = some b → b = k.disk) →
       (∀ (e : Nat), k.exp = some e → now ≤ e) →
-        Byeol.Security.refuses r k.iat (some k.session) = false →
-          (q.write = true → k.write = true) → Byeol.S3.admits kids r now k q = true
+        FileSystem.Security.refuses r k.iat (some k.session) = false →
+          (q.write = true → k.write = true) → FileSystem.S3.admits kids r now k q = true
 
-Byeol.Theorems.s3_wrong_disk_never_admitted
-  ∀ (held : List Byeol.S3.Key) (kids : List Nat) (r : Byeol.Security.Revocation) (now : Nat) (k : Byeol.S3.Key)
-  (b : String) (q : Byeol.S3.Request),
-  q.bucket = some b → (∀ (x : Byeol.S3.Key), x ∈ held → b ≠ x.disk) → Byeol.S3.signedAdmits held kids r now k q = false
+FileSystem.Theorems.s3_wrong_disk_never_admitted
+  ∀ (held : List FileSystem.S3.Key) (kids : List Nat) (r : FileSystem.Security.Revocation) (now : Nat) (k : FileSystem.S3.Key)
+  (b : String) (q : FileSystem.S3.Request),
+  q.bucket = some b → (∀ (x : FileSystem.S3.Key), x ∈ held → b ≠ x.disk) → FileSystem.S3.signedAdmits held kids r now k q = false
 
-Byeol.Theorems.same_ctime_means_unchanged
-  ∀ {a b : Byeol.Head},
-  Byeol.Reach a b →
+FileSystem.Theorems.same_ctime_means_unchanged
+  ∀ {a b : FileSystem.Head},
+  FileSystem.Reach a b →
     a.table.CtimeLe a.seq →
-      ∀ {x : Byeol.Ino} {n n' : Byeol.Inode},
+      ∀ {x : FileSystem.Ino} {n n' : FileSystem.Inode},
         a.table.get x = some n → b.table.get x = some n' → n'.ctime = n.ctime → n'.sansAtime = n.sansAtime
 
-Byeol.Theorems.session_revocation_kept_apart
-  ∀ (r : Byeol.Security.Revocation) (s : String) (iat : Nat) (sub : Option String),
+FileSystem.Theorems.session_revocation_kept_apart
+  ∀ (r : FileSystem.Security.Revocation) (s : String) (iat : Nat) (sub : Option String),
   sub ≠ some s →
-    Byeol.Security.refuses (Byeol.Security.revoke r none (some s)) iat sub = true →
-      Byeol.Security.refuses r iat sub = true
+    FileSystem.Security.refuses (FileSystem.Security.revoke r none (some s)) iat sub = true →
+      FileSystem.Security.refuses r iat sub = true
 
-Byeol.Theorems.session_saved_is_true
-  ∀ (inputs : List Byeol.Session.Input),
-  Byeol.Session.saved (Byeol.Session.run { } inputs) = true →
-    (Byeol.Session.run { } inputs).held = false ∧ (Byeol.Session.run { } inputs).gone = false
+FileSystem.Theorems.session_saved_is_true
+  ∀ (inputs : List FileSystem.Session.Input),
+  FileSystem.Session.saved (FileSystem.Session.run { } inputs) = true →
+    (FileSystem.Session.run { } inputs).held = false ∧ (FileSystem.Session.run { } inputs).gone = false
 
-Byeol.Theorems.snapshot_waits_for_writers
-  ∀ {s : Byeol.Lease.Leases} {f now : Nat},
+FileSystem.Theorems.snapshot_waits_for_writers
+  ∀ {s : FileSystem.Lease.Leases} {f now : Nat},
   (s.unflushed f now).snd = none →
-    ∀ (w : Byeol.Lease.Writer), w ∈ (s.unflushed f now).fst.writers → f ≤ w.asked → f ≤ w.flushed
+    ∀ (w : FileSystem.Lease.Writer), w ∈ (s.unflushed f now).fst.writers → f ≤ w.asked → f ≤ w.flushed
 
-Byeol.Theorems.stale_fixed_matches_doc
-  ∀ (h : Byeol.Stale.History),
-  Byeol.Stale.Sorted h → ∀ (seq c : Nat), Byeol.Stale.fixed h seq c = Byeol.Stale.spec h seq c
+FileSystem.Theorems.stale_fixed_matches_doc
+  ∀ (h : FileSystem.Stale.History),
+  FileSystem.Stale.Sorted h → ∀ (seq c : Nat), FileSystem.Stale.fixed h seq c = FileSystem.Stale.spec h seq c
 
-Byeol.Theorems.store_ack_standby_takes_over
-  ∀ (inputs : List Byeol.StoreAck.Input) (j : Nat) (p : Nat × Nat),
-  p ∈ (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs).acked →
+FileSystem.Theorems.store_ack_standby_takes_over
+  ∀ (inputs : List FileSystem.StoreAck.Input) (j : Nat) (p : Nat × Nat),
+  p ∈ (FileSystem.StoreAck.run FileSystem.StoreAck.code FileSystem.StoreAck.init inputs).acked →
     p.fst <
-        ((Byeol.StoreAck.step Byeol.StoreAck.code (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs)
-                (Byeol.StoreAck.Input.open j)).srv
+        ((FileSystem.StoreAck.step FileSystem.StoreAck.code (FileSystem.StoreAck.run FileSystem.StoreAck.code FileSystem.StoreAck.init inputs)
+                (FileSystem.StoreAck.Input.open j)).srv
             j).base ∧
-      (Byeol.StoreAck.step Byeol.StoreAck.code (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs)
-              (Byeol.StoreAck.Input.open j)).log[p.fst]? =
+      (FileSystem.StoreAck.step FileSystem.StoreAck.code (FileSystem.StoreAck.run FileSystem.StoreAck.code FileSystem.StoreAck.init inputs)
+              (FileSystem.StoreAck.Input.open j)).log[p.fst]? =
         some p.snd
 
-Byeol.Theorems.store_ack_survives_losing_the_data_dir
-  ∀ (inputs : List Byeol.StoreAck.Input),
-  Byeol.StoreAck.AckedInLog (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs)
+FileSystem.Theorems.store_ack_survives_losing_the_data_dir
+  ∀ (inputs : List FileSystem.StoreAck.Input),
+  FileSystem.StoreAck.AckedInLog (FileSystem.StoreAck.run FileSystem.StoreAck.code FileSystem.StoreAck.init inputs)
 
-Byeol.Theorems.store_ack_two_servers_never_both_commit
-  ∀ (inputs : List Byeol.StoreAck.Input) (k a b : Nat),
-  (k, a) ∈ (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs).acked →
-    (k, b) ∈ (Byeol.StoreAck.run Byeol.StoreAck.code Byeol.StoreAck.init inputs).acked → a = b
+FileSystem.Theorems.store_ack_two_servers_never_both_commit
+  ∀ (inputs : List FileSystem.StoreAck.Input) (k a b : Nat),
+  (k, a) ∈ (FileSystem.StoreAck.run FileSystem.StoreAck.code FileSystem.StoreAck.init inputs).acked →
+    (k, b) ∈ (FileSystem.StoreAck.run FileSystem.StoreAck.code FileSystem.StoreAck.init inputs).acked → a = b
 
-Byeol.Theorems.the_last_copy_stays
-  ∀ (limit file : Nat) (s : Byeol.Full.State),
+FileSystem.Theorems.the_last_copy_stays
+  ∀ (limit file : Nat) (s : FileSystem.Full.State),
   file ≠ 0 →
-    (∃ name, Byeol.Full.leads s.names name = file) →
-      (∀ (op : Byeol.Full.Op), op ∈ s.queue → Byeol.Full.Op.leaves file op) →
-        (∃ name, Byeol.Full.leads (Byeol.Full.run limit s.queue.length s).names name = file) ∧
-          ∀ (at' : Byeol.Full.State) (name was heir : Nat),
+    (∃ name, FileSystem.Full.leads s.names name = file) →
+      (∀ (op : FileSystem.Full.Op), op ∈ s.queue → FileSystem.Full.Op.leaves file op) →
+        (∃ name, FileSystem.Full.leads (FileSystem.Full.run limit s.queue.length s).names name = file) ∧
+          ∀ (at' : FileSystem.Full.State) (name was heir : Nat),
             heir ≠ 0 →
               heir ≠ was →
-                Byeol.Full.takes limit at' (Byeol.Full.Op.unlink name was heir) = true →
+                FileSystem.Full.takes limit at' (FileSystem.Full.Op.unlink name was heir) = true →
                   (∃ other,
-                      Byeol.Full.leads (Byeol.Full.apply at' (Byeol.Full.Op.unlink name was heir)).names other = heir) ∧
+                      FileSystem.Full.leads (FileSystem.Full.apply at' (FileSystem.Full.Op.unlink name was heir)).names other = heir) ∧
                     ¬heir ∈ at'.short
 
-Byeol.Theorems.the_listing_starts_before_the_key
-  ∀ (path : Byeol.Absent.Key), path ≠ [] → Byeol.Absent.offset path < path
+FileSystem.Theorems.the_listing_starts_before_the_key
+  ∀ (path : FileSystem.Absent.Key), path ≠ [] → FileSystem.Absent.offset path < path
 
-Byeol.Theorems.token_admission_complete
-  ∀ {c : Byeol.Token.Claims} {now before : Nat},
-  c.aud = Byeol.Token.Aud.mount →
-    now ≤ c.exp → before ≤ c.iat → c.iat ≤ now + Byeol.Token.AHEAD → Byeol.Token.admit true c now before = 0
+FileSystem.Theorems.token_admission_complete
+  ∀ {c : FileSystem.Token.Claims} {now before : Nat},
+  c.aud = FileSystem.Token.Aud.mount →
+    now ≤ c.exp → before ≤ c.iat → c.iat ≤ now + FileSystem.Token.AHEAD → FileSystem.Token.admit true c now before = 0
 
-Byeol.Theorems.token_admission_sound
-  ∀ {sigOk : Bool} {c : Byeol.Token.Claims} {now before : Nat},
-  Byeol.Token.admit sigOk c now before = 0 →
-    sigOk = true ∧ c.aud = Byeol.Token.Aud.mount ∧ now ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + Byeol.Token.AHEAD
+FileSystem.Theorems.token_admission_sound
+  ∀ {sigOk : Bool} {c : FileSystem.Token.Claims} {now before : Nat},
+  FileSystem.Token.admit sigOk c now before = 0 →
+    sigOk = true ∧ c.aud = FileSystem.Token.Aud.mount ∧ now ≤ c.exp ∧ before ≤ c.iat ∧ c.iat ≤ now + FileSystem.Token.AHEAD
 
-Byeol.Theorems.token_kid_names_a_held_secret
+FileSystem.Theorems.token_kid_names_a_held_secret
   ∀ (current : Nat) (previous : Option Nat) (kid k : Nat),
-  Byeol.Security.secretFor (current :: previous.toList) kid = some k → k = kid ∧ (kid = current ∨ previous = some kid)
+  FileSystem.Security.secretFor (current :: previous.toList) kid = some k → k = kid ∧ (kid = current ∨ previous = some kid)
 
-Byeol.Theorems.token_never_revokes_another_session
-  ∀ (r : Byeol.Security.Revocation) (own : String) (iat : Nat) (sub : Option String),
-  sub ≠ some own → Byeol.Security.refuses (Byeol.Security.revokeSelf r own) iat sub = Byeol.Security.refuses r iat sub
+FileSystem.Theorems.token_never_revokes_another_session
+  ∀ (r : FileSystem.Security.Revocation) (own : String) (iat : Nat) (sub : Option String),
+  sub ≠ some own → FileSystem.Security.refuses (FileSystem.Security.revokeSelf r own) iat sub = FileSystem.Security.refuses r iat sub
 
-Byeol.Theorems.unsent_bytes_stay_as_written
-  ∀ (inputs : List Byeol.Unsent.Input) (i : Nat),
-  (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).unsent i = true →
-    (Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).cache i =
-      some ((Byeol.Unsent.run Byeol.Unsent.State.unsent inputs).mine i)
+FileSystem.Theorems.unsent_bytes_stay_as_written
+  ∀ (inputs : List FileSystem.Unsent.Input) (i : Nat),
+  (FileSystem.Unsent.run FileSystem.Unsent.State.unsent inputs).unsent i = true →
+    (FileSystem.Unsent.run FileSystem.Unsent.State.unsent inputs).cache i =
+      some ((FileSystem.Unsent.run FileSystem.Unsent.State.unsent inputs).mine i)
 
-Byeol.Theorems.who_works_ahead_knows_the_rules
-  ∀ (inputs : List Byeol.Rules.Input) (m : Nat),
-  m ∈ (Byeol.Rules.run { } inputs).ahead → m ∈ (Byeol.Rules.run { } inputs).knows
+FileSystem.Theorems.who_works_ahead_knows_the_rules
+  ∀ (inputs : List FileSystem.Rules.Input) (m : Nat),
+  m ∈ (FileSystem.Rules.run { } inputs).ahead → m ∈ (FileSystem.Rules.run { } inputs).knows
 
-Byeol.Theorems.whole_lease_single_writer
-  ∀ (parent : Nat → Option Nat) (inputs : List Byeol.Lease.Input) {h c conn : Nat},
-  (Byeol.Lease.run parent inputs).whole = some h → (Byeol.Lease.run parent inputs).writes c conn = true → c = h
+FileSystem.Theorems.whole_lease_single_writer
+  ∀ (parent : Nat → Option Nat) (inputs : List FileSystem.Lease.Input) {h c conn : Nat},
+  (FileSystem.Lease.run parent inputs).whole = some h → (FileSystem.Lease.run parent inputs).writes c conn = true → c = h
 
-Byeol.Theorems.xattr_create_once
-  ∀ (a : Byeol.Xattr.Attrs) (n v w : Nat),
-  Byeol.Xattr.get a n = none →
-    Byeol.Xattr.get (Byeol.Xattr.serve a [[Byeol.Xattr.Op.set n v true false], [Byeol.Xattr.Op.set n w true false]]) n =
+FileSystem.Theorems.xattr_create_once
+  ∀ (a : FileSystem.Xattr.Attrs) (n v w : Nat),
+  FileSystem.Xattr.get a n = none →
+    FileSystem.Xattr.get (FileSystem.Xattr.serve a [[FileSystem.Xattr.Op.set n v true false], [FileSystem.Xattr.Op.set n w true false]]) n =
       some v
 
-Byeol.Theorems.xattrs_replay_in_commit_order
-  ∀ (a : Byeol.Xattr.Attrs) (cs : List (List Byeol.Xattr.Op)) (k : Nat),
-  Byeol.Xattr.replay a (Byeol.Xattr.logged a cs) = Byeol.Xattr.serve a cs ∧
-    ∃ j, Byeol.Xattr.replay a (List.take k (Byeol.Xattr.logged a cs)) = Byeol.Xattr.serve a (List.take j cs)
+FileSystem.Theorems.xattrs_replay_in_commit_order
+  ∀ (a : FileSystem.Xattr.Attrs) (cs : List (List FileSystem.Xattr.Op)) (k : Nat),
+  FileSystem.Xattr.replay a (FileSystem.Xattr.logged a cs) = FileSystem.Xattr.serve a cs ∧
+    ∃ j, FileSystem.Xattr.replay a (List.take k (FileSystem.Xattr.logged a cs)) = FileSystem.Xattr.serve a (List.take j cs)
 
-Byeol.Theorems.zeroed_log_recovers_a_prefix
-  ∀ (written : List Nat) (zeros s : Nat) (after : List Byeol.Prealloc.Cell),
+FileSystem.Theorems.zeroed_log_recovers_a_prefix
+  ∀ (written : List Nat) (zeros s : Nat) (after : List FileSystem.Prealloc.Cell),
   s ≤ written.length →
-    Byeol.Prealloc.Survives s (Byeol.Prealloc.file written zeros) after →
-      ∃ k, s ≤ k ∧ k ≤ written.length ∧ Byeol.Prealloc.recover after = List.take k written
+    FileSystem.Prealloc.Survives s (FileSystem.Prealloc.file written zeros) after →
+      ∃ k, s ≤ k ∧ k ≤ written.length ∧ FileSystem.Prealloc.recover after = List.take k written
 
-Byeol.Theorems.zeroed_log_recovers_exactly_what_was_synced
-  ∀ (written : List Nat) (zeros : Nat) (after : List Byeol.Prealloc.Cell),
-  Byeol.Prealloc.Survives written.length (Byeol.Prealloc.file written zeros) after →
-    Byeol.Prealloc.recover after = written
+FileSystem.Theorems.zeroed_log_recovers_exactly_what_was_synced
+  ∀ (written : List Nat) (zeros : Nat) (after : List FileSystem.Prealloc.Cell),
+  FileSystem.Prealloc.Survives written.length (FileSystem.Prealloc.file written zeros) after →
+    FileSystem.Prealloc.recover after = written
 

@@ -3,7 +3,7 @@
 
 pub mod s3;
 
-use byeol::proto::{
+use file_system::proto::{
     Audience, Changed, Claims, Greeting, Ino, Kind, Lease, Node, Op, Opened, Request, Response,
     mint_token, read_frame, unix_now, write_frame,
 };
@@ -34,7 +34,7 @@ pub struct Watcher {
     stream: TcpStream,
 }
 
-/// A running `byeol serve` with its own data dir. Killed on drop.
+/// A running `file-system serve` with its own data dir. Killed on drop.
 pub struct Harness {
     pub data_dir: PathBuf,
     pub store: String,
@@ -348,7 +348,7 @@ impl Harness {
                 identity: None,
                 resume_at: resume_at,
                 delegated: Vec::new(),
-                mode: byeol::proto::WriteMode::Auto,
+                mode: file_system::proto::WriteMode::Auto,
                 rules: Vec::new(),
                 run: run,
             }),
@@ -461,7 +461,7 @@ impl Harness {
         self.restart();
     }
 
-    /// Starts the server again with other environment variables, such as `BYEOL_FAULT`, and
+    /// Starts the server again with other environment variables, such as `FILE_SYSTEM_FAULT`, and
     /// the same flags, after `kill`.
     pub fn restart_with_env(&mut self, env: &[(&str, &str)]) {
         self.env = env
@@ -477,13 +477,13 @@ impl Harness {
         assert!(self.wait_ready(), "server did not come up");
     }
 
-    /// Starts a server. The store is `BYEOL_TEST_STORE` plus a random suffix when set, a local
-    /// directory otherwise.
+    /// Starts a server. The store is `FILE_SYSTEM_TEST_STORE` plus a random suffix when set, a
+    /// local directory otherwise.
     pub fn start(extra: &[&str]) -> Harness {
         Harness::start_with_env(extra, &[])
     }
 
-    /// Starts a server with extra environment variables, such as `BYEOL_FAULT`.
+    /// Starts a server with extra environment variables, such as `FILE_SYSTEM_FAULT`.
     pub fn start_with_env(extra: &[&str], env: &[(&str, &str)]) -> Harness {
         let scratch = tempfile::tempdir().unwrap();
         let unique = scratch
@@ -493,7 +493,7 @@ impl Harness {
             .to_string_lossy()
             .trim_start_matches('.')
             .to_lowercase();
-        let store = match std::env::var("BYEOL_TEST_STORE") {
+        let store = match std::env::var("FILE_SYSTEM_TEST_STORE") {
             Ok(base) => format!("{}/{unique}", base.trim_end_matches('/')),
             Err(_) => format!("file://{}", scratch.path().join("store").display()),
         };
@@ -682,7 +682,7 @@ fn spawn(
     extra: &[String],
     env: &[(String, String)],
 ) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_byeol"))
+    Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args([
             "serve",
             "--listen",
@@ -697,8 +697,8 @@ fn spawn(
         .arg("--allow-file-plain")
         .args(extra)
         .envs(env.iter().map(|(name, value)| (name, value)))
-        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
-        .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+        .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
+        .env("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET)
         .stdout(Stdio::null())
         .spawn()
         .unwrap()

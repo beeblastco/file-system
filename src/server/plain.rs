@@ -7,8 +7,8 @@
 //! object deletes and renames become copies plus deletes. A listing, at start and then every
 //! relist interval, brings objects that other tools changed back in as commits of the writer
 //! `bucket`. In the bucket an empty directory is an empty `dir/` object, a symlink is an object
-//! holding its target with the metadata `byeol-symlink: 1`, hard links are copies, and mode and
-//! owner are not kept.
+//! holding its target with the metadata `file-system-symlink: 1`, hard links are copies, and mode
+//! and owner are not kept.
 //!
 //! The bucket is `s3://` (AWS or any S3-compatible store, GCS by HMAC keys at its S3 endpoint),
 //! `gs://` (GCS with a service account key) or `az://account/container` (Azure Blob). Only `s3://`
@@ -99,7 +99,7 @@ pub const KEYLESS: &str = "the bucket was given without credentials: the disk is
 /// After a change the mirror waits this long, so that a burst of commits makes one round.
 const SETTLE: Duration = Duration::from_secs(1);
 const SINGLE_PUT_BYTES: u64 = 64 << 20;
-const SYMLINK_METADATA: &str = "byeol-symlink";
+const SYMLINK_METADATA: &str = "file-system-symlink";
 /// Bytes of parts one upload holds in memory at most, unless one part is larger.
 const UPLOAD_BUFFER_BYTES: u64 = 64 << 20;
 
@@ -737,7 +737,7 @@ impl Plain {
     ) -> Result<Vec<u8>, Refusal> {
         let bucket = self.bucket().map_err(|why| {
             eprintln!(
-                "byeol: disk {disk}: cannot read {} from the bucket: credentials are {why}",
+                "file-system: disk {disk}: cannot read {} from the bucket: credentials are {why}",
                 source.key
             );
             Refusal::new(libc::EIO, "storage error")
@@ -759,12 +759,12 @@ impl Plain {
             ) => {
                 if self.import {
                     eprintln!(
-                        "byeol: disk {disk}: {} changed in the bucket before it was imported",
+                        "file-system: disk {disk}: {} changed in the bucket before it was imported",
                         source.key
                     );
                 } else if !self.relist.swap(true, Ordering::SeqCst) {
                     eprintln!(
-                        "byeol: disk {disk}: {} changed in the bucket since it was listed, reads of it fail until the listing that follows now",
+                        "file-system: disk {disk}: {} changed in the bucket since it was listed, reads of it fail until the listing that follows now",
                         source.key
                     );
                     self.kick.notify_one();
@@ -1092,7 +1092,7 @@ impl Plain {
         let mut skipped = lock(&self.skipped);
         for (path, why) in paths {
             if skipped.insert(path.clone()) {
-                eprintln!("byeol: disk {disk}: {path} {what}: {why}");
+                eprintln!("file-system: disk {disk}: {path} {what}: {why}");
             }
         }
     }
@@ -1280,7 +1280,7 @@ impl Plain {
             }
             for (key, aside) in imported.conflicts {
                 eprintln!(
-                    "byeol: disk {}: {key} changed on the disk and in the bucket: the older change is kept as {aside}",
+                    "file-system: disk {}: {key} changed on the disk and in the bucket: the older change is kept as {aside}",
                     disk.id
                 );
             }
@@ -1382,7 +1382,10 @@ impl Plain {
                     self.relist.store(true, Ordering::SeqCst);
                 }
                 let error = bucket.scrub(format!("{error:#}"));
-                eprintln!("byeol: disk {}: bucket object {key}: {error}", disk.id);
+                eprintln!(
+                    "file-system: disk {}: bucket object {key}: {error}",
+                    disk.id
+                );
                 failed += 1;
             }
         }
@@ -1402,7 +1405,7 @@ impl Plain {
             .find(|(_, blocker)| plan.blocked.iter().any(|(blocked, _)| blocked == blocker));
         if let Some((_, ino)) = cycle {
             eprintln!(
-                "byeol: disk {}: files were renamed into each other's places, keeping inode {ino} on the data dir to break the cycle",
+                "file-system: disk {}: files were renamed into each other's places, keeping inode {ino} on the data dir to break the cycle",
                 disk.id
             );
             localize(disk, *ino).await?;
@@ -1637,7 +1640,7 @@ pub async fn run(disk: Arc<Disk>) {
             Err(why) => {
                 if paused != Some(why) {
                     eprintln!(
-                        "byeol: disk {}: bucket uploads are paused: credentials are {why}",
+                        "file-system: disk {}: bucket uploads are paused: credentials are {why}",
                         disk.id
                     );
                     paused = Some(why);
@@ -1646,7 +1649,7 @@ pub async fn run(disk: Arc<Disk>) {
             }
             Ok(bucket) => {
                 if paused.take().is_some() {
-                    eprintln!("byeol: disk {}: bucket uploads go on", disk.id);
+                    eprintln!("file-system: disk {}: bucket uploads go on", disk.id);
                 }
                 match plain.step(&disk, &bucket, &mut dirty).await {
                     Ok(None) => {
@@ -1659,7 +1662,7 @@ pub async fn run(disk: Arc<Disk>) {
                     }
                     Err(error) => {
                         let error = bucket.scrub(format!("{error:#}"));
-                        eprintln!("byeol: disk {}: bucket mirror: {error}", disk.id);
+                        eprintln!("file-system: disk {}: bucket mirror: {error}", disk.id);
                         failed = true;
                         let wait = backoff;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -3393,7 +3396,7 @@ impl HttpConnector for NoRedirects {
             .http1_only()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .user_agent(concat!("byeol/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("file-system/", env!("CARGO_PKG_VERSION")));
         if !self.private {
             builder = builder.dns_resolver(Arc::new(PublicOnly));
         }

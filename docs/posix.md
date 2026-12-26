@@ -1,6 +1,6 @@
 # POSIX and application conformance
 
-CI runs both suites on every push and pull request (`posix` job in `.github/workflows/ci.yml`) against a real `byeol mount` of a `byeol serve` on the same runner, and uploads `posix-results.tsv`. The job fails on any failure that is not in [`tests/posix/known-skips.tsv`](../tests/posix/known-skips.tsv).
+CI runs both suites on every push and pull request (`posix` job in `.github/workflows/ci.yml`) against a real `file-system mount` of a `file-system serve` on the same runner, and uploads `posix-results.tsv`. The job fails on any failure that is not in [`tests/posix/known-skips.tsv`](../tests/posix/known-skips.tsv).
 
 Last run: 2026-12-13, Linux 7.0, pjdfstest commit `85a8aea`. The applications ran as a non-root user in an Ubuntu 24.04 container with PostgreSQL 16; pjdfstest ran as root on the host.
 
@@ -19,7 +19,7 @@ sudo env "PATH=$PATH" tests/posix/run.sh  # pjdfstest needs root
 sudo tests/posix/overlay.sh               # overlayfs upper dir on a --xattrs mount, root
 ```
 
-`BYEOL` picks the binary (default `target/release/byeol`), `RESULTS` the result file (default `posix-results.tsv`, appended to), `PJDFSTEST_DIR` a built pjdfstest checkout. Each script starts its own server on a `file://` store in a temporary directory and mounts one disk.
+`FILE_SYSTEM` picks the binary (default `target/release/file-system`), `RESULTS` the result file (default `posix-results.tsv`, appended to), `PJDFSTEST_DIR` a built pjdfstest checkout. Each script starts its own server on a `file://` store in a temporary directory and mounts one disk.
 
 ## Applications
 
@@ -40,13 +40,13 @@ Every failure has one cause. The list of files is in `tests/posix/known-skips.ts
 
 | Cause | Files | Fix |
 | - | - | - |
-| Byeol makes no device nodes: `mknod` of a block or character device gets `EPERM`, as mounts are `nodev`. Every later step on that file fails too. FIFOs and Unix sockets work. | 33 (the block and character device loops in `chmod`, `chown`, `link`, `mkdir`, `mkfifo`, `mknod`, `open`, `rename`, `rmdir`, `symlink`, `unlink`, `utimensat`) | None planned: a device node on a shared disk would reach devices of whichever host mounts it. |
+| The file system makes no device nodes: `mknod` of a block or character device gets `EPERM`, as mounts are `nodev`. Every later step on that file fails too. FIFOs and Unix sockets work. | 33 (the block and character device loops in `chmod`, `chown`, `link`, `mkdir`, `mkfifo`, `mknod`, `open`, `rename`, `rmdir`, `symlink`, `unlink`, `utimensat`) | None planned: a device node on a shared disk would reach devices of whichever host mounts it. |
 
 The other 71 skips are files pjdfstest runs no checks for on Linux or on FUSE: `chflags`, NFSv4 ACLs, FreeBSD-only cases, birth time. `run.sh` marks a file so when its whole output is pjdfstest's one-line early exit.
 
 ## xfstests
 
-`tests/posix/xfstests.sh <byeol binary> <out dir> [check arguments]` runs xfstests (commit `7164121`) in a privileged debian container: `FSTYP=fuse`, `FUSE_SUBTYP=.byeol`, the test and scratch devices two disks of one `byeol serve`, mounted by `mount.fuse.byeol` with `--xattrs`. It is not in CI: the quick group took 20 minutes here and needed a hand to get past one hang (generic/478, below). Last run: 2026-12-13, Linux 7.0, 143 passed, 487 not run, 22 failed of the 652 tests of `-g quick`. After the run `mount.byeol` learned the atime options and `remount`, and generic/452 passed on its own.
+`tests/posix/xfstests.sh <file-system binary> <out dir> [check arguments]` runs xfstests (commit `7164121`) in a privileged debian container: `FSTYP=fuse`, `FUSE_SUBTYP=.file-system`, the test and scratch devices two disks of one `file-system serve`, mounted by `mount.fuse.file-system` with `--xattrs`. It is not in CI: the quick group took 20 minutes here and needed a hand to get past one hang (generic/478, below). Last run: 2026-12-13, Linux 7.0, 143 passed, 487 not run, 22 failed of the 652 tests of `-g quick`. After the run `mount.file-system` learned the atime options and `remount`, and generic/452 passed on its own.
 
 Not run, mostly for what a FUSE file system cannot offer: reflink and dedupe (153), a block device for the scratch disk (81), `fpunch`, `fzero` and `fiemap` (40), encryption (23), quotas (23), `exchangerange` (16), shutdown (15), swapfiles (13), device nodes (10), fs-verity (10), `_scratch_mkfs_sized` (8).
 

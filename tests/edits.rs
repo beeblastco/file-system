@@ -1,11 +1,12 @@
-//! Edits through a mount that must not lose another writer's change: `byeol file-version` and
-//! `byeol replace`, against the file API, other mounts and this mount's own unshipped changes.
+//! Edits through a mount that must not lose another writer's change: `file-system file-version` and
+//! `file-system replace`, against the file API, other mounts and this mount's own unshipped
+//! changes.
 
 mod common;
 mod support;
 
-use byeol::client::replace::{REPLACE_IF, encode};
 use common::Harness;
+use file_system::client::replace::{REPLACE_IF, encode};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -14,7 +15,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use support::{Mount, Proxy, Server};
 
-/// What `byeol replace` exits with when the file changed since the version.
+/// What `file-system replace` exits with when the file changed since the version.
 const CHANGED: Option<i32> = Some(3);
 
 /// Appends lines to a file it keeps open, from a process of its own: a file this process holds is
@@ -47,8 +48,8 @@ impl Drop for Appender {
     }
 }
 
-fn byeol(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_byeol"))
+fn file_system(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(args)
         .output()
         .unwrap()
@@ -59,7 +60,7 @@ fn shown(path: &Path) -> &str {
 }
 
 fn version(file: &Path) -> String {
-    let output = byeol(&["file-version", shown(file)]);
+    let output = file_system(&["file-version", shown(file)]);
     let said = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(output.status.success(), "file-version: {said}");
 
@@ -67,12 +68,12 @@ fn version(file: &Path) -> String {
 }
 
 fn replace(version: &str, new: &Path, file: &Path) -> Output {
-    byeol(&["replace", "--if-version", version, shown(new), shown(file)])
+    file_system(&["replace", "--if-version", version, shown(new), shown(file)])
 }
 
 /// Starts an edit of `file` as an edit tool does: takes its version, reads it, and writes the
 /// new content, the old with `added` at its end, beside it. `between` then runs before the edit
-/// is put in place. Returns what `byeol replace` answered.
+/// is put in place. Returns what `file-system replace` answered.
 fn edit(file: &Path, added: &str, between: impl FnOnce()) -> Output {
     let seen = version(file);
     let text = fs::read_to_string(file).unwrap();
@@ -372,10 +373,10 @@ fn replace_says_what_is_wrong() {
     let outside = tempfile::tempdir().unwrap();
     let plain = outside.path().join("plain");
     fs::write(&plain, "x").unwrap();
-    let output = byeol(&["file-version", shown(&plain)]);
+    let output = file_system(&["file-version", shown(&plain)]);
     assert_eq!(output.status.code(), Some(1));
     let said = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(said.contains("not on a byeol mount"), "{said}");
+    assert!(said.contains("not on a file-system mount"), "{said}");
     assert_eq!(replace("no", &plain, &plain).status.code(), Some(1));
 
     let server = Server::start(false);
@@ -523,7 +524,7 @@ fn an_edit_gives_up_on_a_mount_that_does_not_answer() {
     file.append("theirs");
     b.signal(libc::SIGSTOP);
     let began = Instant::now();
-    let asked = byeol(&["file-version", shown(&ours)]);
+    let asked = file_system(&["file-version", shown(&ours)]);
     let replaced = replace(&seen, &new, &ours);
     let took = began.elapsed();
     b.signal(libc::SIGCONT);
@@ -642,11 +643,11 @@ fn no_write_returns_while_an_edit_waits_for_its_commit() {
     let mut slow = server.connect(&token, "slow").unwrap();
     let mut editor = server.connect(&token, "editor").unwrap();
     editor.commit(
-        vec![common::create(1, "new", 0, byeol::proto::Kind::File)],
+        vec![common::create(1, "new", 0, file_system::proto::Kind::File)],
         false,
     );
     let mut replace = |id: u64| {
-        editor.request(&byeol::proto::Request::Replace {
+        editor.request(&file_system::proto::Request::Replace {
             id: id,
             seen: 0,
             parent: 1,
@@ -658,10 +659,10 @@ fn no_write_returns_while_an_edit_waits_for_its_commit() {
         })
     };
     let (mut file, mut beside) = (Appender::open(&theirs), Appender::open(&other));
-    let waits = |answer: byeol::proto::Response| {
+    let waits = |answer: file_system::proto::Response| {
         let again = matches!(
             answer,
-            byeol::proto::Response::Error {
+            file_system::proto::Response::Error {
                 code: libc::EAGAIN,
                 ..
             }
@@ -684,8 +685,8 @@ fn no_write_returns_while_an_edit_waits_for_its_commit() {
         let done = replace(4);
         // The mount may have sent the line meanwhile, unanswered: then it refuses the edit.
         match done {
-            byeol::proto::Response::Committed { .. } => {}
-            byeol::proto::Response::Error { code, .. } => {
+            file_system::proto::Response::Committed { .. } => {}
+            file_system::proto::Response::Error { code, .. } => {
                 assert_eq!(code, libc::ECANCELED);
                 let (_, now) = server.http("GET", "/v1/disks/main/file?path=/f", None, &[]);
                 assert_eq!(now, b"one\nlate\n");

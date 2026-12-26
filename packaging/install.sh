@@ -1,11 +1,12 @@
 #!/bin/sh
-# Installs byeol from a GitHub release. The release writes its version and the SHA-256 of every
-# file into this script, so a file whose hash differs is refused, mirror or not.
-# BYEOL_BASE_URL serves the files from a mirror. BYEOL_STATIC=1 installs the static binary.
+# Installs file-system from a GitHub release. The release writes its version and the SHA-256 of
+# every file into this script, so a file whose hash differs is refused, mirror or not.
+# FILE_SYSTEM_BASE_URL serves the files from a mirror. FILE_SYSTEM_STATIC=1 installs the static
+# binary.
 set -eu
 
 VERSION="@VERSION@"
-BASE_URL="${BYEOL_BASE_URL:-https://github.com/beeblastco/byeol/releases/download/v$VERSION}"
+BASE_URL="${FILE_SYSTEM_BASE_URL:-https://github.com/beeblastco/file-system/releases/download/v$VERSION}"
 
 main() {
 	case "$VERSION" in
@@ -13,7 +14,7 @@ main() {
 	esac
 	case "$(uname -s)" in
 	Linux) ;;
-	*) die "byeol runs on Linux only" ;;
+	*) die "file-system runs on Linux only" ;;
 	esac
 	case "$(uname -m)" in
 	x86_64 | amd64) arch=x86_64 ;;
@@ -28,36 +29,36 @@ main() {
 	work=$(mktemp -d)
 	trap 'rm -rf "$work"' EXIT
 
-	if [ "${BYEOL_STATIC:-0}" = 1 ]; then
+	if [ "${FILE_SYSTEM_STATIC:-0}" = 1 ]; then
 		install_static
 	elif command -v dpkg >/dev/null && command -v apt-get >/dev/null; then
-		fetch "byeol-$VERSION-$arch.deb"
+		fetch "file-system-$VERSION-$arch.deb"
 		$sudo apt-get update -qq
-		$sudo apt-get install -y -qq "$work/byeol-$VERSION-$arch.deb"
+		$sudo apt-get install -y -qq "$work/file-system-$VERSION-$arch.deb"
 	elif command -v rpm >/dev/null && package_tool=$(first microdnf dnf yum zypper); then
-		fetch "byeol-$VERSION-$arch.rpm"
+		fetch "file-system-$VERSION-$arch.rpm"
 		case "$package_tool" in
 		# microdnf installs only by name: dependencies first, then the file with rpm.
-		microdnf) $sudo microdnf install -y fuse3 ca-certificates && $sudo rpm -U "$work/byeol-$VERSION-$arch.rpm" ;;
-		zypper) $sudo zypper --non-interactive install --allow-unsigned-rpm "$work/byeol-$VERSION-$arch.rpm" ;;
-		*) $sudo "$package_tool" install -y "$work/byeol-$VERSION-$arch.rpm" ;;
+		microdnf) $sudo microdnf install -y fuse3 ca-certificates && $sudo rpm -U "$work/file-system-$VERSION-$arch.rpm" ;;
+		zypper) $sudo zypper --non-interactive install --allow-unsigned-rpm "$work/file-system-$VERSION-$arch.rpm" ;;
+		*) $sudo "$package_tool" install -y "$work/file-system-$VERSION-$arch.rpm" ;;
 		esac
 	elif command -v apk >/dev/null; then
-		fetch "byeol-$VERSION-$arch.apk"
-		$sudo apk add --no-cache --allow-untrusted "$work/byeol-$VERSION-$arch.apk"
+		fetch "file-system-$VERSION-$arch.apk"
+		$sudo apk add --no-cache --allow-untrusted "$work/file-system-$VERSION-$arch.apk"
 	else
 		install_static
 	fi
-	echo "byeol $VERSION installed at $(command -v byeol)"
+	echo "file-system $VERSION installed at $(command -v file-system)"
 }
 
-# Puts the static binary in /usr/local/bin, and mount.byeol for mount(8) and fstab in /sbin.
+# Puts the static binary in /usr/local/bin, and mount.file-system for mount(8) and fstab in /sbin.
 # Mounting also needs fusermount3 from fuse3.
 install_static() {
-	fetch "byeol-$arch-unknown-linux-musl"
-	$sudo install -m 0755 "$work/byeol-$arch-unknown-linux-musl" /usr/local/bin/byeol
-	$sudo ln -sf /usr/local/bin/byeol /sbin/mount.byeol
-	command -v fusermount3 >/dev/null || echo "byeol: install fuse3 to mount: fusermount3 is missing" >&2
+	fetch "file-system-$arch-unknown-linux-musl"
+	$sudo install -m 0755 "$work/file-system-$arch-unknown-linux-musl" /usr/local/bin/file-system
+	$sudo ln -sf /usr/local/bin/file-system /sbin/mount.file-system
+	command -v fusermount3 >/dev/null || echo "file-system: install fuse3 to mount: fusermount3 is missing" >&2
 }
 
 checksums() {
@@ -67,7 +68,7 @@ SUMS
 }
 
 die() {
-	echo "byeol install: $*" >&2
+	echo "file-system install: $*" >&2
 	exit 1
 }
 

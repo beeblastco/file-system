@@ -5,10 +5,10 @@
 
 mod common;
 
-use byeol::proto::{
+use common::{ADMIN_SECRET, Harness, create, write};
+use file_system::proto::{
     Greeting, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO, Request, Response, read_frame, write_frame,
 };
-use common::{ADMIN_SECRET, Harness, create, write};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +44,7 @@ fn reader(server: &Harness, disk: &str, client_id: &str) -> TcpStream {
         identity: None,
         resume_at: None,
         delegated: Vec::new(),
-        mode: byeol::proto::WriteMode::Auto,
+        mode: file_system::proto::WriteMode::Auto,
         rules: Vec::new(),
         run: 0,
     };
@@ -59,7 +59,7 @@ fn reader(server: &Harness, disk: &str, client_id: &str) -> TcpStream {
 fn slow_upload(server: &Harness, disk: &str, len: usize) -> TcpStream {
     let mut stream = TcpStream::connect(server.admin_address()).unwrap();
     let head = format!(
-        "PUT /v1/disks/{disk}/file?path=/slow HTTP/1.1\r\nhost: byeol\r\n\
+        "PUT /v1/disks/{disk}/file?path=/slow HTTP/1.1\r\nhost: file-system\r\n\
          authorization: Bearer {ADMIN_SECRET}\r\ncontent-length: {len}\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).unwrap();
@@ -176,7 +176,7 @@ fn a_mount_that_waits_for_room_is_not_taken_for_dead() {
         let mut hog = reader(&server, "d", "hog");
         let full = MAX_COMMIT_BYTES + MIB / 2;
         hog.write_all(&frame(file, full)[..full / 2]).unwrap();
-        wait_metric(&server, "byeol_receiving_bytes", full as u64);
+        wait_metric(&server, "file_system_receiving_bytes", full as u64);
         let server = &server;
         let joined = scope.spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
@@ -221,7 +221,7 @@ fn a_frame_that_makes_no_progress_gives_its_room_back() {
     let mut hog = reader(&server, "d", "hog");
     let full = MAX_COMMIT_BYTES + MIB / 2;
     hog.write_all(&frame(file, full)[..full / 2]).unwrap();
-    wait_metric(&server, "byeol_receiving_bytes", full as u64);
+    wait_metric(&server, "file_system_receiving_bytes", full as u64);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let (server, done) = (&server, &done);
@@ -282,7 +282,7 @@ fn an_upload_of_unknown_length_takes_room_as_it_arrives() {
     let start = |path: &str| {
         let mut stream = TcpStream::connect(server.admin_address()).unwrap();
         let head = format!(
-            "PUT /v1/disks/d/file?path={path} HTTP/1.1\r\nhost: byeol\r\n\
+            "PUT /v1/disks/d/file?path={path} HTTP/1.1\r\nhost: file-system\r\n\
              authorization: Bearer {ADMIN_SECRET}\r\ntransfer-encoding: chunked\r\n\r\n"
         );
         stream.write_all(head.as_bytes()).unwrap();
@@ -303,7 +303,7 @@ fn an_upload_of_unknown_length_takes_room_as_it_arrives() {
     for part in body.chunks(100_000) {
         small.write_all(&chunk(part)).unwrap();
     }
-    wait_metric(&server, "byeol_receiving_bytes", 5 * MIB as u64);
+    wait_metric(&server, "file_system_receiving_bytes", 5 * MIB as u64);
     let refused = put(&server, "/v1/disks/d/file?path=/large", MAX_COMMIT_BYTES);
     assert_eq!(refused.0, 503, "what arrived has no room");
     small.write_all(b"0\r\n\r\n").unwrap();
@@ -370,7 +370,7 @@ fn an_edit_that_waits_for_a_mount_leaves_it_room() {
     let made = server.http("PUT", "/v1/disks/d/file?path=/large", Some(&large), &[]);
     assert_eq!(made.0, 200);
     let download = format!(
-        "GET /v1/disks/d/file?path=/large HTTP/1.1\r\nhost: byeol\r\n\
+        "GET /v1/disks/d/file?path=/large HTTP/1.1\r\nhost: file-system\r\n\
          authorization: Bearer {ADMIN_SECRET}\r\n\r\n"
     );
     let made = server.http("PUT", "/v1/disks/d/file?path=/edited", Some(b"old"), &[]);
@@ -386,12 +386,16 @@ fn an_edit_that_waits_for_a_mount_leaves_it_room() {
         stuck.write_all(download.as_bytes()).unwrap();
         stuck
     });
-    wait_metric(&server, "byeol_sending_bytes", 32 * MIB as u64);
+    wait_metric(&server, "file_system_sending_bytes", 32 * MIB as u64);
     std::thread::scope(|scope| {
         let path = format!("/v1/disks/d/file?path=/edited&if_version={version}");
         let server = &server;
         let edit = scope.spawn(move || put(server, &path, MAX_COMMIT_BYTES));
-        wait_metric(server, "byeol_receiving_bytes", MAX_COMMIT_BYTES as u64);
+        wait_metric(
+            server,
+            "file_system_receiving_bytes",
+            MAX_COMMIT_BYTES as u64,
+        );
         assert_eq!(mount.read(large, 0, 4 * MIB as u32).len(), 4 * MIB);
         mount.commit(
             vec![write(file, 0, &vec![6u8; MAX_COMMIT_BYTES - MIB])],
@@ -478,7 +482,7 @@ fn downloads_that_are_not_read_hold_little() {
     let server = Harness::start(&["--max-send-bytes", LEAST_SENT, "--idle-secs", "3"]);
     stuffed(&server);
     let asked = format!(
-        "GET /v1/disks/slow/file?path=/f HTTP/1.1\r\nhost: byeol\r\n\
+        "GET /v1/disks/slow/file?path=/f HTTP/1.1\r\nhost: file-system\r\n\
          authorization: Bearer {ADMIN_SECRET}\r\n\r\n"
     );
     let open = |_| TcpStream::connect(server.admin_address()).unwrap();

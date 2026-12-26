@@ -3439,7 +3439,7 @@ mod tests {
 
     fn table(name: &str) -> Table {
         let cache_dir =
-            std::env::temp_dir().join(format!("byeol-table-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("file-system-table-{}-{name}", std::process::id()));
 
         let mut table = Table::load(vec![root()], cache_dir, false).unwrap();
         table.delegate(&[], Some((2, 1 << 20)));
@@ -3629,7 +3629,7 @@ mod tests {
             target: None,
         };
         let cache_dir =
-            std::env::temp_dir().join(format!("byeol-table-{}-lazy", std::process::id()));
+            std::env::temp_dir().join(format!("file-system-table-{}-lazy", std::process::id()));
         let mut table =
             Table::load(vec![node(ROOT_INO, Kind::Dir, None)], cache_dir, true).unwrap();
         assert_eq!(table.lookup(ROOT_INO, b"d"), Err(NOT_LISTED));
@@ -4114,7 +4114,7 @@ mod tests {
             file(8, 0),
         ];
         let cache_dir =
-            std::env::temp_dir().join(format!("byeol-table-{}-plan", std::process::id()));
+            std::env::temp_dir().join(format!("file-system-table-{}-plan", std::process::id()));
         let mut table = Table::load(nodes, cache_dir, false).unwrap();
         assert_eq!(
             table.fetch_plan(3, 0, 4096).unwrap(),

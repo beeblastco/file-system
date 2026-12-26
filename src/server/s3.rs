@@ -57,7 +57,7 @@ const CHECKSUMS: [&str; 5] = [
 const CHUNK: usize = 16 << 20;
 const DIRECTORY_TYPE: &str = "application/x-directory";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const KEY_INFO: &[u8] = b"byeol-s3-key:";
+const KEY_INFO: &[u8] = b"file-system-s3-key:";
 const MAX_KEYS: usize = 1000;
 const MAX_OBJECT_BYTES: u64 = 5 << 30;
 const MAX_PART_NUMBER: i32 = 10_000;
@@ -78,7 +78,7 @@ const READS: [&str; 9] = [
 ];
 /// The directory the endpoint keeps uploads in progress in. It is not listed and keys under it
 /// are neither read nor written over S3.
-const RESERVED: &[u8] = b".byeol";
+const RESERVED: &[u8] = b".file-system";
 /// What a listing with `encoding-type=url` leaves as it is.
 const URL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -169,7 +169,7 @@ struct RequestBody {
     trailer: Option<TrailingHeaders>,
 }
 
-/// A large object while it is written: inode `ino` at `.byeol/tmp/<random>`.
+/// A large object while it is written: inode `ino` at `.file-system/tmp/<random>`.
 struct Staged {
     names: Vec<Vec<u8>>,
     ino: Ino,
@@ -185,7 +185,7 @@ trait Source {
     fn finish(&mut self) -> S3Result<()>;
 }
 
-/// What a multipart upload is for, kept as `.byeol/uploads/<id>/key`.
+/// What a multipart upload is for, kept as `.file-system/uploads/<id>/key`.
 #[derive(Deserialize, Serialize)]
 struct UploadRecord {
     key: String,
@@ -1273,7 +1273,7 @@ pub(super) async fn bind(
             "{local} is reachable from other hosts and would carry object data in the clear: give --tls-cert and --tls-key, or --insecure"
         );
     }
-    println!("byeol: serving S3 on {local}");
+    println!("file-system: serving S3 on {local}");
 
     Ok(Some(listener))
 }
@@ -1392,7 +1392,7 @@ pub(super) async fn serve(
 
 /// Whether a request signed with `key` may go on: `bucket` is the disk it names (None for the
 /// service root) and `write` whether it changes anything. The signature, and that the key's kid
-/// names a secret the server holds, were checked before. `S3.admits` in formal/Byeol/S3.lean.
+/// names a secret the server holds, were checked before. `S3.admits` in formal/FileSystem/S3.lean.
 fn admits(
     key: &AccessKey,
     bucket: Option<&str>,
@@ -1589,8 +1589,8 @@ fn no_such_upload(error: S3Error) -> S3Error {
     }
 }
 
-/// Owner headers, as Archil's `x-archil-*` ones: `x-byeol-mode` in octal up to 777, and
-/// `x-byeol-uid` and `x-byeol-gid`. A missing one keeps what a file API upload keeps.
+/// Owner headers, as Archil's `x-archil-*` ones: `x-file-system-mode` in octal up to 777, and
+/// `x-file-system-uid` and `x-file-system-gid`. A missing one keeps what a file API upload keeps.
 fn owner(headers: &HeaderMap) -> S3Result<OwnerQuery> {
     let field = |name: &str, radix: u32| {
         headers
@@ -1604,15 +1604,18 @@ fn owner(headers: &HeaderMap) -> S3Result<OwnerQuery> {
             })
             .transpose()
     };
-    let mode = field("x-byeol-mode", 8)?;
+    let mode = field("x-file-system-mode", 8)?;
     if mode.is_some_and(|mode| mode > 0o777) {
-        return Err(s3_error!(InvalidArgument, "x-byeol-mode is at most 777"));
+        return Err(s3_error!(
+            InvalidArgument,
+            "x-file-system-mode is at most 777"
+        ));
     }
 
     Ok(OwnerQuery {
         mode: mode,
-        uid: field("x-byeol-uid", 10)?,
-        gid: field("x-byeol-gid", 10)?,
+        uid: field("x-file-system-uid", 10)?,
+        gid: field("x-file-system-gid", 10)?,
     })
 }
 
@@ -1822,7 +1825,7 @@ fn upload_id(id: &str) -> S3Result<&str> {
     }
 }
 
-/// `.byeol/uploads/<id>/<name>`.
+/// `.file-system/uploads/<id>/<name>`.
 fn upload_path(id: &str, name: &[u8]) -> Vec<Vec<u8>> {
     vec![
         RESERVED.to_vec(),
@@ -1835,8 +1838,8 @@ fn upload_path(id: &str, name: &[u8]) -> Vec<Vec<u8>> {
 /// Walks the tree in key order from `dir`, whose keys start with `path`, adding entries to `out`
 /// until it holds `query.limit`. Siblings sort by key, a directory's ending in `/`, so the walk
 /// meets keys in the byte order S3 lists them in. Directories are not objects, and one with no
-/// object below is no common prefix either, so a tree emptied over S3 lists as empty. `.byeol/`
-/// is skipped.
+/// object below is no common prefix either, so a tree emptied over S3 lists as empty.
+/// `.file-system/` is skipped.
 fn walk(
     table: &Table,
     dir: Ino,
@@ -1890,13 +1893,13 @@ fn walk(
     Ok(())
 }
 
-/// The names of a key that is served over S3: not under `.byeol/`.
+/// The names of a key that is served over S3: not under `.file-system/`.
 fn served(key: &str) -> S3Result<(Vec<Vec<u8>>, bool)> {
     let (names, dir) = key_names(key)?;
     if names.first().is_some_and(|first| first == RESERVED) {
         return Err(s3_error!(
             AccessDenied,
-            "keys under .byeol/ are kept by the server"
+            "keys under .file-system/ are kept by the server"
         ));
     }
 
@@ -1904,7 +1907,7 @@ fn served(key: &str) -> S3Result<(Vec<Vec<u8>>, bool)> {
 }
 
 /// Writes an object at `names` from `source` and answers its inode, ETag and size. One that fits
-/// in a chunk is one commit, as a file API upload; a larger one is staged in `.byeol/tmp` a
+/// in a chunk is one commit, as a file API upload; a larger one is staged in `.file-system/tmp` a
 /// chunk per commit and renamed into place, so a reader sees the old object or all of the new.
 /// `ready` runs under the disk lock in the commit that places the object: it may refuse, and
 /// the ops it answers join that commit. With `settle` it has a condition on what is at `names`
@@ -2070,7 +2073,7 @@ mod tests {
         for bad in ["", "/", "a//b", "./a", "a/../b", "/a"] {
             assert!(key_names(bad).is_err(), "{bad}");
         }
-        assert!(served(".byeol/uploads/x").is_err());
-        assert!(served(".byeolx").is_ok());
+        assert!(served(".file-system/uploads/x").is_err());
+        assert!(served(".file-systemx").is_ok());
     }
 }

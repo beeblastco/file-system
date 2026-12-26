@@ -507,7 +507,7 @@ pub struct Restored {
 }
 
 /// Who a token is for. The mount port takes only `Mount`; `Files` tokens are core's own and
-/// never reach Byeol. A token without a known audience does not parse, so it is refused.
+/// never reach the file system. A token without a known audience does not parse, so it is refused.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Audience {
@@ -546,7 +546,7 @@ pub struct Claims {
 /// `Greeting`.
 pub const PROTOCOL: u32 = 3;
 /// How a `Greeting` starts. No request of revision 1 starts so.
-pub const GREETING: u32 = u32::from_le_bytes(*b"byeo");
+pub const GREETING: u32 = u32::from_le_bytes(*b"file");
 /// What a server of revision 1 answers to a `Greeting`, with EPROTO.
 pub const BAD_FRAME: &str = "bad frame";
 
@@ -602,12 +602,12 @@ pub fn is_sub(sub: &str) -> bool {
 /// The shortest secret a server takes for tokens or the admin API.
 pub const MIN_SECRET_BYTES: usize = 32;
 
-/// The id of a token secret: the first 8 bytes of SHA-256 over `byeol-kid:` and the secret,
+/// The id of a token secret: the first 8 bytes of SHA-256 over `file-system-kid:` and the secret,
 /// in hex. A minter computes it from the secret, so a server holding two secrets knows which
 /// one signed a token without trying both.
 pub fn kid(secret: &[u8]) -> String {
     let digest = sha2::Digest::finalize(sha2::Digest::chain_update(
-        sha2::Digest::chain_update(<Sha256 as sha2::Digest>::new(), b"byeol-kid:"),
+        sha2::Digest::chain_update(<Sha256 as sha2::Digest>::new(), b"file-system-kid:"),
         secret,
     ));
 
@@ -732,18 +732,19 @@ pub fn data_header(len: usize) -> Vec<u8> {
     header
 }
 
-/// `byeol token <disk> <ttl-seconds> [ro] [root=<dir>] [sub=<session>] [once] [anywhere]`
+/// `file-system token <disk> <ttl-seconds> [ro] [root=<dir>] [sub=<session>] [once] [anywhere]`
 /// prints a mount token, for tests and scripts.
 pub fn token_main(args: &[String]) -> anyhow::Result<()> {
     let [disk, ttl, rest @ ..] = args else {
         bail!(
-            "usage: BYEOL_TOKEN_SECRET=<secret> byeol token <disk> <ttl-seconds> [ro] \
+            "usage: FILE_SYSTEM_TOKEN_SECRET=<secret> file-system token <disk> <ttl-seconds> [ro] \
              [root=<dir>] [sub=<session>] [once] [anywhere]"
         );
     };
-    let secret = std::env::var("BYEOL_TOKEN_SECRET").context("BYEOL_TOKEN_SECRET is not set")?;
+    let secret =
+        std::env::var("FILE_SYSTEM_TOKEN_SECRET").context("FILE_SYSTEM_TOKEN_SECRET is not set")?;
     if secret.len() < MIN_SECRET_BYTES {
-        bail!("BYEOL_TOKEN_SECRET is shorter than {MIN_SECRET_BYTES} bytes");
+        bail!("FILE_SYSTEM_TOKEN_SECRET is shorter than {MIN_SECRET_BYTES} bytes");
     }
     let now = unix_now();
     let claims = Claims {

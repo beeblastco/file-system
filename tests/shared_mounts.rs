@@ -1,7 +1,7 @@
-//! Several `byeol mount`s of one disk against the real `byeol serve`: what each sees of the
-//! others, who holds the whole lease, and what a lost holder leaves behind. Needs /dev/fuse,
-//! fusermount3, curl and git. Set BYEOL_TEST_REPO to a git repository to share that one instead
-//! of a small one made here. The stress tests are ignored by default: run them with
+//! Several `file-system mount`s of one disk against the real `file-system serve`: what each sees of
+//! the others, who holds the whole lease, and what a lost holder leaves behind. Needs /dev/fuse,
+//! fusermount3, curl and git. Set FILE_SYSTEM_TEST_REPO to a git repository to share that one
+//! instead of a small one made here. The stress tests are ignored by default: run them with
 //! `cargo test --test shared_mounts -- --ignored --nocapture`.
 
 mod support;
@@ -125,9 +125,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .arg(dir)
         .args([
             "-c",
-            "user.name=byeol",
+            "user.name=file-system",
             "-c",
-            "user.email=byeol@example.com",
+            "user.email=file-system@example.com",
         ])
         .args(args)
         .output()
@@ -261,10 +261,10 @@ fn read(path: PathBuf) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
-/// The repository the git tests put on a mount: `BYEOL_TEST_REPO`, or a small one made in
+/// The repository the git tests put on a mount: `FILE_SYSTEM_TEST_REPO`, or a small one made in
 /// `scratch` with two commits.
 fn source_repo(scratch: &Path) -> PathBuf {
-    if let Ok(repo) = std::env::var("BYEOL_TEST_REPO") {
+    if let Ok(repo) = std::env::var("FILE_SYSTEM_TEST_REPO") {
         return PathBuf::from(repo);
     }
     let source = scratch.join("source");
@@ -1795,9 +1795,9 @@ fn stopped_holder_loses_its_lease_and_says_what_was_lost() {
     assert!(!first_clean, "{first_printed}");
     for line in [
         "LEASE LOST".to_string(),
-        format!("byeol: lost: create /{lost}\n"),
-        format!("byeol: lost: create /{lost}/note.txt\n"),
-        format!("byeol: lost: 13 bytes at offset 0 of /{lost}/note.txt\n"),
+        format!("file-system: lost: create /{lost}\n"),
+        format!("file-system: lost: create /{lost}/note.txt\n"),
+        format!("file-system: lost: 13 bytes at offset 0 of /{lost}/note.txt\n"),
     ] {
         assert!(
             first_printed.contains(&line),
@@ -2732,28 +2732,28 @@ print(con.execute("pragma integrity_check").fetchone()[0], con.execute("select c
     assert!(second.stop().0);
 }
 
-/// What `byeol status <mountpoint>` answers, as JSON.
+/// What `file-system status <mountpoint>` answers, as JSON.
 fn mount_status(mountpoint: &Path) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let output = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .arg("status")
         .arg(mountpoint)
         .output()
         .unwrap();
-    assert!(output.status.success(), "byeol status failed");
+    assert!(output.status.success(), "file-system status failed");
 
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-/// Runs a `byeol mount` that must fail to start, and returns what it printed.
+/// Runs a `file-system mount` that must fail to start, and returns what it printed.
 fn mount_refused(server: &Server, extra: &[&str]) -> String {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("mnt")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let output = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(["mount", "--server", &server.mounts, "--cache-dir"])
         .arg(dir.path().join("cache"))
         .args(extra)
         .arg(dir.path().join("mnt"))
-        .env("BYEOL_TOKEN", server.token())
+        .env("FILE_SYSTEM_TOKEN", server.token())
         .output()
         .unwrap();
     assert!(!output.status.success(), "the mount started");

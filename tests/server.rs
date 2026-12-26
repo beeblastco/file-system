@@ -1,15 +1,15 @@
-//! End-to-end tests of `byeol serve`: the real binary, the real protocol over TCP, the admin API.
-//! Set `BYEOL_TEST_STORE=s3://bucket/prefix` to run them against a real object store.
+//! End-to-end tests of `file-system serve`: the real binary, the real protocol over TCP, the admin
+//! API. Set `FILE_SYSTEM_TEST_STORE=s3://bucket/prefix` to run them against a real object store.
 
 mod common;
 
-use byeol::proto::{
+use common::s3::FakeS3;
+use common::{ADMIN_SECRET, Client, Harness, TOKEN_SECRET, create, find, write};
+use file_system::proto::{
     Audience, Claims, DISK_GONE, Greeting, Kind, Lease, MAX_FRAME_BYTES, Op, PROTOCOL,
     REVOKED_FOR_GOOD, ROOT_INO, Request, Response, Was, mint_token, read_claims, read_frame,
     read_frame_and, unix_now, write_frame,
 };
-use common::s3::FakeS3;
-use common::{ADMIN_SECRET, Client, Harness, TOKEN_SECRET, create, find, write};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,7 +39,7 @@ fn listed(server: &Harness, disk: &str, dir: &str, name: &str) -> (u64, String, 
     )
 }
 
-/// An admin call that also returns the `x-byeol-version` header.
+/// An admin call that also returns the `x-file-system-version` header.
 fn versioned(server: &Harness, method: &str, path: &str) -> (u16, Option<String>) {
     let url = format!("http://{}{path}", server.admin_address());
     let request =
@@ -52,7 +52,7 @@ fn versioned(server: &Harness, method: &str, path: &str) -> (u16, Option<String>
 
     (
         response.status(),
-        response.header("x-byeol-version").map(str::to_string),
+        response.header("x-file-system-version").map(str::to_string),
     )
 }
 
@@ -105,7 +105,7 @@ fn core_path() {
         (client.lease, client.next_ino, client.head_seq),
         (Lease::Whole, 2, 0)
     );
-    let hello = b"hello byeol, this is the first version".to_vec();
+    let hello = b"hello world, this is the first version".to_vec();
     client.numbers();
     client.commit(
         vec![
@@ -135,7 +135,7 @@ fn core_path() {
                 parent: ROOT_INO,
                 name: b"scratch".to_vec(),
             },
-            write(3, 6, b"BYEOL"),
+            write(3, 6, b"WORLD"),
             Op::SetAttr {
                 ino: 3,
                 mode: Some(0o600),
@@ -176,11 +176,11 @@ fn core_path() {
         Some(&b"docs/readme"[..])
     );
     assert!(find(&nodes, 4).is_none());
-    let mut expected = b"hello BYEOL, this is".to_vec();
+    let mut expected = b"hello WORLD, this is".to_vec();
     expected.extend([0u8; 10]);
     expected.extend(b"tail");
     assert_eq!(client.read(3, 0, 1000), expected);
-    assert_eq!(client.read(3, 6, 5), b"BYEOL");
+    assert_eq!(client.read(3, 6, 5), b"WORLD");
     assert_eq!(client.read(3, 28, 100), b"\0\0tail");
     assert_eq!(client.read(3, 500, 10), b"");
 
@@ -252,7 +252,7 @@ fn core_path() {
             None,
             &[("Range", "bytes=6-10")]
         ),
-        (206, b"BYEOL".to_vec())
+        (206, b"WORLD".to_vec())
     );
     assert_eq!(
         server.http(
@@ -406,7 +406,7 @@ fn core_path() {
         ],
         true,
     );
-    assert_eq!(fork.read(3, 0, 11), b"FORK! BYEOL");
+    assert_eq!(fork.read(3, 0, 11), b"FORK! WORLD");
     fork.bye();
     assert_eq!(
         server.http("GET", "/v1/disks/main/file?path=/docs/readme", None, &[]),
@@ -560,7 +560,8 @@ fn core_path() {
     );
 }
 
-/// A disk whose log is of another version of byeol is refused in words, and its files are left as they are.
+/// A disk whose log is of another version of the file server is refused in words, and its files are
+/// left as they are.
 #[test]
 fn a_log_of_another_version_is_left_alone() {
     let mut server = Harness::start(&["--upload-delay-ms", "60000"]);
@@ -576,14 +577,17 @@ fn a_log_of_another_version_is_left_alone() {
     let log = log.unwrap().unwrap().path();
     let ours = std::fs::read(&log).unwrap();
     let mut theirs = ours.clone();
-    assert_eq!(&theirs[..3], b"BYL");
+    assert_eq!(&theirs[..3], b"FSL");
     theirs[3] -= 1;
     std::fs::write(&log, &theirs).unwrap();
     server.restart();
     let (status, answer) = server.json("PUT", "/v1/disks/old", None);
     assert!(status >= 500, "{status}: {answer}");
     let said = answer.to_string();
-    assert!(said.contains("another version of byeol"), "{said}");
+    assert!(
+        said.contains("another version of the file server"),
+        "{said}"
+    );
     server.kill();
     assert_eq!(std::fs::read(&log).unwrap(), theirs);
 
@@ -593,8 +597,8 @@ fn a_log_of_another_version_is_left_alone() {
     assert_eq!(listed["files"][0]["name"], "kept", "{listed}");
 }
 
-/// L2: a disk in the store that another version of byeol wrote is refused before it is taken over, so the
-/// server that has it goes on.
+/// L2: a disk in the store that another version of the file server wrote is refused before it is
+/// taken over, so the server that has it goes on.
 #[test]
 fn l2_a_disk_of_another_version_is_not_taken_over() {
     let first = Harness::start(&["--upload-delay-ms", "50"]);
@@ -612,7 +616,10 @@ fn l2_a_disk_of_another_version_is_not_taken_over() {
     let (status, answer) = second.json("GET", "/v1/disks/main", None);
     assert!(status >= 500, "{status}: {answer}");
     let said = answer.to_string();
-    assert!(said.contains("another version of byeol"), "{said}");
+    assert!(
+        said.contains("another version of the file server"),
+        "{said}"
+    );
     assert_eq!(
         std::fs::read(&path).unwrap(),
         owner.to_string().into_bytes()
@@ -937,7 +944,7 @@ fn hostile_clients_are_refused() {
             identity: None,
             resume_at: None,
             delegated: Vec::new(),
-            mode: byeol::proto::WriteMode::Auto,
+            mode: file_system::proto::WriteMode::Auto,
             rules: Vec::new(),
             run: 0,
         }),
@@ -999,7 +1006,7 @@ fn hostile_clients_are_refused() {
             identity: None,
             resume_at: None,
             delegated: Vec::new(),
-            mode: byeol::proto::WriteMode::Auto,
+            mode: file_system::proto::WriteMode::Auto,
             rules: Vec::new(),
             run: 0,
         }),
@@ -1094,7 +1101,7 @@ fn x14_a_resent_commit_of_single_changes_says_that_it_does_not_know() {
     };
     let (seq, refused, short) = send(&mut client);
     assert_eq!((refused.len(), refused[0].0, short), (1, 2, vec![]));
-    let unknown = byeol::proto::UNKNOWN;
+    let unknown = file_system::proto::UNKNOWN;
     let again = vec![(0, unknown), (1, unknown), (2, unknown)];
     assert_eq!(send(&mut client), (seq, again, vec![3]));
     assert_eq!(client.read(3, 0, 100), b"one");
@@ -1837,7 +1844,7 @@ fn writers_share_a_disk() {
     assert_eq!(root.len(), 3);
     assert_eq!(
         changes[1].data,
-        byeol::proto::Overwrite::Ranges(vec![(0, 6)])
+        file_system::proto::Overwrite::Ranges(vec![(0, 6)])
     );
     assert_eq!(changes[1].node.as_ref().unwrap().attr.size, 15);
     assert_eq!(first.pull(first.head_seq, false).2, Some(Vec::new()));
@@ -2241,7 +2248,7 @@ fn api_appends_and_mode_changes() {
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn failed_log_setup_does_not_block_the_next_commit() {
-    let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "new-log")]);
+    let server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "new-log")]);
     assert_eq!(server.json("PUT", "/v1/disks/logs", None).0, 201);
     let put = |body: &[u8]| {
         server
@@ -2256,7 +2263,7 @@ fn failed_log_setup_does_not_block_the_next_commit() {
     );
 }
 
-/// `byeol serve` warns at startup when its store cannot keep a second server out and when its
+/// `file-system serve` warns at startup when its store cannot keep a second server out and when its
 /// data dir is in memory.
 #[test]
 fn serve_warns_about_unsafe_storage() {
@@ -2267,14 +2274,14 @@ fn serve_warns_about_unsafe_storage() {
     let data_dir = memory
         .as_ref()
         .map_or(scratch.path().join("data"), |dir| dir.path().join("data"));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(["serve", "--listen", "127.0.0.1:0", "--admin", "127.0.0.1:0"])
         .arg("--store")
         .arg(format!("file://{}", scratch.path().join("store").display()))
         .arg("--data-dir")
         .arg(&data_dir)
-        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
-        .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+        .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
+        .env("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2301,7 +2308,7 @@ fn serve_warns_about_unsafe_storage() {
     );
 }
 
-/// The mount port takes mount tokens only, and `byeol token` mints one issued now.
+/// The mount port takes mount tokens only, and `file-system token` mints one issued now.
 #[test]
 fn mount_port_takes_only_mount_tokens() {
     let server = Harness::start(&[]);
@@ -2316,9 +2323,9 @@ fn mount_port_takes_only_mount_tokens() {
         })
     ));
 
-    let printed = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let printed = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(["token", "main", "60"])
-        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
+        .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
         .output()
         .unwrap();
     let minted = String::from_utf8(printed.stdout)
@@ -2677,7 +2684,7 @@ fn conditional_writes_check_the_file_version() {
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn delete_keeps_new_writers_out_until_it_stops() {
-    let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "pause-delete")]);
+    let server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "pause-delete")]);
     assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
     let branch = Some(json!({ "new_disk": "kid" }));
     assert_eq!(
@@ -2719,7 +2726,7 @@ fn delete_keeps_new_writers_out_until_it_stops() {
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn failed_fsync_fences_the_disk_until_a_restart() {
-    let mut server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "sync-data")]);
+    let mut server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "sync-data")]);
     assert_eq!(server.json("PUT", "/v1/disks/main", None).0, 201);
     let mut writer = server
         .connect(&server.token("main", true), "writer")
@@ -2945,7 +2952,7 @@ fn pulls_carry_the_entries_of_listed_directories_only() {
         false,
     );
 
-    let entries = |changes: Option<Vec<byeol::proto::Changed>>| -> Vec<(u64, bool)> {
+    let entries = |changes: Option<Vec<file_system::proto::Changed>>| -> Vec<(u64, bool)> {
         let changed = changes.unwrap().into_iter().filter_map(|change| {
             let node = change.node?;
             (node.attr.kind == Kind::Dir).then_some((change.ino, node.entries.is_some()))
@@ -2974,7 +2981,7 @@ fn pulls_carry_the_entries_of_listed_directories_only() {
 /// it puts carry no encryption header, so the bucket default applies. `file://` refuses it.
 #[test]
 fn store_puts_carry_sse_kms() {
-    for key in [Some("alias/byeol-test"), None] {
+    for key in [Some("alias/file-system-test"), None] {
         let s3 = FakeS3::start();
         let env = s3.env();
         let env: Vec<(&str, &str)> = env
@@ -3032,15 +3039,15 @@ fn store_puts_carry_sse_kms() {
         }
     }
     let scratch = tempfile::tempdir().unwrap();
-    let refused = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let refused = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(["serve", "--listen", "127.0.0.1:0", "--admin", "127.0.0.1:0"])
         .arg("--store")
         .arg(format!("file://{}", scratch.path().join("store").display()))
         .arg("--data-dir")
         .arg(scratch.path().join("data"))
-        .args(["--sse-kms-key", "alias/byeol-test"])
-        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
-        .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+        .args(["--sse-kms-key", "alias/file-system-test"])
+        .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
+        .env("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET)
         .output()
         .unwrap();
     assert!(!refused.status.success());
@@ -3792,7 +3799,7 @@ fn old_client_is_refused_with_upgrade_message() {
             identity: None,
             resume_at: None,
             delegated: Vec::new(),
-            mode: byeol::proto::WriteMode::Auto,
+            mode: file_system::proto::WriteMode::Auto,
             rules: Vec::new(),
             run: 0,
         };
@@ -3826,7 +3833,7 @@ fn another_protocol_revision_is_refused_in_words() {
         identity: None,
         resume_at: None,
         delegated: Vec::new(),
-        mode: byeol::proto::WriteMode::Auto,
+        mode: file_system::proto::WriteMode::Auto,
         rules: Vec::new(),
         run: 0,
     };
@@ -3864,7 +3871,7 @@ fn deprecated_client_is_warned() {
             identity: None,
             resume_at: None,
             delegated: Vec::new(),
-            mode: byeol::proto::WriteMode::Auto,
+            mode: file_system::proto::WriteMode::Auto,
             rules: Vec::new(),
             run: 0,
         };
@@ -4556,7 +4563,7 @@ fn id_token(key: &ring::signature::EcdsaKeyPair, kid: &str, claims: serde_json::
     format!("{signed}.{}", b64.encode(signature.as_ref()))
 }
 
-/// A disk trusts OIDC principals: an ID token of a trusted subject mounts it without a Byeol
+/// A disk trusts OIDC principals: an ID token of a trusted subject mounts it without a mount
 /// token, writable or read-only as its principal says, and opens no other disk. A token for
 /// another audience, issuer or subject, an expired one, one another key signed, a changed one
 /// and one with `alg: none` are refused. The trust survives a restart, and a revocation by
@@ -4578,7 +4585,7 @@ fn oidc_token_mounts_bound_disk_only() {
     let subject = |name: &str| format!("system:serviceaccount:agents:{name}");
     let principal = |name: &str, write: bool| {
         json!({
-            "type": "oidc", "issuer": issuer, "audience": "byeol", "subject": subject(name),
+            "type": "oidc", "issuer": issuer, "audience": "file-system", "subject": subject(name),
             "jwks": { "keys": [jwk.clone()] }, "write": write,
         })
     };
@@ -4588,15 +4595,15 @@ fn oidc_token_mounts_bound_disk_only() {
         200
     );
     let now = unix_now();
-    let claims = |name: &str| json!({ "iss": issuer, "aud": "byeol", "sub": subject(name), "iat": now, "exp": now + 600 });
+    let claims = |name: &str| json!({ "iss": issuer, "aud": "file-system", "sub": subject(name), "iat": now, "exp": now + 600 });
     let writer = id_token(&key, "k1", claims("writer"));
     let hello = |server: &Harness, disk: &str, jwt: &str| {
         server
-            .connect(&byeol::identity::oidc(disk, jwt), "workload")
+            .connect(&file_system::identity::oidc(disk, jwt), "workload")
             .map(|client| client.lease)
     };
     let mut client = server
-        .connect(&byeol::identity::oidc("a", &writer), "workload")
+        .connect(&file_system::identity::oidc("a", &writer), "workload")
         .unwrap();
     assert_eq!(client.lease, Lease::Whole);
     client.numbers();
@@ -4643,7 +4650,7 @@ fn oidc_token_mounts_bound_disk_only() {
         (200, 2)
     );
     let bad = json!({ "principals": [{ "type": "oidc", "issuer": "http://plain.test",
-        "audience": "byeol", "subject": "x", "jwks": { "keys": [jwk.clone()] } }] });
+        "audience": "file-system", "subject": "x", "jwks": { "keys": [jwk.clone()] } }] });
     assert_eq!(
         server.json("PUT", "/v1/disks/a/principals", Some(bad)).0,
         400
@@ -4685,7 +4692,7 @@ fn fake_sts(callers: &'static [(&'static str, &'static str)]) -> String {
             let _ = reader.read_exact(&mut body);
             let caller = callers.iter().find(|(key, _)| {
                 head.contains(&format!("Credential={key}/"))
-                    && body == byeol::identity::CALLER_IDENTITY.as_bytes()
+                    && body == file_system::identity::CALLER_IDENTITY.as_bytes()
             });
             let answer = match caller {
                 Some((_, arn)) => {
@@ -4738,13 +4745,13 @@ fn iam_hello_matches_principal() {
         server.json("PUT", "/v1/disks/a/principals", Some(body)).0,
         200
     );
-    let keys = |id: &str| byeol::identity::AwsKeys {
+    let keys = |id: &str| file_system::identity::AwsKeys {
         access_key_id: id.to_string(),
         secret_access_key: "secret".to_string(),
         session_token: Some("session".to_string()),
     };
     let signed = |disk: &str, key: &str, at: u64| {
-        byeol::identity::aws(disk, &keys(key), "eu-west-1", at).unwrap()
+        file_system::identity::aws(disk, &keys(key), "eu-west-1", at).unwrap()
     };
     let hello = |token: &str| server.connect(token, "workload").map(|client| client.lease);
     let now = unix_now();
@@ -4763,19 +4770,19 @@ fn iam_hello_matches_principal() {
         Err(libc::EACCES)
     );
     let for_b = signed("b", "AKIDAGENT", now);
-    let moved = for_b.replacen("byeol-aws:b:", "byeol-aws:a:", 1);
+    let moved = for_b.replacen("file-system-aws:b:", "file-system-aws:a:", 1);
     assert_eq!(hello(&moved), Err(libc::EACCES));
     let changed = |change: &dyn Fn(&mut Headers)| {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let token = signed("a", "AKIDAGENT", now);
-        let encoded = token.strip_prefix("byeol-aws:a:").unwrap();
-        let mut request: byeol::identity::SignedRequest =
+        let encoded = token.strip_prefix("file-system-aws:a:").unwrap();
+        let mut request: file_system::identity::SignedRequest =
             serde_json::from_slice(&b64.decode(encoded).unwrap()).unwrap();
         change(&mut request.headers);
 
         format!(
-            "byeol-aws:a:{}",
+            "file-system-aws:a:{}",
             b64.encode(serde_json::to_vec(&request).unwrap())
         )
     };
@@ -4808,10 +4815,10 @@ fn an_identity_for_an_unknown_disk_asks_nothing_of_the_store() {
     let s3 = FakeS3::start();
     let env = s3.env();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let server = Harness::start_at("s3://bucket/byeol", &[], &env);
+    let server = Harness::start_at("s3://bucket/file-system", &[], &env);
     let before = s3.requests().len();
     for index in 0..5 {
-        let token = byeol::identity::oidc(&format!("nobody-{index}"), "x");
+        let token = file_system::identity::oidc(&format!("nobody-{index}"), "x");
         assert_eq!(
             server.connect(&token, "c").map(|client| client.lease),
             Err(libc::ENOENT)
@@ -4829,12 +4836,12 @@ fn a_disk_without_aws_principals_never_asks_sts() {
     let sts = format!("http://{}", listener.local_addr().unwrap());
     let server = Harness::start(&["--sts-endpoint", &sts]);
     assert_eq!(server.json("PUT", "/v1/disks/a", None).0, 201);
-    let keys = byeol::identity::AwsKeys {
+    let keys = file_system::identity::AwsKeys {
         access_key_id: "AKID".to_string(),
         secret_access_key: "secret".to_string(),
         session_token: None,
     };
-    let token = byeol::identity::aws("a", &keys, "eu-west-1", unix_now()).unwrap();
+    let token = file_system::identity::aws("a", &keys, "eu-west-1", unix_now()).unwrap();
     assert_eq!(
         server.connect(&token, "c").map(|client| client.lease),
         Err(libc::EACCES)

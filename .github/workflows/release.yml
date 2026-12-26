@@ -58,16 +58,16 @@ jobs:
       - name: Package
         run: |
           mkdir dist
-          cp target/release/byeol dist/byeol-${{ matrix.arch }}-unknown-linux-gnu
-          cp target/${{ matrix.arch }}-unknown-linux-musl/release/byeol dist/byeol-${{ matrix.arch }}-unknown-linux-musl
-          packaging/package.sh dist/byeol-${{ matrix.arch }}-unknown-linux-musl "$VERSION" ${{ matrix.arch }} dist
+          cp target/release/file-system dist/file-system-${{ matrix.arch }}-unknown-linux-gnu
+          cp target/${{ matrix.arch }}-unknown-linux-musl/release/file-system dist/file-system-${{ matrix.arch }}-unknown-linux-musl
+          packaging/package.sh dist/file-system-${{ matrix.arch }}-unknown-linux-musl "$VERSION" ${{ matrix.arch }} dist
           cd dist && for file in *; do sha256sum "$file" > "$file.sha256"; done
       - name: Install each package and mount
         run: packaging/test.sh dist "$VERSION" ${{ matrix.arch }}
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
-            dist/byeol-*-unknown-linux-*
+            dist/file-system-*-unknown-linux-*
             dist/*.deb
             dist/*.rpm
             dist/*.apk
@@ -75,7 +75,7 @@ jobs:
         with:
           name: dist-${{ matrix.arch }}
           path: |
-            dist/byeol-*
+            dist/file-system-*
             !dist/*.log
 
   # install.sh carries the version and every file's SHA-256, so it refuses anything else.
@@ -111,7 +111,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
-            dist/byeol-*
+            dist/file-system-*
             dist/SHA256SUMS
             dist/install.sh
             dist/install.sh.sha256

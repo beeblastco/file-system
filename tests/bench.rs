@@ -5,8 +5,10 @@
 mod common;
 mod support;
 
-use byeol::proto::{Audience, Claims, Kind, Op, ROOT_INO, Request, Response, mint_token, unix_now};
 use common::{Harness, TOKEN_SECRET, create, write};
+use file_system::proto::{
+    Audience, Claims, Kind, Op, ROOT_INO, Request, Response, mint_token, unix_now,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -147,7 +149,7 @@ fn disk_operations() {
 
 /// The 4 KiB durable commit over the wire on a disk of each ack mode: `local` answers once the
 /// log is synced in the data dir, `store` once the store holds the segment. Set
-/// `BYEOL_TEST_STORE` to measure against a real store.
+/// `FILE_SYSTEM_TEST_STORE` to measure against a real store.
 #[test]
 #[ignore]
 fn durable_commit_by_ack() {
@@ -506,7 +508,7 @@ fn snapshot_and_branch_with_fifty_thousand_files() {
 }
 
 /// Cold reads: the server lost its data dir and serves a 5 MB file from the store. Run against
-/// a real bucket with `BYEOL_TEST_STORE`. `after_checkpoint` decides whether recovery has to
+/// a real bucket with `FILE_SYSTEM_TEST_STORE`. `after_checkpoint` decides whether recovery has to
 /// replay the file's segment or finds it behind a checkpoint.
 fn cold_read(after_checkpoint: bool) {
     let mut server = Harness::start(&["--checkpoint-secs", "1"]);
@@ -643,7 +645,7 @@ fn mount_of_a_million_files() {
 fn mounted_ms(printed: &str) -> Option<Duration> {
     let line = printed
         .lines()
-        .find(|line| line.contains("byeol: mounted"))?;
+        .find(|line| line.contains("file-system: mounted"))?;
     let (_, after) = line.split_once(" in ")?;
     let ms: u64 = after.split_whitespace().next()?.parse().ok()?;
 

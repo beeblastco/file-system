@@ -1,11 +1,11 @@
 import Lean
-import Byeol
+import FileSystem
 
 /-!
-The kernel-side audit. `lake env lean Audit.lean` fails if any declaration under `Byeol` rests on
+The kernel-side audit. `lake env lean Audit.lean` fails if any declaration under `FileSystem` rests on
 an axiom other than Lean's three standard ones (so `sorry` and `native_decide` fail it), or is
-`unsafe` or `partial`. It then prints every front theorem (module `Byeol.Theorems`, plus the
-controls in `Byeol.Controls`) as the kernel holds it; `STATEMENTS.txt` keeps that output.
+`unsafe` or `partial`. It then prints every front theorem (module `FileSystem.Theorems`, plus the
+controls in `FileSystem.Controls`) as the kernel holds it; `STATEMENTS.txt` keeps that output.
 -/
 
 open Lean Elab Command
@@ -16,15 +16,15 @@ def ownModule (env : Environment) (name : Name) : Option Name :=
   match env.getModuleIdxFor? name with
   | some idx =>
     let moduleName := env.header.moduleNames[idx.toNat]!
-    if (`Byeol).isPrefixOf moduleName then some moduleName else none
+    if (`FileSystem).isPrefixOf moduleName then some moduleName else none
   | none => none
 
 def isFront (env : Environment) (name : Name) : Bool :=
   match ownModule env name with
-  | some m => !name.isInternal && !isReservedName env name && (m == `Byeol.Theorems || m == `Byeol.Controls)
+  | some m => !name.isInternal && !isReservedName env name && (m == `FileSystem.Theorems || m == `FileSystem.Controls)
   | none => false
 
-elab "#audit_byeol" : command => do
+elab "#audit_file-system" : command => do
   let env ← getEnv
   let own := env.constants.fold (init := #[]) fun acc name info =>
     if (ownModule env name).isSome then acc.push (name, info) else acc
@@ -53,5 +53,5 @@ elab "#print_statements" : command => do
     let text ← liftTermElabM (Meta.ppExpr type)
     IO.println s!"{name}\n  {text}\n"
 
-#audit_byeol
+#audit_file-system
 #print_statements

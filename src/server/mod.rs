@@ -1,4 +1,4 @@
-//! `byeol serve`: the file server. It owns the file tree of every disk, answers mount clients
+//! `file-system serve`: the file server. It owns the file tree of every disk, answers mount clients
 //! over the wire protocol and operators over an HTTP admin API, and keeps the data in an
 //! object store.
 
@@ -121,11 +121,11 @@ const SWITCHES: [&str; 3] = ["insecure", "allow-file-plain", "allow-private-endp
 #[cfg(target_os = "linux")]
 const RAMFS_MAGIC: libc::__fsword_t = 0x8584_58f6;
 const SHUTDOWN_FLUSH: Duration = Duration::from_secs(20);
-const USAGE: &str = "usage: byeol serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
+const USAGE: &str = "usage: file-system serve --listen <addr> --admin <addr> --data-dir <dir> --store <s3://bucket/prefix | gs://bucket/prefix | file:///abs/path> \
 [--tls-cert <pem> --tls-key <pem>] [--cache-bytes <n>] [--checkpoint-secs <n>] [--upload-delay-ms <n>] \
 [--plain-quiet-secs <n>] [--plain-relist-secs <n>] [--listing-secs <n>] [--max-listed-objects <n>] [--max-connections <n>] [--max-disk-connections <n>] \
 [--max-handshakes <n>] [--max-handshakes-per-ip <n>] [--max-receive-bytes <n>] [--max-send-bytes <n>] [--idle-secs <n>] [--min-free-bytes <n>] [--plain-backlog-bytes <n>] [--disk-idle-secs <n>] [--max-open-disks <n>] [--evict-after-secs <n>] [--trash-days <n>] [--max-token-life <secs>] [--max-snapshots <n>] [--min-client-version <x.y.z>] [--warn-client-version <x.y.z>] [--sse-kms-key <kms key id or arn>] [--sts-endpoint <url>] [--s3-listen <addr> [--s3-domain <name>]] [--insecure] [--allow-file-plain] [--allow-private-endpoints]
-secrets come from the environment: BYEOL_TOKEN_SECRET (and BYEOL_TOKEN_SECRET_PREVIOUS while rotating) and BYEOL_ADMIN_SECRET, at least 32 bytes each";
+secrets come from the environment: FILE_SYSTEM_TOKEN_SECRET (and FILE_SYSTEM_TOKEN_SECRET_PREVIOUS while rotating) and FILE_SYSTEM_ADMIN_SECRET, at least 32 bytes each";
 
 /// Everything one server process holds: its secrets and the disks it has opened. `known` is
 /// the ids of all disks: those the store listed at startup and those made here since.
@@ -331,7 +331,7 @@ impl Server {
                 .remove(&id);
             sender.send_replace(true);
             over = over.saturating_sub(1);
-            eprintln!("byeol: disk {id}: closed while idle or in the trash");
+            eprintln!("file-system: disk {id}: closed while idle or in the trash");
         }
     }
 
@@ -362,7 +362,7 @@ impl Server {
         }));
         if tokio::time::timeout(SHUTDOWN_FLUSH, flushes).await.is_err() {
             eprintln!(
-                "byeol: not every disk reached the store before shutdown; the rest stays in the data dir"
+                "file-system: not every disk reached the store before shutdown; the rest stays in the data dir"
             );
         }
     }
@@ -449,8 +449,10 @@ impl Server {
                 continue;
             }
             match admin::purge(self, &id).await {
-                Ok(()) => eprintln!("byeol: disk {id}: purged from the trash"),
-                Err(error) => eprintln!("byeol: disk {id}: not purged from the trash yet: {error}"),
+                Ok(()) => eprintln!("file-system: disk {id}: purged from the trash"),
+                Err(error) => {
+                    eprintln!("file-system: disk {id}: not purged from the trash yet: {error}")
+                }
             }
         }
     }
@@ -537,8 +539,8 @@ fn drop_unopened<T>(
     }
 }
 
-/// Test hook: true the first time the server reaches `point` while `BYEOL_FAULT` names it, so a
-/// test can fail or stop the server at that step. Only built with the `faults` feature.
+/// Test hook: true the first time the server reaches `point` while `FILE_SYSTEM_FAULT` names it, so
+/// a test can fail or stop the server at that step. Only built with the `faults` feature.
 #[cfg(feature = "faults")]
 pub fn fault(point: &str) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -558,7 +560,7 @@ pub fn fault(_point: &str) -> bool {
 pub fn standing_fault(point: &str) -> bool {
     use std::sync::OnceLock;
     static NAMED: OnceLock<Option<String>> = OnceLock::new();
-    let named = NAMED.get_or_init(|| std::env::var("BYEOL_FAULT").ok());
+    let named = NAMED.get_or_init(|| std::env::var("FILE_SYSTEM_FAULT").ok());
 
     named.as_deref() == Some(point)
 }
@@ -581,11 +583,11 @@ fn return_large_buffers() {
 /// Runs the file server. `args` are the command line arguments after `serve`.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let config = parse_args(args)?;
-    let mut token_secrets = vec![secret("BYEOL_TOKEN_SECRET")?];
-    if std::env::var_os("BYEOL_TOKEN_SECRET_PREVIOUS").is_some() {
-        token_secrets.push(secret("BYEOL_TOKEN_SECRET_PREVIOUS")?);
+    let mut token_secrets = vec![secret("FILE_SYSTEM_TOKEN_SECRET")?];
+    if std::env::var_os("FILE_SYSTEM_TOKEN_SECRET_PREVIOUS").is_some() {
+        token_secrets.push(secret("FILE_SYSTEM_TOKEN_SECRET_PREVIOUS")?);
     }
-    let admin_secret = secret("BYEOL_ADMIN_SECRET")?;
+    let admin_secret = secret("FILE_SYSTEM_ADMIN_SECRET")?;
     return_large_buffers();
     raise_open_files(config.limits.max_connections as u64 + SPARE_FILES);
 
@@ -611,7 +613,7 @@ fn raise_open_files(wanted: u64) {
     }
     if limit.rlim_cur < wanted {
         eprintln!(
-            "byeol: warning: at most {} open files: lower --max-connections or raise the hard limit (nofile)",
+            "file-system: warning: at most {} open files: lower --max-connections or raise the hard limit (nofile)",
             limit.rlim_cur
         );
     }
@@ -798,7 +800,7 @@ async fn run(
         .transpose()?;
     std::fs::create_dir_all(&config.data_dir)?;
     for warning in storage_warnings(&config.store, &config.data_dir) {
-        eprintln!("byeol: warning: {warning}");
+        eprintln!("file-system: warning: {warning}");
     }
     let (store, local_store) = store::open(&config.store, config.sse_kms_key.as_deref())?;
     let shared = Arc::new(Shared {
@@ -924,7 +926,7 @@ async fn run(
     }
     let s3 = s3::bind(config.s3_listen.as_deref(), tls.is_some(), config.insecure).await?;
     println!(
-        "byeol: serving mounts on {} and the admin API on {}",
+        "file-system: serving mounts on {} and the admin API on {}",
         mounts.local_addr()?,
         admin.local_addr()?
     );

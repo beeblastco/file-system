@@ -1,8 +1,8 @@
 #!/bin/sh
-# xfstests on Byeol FUSE mounts in a privileged debian container: FSTYP=fuse with
-# FUSE_SUBTYP=.byeol, TEST_DEV and SCRATCH_DEV two disks of one server, mounted by
-# mount.fuse.byeol. Writes check's summary and per-test results under <out dir>.
-# Usage: tests/posix/xfstests.sh <byeol binary> <out dir> [check arguments, default -g quick].
+# xfstests on FUSE mounts of the file system in a privileged debian container: FSTYP=fuse with
+# FUSE_SUBTYP=.file-system, TEST_DEV and SCRATCH_DEV two disks of one server, mounted by
+# mount.fuse.file-system. Writes check's summary and per-test results under <out dir>.
+# Usage: tests/posix/xfstests.sh <file-system binary> <out dir> [check arguments, default -g quick].
 # XFSTESTS_SECONDS caps the run (default 3 h).
 # Needs docker; clones xfstests at XFSTESTS_COMMIT and builds it in an image once.
 set -eu
@@ -12,7 +12,7 @@ BIN=$(realpath "$1")
 OUT=$(mkdir -p "$2" && realpath "$2")
 shift 2
 [ $# -gt 0 ] || set -- -g quick
-IMAGE=byeol-xfstests:$XFSTESTS_COMMIT
+IMAGE=file-system-xfstests:$XFSTESTS_COMMIT
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 	docker build --network host -t "$IMAGE" - <<DOCKERFILE
@@ -28,25 +28,25 @@ RUN groupadd fsgqa && useradd -m -g fsgqa fsgqa && useradd -m fsgqa2 && useradd 
 DOCKERFILE
 fi
 
-docker run --rm --name byeol-xfstests --privileged -e OWNER="$(id -u):$(id -g)" \
-	-e LIMIT="${XFSTESTS_SECONDS:-10800}" -v "$BIN:/usr/bin/byeol:ro" -v "$OUT:/out" \
+docker run --rm --name file-system-xfstests --privileged -e OWNER="$(id -u):$(id -g)" \
+	-e LIMIT="${XFSTESTS_SECONDS:-10800}" -v "$BIN:/usr/bin/file-system:ro" -v "$OUT:/out" \
 	"$IMAGE" sh -euc '
-ln -s /usr/bin/byeol /sbin/mount.fuse.byeol
-export BYEOL_TOKEN_SECRET=$(head -c 32 /dev/urandom | base64) BYEOL_ADMIN_SECRET=$(head -c 32 /dev/urandom | base64)
-byeol serve --listen 127.0.0.1:7070 --admin 127.0.0.1:7071 --store file:///srv/store --data-dir /srv/data 2>/out/serve.log &
+ln -s /usr/bin/file-system /sbin/mount.fuse.file-system
+export FILE_SYSTEM_TOKEN_SECRET=$(head -c 32 /dev/urandom | base64) FILE_SYSTEM_ADMIN_SECRET=$(head -c 32 /dev/urandom | base64)
+file-system serve --listen 127.0.0.1:7070 --admin 127.0.0.1:7071 --store file:///srv/store --data-dir /srv/data 2>/out/serve.log &
 until curl -sf -o /dev/null http://127.0.0.1:7071/healthz; do sleep 0.1; done
-mkdir -p /etc/byeol /mnt/test /mnt/scratch
+mkdir -p /etc/file-system /mnt/test /mnt/scratch
 for disk in test scratch; do
-  curl -sf -X PUT -H "Authorization: Bearer $BYEOL_ADMIN_SECRET" "http://127.0.0.1:7071/v1/disks/$disk?mode=511" >/dev/null
-  byeol token "$disk" 86400 >/etc/byeol/$disk.token
+  curl -sf -X PUT -H "Authorization: Bearer $FILE_SYSTEM_ADMIN_SECRET" "http://127.0.0.1:7071/v1/disks/$disk?mode=511" >/dev/null
+  file-system token "$disk" 86400 >/etc/file-system/$disk.token
 done
-options() { echo "-o server=127.0.0.1:7070,token_file=/etc/byeol/$1.token,cache_dir=/var/cache/byeol,xattrs,log=/out/mount-$1.log"; }
+options() { echo "-o server=127.0.0.1:7070,token_file=/etc/file-system/$1.token,cache_dir=/var/cache/file-system,xattrs,log=/out/mount-$1.log"; }
 cat >/xfstests/local.config <<CONFIG
 export FSTYP=fuse
-export FUSE_SUBTYP=.byeol
-export TEST_DEV=byeol-test
+export FUSE_SUBTYP=.file-system
+export TEST_DEV=file-system-test
 export TEST_DIR=/mnt/test
-export SCRATCH_DEV=byeol-scratch
+export SCRATCH_DEV=file-system-scratch
 export SCRATCH_MNT=/mnt/scratch
 export TEST_FS_MOUNT_OPTS="$(options test)"
 export MOUNT_OPTIONS="$(options scratch)"

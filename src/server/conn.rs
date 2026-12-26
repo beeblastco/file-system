@@ -423,7 +423,7 @@ pub async fn serve(
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
-                eprintln!("byeol: accept failed: {error}");
+                eprintln!("file-system: accept failed: {error}");
                 tokio::time::sleep(ACCEPT_RETRY).await;
                 continue;
             }
@@ -1301,7 +1301,7 @@ fn check_version(server: &Server, version: Option<&str>) -> Result<(), Refusal> 
     Err(Refusal::new(
         libc::EPROTO,
         &format!(
-            "this version of the byeol client ({}) is no longer supported: upgrade to \
+            "this version of the file-system client ({}) is no longer supported: upgrade to \
              {major}.{minor}.{patch} or newer",
             version.unwrap_or("unknown")
         ),
@@ -1320,7 +1320,7 @@ fn greeting(frame: &[u8]) -> Result<&[u8], Refusal> {
         _ => return Err(Refusal::new(libc::EPROTO, BAD_FRAME)),
     };
     let todo = match theirs < PROTOCOL {
-        true => format!("unmount and mount again with byeol {VERSION}"),
+        true => format!("unmount and mount again with file-system {VERSION}"),
         false => "upgrade the server".to_string(),
     };
 
@@ -1331,7 +1331,7 @@ fn greeting(frame: &[u8]) -> Result<&[u8], Refusal> {
             REVOKED_FOR_GOOD
         },
         &format!(
-            "this mount speaks protocol {theirs} and the server, byeol {VERSION}, protocol {PROTOCOL}: {todo}"
+            "this mount speaks protocol {theirs} and the server, file-system {VERSION}, protocol {PROTOCOL}: {todo}"
         ),
     ))
 }
@@ -1355,7 +1355,7 @@ fn deprecated(server: &Server, version: Option<&str>) -> Option<String> {
     let [major, minor, patch] = warn;
 
     Some(format!(
-        "this version of the byeol client ({}) is deprecated and will stop mounting: upgrade \
+        "this version of the file-system client ({}) is deprecated and will stop mounting: upgrade \
          to {major}.{minor}.{patch} or newer",
         version.unwrap_or("unknown")
     ))

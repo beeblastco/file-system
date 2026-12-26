@@ -1,0 +1,8 @@
+apiVersion: v2
+name: file-system
+description: The Broods file server and its Kubernetes CSI driver
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+kubeVersion: ">=1.26.0-0"
+home: https://github.com/beeblastco/file-system

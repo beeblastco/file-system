@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# A Byeol mount with --xattrs as the upper and work dir of a kernel overlayfs: a write, a
-# delete (whiteout), a directory replaced (opaque) and the merged view after a remount of the
+# A mount of the file system with --xattrs as the upper and work dir of a kernel overlayfs: a write,
+# a delete (whiteout), a directory replaced (opaque) and the merged view after a remount of the
 # overlay. One row is added to posix-results.tsv as in run.sh.
 # Needs root (overlayfs and trusted.overlay.*), /dev/fuse, fusermount3, curl and python3.
-# Usage: sudo tests/posix/overlay.sh. BYEOL: the binary (target/release/byeol).
+# Usage: sudo tests/posix/overlay.sh. FILE_SYSTEM: the binary (target/release/file-system).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/lib.sh"
 [ "$(id -u)" = 0 ] || die "overlayfs needs root"
 RESULTS=$(realpath "${RESULTS:-posix-results.tsv}")
-WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/byeol-overlay.XXXX")
-trap 'cd /; umount "$WORK/merged" 2>/dev/null || true; byeol_down; rm -rf "$WORK"' EXIT
+WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/file-system-overlay.XXXX")
+trap 'cd /; umount "$WORK/merged" 2>/dev/null || true; file_system_down; rm -rf "$WORK"' EXIT
 
 upper_dir() {
 	local lower=$WORK/lower merged=$WORK/merged options
@@ -36,7 +36,7 @@ upper_dir() {
 }
 
 MOUNT_ARGS=(--xattrs)
-byeol_up
+file_system_up
 if output=$(upper_dir 2>&1); then
 	record overlay/upper_dir pass
 else

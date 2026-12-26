@@ -1,4 +1,4 @@
-//! Commands to a running mount: `byeol status`, `delegations`, `update-token`, `invalidate`,
+//! Commands to a running mount: `file-system status`, `delegations`, `update-token`, `invalidate`,
 //! `speed-test` and `prefetch`. A mount answers on a Unix socket only its own user can reach, one JSON
 //! line in and one out, found from the mountpoint's path.
 
@@ -24,22 +24,22 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest request line a mount reads: a token is far shorter.
 const MAX_REQUEST_BYTES: u64 = 64 << 10;
-/// The socket's name in the folder of a mount that `byeol session` started.
+/// The socket's name in the folder of a mount that `file-system session` started.
 pub const SOCKET: &str = "sock";
 const SPEED_TEST_ROUNDS: usize = 20;
-const USAGE: &str = "usage: byeol status|delegations|invalidate|speed-test <mountpoint>\n\
-                     or: byeol update-token <mountpoint> < token\n\
-                     or: byeol prefetch <mountpoint> [<path on the disk>]";
+const USAGE: &str = "usage: file-system status|delegations|invalidate|speed-test <mountpoint>\n\
+                     or: file-system update-token <mountpoint> < token\n\
+                     or: file-system prefetch <mountpoint> [<path on the disk>]";
 
 /// What a mount says about itself next to what `Shared::status` reports.
 pub struct Mounted {
-    /// The folder the mount covers, opened before. Only for a mount of `byeol session`.
+    /// The folder the mount covers, opened before. Only for a mount of `file-system session`.
     pub bare: Option<File>,
     pub client_id: String,
     pub disk: String,
     pub mountpoint: PathBuf,
     pub server: String,
-    /// The folder of `byeol session`, which then holds the socket.
+    /// The folder of `file-system session`, which then holds the socket.
     pub state_dir: Option<PathBuf>,
 }
 
@@ -87,8 +87,8 @@ pub fn main(command: &str, args: &[String]) -> anyhow::Result<()> {
         Some(folder) => dial(&File::open(folder)?, &ask, waits),
         None => send(UnixStream::connect(socket_path(mountpoint)?)?, &ask, waits),
     };
-    let answer =
-        answer.with_context(|| format!("no byeol mount answers for {}", mountpoint.display()))?;
+    let answer = answer
+        .with_context(|| format!("no file-system mount answers for {}", mountpoint.display()))?;
     println!("{}", serde_json::to_string_pretty(&answer)?);
     if let Some(error) = answer.get("error").and_then(serde_json::Value::as_str) {
         bail!("{error}");
@@ -161,7 +161,9 @@ pub fn serve(shared: Arc<Shared>, mounted: Mounted) -> Option<PathBuf> {
     let (path, listener) = match opened {
         Ok(opened) => opened,
         Err(error) => {
-            eprintln!("byeol: warning: no control socket, mount commands will not work: {error:#}");
+            eprintln!(
+                "file-system: warning: no control socket, mount commands will not work: {error:#}"
+            );
             return None;
         }
     };
@@ -243,7 +245,7 @@ fn answer(stream: &UnixStream, shared: &Shared, mounted: &Mounted) -> serde_json
             .bare
             .as_ref()
             .zip(mounted.state_dir.as_ref())
-            .context("not a mount of byeol session")
+            .context("not a mount of file-system session")
             .and_then(|(bare, folder)| set_aside(bare, &mounted.mountpoint, folder))
             .map(|()| serde_json::json!({ "uncovered": true })),
         // Ends the mount, users or not, and only while it holds nothing the server lacks.
@@ -284,8 +286,8 @@ fn socket_path(mountpoint: &Path) -> anyhow::Result<PathBuf> {
     let (absolute, _) = beside(mountpoint)?;
     let uid = unsafe { libc::geteuid() };
     let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(runtime) => PathBuf::from(runtime).join("byeol"),
-        None => std::env::temp_dir().join(format!("byeol-{uid}")),
+        Some(runtime) => PathBuf::from(runtime).join("file-system"),
+        None => std::env::temp_dir().join(format!("file-system-{uid}")),
     };
     private_dir(&dir, true)?;
     let digest = Sha256::digest(absolute.as_os_str().as_encoded_bytes());

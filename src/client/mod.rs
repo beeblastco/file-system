@@ -1,5 +1,5 @@
-//! `byeol mount`: a FUSE client that works on an in-memory copy of the part of the disk it uses,
-//! fetched a directory at a time as it goes, and a local data cache. A lone writer ships what
+//! `file-system mount`: a FUSE client that works on an in-memory copy of the part of the disk it
+//! uses, fetched a directory at a time as it goes, and a local data cache. A lone writer ships what
 //! changed about once a second; several writers share the disk and see each other's changes as
 //! soon as they reach the server, which tells every mount when to pull.
 //!
@@ -58,7 +58,7 @@ mod table;
 
 use crate::proto::{Lease, ROOT_INO, WriteMode, read_claims};
 use anyhow::{Context, bail};
-use fs::{Banner, ByeolFs, OpStats};
+use fs::{Banner, MountFs, OpStats};
 use fuser::{Filesystem, MountOption, Notifier, Session, SessionACL};
 use link::{Link, Stats, Target};
 pub use link::{TokenSource, Unreachable};
@@ -88,9 +88,9 @@ const DETACHED_POLL: Duration = Duration::from_millis(200);
 const HIDDEN_NAMES: usize = 10;
 /// How often a mount that ends with an expired token looks for a new one.
 const TOKEN_POLL: Duration = Duration::from_secs(1);
-const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
+const USAGE: &str = "usage: FILE_SYSTEM_TOKEN=<token> file-system mount --server <host:port> [--tls [--ca <pem file>]] --cache-dir <dir> \
                      [--read-only | --exclusive [--force]] [--connections <n>] [--max-dirty-bytes <n>] [--max-cache-bytes <n>] [--read-ahead <n>] [--no-writeback-cache] [--op-stats] [--xattrs] <mountpoint>\n\
-                     or --token-file <path> instead of BYEOL_TOKEN: read again on every reconnect,\n\
+                     or --token-file <path> instead of FILE_SYSTEM_TOKEN: read again on every reconnect,\n\
                      or --disk <id> with --oidc-token-file <path> or --aws-iam: a workload identity the disk trusts";
 
 struct Options {
@@ -110,7 +110,7 @@ struct Options {
     read_ahead: u64,
     read_only: bool,
     server: String,
-    /// The folder of `byeol session` for this mount point.
+    /// The folder of `file-system session` for this mount point.
     state_dir: Option<PathBuf>,
     tls: bool,
     token_file: Option<PathBuf>,
@@ -119,7 +119,7 @@ struct Options {
     xattrs: bool,
     /// A workload identity in place of a mount token: `--oidc-token-file` or `--aws-iam`.
     identity: Option<TokenSource>,
-    /// The source /proc/mounts shows: `byeol`, or what `mount.byeol` was given.
+    /// The source /proc/mounts shows: `file-system`, or what `mount.file-system` was given.
     fsname: String,
 }
 
@@ -128,23 +128,23 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
     let started = Instant::now();
     let options = parse(args)?;
     let token = match (
-        std::env::var("BYEOL_TOKEN").ok(),
+        std::env::var("FILE_SYSTEM_TOKEN").ok(),
         options.token_file.clone(),
         options.identity.clone(),
     ) {
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
-            bail!("give one of BYEOL_TOKEN, --token-file, --oidc-token-file or --aws-iam")
+            bail!("give one of FILE_SYSTEM_TOKEN, --token-file, --oidc-token-file or --aws-iam")
         }
         (Some(token), None, None) => TokenSource::Fixed(token),
         (None, Some(path), None) => TokenSource::File(path),
         (None, None, Some(identity)) => identity,
         (None, None, None) => {
-            bail!("BYEOL_TOKEN is not set and there is no --token-file\n{USAGE}")
+            bail!("FILE_SYSTEM_TOKEN is not set and there is no --token-file\n{USAGE}")
         }
     };
     if !options.tls && !is_loopback(&options.server) {
         eprintln!(
-            "byeol: warning: {} is not this host and --tls is off: the token and file data travel in the clear",
+            "file-system: warning: {} is not this host and --tls is off: the token and file data travel in the clear",
             options.server
         );
     }
@@ -201,7 +201,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         (false, _) => None,
     };
     let read_only = reason.is_some();
-    let cache_dir = options.cache_dir.join(format!("byeol-{client_id}"));
+    let cache_dir = options.cache_dir.join(format!("file-system-{client_id}"));
     let mut table = Table::load(
         root.into_iter().flatten().collect(),
         cache_dir.clone(),
@@ -244,7 +244,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         let root = options.mountpoint.clone();
         shared.write_back_first(move || fs::write_back(&root));
     }
-    let filesystem = ByeolFs::new(
+    let filesystem = MountFs::new(
         Arc::clone(&shared),
         banner,
         Arc::clone(&ops),
@@ -253,7 +253,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         options.mountpoint.clone(),
     );
     let mountpoint = std::fs::canonicalize(&options.mountpoint)?;
-    // `byeol session` moves them aside and tells of them.
+    // `file-system session` moves them aside and tells of them.
     if options.state_dir.is_none() {
         warn_of_hidden(&mountpoint);
     }
@@ -286,7 +286,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         for _ in signals.forever() {
             match session::unmount(&mountpoint, true) {
                 Ok(()) => break,
-                Err(error) => eprintln!("byeol: could not unmount, signal again: {error:#}"),
+                Err(error) => eprintln!("file-system: could not unmount, signal again: {error:#}"),
             }
         }
         // A program with a file open on it keeps it alive, for a server that takes nothing from it.
@@ -296,7 +296,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
                 let code = match detached.run() {
                     Ok(()) => 0,
                     Err(error) => {
-                        eprintln!("byeol: {error:#}");
+                        eprintln!("file-system: {error:#}");
                         1
                     }
                 };
@@ -349,7 +349,7 @@ fn warn_of_hidden(mountpoint: &Path) {
         .collect();
     if !names.is_empty() {
         eprintln!(
-            "byeol: warning: {} is not empty: what lies there is not in the workspace, and hidden while it is \
+            "file-system: warning: {} is not empty: what lies there is not in the workspace, and hidden while it is \
              mounted: {}{}",
             mountpoint.display(),
             names.join(", "),
@@ -390,7 +390,7 @@ impl Ending {
         let mut shipped = shared.ship(true);
         if shipped.is_err() && shared.awaits_token() {
             eprintln!(
-                "byeol: the token expired: waiting for a new one to save what this mount holds"
+                "file-system: the token expired: waiting for a new one to save what this mount holds"
             );
         }
         while shipped.is_err() && shared.awaits_token() {
@@ -402,10 +402,10 @@ impl Ending {
         shared.bye();
         let _ = std::fs::remove_dir_all(&self.cache_dir);
         if let Some(ops) = &self.op_stats {
-            eprintln!("byeol: fuse requests: {}", ops.report());
+            eprintln!("file-system: fuse requests: {}", ops.report());
         }
         eprintln!(
-            "byeol: unmounted: {} round trips, {} bytes shipped, {} bytes fetched, {} ms waited on server, \
+            "file-system: unmounted: {} round trips, {} bytes shipped, {} bytes fetched, {} ms waited on server, \
          cache hits {} misses {}, {} commits not resent, {} reconnects",
             stats.round_trips.load(Ordering::Relaxed),
             stats.bytes_shipped.load(Ordering::Relaxed),
@@ -431,7 +431,7 @@ impl Ending {
 fn mount_options(read_only: bool, fsname: &str) -> Vec<MountOption> {
     let mut options = vec![
         MountOption::FSName(fsname.to_string()),
-        MountOption::Subtype("byeol".to_string()),
+        MountOption::Subtype("file-system".to_string()),
         MountOption::DefaultPermissions,
         MountOption::NoAtime,
         MountOption::NoSuid,
@@ -465,7 +465,7 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     let mut tls = false;
     let mut token_file = None;
     let mut xattrs = false;
-    let mut fsname = "byeol".to_string();
+    let mut fsname = "file-system".to_string();
     let mut disk = None;
     let mut oidc_token_file = None;
     let mut aws_iam = false;
@@ -566,11 +566,12 @@ fn parse(args: &[String]) -> anyhow::Result<Options> {
     })
 }
 
-/// `byeol revoke-self`: ends the session of the mount token in BYEOL_TOKEN or `--token-file`
-/// on its server, with no admin secret. `args` are the arguments after `revoke-self`.
+/// `file-system revoke-self`: ends the session of the mount token in FILE_SYSTEM_TOKEN or
+/// `--token-file` on its server, with no admin secret. `args` are the arguments after
+/// `revoke-self`.
 pub fn revoke_self_main(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: BYEOL_TOKEN=<token> byeol revoke-self --server <host:port> [--tls [--ca <pem file>]] \
-                         or --token-file <path> instead of BYEOL_TOKEN";
+    const USAGE: &str = "usage: FILE_SYSTEM_TOKEN=<token> file-system revoke-self --server <host:port> [--tls [--ca <pem file>]] \
+                         or --token-file <path> instead of FILE_SYSTEM_TOKEN";
     let (mut ca, mut server, mut tls, mut token_file) = (None, None, false, None);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -586,10 +587,10 @@ pub fn revoke_self_main(args: &[String]) -> anyhow::Result<()> {
             _ => bail!("{USAGE}"),
         }
     }
-    let token = match (std::env::var("BYEOL_TOKEN").ok(), token_file) {
+    let token = match (std::env::var("FILE_SYSTEM_TOKEN").ok(), token_file) {
         (Some(token), None) => TokenSource::Fixed(token),
         (None, Some(path)) => TokenSource::File(path),
-        _ => bail!("set BYEOL_TOKEN or --token-file, one of them\n{USAGE}"),
+        _ => bail!("set FILE_SYSTEM_TOKEN or --token-file, one of them\n{USAGE}"),
     };
     let server = server.context(USAGE)?;
     let sub = revoke_self(&server, tls, ca, token)?.context("the server has no such disk")?;

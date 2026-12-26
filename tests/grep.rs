@@ -3,8 +3,8 @@
 
 mod common;
 
-use byeol::proto::{Kind, ROOT_INO};
 use common::{Harness, create, write};
+use file_system::proto::{Kind, ROOT_INO};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -157,7 +157,7 @@ fn grep_matches_filters_and_context() {
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore)]
 fn grep_stops_at_its_deadline() {
-    let server = Harness::start_with_env(&[], &[("BYEOL_FAULT", "slow-grep")]);
+    let server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "slow-grep")]);
     assert_eq!(server.json("PUT", "/v1/disks/slow?mode=511", None).0, 201);
     put(
         &server,

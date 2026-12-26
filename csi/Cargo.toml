@@ -1,13 +1,13 @@
 [package]
-name = "byeol-csi"
+name = "file-system-csi"
 version = "0.2.0"
 edition = "2024"
 license-file = "../LICENSE.md"
-description = "Kubernetes CSI driver for Byeol disks"
+description = "Kubernetes CSI driver for the Broods file system"
 
 [dependencies]
 anyhow = "1"
-byeol = { path = ".." }
+file-system = { path = ".." }
 libc = "0.2"
 prost = "0.14"
 prost-types = "0.14"

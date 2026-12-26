@@ -1,13 +1,13 @@
-name = "byeol-formal"
-defaultTargets = ["Byeol", "byeol-replay"]
+name = "file-system-formal"
+defaultTargets = ["FileSystem", "file-system-replay"]
 
 [leanOptions]
 autoImplicit = false
 relaxedAutoImplicit = false
 
 [[lean_lib]]
-name = "Byeol"
+name = "FileSystem"
 
 [[lean_exe]]
-name = "byeol-replay"
+name = "file-system-replay"
 root = "ReplayMain"

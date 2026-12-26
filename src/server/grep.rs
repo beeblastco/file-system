@@ -428,7 +428,7 @@ impl Search {
             Ok(None) => {}
             Err(refusal) => {
                 eprintln!(
-                    "byeol: grep could not read {}: {}",
+                    "file-system: grep could not read {}: {}",
                     file.path, refusal.message
                 );
                 progress.skipped.fetch_add(1, Ordering::Relaxed);

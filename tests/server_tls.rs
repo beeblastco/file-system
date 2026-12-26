@@ -1,7 +1,8 @@
-//! `byeol serve` with `--tls-cert` and `--tls-key`: a self-signed certificate made by openssl,
-//! a rustls client that trusts exactly that certificate, mounts and admin API both over TLS.
+//! `file-system serve` with `--tls-cert` and `--tls-key`: a self-signed certificate made by
+//! openssl, a rustls client that trusts exactly that certificate, mounts and admin API both over
+//! TLS.
 
-use byeol::proto::{
+use file_system::proto::{
     Audience, Claims, Greeting, Kind, Lease, Op, ROOT_INO, Request, Response, mint_token,
     read_frame, unix_now, write_frame,
 };
@@ -61,7 +62,7 @@ fn tls_server(
         .unwrap();
     assert!(made.success(), "openssl could not make a certificate");
     let (mounts, admin) = (free_address(), free_address());
-    let server = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let server = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(["serve", "--listen", &mounts, "--admin", &admin])
         .args([
             "--store",
@@ -74,8 +75,8 @@ fn tls_server(
         .arg("--tls-key")
         .arg(&key)
         .args(extra)
-        .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
-        .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+        .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
+        .env("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -151,7 +152,7 @@ fn mount_and_admin_over_tls() {
             identity: None,
             resume_at: None,
             delegated: Vec::new(),
-            mode: byeol::proto::WriteMode::Auto,
+            mode: file_system::proto::WriteMode::Auto,
             rules: Vec::new(),
             run: 0,
         }),
@@ -247,7 +248,7 @@ fn mount_and_admin_over_tls() {
             identity: None,
             resume_at: None,
             delegated: Vec::new(),
-            mode: byeol::proto::WriteMode::Auto,
+            mode: file_system::proto::WriteMode::Auto,
             rules: Vec::new(),
             run: 0,
         }),
@@ -326,10 +327,10 @@ fn system_trust_store_is_used() {
         },
     );
     let revoke = |cert_file: Option<&Path>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_file-system"));
         command
             .args(["revoke-self", "--server", &mounts, "--tls"])
-            .env("BYEOL_TOKEN", &token)
+            .env("FILE_SYSTEM_TOKEN", &token)
             .env_remove("SSL_CERT_DIR")
             .env_remove("SSL_CERT_FILE");
         if let Some(cert_file) = cert_file {

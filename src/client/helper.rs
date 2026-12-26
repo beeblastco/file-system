@@ -1,6 +1,6 @@
-//! `mount.byeol`: the helper mount(8) runs for an fstab line or `mount -t byeol`. It turns the
-//! `-o` options into `byeol mount` flags, starts that mount in the background with its log in
-//! a file, and returns once the disk is mounted, as mount(8) expects of a helper.
+//! `mount.file-system`: the helper mount(8) runs for an fstab line or `mount -t file-system`. It
+//! turns the `-o` options into `file-system mount` flags, starts that mount in the background with
+//! its log in a file, and returns once the disk is mounted, as mount(8) expects of a helper.
 
 use anyhow::{Context, bail};
 use std::ffi::CString;
@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const DEFAULT_CACHE_DIR: &str = "/var/cache/byeol";
+const DEFAULT_CACHE_DIR: &str = "/var/cache/file-system";
 /// How long the helper waits for the mount to come up.
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Options mount(8) and systemd pass that a FUSE mount of byeol has nothing to do with: byeol
-/// mounts are always `nosuid` and `nodev`, and keep atime as relatime does.
+/// Options mount(8) and systemd pass that this FUSE mount has nothing to do with: its mounts are
+/// always `nosuid` and `nodev`, and keep atime as relatime does.
 const PASSED_OVER: &[&str] = &[
     "_netdev",
     "async",
@@ -45,7 +45,7 @@ const PASSED_OVER: &[&str] = &[
     "user",
     "users",
 ];
-const USAGE: &str = "usage: mount.byeol <host:port> <mountpoint> [-sfnv] -o token_file=<path>[,tls][,ca=<pem>][,cache_dir=<dir>]\
+const USAGE: &str = "usage: mount.file-system <host:port> <mountpoint> [-sfnv] -o token_file=<path>[,tls][,ca=<pem>][,cache_dir=<dir>]\
                      [,ro][,exclusive[,force]][,xattrs][,connections=<n>][,read_ahead=<n>][,max_cache_bytes=<n>]\
                      [,max_dirty_bytes=<n>][,no_writeback_cache][,disk=<id>,oidc_token_file=<path>|aws_iam][,log=<path>]";
 
@@ -137,18 +137,18 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         .arg(&cache_dir)
         .args(&mount_args)
         .arg(&mountpoint)
-        .env_remove("BYEOL_TOKEN")
+        .env_remove("FILE_SYSTEM_TOKEN")
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(output)
         .process_group(0);
-    let mut child = command.spawn().context("starting byeol mount")?;
+    let mut child = command.spawn().context("starting file-system mount")?;
     let deadline = Instant::now() + MOUNT_TIMEOUT;
     loop {
         if mounted(&mountpoint, &spec) {
             if flags.contains('v') {
                 eprintln!(
-                    "mount.byeol: {} mounted, pid {}, log {}",
+                    "mount.file-system: {} mounted, pid {}, log {}",
                     mountpoint.display(),
                     child.id(),
                     log.display()
@@ -158,7 +158,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         }
         if let Some(status) = child.try_wait()? {
             bail!(
-                "byeol mount ended ({status}) before {} was mounted:\n{}",
+                "file-system mount ended ({status}) before {} was mounted:\n{}",
                 mountpoint.display(),
                 tail(&log)
             );
@@ -236,8 +236,8 @@ fn escape(mountpoint: &Path) -> String {
         .collect()
 }
 
-/// True once a byeol FUSE mount of `source` sits on `mountpoint`, as /proc/self/mountinfo
-/// says: type `fuse.byeol`, or `fuse` when root mounted it without fusermount3.
+/// True once a file-system FUSE mount of `source` sits on `mountpoint`, as /proc/self/mountinfo
+/// says: type `fuse.file-system`, or `fuse` when root mounted it without fusermount3.
 fn mounted(mountpoint: &Path, source: &str) -> bool {
     let Ok(wanted) = std::fs::canonicalize(mountpoint) else {
         return false;
@@ -255,7 +255,7 @@ fn mounted(mountpoint: &Path, source: &str) -> bool {
         let (kind, from) = (fields.next(), fields.next());
 
         before.split(' ').nth(4) == Some(wanted.as_str())
-            && matches!(kind, Some("fuse.byeol" | "fuse"))
+            && matches!(kind, Some("fuse.file-system" | "fuse"))
             && from == Some(source.as_str())
     })
 }

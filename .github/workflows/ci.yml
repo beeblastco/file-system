@@ -41,8 +41,9 @@ jobs:
       # FUSE tests skip themselves when /dev/fuse is missing.
       - run: sudo apt-get update && sudo apt-get install -y fuse3 strace
       - run: cargo test --release --features faults
-      # `byeol session --all` takes every mount of the user on the machine, so its tests run alone.
-      - run: BYEOL_TEST_ALONE=1 cargo test --release --features faults --test session -- --test-threads 1 clear_leaves all_
+      # `file-system session --all` takes every mount of the user on the machine, so its tests run
+      # alone.
+      - run: FILE_SYSTEM_TEST_ALONE=1 cargo test --release --features faults --test session -- --test-threads 1 clear_leaves all_
 
   # POSIX and application conformance on a real FUSE mount: docs/posix.md has the latest list.
   posix:
@@ -79,8 +80,8 @@ jobs:
           toolchain: 1.101.0
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy -p byeol-csi --all-targets -- -D warnings -A clippy::redundant_field_names
-      - run: cargo test -p byeol-csi
+      - run: cargo clippy -p file-system-csi --all-targets -- -D warnings -A clippy::redundant_field_names
+      - run: cargo test -p file-system-csi
       - name: Install helm and kind
         run: |
           curl -fsSLO https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
@@ -89,7 +90,7 @@ jobs:
           curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c
           sudo install helm kind /usr/local/bin/
-      - run: helm lint --strict deploy/helm/byeol --set server.store=s3://bucket/prefix --set server.tls.secretName=byeol-tls
+      - run: helm lint --strict deploy/helm/file-system --set server.store=s3://bucket/prefix --set server.tls.secretName=file-system-tls
       - run: deploy/helm/test-kind.sh
 
   formal:

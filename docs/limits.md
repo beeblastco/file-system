@@ -1,12 +1,12 @@
 # Limits and performance
 
-What one Byeol server and one disk can hold, and how fast it is, next to the numbers Archil publishes. Every number here comes from a script in this repository, and the ones Byeol loses are kept.
+What one server of the Broods file system and one disk can hold, and how fast it is, next to the numbers Archil publishes. Every number here comes from a script in this repository, and the ones the file system loses are kept.
 
-Measured 2026-12-13 on Byeol `0.1.0` at commit `97027e1`, on one 4-core, 15 GiB Linux 7.0 machine that other build jobs shared (load average 14 to 26). Server, mounts and benchmark ran on that one host, over loopback, with a `file://` store. Archil measured on a c7gn.2xlarge in us-east-1, across the network, on 2026-10-27, client 0.9.2. So this is not a like-for-like comparison: we have no network round trip and a busy, smaller machine.
+Measured 2026-12-13 on version `0.1.0` at commit `97027e1`, on one 4-core, 15 GiB Linux 7.0 machine that other build jobs shared (load average 14 to 26). Server, mounts and benchmark ran on that one host, over loopback, with a `file://` store. Archil measured on a c7gn.2xlarge in us-east-1, across the network, on 2026-10-27, client 0.9.2. So this is not a like-for-like comparison: we have no network round trip and a busy, smaller machine.
 
 ## Limits
 
-| What                               | Byeol                                                                                                                    | Archil                                     | Where Byeol's comes from                                                  |
+| What                               | File system                                                                                                                    | Archil                                     | Where our number comes from                                                  |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------- |
 | Disk id                            | 1 to 64 of `a-z`, `0-9`, `-`                                                                                             | up to 100 of letters, digits, `-`, `_`     | `src/server/mod.rs` `MAX_ID_BYTES`                                        |
 | File name                          | 255 bytes                                                                                                                | not stated                                 | `src/server/table.rs` `MAX_NAME_BYTES`                                    |
@@ -39,21 +39,21 @@ Measured 2026-12-13 on Byeol `0.1.0` at commit `97027e1`, on one 4-core, 15 GiB 
 
 Median of three runs of `cargo test --release --test bench -- --ignored --nocapture --test-threads 1`, each p50 and p95 over 50 samples (500 for the two write rows). Every run is in [`bench/results/2026-12-13-bench.txt`](../bench/results/2026-12-13-bench.txt). Archil's are p50 / p95 from its latency benchmark.
 
-| Operation                                                  | Byeol p50 / p95 | Archil p50 / p95                  | Byeol bench line                         |
-| ---------------------------------------------------------- | --------------- | --------------------------------- | ---------------------------------------- |
-| Create a disk (admin API)                                  | 14.2 / 24.6 ms  | 9.3 / 11 ms                       | `disk create`                            |
-| Delete a disk (to the trash)                               | 1.3 / 6.1 ms    | 8.1 / 10 ms                       | `disk delete`                            |
-| New disk to first durable 4 KiB write                      | 19.9 / 40.1 ms  | 340 ms                            | `new disk to first durable 4 KiB write`  |
-| Mount, wall time with process start                        | 49.2 / 81.6 ms  | 50 / 58 ms                        | `mount, wall time`                       |
-| Mount, as the client logs it                               | 42 / 71 ms      | 41 / 49 ms                        | `mount, as the client logs it`           |
-| Checkpoint (snapshot) of a small disk                      | 4.9 / 7.8 ms    | 13 / 19 ms (CLI)                  | `checkpoint (snapshot)`                  |
-| Branch from a checkpoint                                   | 11.7 / 22.7 ms  | 33 / 36 ms (CLI)                  | `branch from a checkpoint`               |
-| 4 KiB O_SYNC random write, one at a time, through FUSE     | 4.9 / 13.4 ms   | 2.0 / 8.2 ms                      | `4 KiB O_SYNC random write`              |
-| 4 KiB durable commit over the wire, no FUSE                | 4.0 / 9.6 ms    |                                   | `4 KiB durable commit over the wire`     |
-| Create + write 4 KiB + fsync + close                       | 5.7 / 20.3 ms   | 4.2 ms p50                        | `create + write 4 KiB + fsync + close`   |
-| 4 KiB read that misses the mount cache (one 128 KiB fetch) | 0.89 / 6.9 ms   | 0.50 / 0.75 ms (`--read-ahead 0`) | `4 KiB read that misses the mount cache` |
-| Open + 4 KiB read of a small file on a fresh mount         | 0.05 / 1.4 ms   | 0.54 ms p50 warm small-file read  | `open + 4 KiB read of a small file`      |
-| Second mount sees and reads a file the first just fsynced  | 20.9 / 31.1 ms  | 1.2 ms (open and read only)       | `second mount opens and reads`           |
+| Operation                                                  | File system p50 / p95 | Archil p50 / p95                  | Our bench line                           |
+| ---------------------------------------------------------- | --------------------- | --------------------------------- | ---------------------------------------- |
+| Create a disk (admin API)                                  | 14.2 / 24.6 ms        | 9.3 / 11 ms                       | `disk create`                            |
+| Delete a disk (to the trash)                               | 1.3 / 6.1 ms          | 8.1 / 10 ms                       | `disk delete`                            |
+| New disk to first durable 4 KiB write                      | 19.9 / 40.1 ms        | 340 ms                            | `new disk to first durable 4 KiB write`  |
+| Mount, wall time with process start                        | 49.2 / 81.6 ms        | 50 / 58 ms                        | `mount, wall time`                       |
+| Mount, as the client logs it                               | 42 / 71 ms            | 41 / 49 ms                        | `mount, as the client logs it`           |
+| Checkpoint (snapshot) of a small disk                      | 4.9 / 7.8 ms          | 13 / 19 ms (CLI)                  | `checkpoint (snapshot)`                  |
+| Branch from a checkpoint                                   | 11.7 / 22.7 ms        | 33 / 36 ms (CLI)                  | `branch from a checkpoint`               |
+| 4 KiB O_SYNC random write, one at a time, through FUSE     | 4.9 / 13.4 ms         | 2.0 / 8.2 ms                      | `4 KiB O_SYNC random write`              |
+| 4 KiB durable commit over the wire, no FUSE                | 4.0 / 9.6 ms          |                                   | `4 KiB durable commit over the wire`     |
+| Create + write 4 KiB + fsync + close                       | 5.7 / 20.3 ms         | 4.2 ms p50                        | `create + write 4 KiB + fsync + close`   |
+| 4 KiB read that misses the mount cache (one 128 KiB fetch) | 0.89 / 6.9 ms         | 0.50 / 0.75 ms (`--read-ahead 0`) | `4 KiB read that misses the mount cache` |
+| Open + 4 KiB read of a small file on a fresh mount         | 0.05 / 1.4 ms         | 0.54 ms p50 warm small-file read  | `open + 4 KiB read of a small file`      |
+| Second mount sees and reads a file the first just fsynced  | 20.9 / 31.1 ms        | 1.2 ms (open and read only)       | `second mount opens and reads`           |
 
 `durable_commit_by_ack` (200 commits each, 2026-12-13, this host) times the 4 KiB durable commit on a disk of each ack mode. With `ack: store` a durable commit is answered once its segment is in the store and the server read the owner record after the put: one PUT and one GET.
 
@@ -67,25 +67,25 @@ The PUT alone (owner read left out in a throwaway build) was 45.3 / 61.5 ms agai
 What these show:
 
 - The write path is slower than Archil's here: 4 KiB O_SYNC and create+fsync. One earlier single run on a quieter machine gave 0.96 ms for the O_SYNC write, 1.0 ms for create+fsync, 12 ms for mount and 0.38 ms for the cache miss, so the machine load weighs heavily. Run the bench on a dedicated host before reading more into it.
-- A small file on a fresh mount reads in 0.05 ms because the first read in a directory brings the small files that follow it. Archil's 0.50 ms miss is with read-ahead off; Byeol has no switch to turn its prefetch off, so its miss row reads from 5 MiB files, where a miss fetches one 128 KiB chunk.
+- A small file on a fresh mount reads in 0.05 ms because the first read in a directory brings the small files that follow it. Archil's 0.50 ms miss is with read-ahead off; the file system has no switch to turn its prefetch off, so its miss row reads from 5 MiB files, where a miss fetches one 128 KiB chunk.
 - A second mount sees a new file after about 20 ms while another mount keeps committing: a mount waits `CATCH_UP_GAP` (20 ms, `src/client/shared.rs`) between pulls so a busy writer elsewhere does not make it pull on every commit. Archil's 1.2 ms is open and read only, not the wait to see the file.
 
 ## Throughput
 
-| Workload                                                         | Byeol                                                               | Archil                                                      |
+| Workload                                                         | File system                                                         | Archil                                                      |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------- |
 | 1 GiB sequential write + fsync through FUSE                      | 70 MB/s                                                             | 194 MB/s (vs EFS benchmark), 620 MB/s highest seen per disk |
 | 1 GiB sequential read on a fresh mount                           | 63 MB/s                                                             | 902 MB/s (vs Mountpoint), 1,197 MB/s cold (vs EFS)          |
 | 1 GiB written over the wire in 4 MiB and 32 MiB commits          | 147 and 153 MiB/s, then 0.2 s until in the store                    |                                                             |
 | 5 MB cold read after losing the data dir, from a `file://` store | 160 MB/s replaying a segment, 58 MB/s behind a checkpoint (one run) |                                                             |
 
-Byeol loses here by a wide margin. All reads and writes of a disk go through one server, and the mount reads ahead only 4 chunks. Work items BS-02 (server prefetch), BC-02 (read-ahead knob) and BC-03 (parallel connections) are where this gets better.
+The file system loses here by a wide margin. All reads and writes of a disk go through one server, and the mount reads ahead only 4 chunks. Work items BS-02 (server prefetch), BC-02 (read-ahead knob) and BC-03 (parallel connections) are where this gets better.
 
 ## Large trees
 
 One run of `snapshot_and_branch_with_fifty_thousand_files`:
 
-| Operation                              | Byeol                                                           |
+| Operation                              | File system                                                           |
 | -------------------------------------- | --------------------------------------------------------------- |
 | Write 50,000 small files in 50 commits | 0.34 s                                                          |
 | Snapshot of the 50,000-file disk       | 4.4 ms p50; one of the 9 took 4.9 s, not looked into |
@@ -97,7 +97,7 @@ One run of `snapshot_and_branch_with_fifty_thousand_files`:
 
 `many_clients` connects 5,000 read-only protocol clients to one disk, each with its mount connection and its notification connection (10,000 connections), with `--max-connections` and `--max-disk-connections` raised. A writer commits 20 times; each client pulls when told and the time from the commit to its pull answered is one sample (100,000 samples).
 
-|                                   | Byeol, median of 3 runs            | Archil        |
+|                                   | File system, median of 3 runs            | Archil        |
 | --------------------------------- | ---------------------------------- | ------------- |
 | Clients connected                 | 5,000 in 7 s (sequential connects) | up to 5,000   |
 | Commit to visible on every client | p50 577 ms, p99 2.3 s              | not published |
@@ -107,11 +107,11 @@ The 5,000 client threads ran on the same 4 cores as the server, so this is an up
 
 ## Application workloads
 
-`bench/workloads.sh` runs each workload three times on a Byeol mount and in a directory on the local disk of the same host, and writes a dated TSV with every run and the median. `npm ci` runs with a warm npm cache and `git clone` from a local mirror, so both time the file system, not the network. Times are until the command returns, not until the data is in the store.
+`bench/workloads.sh` runs each workload three times on a mount of the file system and in a directory on the local disk of the same host, and writes a dated TSV with every run and the median. `npm ci` runs with a warm npm cache and `git clone` from a local mirror, so both time the file system, not the network. Times are until the command returns, not until the data is in the store.
 
 Median of 3 runs. Archil's are medians of 3 from its Amazon EFS comparison (react repository, `create-next-app`).
 
-| Workload | Byeol mount | Local disk, same host | Archil | Amazon EFS (Archil's run) |
+| Workload | File system mount | Local disk, same host | Archil | Amazon EFS (Archil's run) |
 | - | - | - | - | - |
 | `git clone` of react from a local mirror | 25.3 s | 13.0 s | 9.8 s | 81.5 s |
 | `git status` in it | 1.07 s | 0.78 s | 0.55 s | 2.6 s |
@@ -126,7 +126,7 @@ Median of 3 runs. Archil's are medians of 3 from its Amazon EFS comparison (reac
 
 Every run of this table is in [`bench/results/2026-12-13.tsv`](../bench/results/2026-12-13.tsv). What these show:
 
-- Byeol loses badly on SQLite with `synchronous=full`: each transaction waits for several fsyncs, and each fsync is a durable commit to the server (about 5 ms on this busy machine).
+- The file system loses badly on SQLite with `synchronous=full`: each transaction waits for several fsyncs, and each fsync is a durable commit to the server (about 5 ms on this busy machine).
 - Neither side is timed until durable. A mount keeps written data back (up to `--max-dirty-bytes`, 1 GiB) and commits it in the background, so its `npm ci` time does not include every commit. Why it came out faster than the local disk was not looked into.
 - The read and write rows are where one server per disk shows most.
 
@@ -134,14 +134,14 @@ Every run of this table is in [`bench/results/2026-12-13.tsv`](../bench/results/
 
 ```sh
 cargo test --release --test bench -- --ignored --nocapture --test-threads 1
-BYEOL_TEST_STORE=s3://bucket/prefix cargo test --release --test bench -- --ignored --nocapture --test-threads 1  # against a real store
+FILE_SYSTEM_TEST_STORE=s3://bucket/prefix cargo test --release --test bench -- --ignored --nocapture --test-threads 1  # against a real store
 cargo build --release && bench/workloads.sh bench/results/$(date +%F).tsv
 ```
 
-The FUSE benches skip themselves without `/dev/fuse`. `bench/workloads.sh` needs git, node and npm, python3, rsync and bc, and network once to fill `BENCH_CACHE` (default `~/.cache/byeol-bench`).
+The FUSE benches skip themselves without `/dev/fuse`. `bench/workloads.sh` needs git, node and npm, python3, rsync and bc, and network once to fill `BENCH_CACHE` (default `~/.cache/file-system-bench`).
 
 ## Not measured yet
 
-- Byeol against Amazon EFS, S3 Files, JuiceFS or Mountpoint: none of them was set up.
+- The file system against Amazon EFS, S3 Files, JuiceFS or Mountpoint: none of them was set up.
 - Across a network, and against an S3 store: every number above is one host and `file://`.
 - fio random read and write IOPS: fio was not installed. `bench/workloads.sh` runs it when it is.

@@ -1,7 +1,7 @@
 name: Images
 
-# The server image (ghcr.io/beeblastco/byeol) and the CSI driver image
-# (ghcr.io/beeblastco/byeol-csi) for linux/amd64 and linux/arm64, each arch built on its own
+# The server image (ghcr.io/beeblastco/file-system) and the CSI driver image
+# (ghcr.io/beeblastco/file-system-csi) for linux/amd64 and linux/arm64, each arch built on its own
 # runner. A manual run only builds; a v* tag pushes, as one multi-arch tag per image with build
 # provenance and an SBOM in the image, and a GitHub provenance attestation of the index.
 on:
@@ -22,8 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         image:
-          - { name: byeol, dockerfile: Dockerfile }
-          - { name: byeol-csi, dockerfile: csi/Dockerfile }
+          - { name: file-system, dockerfile: Dockerfile }
+          - { name: file-system-csi, dockerfile: csi/Dockerfile }
         platform:
           - { name: linux/amd64, runner: ubuntu-24.04, slug: amd64 }
           - { name: linux/arm64, runner: ubuntu-24.04-arm, slug: arm64 }
@@ -75,7 +75,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        image: [byeol, byeol-csi]
+        image: [file-system, file-system-csi]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

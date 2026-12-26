@@ -6,9 +6,9 @@
 //! the server where the mount stood at some moment. A call fails only where there is a reason for it.
 //!
 //! A run of the suite takes `SEQUENCES` fixed seeds. For a long one, about 100 a minute on 4 cores:
-//! `BYEOL_FIRST=1000 BYEOL_SEQUENCES=2000 BYEOL_WORKERS=20 cargo test --release --features faults
-//! --test random_ops -- --nocapture`. `BYEOL_SEED=<seed>` runs one again, and with `BYEOL_HOLD` set a
-//! sequence whose mount hangs stays as it is, to be looked at.
+//! `FILE_SYSTEM_FIRST=1000 FILE_SYSTEM_SEQUENCES=2000 FILE_SYSTEM_WORKERS=20 cargo test --release
+//! --features faults --test random_ops -- --nocapture`. `FILE_SYSTEM_SEED=<seed>` runs one again,
+//! and with `FILE_SYSTEM_HOLD` set a sequence whose mount hangs stays as it is, to be looked at.
 //! Needs /dev/fuse, curl, and fusermount3 when not run as root.
 
 mod support;
@@ -274,7 +274,7 @@ impl<'a> Bay<'a> {
     fn new(server: &'a Server, number: usize, writeback: bool) -> Bay<'a> {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("mnt")).unwrap();
-        let state = dir.path().join(".mnt.byeol");
+        let state = dir.path().join(".mnt.file-system");
         fs::create_dir(&state).unwrap();
         fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 
@@ -345,20 +345,20 @@ impl<'a> Bay<'a> {
             .append(true)
             .open(self.dir.path().join("log"))
             .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_file-system"));
         command.args(["mount", "--server", &self.proxy.address, "--cache-dir"]);
         command.arg(self.dir.path().join("cache"));
         command
             .arg("--state-dir")
-            .arg(self.dir.path().join(".mnt.byeol"));
+            .arg(self.dir.path().join(".mnt.file-system"));
         if !self.writeback {
             command.arg("--no-writeback-cache");
         }
-        let far = byeol::proto::unix_now() + 3600;
+        let far = file_system::proto::unix_now() + 3600;
         command.arg(self.dir.path().join("mnt"));
-        command.env("BYEOL_TOKEN", self.server.token_for(&self.base, far));
+        command.env("FILE_SYSTEM_TOKEN", self.server.token_for(&self.base, far));
         if self.slow {
-            command.env("BYEOL_FAULT", "slow-mend");
+            command.env("FILE_SYSTEM_FAULT", "slow-mend");
         }
         self.child = Some(command.stderr(log).spawn().unwrap());
         let mounted = self.dir.path().join("mnt");
@@ -399,7 +399,7 @@ impl<'a> Bay<'a> {
 
     /// The losses told so far that nobody read, with when each was told.
     fn notices(&self) -> Vec<(u64, String)> {
-        let folder = self.dir.path().join(".mnt.byeol");
+        let folder = self.dir.path().join(".mnt.file-system");
         let mut told: Vec<(u64, String)> = fs::read_dir(folder)
             .unwrap()
             .flatten()
@@ -432,7 +432,7 @@ impl<'a> Bay<'a> {
             answered = answer.recv_timeout(AWAY);
         }
         let answered = answered.unwrap_or_else(|_| {
-            if std::env::var_os("BYEOL_HOLD").is_some() {
+            if std::env::var_os("FILE_SYSTEM_HOLD").is_some() {
                 println!(
                     "HELD {}: {what} hangs\n{}",
                     std::process::id(),
@@ -476,7 +476,8 @@ impl<'a> Bay<'a> {
         answered
     }
 
-    /// True when what happened to this mount so far is a reason for this errno, None of a `byeol` command.
+    /// True when what happened to this mount so far is a reason for this errno, None of a
+    /// `file-system` command.
     fn explains(&self, what: &str, code: Option<i32>) -> bool {
         let told = self.notices();
         match code {
@@ -870,7 +871,7 @@ impl<'a> Bay<'a> {
                 }
             }
             22 | 23 => {
-                // `byeol replace`, whose answer may never come.
+                // `file-system replace`, whose answer may never come.
                 if name == "tmp" {
                     return;
                 }
@@ -908,7 +909,7 @@ impl<'a> Bay<'a> {
                     let proxy = self.proxy.clone();
                     let what = format!("replace {name} {len}, cut after {cut:?}");
                     let done = self.call(what, move || {
-                        let version = byeol(&["file-version"], &[&at])?;
+                        let version = file_system(&["file-version"], &[&at])?;
                         let cutter = std::thread::spawn(move || {
                             if let Some(after) = cut {
                                 std::thread::sleep(Duration::from_millis(after));
@@ -916,7 +917,7 @@ impl<'a> Bay<'a> {
                             }
                         });
                         let version = ["replace", "--if-version", version.trim()];
-                        let done = byeol(&version, &[&tmp, &at]);
+                        let done = file_system(&version, &[&tmp, &at]);
                         cutter.join().unwrap();
 
                         done
@@ -1087,7 +1088,7 @@ impl<'a> Bay<'a> {
         let (tmp, at) = (self.at("tmp"), self.at(name));
         let seen = self.call(format!("version of {name}"), {
             let at = at.clone();
-            move || byeol(&["file-version"], &[&at])
+            move || file_system(&["file-version"], &[&at])
         });
         let path = self.path(name);
         if let Ok(seen) = seen
@@ -1095,7 +1096,7 @@ impl<'a> Bay<'a> {
         {
             self.trouble = true;
             let late = self.call(format!("replace {name} too late"), move || {
-                byeol(&["replace", "--if-version", seen.trim()], &[&tmp, &at])
+                file_system(&["replace", "--if-version", seen.trim()], &[&tmp, &at])
             });
             if late.is_ok() || ask(self.server, "/file", &path).as_deref() != Some(OTHER) {
                 self.wrong
@@ -1237,7 +1238,7 @@ impl<'a> Bay<'a> {
         self.heard = None;
         let log = fs::metadata(self.dir.path().join("log"));
         self.said = log.map_or(0, |log| log.len() as usize);
-        let folder = self.dir.path().join(".mnt.byeol");
+        let folder = self.dir.path().join(".mnt.file-system");
         for (id, _) in self.notices() {
             fs::remove_file(folder.join(format!("lost-{id}"))).unwrap();
         }
@@ -1248,7 +1249,7 @@ impl<'a> Bay<'a> {
     fn hears_of_the_limit(&self) {
         let deadline = Instant::now() + HANGS;
         loop {
-            let output = Command::new(env!("CARGO_BIN_EXE_byeol"))
+            let output = Command::new(env!("CARGO_BIN_EXE_file-system"))
                 .arg("status")
                 .arg(self.dir.path().join("mnt"))
                 .output()
@@ -1273,7 +1274,7 @@ impl<'a> Bay<'a> {
             .map(|(name, (.., bytes))| (name.clone(), bytes.clone()))
             .collect();
         let told = self.notices();
-        let mark = fs::read(self.dir.path().join(".mnt.byeol/mark")).unwrap_or_default();
+        let mark = fs::read(self.dir.path().join(".mnt.file-system/mark")).unwrap_or_default();
         let anything = killed && mark == b"1";
         // Losses that were counted and not named.
         let mut more: usize = (told.iter().flat_map(|(_, text)| text.lines()))
@@ -1623,9 +1624,9 @@ fn listed(server: &Server, path: &str, kind: &str) -> Vec<Value> {
     entries
 }
 
-/// Runs `byeol` as a program does and returns what it printed.
-fn byeol(args: &[&str], files: &[&Path]) -> std::io::Result<String> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+/// Runs `file-system` as a program does and returns what it printed.
+fn file_system(args: &[&str], files: &[&Path]) -> std::io::Result<String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_file-system"));
     let output = command.args(args).args(files).output()?;
     match output.status.success() {
         true => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
@@ -1718,14 +1719,14 @@ impl Visitor {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().join("mnt");
         fs::create_dir(&at).unwrap();
-        let far = byeol::proto::unix_now() + 3600;
+        let far = file_system::proto::unix_now() + 3600;
         let child = Command::new("sh")
             .args(["-c", "read -r go && exec \"$0\" \"$@\""])
-            .arg(env!("CARGO_BIN_EXE_byeol"))
+            .arg(env!("CARGO_BIN_EXE_file-system"))
             .args(["mount", "--server", &server.mounts, "--cache-dir"])
             .arg(dir.path().join("cache"))
             .arg(&at)
-            .env("BYEOL_TOKEN", server.token_for("visitor", far))
+            .env("FILE_SYSTEM_TOKEN", server.token_for("visitor", far))
             .stdin(Stdio::piped())
             .stderr(File::create(dir.path().join("log")).unwrap())
             .spawn()
@@ -1741,7 +1742,7 @@ impl Visitor {
         let said = || fs::read_to_string(self.dir.path().join("log")).unwrap();
         self.child.stdin.take().unwrap().write_all(b"go\n").unwrap();
         let deadline = Instant::now() + HANGS;
-        while !said().contains("byeol: mounted") {
+        while !said().contains("file-system: mounted") {
             assert!(Instant::now() < deadline, "no visit\n{}", said());
             std::thread::sleep(Duration::from_millis(3));
         }
@@ -2171,7 +2172,7 @@ fn run(seeds: Vec<u64>) {
     let failed = Mutex::new(Vec::new());
     let counts = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..number("BYEOL_WORKERS").unwrap_or(WORKERS) {
+        for _ in 0..number("FILE_SYSTEM_WORKERS").unwrap_or(WORKERS) {
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::SeqCst) as usize;
@@ -2248,11 +2249,11 @@ fn run(seeds: Vec<u64>) {
 
 #[test]
 fn whatever_was_answered_is_saved_or_named() {
-    if let Some(seed) = number("BYEOL_SEED") {
+    if let Some(seed) = number("FILE_SYSTEM_SEED") {
         return run(vec![seed]);
     }
-    let first = number("BYEOL_FIRST").unwrap_or(1);
-    let count = number("BYEOL_SEQUENCES").unwrap_or(SEQUENCES);
+    let first = number("FILE_SYSTEM_FIRST").unwrap_or(1);
+    let count = number("FILE_SYSTEM_SEQUENCES").unwrap_or(SEQUENCES);
     let known = KNOWN.into_iter().chain(KNOWN_SINCE);
     run(known.chain(first..first + count).collect());
 }

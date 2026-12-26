@@ -1,24 +1,24 @@
-# A Lean 4 specification of Byeol
+# A Lean 4 specification of the file system
 
-A model of the Byeol server in Lean 4, with proofs, a replay that ties it to the real binary, and controls that show both can fail. Lean core only, no Mathlib. Toolchain `leanprover/lean4:v4.34.0`.
+A model of the Broods file server in Lean 4, with proofs, a replay that ties it to the real binary, and controls that show both can fail. Lean core only, no Mathlib. Toolchain `leanprover/lean4:v4.34.0`.
 
 ## How it fits together
 
 - Lean proves properties of the model. `Audit.lean` checks that every theorem rests only on Lean's three standard axioms: no `sorry`, no `native_decide`, nothing `partial` or `unsafe`.
-- The replay ties the model to the code. `tests/formal_replay.rs` drives the real `byeol serve` through its admin API and wire protocol and records every step; `ReplayMain.lean` runs the model over the same steps and compares. It is a test, not a proof.
-- Controls test the tests. `Byeol/Controls.lean` proves broken variants fail the theorems (kernel-checked). The replay runs broken model variants (`--fault`) and damaged recordings, and must disagree with each.
+- The replay ties the model to the code. `tests/formal_replay.rs` drives the real `file-system serve` through its admin API and wire protocol and records every step; `ReplayMain.lean` runs the model over the same steps and compares. It is a test, not a proof.
+- Controls test the tests. `FileSystem/Controls.lean` proves broken variants fail the theorems (kernel-checked). The replay runs broken model variants (`--fault`) and damaged recordings, and must disagree with each.
 - `FINDINGS.md` lists the bugs this found and where each was fixed.
 
 ## How to run
 
 From `formal/`, with `~/.elan/bin` on `PATH`:
 
-| Command                                                        | Does                                                                                                                                |
-| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `scripts/replay.sh`                                            | Records the binary, builds and audits, replays, runs the injected faults and the damaged recordings. Exits non-zero on any problem. |
-| `lake build`                                                   | Builds the model, the proofs and the replay executable.                                                                             |
-| `lake env lean Audit.lean`                                     | The audit, then every front statement as the kernel holds it (`STATEMENTS.txt`).                                                    |
-| `lake exe byeol-replay [--fault <name>] replay/traces/*.jsonl` | Replays recordings.                                                                                                                 |
+| Command                                                              | Does                                                                                                                                |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `scripts/replay.sh`                                                  | Records the binary, builds and audits, replays, runs the injected faults and the damaged recordings. Exits non-zero on any problem. |
+| `lake build`                                                         | Builds the model, the proofs and the replay executable.                                                                             |
+| `lake env lean Audit.lean`                                           | The audit, then every front statement as the kernel holds it (`STATEMENTS.txt`).                                                    |
+| `lake exe file-system-replay [--fault <name>] replay/traces/*.jsonl` | Replays recordings.                                                                                                                 |
 
 From the repository root: `cargo test --test findings` runs one test per finding; `cargo test --test formal_replay evidence -- --ignored --nocapture` shows with strace that a restarted server syncs the log it replays (F1).
 
@@ -31,12 +31,12 @@ From the repository root: `cargo test --test findings` runs one test per finding
 | `Wal`                               | `disk.rs`                | The log, its synced prefix, the store's prefix, acknowledged durable commits; process crash and power loss as inputs; recovery. The commit clock across restarts.                   |
 | `Prealloc`                          | `disk.rs`, `segment.rs`  | The local log file over a tail zeroed ahead of its records, a power loss that keeps synced cells and tears or keeps later ones, and recovery up to the first record that fails its check. |
 | `Lease`, `LeaseProofs`, `LeaseTree` | `lease.rs`, `disk.rs`    | Whole lease, shared writers, delegations, recall with a deadline, shipping extension, a writer that owes a flush for too long, the nest check on resume, flushes for snapshots. An operator's eviction (`evict`).                                              |
-| `Replace`                           | `conn.rs`                | `Request::Replace`, what `byeol replace` sends: a rename that goes ahead only while the entry it replaces has the inode and ctime the editor saw. |
+| `Replace`                           | `conn.rs`                | `Request::Replace`, what `file-system replace` sends: a rename that goes ahead only while the entry it replaces has the inode and ctime the editor saw. |
 | `Hold`                              | `lease.rs`, `client/shared.rs` | A conditional edit beside mounts that hold back lines they answered: every other mount sends and holds its writes back, answers, and only then the commit checks the version; mounts that join, leave and come back meanwhile. |
 | `Numbers`                           | `disk.rs`                | Inode numbers over every time a server opens the disk: the mark kept above all numbers given out, recovery from any prefix of the log, and what a mount that missed any number of runs is told was lost. |
 | `Turns`                             | `mod.rs`, `admin.rs`     | The lock per disk id of the calls that make, change or delete disks: who waits for whom. |
 | `Birth`                             | `disk.rs`, `conn.rs` | A disk's identity: ids are used again, a mount that comes back to another disk of its id is refused. Proved only: `tests/identity.rs` ties it to the binary, not the replay. |
-| `Session`                           | `client/session.rs`, `client/record.rs`, `client/shared.rs` | What `byeol session` says: the mark, the notice, a mount that dies, loses its place or ends when asked. Proved only: `tests/session.rs` ties it to the binary, not the replay. |
+| `Session`                           | `client/session.rs`, `client/record.rs`, `client/shared.rs` | What `file-system session` says: the mark, the notice, a mount that dies, loses its place or ends when asked. Proved only: `tests/session.rs` ties it to the binary, not the replay. |
 | `Full`                              | `client/shared.rs`, `client/table.rs`, `server/each.rs` | What becomes of changes a full disk refuses: each is taken alone, by the inodes its names led to, or named; no file that misses bytes takes a place, no change hits a file it was not made on, and no file loses its last name before the one that has to hold what it held is there and whole. Proved only: `tests/refused.rs` and `tests/random_ops.rs` tie it to the binary, not the replay. |
 | `Hide`                              | `plain.rs`, `lease.rs` | A rule that hides a folder in use, with a kill at any step: a disk that has the rule shows nothing of it, and what was written meanwhile is in the bucket or named. Proved only: `tests/plain.rs`. |
 | `Refused`                           | `client/link.rs` | A server that says no beside one that is away: which fails what waits, that only a later answer makes a no stand, and what is kept. Proved only: `tests/refused.rs`. |
@@ -64,7 +64,7 @@ From the repository root: `cargo test --test findings` runs one test per finding
 
 ## What is proved
 
-The claims are in `Byeol/Theorems.lean`, one docstring each; `STATEMENTS.txt` has them as the kernel holds them. In short:
+The claims are in `FileSystem/Theorems.lean`, one docstring each; `STATEMENTS.txt` has them as the kernel holds them. In short:
 
 - An fsync the server acknowledged survives any crash, and recovery yields a state reachable without the crash.
 - Recovery of a log written over a zeroed tail yields the synced records and maybe more of what was written, in order: never a record not written in that file, never a hole. Right after a sync of everything, exactly what was written.

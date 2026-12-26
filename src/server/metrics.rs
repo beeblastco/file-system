@@ -67,73 +67,73 @@ pub fn render(server: &ServerSample, disks: &[DiskSample]) -> String {
     let mut out = String::new();
     gauge(
         &mut out,
-        "byeol_connections",
+        "file_system_connections",
         "Mount connections open now.",
         server.connections,
     );
     gauge(
         &mut out,
-        "byeol_open_disks",
+        "file_system_open_disks",
         "Disks open in this server.",
         server.open_disks,
     );
     gauge(
         &mut out,
-        "byeol_receiving_bytes",
+        "file_system_receiving_bytes",
         "Bytes of --max-receive-bytes that large requests have now.",
         server.receiving_bytes,
     );
     gauge(
         &mut out,
-        "byeol_sending_bytes",
+        "file_system_sending_bytes",
         "Bytes of --max-send-bytes that large answers have now.",
         server.sending_bytes,
     );
     gauge(
         &mut out,
-        "byeol_data_dir_free_bytes",
+        "file_system_data_dir_free_bytes",
         "Free space in the data dir.",
         server.data_dir_free_bytes,
     );
     let per_disk: [Series; 7] = [
         (
-            "byeol_disk_bytes",
+            "file_system_disk_bytes",
             "gauge",
             "Bytes of file data the disk holds.",
             |d| Some(d.bytes),
         ),
         (
-            "byeol_disk_inodes",
+            "file_system_disk_inodes",
             "gauge",
             "Inodes the disk holds.",
             |d| Some(d.inodes),
         ),
         (
-            "byeol_disk_writers",
+            "file_system_disk_writers",
             "gauge",
             "Writable mounts of the disk.",
             |d| Some(d.writers),
         ),
         (
-            "byeol_disk_connections",
+            "file_system_disk_connections",
             "gauge",
             "Mount connections to the disk.",
             |d| Some(d.connections),
         ),
         (
-            "byeol_disk_commits_total",
+            "file_system_disk_commits_total",
             "counter",
             "Log records appended since the disk opened.",
             |d| Some(d.counters.commits.load(Ordering::Relaxed)),
         ),
         (
-            "byeol_disk_upload_backlog_records",
+            "file_system_disk_upload_backlog_records",
             "gauge",
             "Log records not in the store yet.",
             |d| Some(d.upload_backlog_records),
         ),
         (
-            "byeol_disk_plain_backlog_bytes",
+            "file_system_disk_plain_backlog_bytes",
             "gauge",
             "Bytes a plain disk's bucket does not have yet.",
             |d| d.plain_backlog_bytes,
@@ -147,7 +147,7 @@ pub fn render(server: &ServerSample, disks: &[DiskSample]) -> String {
             }
         }
     }
-    let name = "byeol_disk_fsync_seconds";
+    let name = "file_system_disk_fsync_seconds";
     let _ = writeln!(
         out,
         "# HELP {name} Latency of fsyncs of the disk's log.\n# TYPE {name} histogram"

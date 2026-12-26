@@ -1,11 +1,11 @@
-//! One `byeol mount` against the real `byeol serve`: what a lone writer leaves on the server,
-//! over TLS with a private certificate, and through a proxy that keeps cutting the connection.
-//! Needs /dev/fuse, fusermount3, curl and openssl.
-//! Set BYEOL_TEST_REPO to a git repository to also clone it while the connection is cut.
+//! One `file-system mount` against the real `file-system serve`: what a lone writer leaves on the
+//! server, over TLS with a private certificate, and through a proxy that keeps cutting the
+//! connection. Needs /dev/fuse, fusermount3, curl and openssl.
+//! Set FILE_SYSTEM_TEST_REPO to a git repository to also clone it while the connection is cut.
 
 mod support;
 
-use byeol::proto::{Audience, Claims, mint_token, unix_now};
+use file_system::proto::{Audience, Claims, mint_token, unix_now};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -115,7 +115,7 @@ fn cut_connections_lose_nothing_and_apply_nothing_twice() {
         cuts
     });
 
-    if let Ok(repo) = std::env::var("BYEOL_TEST_REPO") {
+    if let Ok(repo) = std::env::var("FILE_SYSTEM_TEST_REPO") {
         let cloned = Command::new("git")
             .args(["clone", "-q", "--no-hardlinks", &repo])
             .arg(root.join("repo"))
@@ -246,11 +246,11 @@ fn failed_mount_frees_the_lease() {
     let mountpoint = dir.path().join("locked");
     fs::create_dir(&mountpoint).unwrap();
     fs::set_permissions(&mountpoint, fs::Permissions::from_mode(0o555)).unwrap();
-    let failed = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let failed = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(["mount", "--server", &server.mounts, "--cache-dir"])
         .arg(dir.path().join("cache"))
         .arg(&mountpoint)
-        .env("BYEOL_TOKEN", server.token())
+        .env("FILE_SYSTEM_TOKEN", server.token())
         .output()
         .unwrap();
     let printed = String::from_utf8_lossy(&failed.stderr);
@@ -268,8 +268,8 @@ fn failed_mount_frees_the_lease() {
     eprintln!("failed mount: {}; disk status: {status}", printed.trim());
 }
 
-/// A mount on a BYEOL_TOKEN that expires: the server closes the connection, the mount says why,
-/// and what is written afterwards fails at fsync and never reaches the server.
+/// A mount on a FILE_SYSTEM_TOKEN that expires: the server closes the connection, the mount says
+/// why, and what is written afterwards fails at fsync and never reaches the server.
 #[test]
 fn fixed_token_mount_stops_at_expiry() {
     if !Path::new("/dev/fuse").exists() {
@@ -303,7 +303,7 @@ fn fixed_token_mount_stops_at_expiry() {
     assert!(!clean, "the mount lost a file and must say so: {printed}");
     for said in [
         "the server closed the connection: the mount token expired",
-        "BYEOL_TOKEN has expired",
+        "FILE_SYSTEM_TOKEN has expired",
         "NOT SHIPPED",
     ] {
         assert!(printed.contains(said), "no line says {said:?}: {printed}");
@@ -339,11 +339,11 @@ fn mountpoint_must_be_a_directory() {
         dir.path().join("a-file"),
         dir.path().join("a-file/under"),
     ] {
-        let failed = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        let failed = Command::new(env!("CARGO_BIN_EXE_file-system"))
             .args(["mount", "--server", &address, "--cache-dir"])
             .arg(dir.path().join("cache"))
             .arg(&mountpoint)
-            .env("BYEOL_TOKEN", &token)
+            .env("FILE_SYSTEM_TOKEN", &token)
             .output()
             .unwrap();
         let printed = String::from_utf8_lossy(&failed.stderr);
@@ -455,11 +455,11 @@ fn tls_mount_needs_the_private_ca() {
 
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("mnt")).unwrap();
-    let refused = Command::new(env!("CARGO_BIN_EXE_byeol"))
+    let refused = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(["mount", "--tls", "--server", &server.mounts, "--cache-dir"])
         .arg(dir.path().join("cache"))
         .arg(dir.path().join("mnt"))
-        .env("BYEOL_TOKEN", server.token())
+        .env("FILE_SYSTEM_TOKEN", server.token())
         .output()
         .unwrap();
     let printed = String::from_utf8_lossy(&refused.stderr);
@@ -685,9 +685,9 @@ fn statfs_shows_the_disks_totals_and_limits() {
     mount.stop();
 }
 
-/// Runs `byeol` with `args` and `stdin`: whether it exited 0, and what it printed on stdout.
-fn byeol(args: &[&str], stdin: &str) -> (bool, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_byeol"))
+/// Runs `file-system` with `args` and `stdin`: whether it exited 0, and what it printed on stdout.
+fn file_system(args: &[&str], stdin: &str) -> (bool, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_file-system"))
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -708,16 +708,16 @@ fn byeol(args: &[&str], stdin: &str) -> (bool, String) {
     )
 }
 
-/// What `byeol <command> <mountpoint>` answers, as JSON.
+/// What `file-system <command> <mountpoint>` answers, as JSON.
 fn ask(command: &str, mountpoint: &Path) -> serde_json::Value {
-    let (ok, printed) = byeol(&[command, mountpoint.to_str().unwrap()], "");
-    assert!(ok, "byeol {command} failed: {printed}");
+    let (ok, printed) = file_system(&[command, mountpoint.to_str().unwrap()], "");
+    assert!(ok, "file-system {command} failed: {printed}");
 
     serde_json::from_str(&printed).unwrap()
 }
 
 /// A token of another session in the token file is not used: the mount keeps its own over a
-/// reconnect, with its lease and what it had not shipped, says why in `byeol status` and its
+/// reconnect, with its lease and what it had not shipped, says why in `file-system status` and its
 /// log, and refuses it from `update-token` too. A new token of its own session is used.
 #[test]
 fn a_token_of_another_session_is_not_used() {
@@ -750,7 +750,7 @@ fn a_token_of_another_session_is_not_used() {
         refused.contains("box-2") && refused.contains("box-1"),
         "{refused}"
     );
-    let (ok, answer) = byeol(&["update-token", root.to_str().unwrap()], &theirs);
+    let (ok, answer) = file_system(&["update-token", root.to_str().unwrap()], &theirs);
     assert!(!ok && answer.contains("box-2"), "{answer}");
 
     put_token(&token_file, &server.token_for("box-1", unix_now() + 900));
@@ -775,13 +775,13 @@ fn a_token_of_another_session_is_not_used() {
 
 #[test]
 fn version_prints_crate_version() {
-    let expected = format!("byeol {}\n", env!("CARGO_PKG_VERSION"));
+    let expected = format!("file-system {}\n", env!("CARGO_PKG_VERSION"));
     for flag in ["--version", "version"] {
-        assert_eq!(byeol(&[flag], ""), (true, expected.clone()));
+        assert_eq!(file_system(&[flag], ""), (true, expected.clone()));
     }
 }
 
-/// `byeol status` shows the lease and, once an operator released it while the mount held
+/// `file-system status` shows the lease and, once an operator released it while the mount held
 /// changes back, that the mount lost them and is read-only and why. The other commands answer.
 /// A connection cut after that joins again read-only: the server counts it as no writer.
 #[test]
@@ -818,7 +818,7 @@ fn status_shows_lost_lease_and_read_only() {
     );
     assert!(ask("invalidate", &root)["invalidated"].as_u64().unwrap() >= 2);
     assert_eq!(fs::read(root.join("kept.txt")).unwrap(), b"shipped");
-    assert!(!byeol(&["status", "/nowhere/mounted"], "").0);
+    assert!(!file_system(&["status", "/nowhere/mounted"], "").0);
 
     let clients: serde_json::Value =
         serde_json::from_slice(&server.api("GET", "/v1/disks/main/clients", None).unwrap())
@@ -877,7 +877,7 @@ fn status_shows_lost_lease_and_read_only() {
     assert!(!mount.stop().0);
 }
 
-/// `byeol status` answers within about a second while the server does not, and says so.
+/// `file-system status` answers within about a second while the server does not, and says so.
 #[test]
 fn status_answers_while_the_server_does_not() {
     if !Path::new("/dev/fuse").exists() {
@@ -906,7 +906,7 @@ fn status_answers_while_the_server_does_not() {
     assert!(!mount.stop().0);
 }
 
-/// `byeol update-token` with a read-only token ships what the mount kept back, gives up its
+/// `file-system update-token` with a read-only token ships what the mount kept back, gives up its
 /// lease and turns the mount read-only; reads keep working.
 #[test]
 fn update_token_to_read_only_turns_mount_read_only() {
@@ -917,7 +917,7 @@ fn update_token_to_read_only_turns_mount_read_only() {
     let mount = Mount::start(&server.mounts, &server.token(), &[]).unwrap();
     let root = mount.path();
     fs::write(root.join("before.txt"), "written before the switch").unwrap();
-    let (ok, printed) = byeol(
+    let (ok, printed) = file_system(
         &["update-token", root.to_str().unwrap()],
         &server.read_token(),
     );
@@ -942,8 +942,11 @@ fn update_token_to_read_only_turns_mount_read_only() {
     let leases: serde_json::Value =
         serde_json::from_slice(&server.api("GET", "/v1/disks/main/leases", None).unwrap()).unwrap();
     assert_eq!(leases["writers"], serde_json::json!([]));
-    let wrong = byeol(&["update-token", root.to_str().unwrap()], "not a token");
-    assert!(!wrong.0 && wrong.1.contains("no byeol token"), "{wrong:?}");
+    let wrong = file_system(&["update-token", root.to_str().unwrap()], "not a token");
+    assert!(
+        !wrong.0 && wrong.1.contains("no file-system token"),
+        "{wrong:?}"
+    );
     server.put("/later.txt", b"the reader keeps following");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while fs::read(root.join("later.txt")).ok().as_deref()
@@ -1039,7 +1042,8 @@ fn cache_cap_keeps_what_is_not_sent_yet() {
     mount.stop();
 }
 
-/// `byeol prefetch` brings a directory into the cache: its files then read with the server down.
+/// `file-system prefetch` brings a directory into the cache: its files then read with the server
+/// down.
 #[test]
 fn prefetch_then_server_down_still_serves() {
     let server = Server::start(false);
@@ -1055,7 +1059,7 @@ fn prefetch_then_server_down_still_serves() {
         return;
     };
     let mountpoint = mount.path();
-    let (done, printed) = byeol(&["prefetch", mountpoint.to_str().unwrap(), "/data"], "");
+    let (done, printed) = file_system(&["prefetch", mountpoint.to_str().unwrap(), "/data"], "");
     assert!(done, "{printed}");
     let answer: serde_json::Value = serde_json::from_str(&printed).unwrap();
     assert_eq!(

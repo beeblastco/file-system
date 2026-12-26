@@ -1,0 +1,38 @@
+{{- if .Values.csi.enabled }}
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: {{ include "file-system.driverName" . }}
+  labels:
+    {{- include "file-system.labels" . | nindent 4 }}
+spec:
+  attachRequired: false
+  # The node plugin mints each pod's token with the pod uid as its session.
+  podInfoOnMount: true
+  # A FUSE mount has no fsGroup to apply: owner and mode come from the disk.
+  fsGroupPolicy: None
+  volumeLifecycleModes: [Persistent]
+{{- if .Values.csi.storageClass.create }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.csi.storageClass.name }}
+  labels:
+    {{- include "file-system.labels" . | nindent 4 }}
+  {{- if .Values.csi.storageClass.isDefault }}
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+  {{- end }}
+provisioner: {{ include "file-system.driverName" . }}
+reclaimPolicy: {{ .Values.csi.storageClass.reclaimPolicy }}
+volumeBindingMode: {{ .Values.csi.storageClass.volumeBindingMode }}
+allowVolumeExpansion: false
+{{- with .Values.csi.storageClass.parameters }}
+parameters:
+  {{- range $key, $value := . }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

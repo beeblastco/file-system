@@ -1,7 +1,7 @@
-//! `byeol-csi`: the Kubernetes CSI driver for Byeol disks. `controller` makes and deletes disks
-//! through the admin API; `node` mounts a disk into each pod with `byeol mount` and a token of
-//! its own, and ends that token's session with the token itself. Settings come from the
-//! environment the Helm chart sets.
+//! `file-system-csi`: the Kubernetes CSI driver. `controller` makes and deletes disks through the
+//! admin API; `node` mounts a disk into each pod with `file-system mount` and a token of its own,
+//! and ends that token's session with the token itself. Settings come from the environment the Helm
+//! chart sets.
 
 mod admin;
 mod controller;
@@ -26,9 +26,9 @@ use csi::{
     GetPluginInfoResponse, PluginCapability, ProbeRequest, ProbeResponse,
 };
 
-pub const DRIVER_NAME: &str = "byeol.csi.beeblast.co";
+pub const DRIVER_NAME: &str = "file-system.csi.beeblast.co";
 const USAGE: &str =
-    "usage: byeol-csi controller|node --endpoint unix:///csi/csi.sock [--node-id <id>]";
+    "usage: file-system-csi controller|node --endpoint unix:///csi/csi.sock [--node-id <id>]";
 
 struct Plugin {
     controller: bool,
@@ -59,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => bail!("{USAGE}"),
     };
-    eprintln!("byeol-csi: {role} serving on {}", socket.display());
+    eprintln!("file-system-csi: {role} serving on {}", socket.display());
     router
         .serve_with_incoming_shutdown(incoming, stopped())
         .await?;

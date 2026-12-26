@@ -1,8 +1,9 @@
-//! Workload identity credentials: a mount without a Byeol token presents an identity a disk
-//! trusts, in place of the token in `Hello`. `byeol-oidc:<disk>:<jwt>` carries an OIDC ID
-//! token; `byeol-aws:<disk>:<request>` carries an STS `GetCallerIdentity` request the workload
-//! signed with its AWS credentials, which the server sends to STS to learn who signed it. The
-//! request names the disk in the signed header `x-byeol-disk`, so it opens that disk only.
+//! Workload identity credentials: a mount without a mount token presents an identity a disk
+//! trusts, in place of the token in `Hello`. `file-system-oidc:<disk>:<jwt>` carries an OIDC ID
+//! token; `file-system-aws:<disk>:<request>` carries an STS `GetCallerIdentity` request the
+//! workload signed with its AWS credentials, which the server sends to STS to learn who signed it.
+//! The request names the disk in the signed header `x-file-system-disk`, so it opens that disk
+//! only.
 
 use anyhow::{Context, bail};
 use base64::Engine;
@@ -13,11 +14,11 @@ use sha2::{Digest, Sha256};
 
 /// How long a connection made with an AWS identity lives before the mount signs again.
 pub const AWS_LIFE_SECS: u64 = 3600;
-pub const AWS_PREFIX: &str = "byeol-aws:";
+pub const AWS_PREFIX: &str = "file-system-aws:";
 /// The body of every signed request: STS answers who signed it, and does nothing else.
 pub const CALLER_IDENTITY: &str = "Action=GetCallerIdentity&Version=2011-06-15";
-pub const DISK_HEADER: &str = "x-byeol-disk";
-pub const OIDC_PREFIX: &str = "byeol-oidc:";
+pub const DISK_HEADER: &str = "x-file-system-disk";
+pub const OIDC_PREFIX: &str = "file-system-oidc:";
 
 /// What a workload presents instead of a mount token.
 #[derive(Debug, PartialEq, Eq)]
@@ -130,7 +131,7 @@ pub fn parse(token: &str) -> Option<Credential> {
     })
 }
 
-/// Signs `CALLER_IDENTITY` for STS with AWS Signature Version 4, `x-byeol-disk` among the
+/// Signs `CALLER_IDENTITY` for STS with AWS Signature Version 4, `x-file-system-disk` among the
 /// signed headers.
 fn sign(disk: &str, keys: &AwsKeys, region: &str, now: u64) -> anyhow::Result<SignedRequest> {
     let Some(time) = chrono::DateTime::from_timestamp(now as i64, 0) else {
@@ -233,7 +234,7 @@ mod tests {
         assert_eq!(request.header(DISK_HEADER), Some("main"));
         let authorization = request.header("authorization").unwrap();
         assert!(authorization.contains(
-            "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-byeol-disk"
+            "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-file-system-disk"
         ));
         assert_eq!(
             parse(&oidc("main", "a.b.c\n")),

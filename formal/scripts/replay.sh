@@ -23,7 +23,7 @@ lake build 2>&1 | grep -E "error|Build completed" || true
 lake env lean Audit.lean > STATEMENTS.txt
 grep "AUDIT PASSED" STATEMENTS.txt
 
-bin=.lake/build/bin/byeol-replay
+bin=.lake/build/bin/file-system-replay
 traces=(replay/traces/*.jsonl)
 
 echo "== replay"

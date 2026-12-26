@@ -3,9 +3,9 @@
 
 mod common;
 
-use byeol::proto::{FileLock, Kind, Op, ROOT_INO, Request, Response};
 use common::s3::FakeS3;
 use common::{Client, Harness, create};
+use file_system::proto::{FileLock, Kind, Op, ROOT_INO, Request, Response};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -419,7 +419,7 @@ fn disks_are_listed_by_prefix_with_what_they_hold() {
         let text = String::from_utf8(server.http("GET", "/metrics", None, &[]).1).unwrap();
         let line = text
             .lines()
-            .find(|line| line.starts_with("byeol_open_disks "));
+            .find(|line| line.starts_with("file_system_open_disks "));
         line.unwrap().ends_with(" 0")
     };
     let deadline = Instant::now() + Duration::from_secs(20);

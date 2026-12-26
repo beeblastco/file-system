@@ -1,15 +1,15 @@
 //! Plain disks: files kept as ordinary objects in a bucket of the disk's own. The fast tests use
 //! a `file://` bucket. `real_bucket_round_trip` and the tests that use `Bucket::from_env` run
-//! against S3 or R2 when `BYEOL_PLAIN_TEST_STORE` names a prefix there; credentials come from
+//! against S3 or R2 when `FILE_SYSTEM_PLAIN_TEST_STORE` names a prefix there; credentials come from
 //! `AWS_*`. The tests named `..._on_minio`, `..._on_azurite` and `..._on_fake_gcs` run emulators
 //! in containers pinned by digest, and skip when docker cannot start them.
 
 mod common;
 mod support;
 
-use byeol::proto::{Kind, Lease, Node, Op, ROOT_INO, Request, Response, unix_now};
 use common::s3::FakeS3;
 use common::{Harness, create};
+use file_system::proto::{Kind, Lease, Node, Op, ROOT_INO, Request, Response, unix_now};
 use serde_json::json;
 use std::fs;
 use std::io::Write;
@@ -39,12 +39,12 @@ const AZURITE_KEY: &str =
 const FAKE_GCS: &str = "tustvold/fake-gcs-server@sha256:dcd3aeacc07c731f1336e90c2889be2af8626ae993ee1fe2c0ba042ebbeb5a04";
 const MINIO: &str =
     "chainguard/minio@sha256:8f5871e8b468f4495c6c25abd7823e8b41dd8e74eb3c6befc0447a22bcb24ad5";
-const MINIO_KEYS: (&str, &str) = ("byeol-test", "byeol-test-secret");
+const MINIO_KEYS: (&str, &str) = ("file-system-test", "file-system-test-secret");
 /// MinIO runs in this region, so a request signed for another one is refused.
 const MINIO_REGION: &str = "eu-central-1";
 
 /// A `file://` bucket in a temporary directory, with the prefix `plain-test`. From
-/// `Bucket::from_env` it is instead a prefix of its own below `BYEOL_PLAIN_TEST_STORE`.
+/// `Bucket::from_env` it is instead a prefix of its own below `FILE_SYSTEM_PLAIN_TEST_STORE`.
 struct Bucket {
     dir: tempfile::TempDir,
     s3: Option<S3>,
@@ -66,10 +66,10 @@ impl Bucket {
         }
     }
 
-    /// A real bucket when `BYEOL_PLAIN_TEST_STORE` is set, a `file://` one otherwise.
+    /// A real bucket when `FILE_SYSTEM_PLAIN_TEST_STORE` is set, a `file://` one otherwise.
     fn from_env() -> Bucket {
         let mut bucket = Bucket::new();
-        let Ok(base) = std::env::var("BYEOL_PLAIN_TEST_STORE") else {
+        let Ok(base) = std::env::var("FILE_SYSTEM_PLAIN_TEST_STORE") else {
             return bucket;
         };
         let unique = bucket
@@ -82,25 +82,25 @@ impl Bucket {
             .to_lowercase();
         bucket.s3 = Some(S3 {
             store: format!("{}/{unique}", base.trim_end_matches('/')),
-            region: std::env::var("BYEOL_PLAIN_TEST_REGION").unwrap(),
-            endpoint: std::env::var("BYEOL_PLAIN_TEST_ENDPOINT").ok(),
+            region: std::env::var("FILE_SYSTEM_PLAIN_TEST_REGION").unwrap(),
+            endpoint: std::env::var("FILE_SYSTEM_PLAIN_TEST_ENDPOINT").ok(),
             keys: None,
         });
 
         bucket
     }
 
-    /// A prefix of its own in the bucket `byeol` of a MinIO container, made here.
+    /// A prefix of its own in the bucket `file-system` of a MinIO container, made here.
     fn minio(minio: &Container) -> Bucket {
         let mut bucket = Bucket::new();
         let mut s3 = S3 {
-            store: "s3://byeol".to_string(),
+            store: "s3://file-system".to_string(),
             region: MINIO_REGION.to_string(),
             endpoint: Some(minio.url()),
             keys: Some(MINIO_KEYS),
         };
-        s3.aws(&["s3api", "create-bucket", "--bucket", "byeol"], b"");
-        s3.store = "s3://byeol/own".to_string();
+        s3.aws(&["s3api", "create-bucket", "--bucket", "file-system"], b"");
+        s3.store = "s3://file-system/own".to_string();
         bucket.s3 = Some(s3);
 
         bucket
@@ -337,7 +337,7 @@ fn azure(azurite: &Container, method: &str, path: &str, body: &[u8]) -> (u16, Ve
     (status, read)
 }
 
-/// Azurite's Blob service with the container `byeol`.
+/// Azurite's Blob service with the container `file-system`.
 fn azurite() -> Option<Container> {
     let azurite = Container::start(
         AZURITE,
@@ -354,7 +354,7 @@ fn azurite() -> Option<Container> {
             matches!(probe, Ok(_) | Err(ureq::Error::Status(..)))
         },
     )?;
-    let (status, body) = azure(&azurite, "PUT", "byeol?restype=container", b"");
+    let (status, body) = azure(&azurite, "PUT", "file-system?restype=container", b"");
     assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
 
     Some(azurite)
@@ -371,7 +371,7 @@ fn create_plain(server: &Harness, disk: &str, plain: serde_json::Value) -> serde
     body
 }
 
-/// fake-gcs-server with the bucket `byeol`.
+/// fake-gcs-server with the bucket `file-system`.
 fn fake_gcs() -> Option<Container> {
     let port = free_port();
     let external = format!("http://127.0.0.1:{port}");
@@ -397,7 +397,7 @@ fn fake_gcs() -> Option<Container> {
     )?;
     let made = ureq::post(&format!("{}/storage/v1/b", gcs.url()))
         .set("Content-Type", "application/json")
-        .send_string(&json!({"name": "byeol"}).to_string());
+        .send_string(&json!({"name": "file-system"}).to_string());
     assert!(made.is_ok(), "{made:?}");
 
     Some(gcs)
@@ -432,11 +432,11 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-/// Reads `key` of the bucket `byeol` from fake-gcs-server. None when it has none.
+/// Reads `key` of the bucket `file-system` from fake-gcs-server. None when it has none.
 fn gcs_object(gcs: &Container, key: &str) -> Option<Vec<u8>> {
     let name: String =
         percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC).to_string();
-    let url = format!("{}/storage/v1/b/byeol/o/{name}?alt=media", gcs.url());
+    let url = format!("{}/storage/v1/b/file-system/o/{name}?alt=media", gcs.url());
     let answer = ureq::get(&url).call().ok()?;
     let mut read = Vec::new();
     std::io::Read::read_to_end(&mut answer.into_reader(), &mut read).unwrap();
@@ -641,7 +641,7 @@ fn swapped_files_reach_the_bucket_swapped() {
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn edit_during_a_cycle_copy_is_kept() {
     let bucket = Bucket::new();
-    let server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "pause-localize")]);
+    let server = Harness::start_with_env(&FAST, &[("FILE_SYSTEM_FAULT", "pause-localize")]);
     create_plain(&server, "own", json!({ "store": bucket.url() }));
     put_file(&server, "own", "/a.txt", b"content of a");
     put_file(&server, "own", "/b.txt", b"content of b");
@@ -950,7 +950,8 @@ fn an_upload_never_overwrites_a_change_it_has_not_seen() {
         if listed {
             bucket.write("f.txt", b"as listed");
         }
-        let server = Harness::start_with_env(&ONE_LISTING, &[("BYEOL_FAULT", "pause-upload")]);
+        let server =
+            Harness::start_with_env(&ONE_LISTING, &[("FILE_SYSTEM_FAULT", "pause-upload")]);
         create_plain(&server, "own", json!({ "store": bucket.url() }));
         put_file(&server, "own", "/f.txt", b"ours");
         std::thread::sleep(Duration::from_millis(3500));
@@ -1248,7 +1249,7 @@ fn removed_file_stays_readable_while_a_mount_holds_it() {
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn crash_after_an_upload_keeps_the_later_edit() {
     let bucket = Bucket::from_env();
-    let mut server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "crash-in-upload")]);
+    let mut server = Harness::start_with_env(&FAST, &[("FILE_SYSTEM_FAULT", "crash-in-upload")]);
     create_plain(&server, "own", bucket.plain());
     let (first, later) = (
         &b"first version"[..],
@@ -1296,7 +1297,7 @@ fn crash_after_an_upload_keeps_the_later_edit() {
 fn crash_after_an_upload_keeps_the_bytes_the_file_never_changed() {
     let bucket = Bucket::from_env();
     bucket.write("log.txt", b"imported\n");
-    let mut server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "crash-in-upload")]);
+    let mut server = Harness::start_with_env(&FAST, &[("FILE_SYSTEM_FAULT", "crash-in-upload")]);
     create_plain(&server, "own", bucket.plain());
     let append = |server: &Harness, body: &[u8]| {
         let path = "/v1/disks/own/file?path=/log.txt&append=1";
@@ -1332,17 +1333,17 @@ fn crash_after_an_upload_keeps_the_bytes_the_file_never_changed() {
     println!("the whole file was in the bucket {took:?} after the restart");
 }
 
-/// Runs against a real bucket. `BYEOL_PLAIN_TEST_STORE` is `s3://bucket/prefix`, with
-/// `BYEOL_PLAIN_TEST_REGION` and, for R2, `BYEOL_PLAIN_TEST_ENDPOINT`. Keys come from
+/// Runs against a real bucket. `FILE_SYSTEM_PLAIN_TEST_STORE` is `s3://bucket/prefix`, with
+/// `FILE_SYSTEM_PLAIN_TEST_REGION` and, for R2, `FILE_SYSTEM_PLAIN_TEST_ENDPOINT`. Keys come from
 /// `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` and are never printed.
 #[test]
 fn real_bucket_round_trip() {
-    let Ok(store) = std::env::var("BYEOL_PLAIN_TEST_STORE") else {
-        eprintln!("skipped: BYEOL_PLAIN_TEST_STORE is not set");
+    let Ok(store) = std::env::var("FILE_SYSTEM_PLAIN_TEST_STORE") else {
+        eprintln!("skipped: FILE_SYSTEM_PLAIN_TEST_STORE is not set");
         return;
     };
-    let region = std::env::var("BYEOL_PLAIN_TEST_REGION").unwrap();
-    let endpoint = std::env::var("BYEOL_PLAIN_TEST_ENDPOINT").ok();
+    let region = std::env::var("FILE_SYSTEM_PLAIN_TEST_REGION").unwrap();
+    let endpoint = std::env::var("FILE_SYSTEM_PLAIN_TEST_ENDPOINT").ok();
     let credentials = json!({
         "access_key_id": std::env::var("AWS_ACCESS_KEY_ID").unwrap(),
         "secret_access_key": std::env::var("AWS_SECRET_ACCESS_KEY").unwrap(),
@@ -1390,7 +1391,7 @@ fn real_bucket_round_trip() {
         "--body",
         &seed.path().join("target").to_string_lossy(),
         "--metadata",
-        "byeol-symlink=1",
+        "file-system-symlink=1",
     ]);
     aws(&[
         "s3api",
@@ -1485,7 +1486,7 @@ fn real_bucket_round_trip() {
         "--key",
         &key("work/notes-link"),
     ]);
-    assert!(head.contains("\"byeol-symlink\": \"1\""), "{head}");
+    assert!(head.contains("\"file-system-symlink\": \"1\""), "{head}");
     let listing = aws(&["s3", "ls", "--recursive", &format!("{store}/")]);
     assert!(listing.contains("work/empty-dir/"), "{listing}");
     assert!(
@@ -1856,7 +1857,7 @@ fn a_mount_keeps_out_of_folders_by_name() {
     };
     let at = |name: &str| mount.path().join(name);
     let lease = || {
-        let status = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        let status = Command::new(env!("CARGO_BIN_EXE_file-system"))
             .arg("status")
             .arg(mount.path())
             .output()
@@ -1949,7 +1950,7 @@ fn is_listing(server: &Harness, why: &str) {
         assert!(text.starts_with(LISTING) && text.contains(why), "{text}");
     }
     let refused = server.connect(&server.token("d", true), "early").err();
-    assert_eq!(refused, Some(byeol::proto::DISK_LISTING));
+    assert_eq!(refused, Some(file_system::proto::DISK_LISTING));
 }
 
 /// A second caller while the first one's create still lists: it hears that the bucket is being
@@ -1962,7 +1963,7 @@ fn nobody_sees_a_disk_before_its_first_listing() {
         for file in 0..5 {
             bucket.write(&file.to_string(), b"from the bucket");
         }
-        let slow = [("BYEOL_FAULT", "slow-listing")];
+        let slow = [("FILE_SYSTEM_FAULT", "slow-listing")];
         let server = Harness::start_with_env(&ONE_LISTING, &slow);
         let create = || {
             let body = json!({ kind: { "store": bucket.url() } });
@@ -2005,14 +2006,14 @@ fn a_kill_in_the_first_listing_shows_no_half() {
         for file in 0..2_050 {
             bucket.write(&file.to_string(), b"from the bucket");
         }
-        let killed = [("BYEOL_FAULT", "crash-in-listing")];
+        let killed = [("FILE_SYSTEM_FAULT", "crash-in-listing")];
         let mut server = Harness::start_with_env(&ONE_LISTING, &killed);
         let body = json!({ kind: { "store": bucket.url() } });
         let put = |server: &Harness| server.json("PUT", "/v1/disks/d", Some(body.clone()));
         let asked = std::panic::catch_unwind(|| put(&server));
         assert!(asked.is_err(), "the server did not stop: {asked:?}");
         // It lists anew by itself, as it needs no keys, but not before this has looked.
-        server.restart_with_env(&[("BYEOL_FAULT", "slow-listing")]);
+        server.restart_with_env(&[("FILE_SYSTEM_FAULT", "slow-listing")]);
         is_listing(&server, "");
         let again = put(&server);
         assert_eq!(again.1["listed"], json!(true), "{again:?}");
@@ -2039,7 +2040,7 @@ fn x16_an_import_cut_off_by_a_restart_goes_on() {
         bucket.write(&file.to_string(), b"from the bucket");
     }
     bucket.write("private/key", b"left out");
-    let killed = [("BYEOL_FAULT", "crash-in-listing")];
+    let killed = [("FILE_SYSTEM_FAULT", "crash-in-listing")];
     let mut server = Harness::start_with_env(&ONE_LISTING, &killed);
     let import = json!({ "store": bucket.url(), "exclude": ["private/"] });
     let body = json!({ "import": import });
@@ -2080,11 +2081,11 @@ fn a_failed_first_listing_says_why_until_one_goes_through() {
 
         let (mount, said) = (tempfile::tempdir().unwrap(), Instant::now());
         fs::create_dir(mount.path().join("mnt")).unwrap();
-        let mounted = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        let mounted = Command::new(env!("CARGO_BIN_EXE_file-system"))
             .args(["mount", "--server", &server.mounts_address(), "--cache-dir"])
             .arg(mount.path().join("cache"))
             .arg(mount.path().join("mnt"))
-            .env("BYEOL_TOKEN", server.token("d", true))
+            .env("FILE_SYSTEM_TOKEN", server.token("d", true))
             .output()
             .unwrap();
         let text = String::from_utf8(mounted.stderr).unwrap();
@@ -2257,7 +2258,7 @@ fn x8_x17_a_rule_that_waits_in_vain_lets_writers_go() {
     }
     fs::write(mount.path().join("bob/own-0a1f/new.txt"), b"not there yet").unwrap();
     let lease = || {
-        let status = Command::new(env!("CARGO_BIN_EXE_byeol"))
+        let status = Command::new(env!("CARGO_BIN_EXE_file-system"))
             .arg("status")
             .arg(mount.path())
             .output()
@@ -2300,7 +2301,7 @@ fn y3_a_kill_while_hiding_shows_nothing() {
     let bucket = Bucket::new();
     bucket.write("bob/own-0a1f/mine.txt", b"private");
     bucket.write("bob/open.txt", b"shared");
-    let fault = [("BYEOL_FAULT", "crash-in-hide")];
+    let fault = [("FILE_SYSTEM_FAULT", "crash-in-hide")];
     let mut server = Harness::start_with_env(&ONE_LISTING, &fault);
     create_plain(&server, "d", json!({ "store": bucket.url() }));
     let asked = std::panic::catch_unwind(|| {
@@ -2448,14 +2449,14 @@ fn x3_a_long_queue_on_a_disk_with_patterns_holds_nobody_up() {
         });
         std::thread::sleep(Duration::from_millis(100));
         let started = std::time::Instant::now();
-        let answer = mount.request(&byeol::proto::Request::CommitEach {
+        let answer = mount.request(&file_system::proto::Request::CommitEach {
             id: 1_000,
             seen: mount.head_seq,
             ops: files(first + 40_000, 10_000, "new"),
-            was: vec![byeol::proto::Was::default(); 10_000],
+            was: vec![file_system::proto::Was::default(); 10_000],
             short: Vec::new(),
         });
-        let byeol::proto::Response::CommittedEach { refused, .. } = answer else {
+        let file_system::proto::Response::CommittedEach { refused, .. } = answer else {
             panic!("{answer:?}");
         };
         assert_eq!(refused, []);
@@ -2816,7 +2817,8 @@ fn relist_now_brings_a_bucket_object_in() {
 fn crash_mid_multipart_upload_keeps_the_previous_object() {
     let bucket = Bucket::from_env();
     let flags = ["--plain-quiet-secs", "3", "--plain-relist-secs", "600"];
-    let mut server = Harness::start_with_env(&flags, &[("BYEOL_FAULT", "crash-mid-multipart")]);
+    let mut server =
+        Harness::start_with_env(&flags, &[("FILE_SYSTEM_FAULT", "crash-mid-multipart")]);
     create_plain(&server, "own", bucket.plain());
     put_file(&server, "own", "/data.bin", b"the previous object");
     eventually(
@@ -2909,7 +2911,7 @@ fn plain_disk_round_trip_on_minio() {
                 "s3api",
                 "head-object",
                 "--bucket",
-                "byeol",
+                "file-system",
                 "--key",
                 "own/out/big.bin",
             ],
@@ -2924,9 +2926,9 @@ fn plain_disk_round_trip_on_minio() {
 }
 
 /// A bucket that names its region gets requests signed for it when the create leaves the region
-/// out: MinIO refuses any other. Against a real bucket too when `BYEOL_PLAIN_TEST_STORE` is set.
-/// Keys the bucket itself refuses show as `rejected`, and a read that needs it answers 502, until
-/// keys that work come.
+/// out: MinIO refuses any other. Against a real bucket too when `FILE_SYSTEM_PLAIN_TEST_STORE` is
+/// set. Keys the bucket itself refuses show as `rejected`, and a read that needs it answers 502,
+/// until keys that work come.
 #[test]
 fn rejected_credentials_show_on_minio() {
     let Some(minio) = minio() else {
@@ -2979,7 +2981,7 @@ fn plain_disk_detects_bucket_region() {
     }
     let bucket = Bucket::from_env();
     let Some(s3) = &bucket.s3 else {
-        eprintln!("skipped the real bucket: BYEOL_PLAIN_TEST_STORE is not set");
+        eprintln!("skipped the real bucket: FILE_SYSTEM_PLAIN_TEST_STORE is not set");
         return;
     };
     let server = Harness::start(&FAST);
@@ -3008,7 +3010,7 @@ fn anonymous_bucket_is_read_only_on_minio() {
             "Effect": "Allow",
             "Principal": {"AWS": ["*"]},
             "Action": ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
-            "Resource": ["arn:aws:s3:::byeol", "arn:aws:s3:::byeol/*"],
+            "Resource": ["arn:aws:s3:::file-system", "arn:aws:s3:::file-system/*"],
         }],
     });
     let policy = policy.to_string();
@@ -3017,7 +3019,7 @@ fn anonymous_bucket_is_read_only_on_minio() {
             "s3api",
             "put-bucket-policy",
             "--bucket",
-            "byeol",
+            "file-system",
             "--policy",
             &policy,
         ],
@@ -3027,7 +3029,7 @@ fn anonymous_bucket_is_read_only_on_minio() {
     bucket.write("public/readme.txt", b"anyone may read this");
     let server = Harness::start(&LOCAL_FAST);
     let plain = json!({
-        "store": "s3://byeol/own",
+        "store": "s3://file-system/own",
         "region": MINIO_REGION,
         "endpoint": minio.url(),
         "anonymous": true,
@@ -3075,12 +3077,17 @@ fn plain_disk_round_trips_on_azurite() {
     let Some(azurite) = azurite() else {
         return;
     };
-    let (status, _) = azure(&azurite, "PUT", "byeol/own/seed/hello.txt", b"from azure");
+    let (status, _) = azure(
+        &azurite,
+        "PUT",
+        "file-system/own/seed/hello.txt",
+        b"from azure",
+    );
     assert_eq!(status, 201);
     let server = Harness::start(&LOCAL_FAST);
     let plain = |key: &str| {
         json!({
-            "store": format!("az://{AZURITE_ACCOUNT}/byeol/own"),
+            "store": format!("az://{AZURITE_ACCOUNT}/file-system/own"),
             "endpoint": format!("{}/{AZURITE_ACCOUNT}", azurite.url()),
             "credentials": {"account_key": key},
         })
@@ -3108,10 +3115,10 @@ fn plain_disk_round_trips_on_azurite() {
         || pending(&server, "own") == 0,
     );
     assert_eq!(
-        azure(&azurite, "GET", "byeol/own/notes/a.txt", b""),
+        azure(&azurite, "GET", "file-system/own/notes/a.txt", b""),
         (200, b"written to azure".to_vec())
     );
-    assert!(azure(&azurite, "GET", "byeol/own/big.bin", b"").1 == big);
+    assert!(azure(&azurite, "GET", "file-system/own/big.bin", b"").1 == big);
     let rename = json!({ "from": "/notes/a.txt", "to": "/notes/b.txt" });
     assert_eq!(
         server.json("POST", "/v1/disks/own/rename", Some(rename)).0,
@@ -3121,8 +3128,9 @@ fn plain_disk_round_trips_on_azurite() {
         "the rename in the container",
         Duration::from_secs(30),
         || {
-            azure(&azurite, "GET", "byeol/own/notes/a.txt", b"").0 == 404
-                && azure(&azurite, "GET", "byeol/own/notes/b.txt", b"").1 == b"written to azure"
+            azure(&azurite, "GET", "file-system/own/notes/a.txt", b"").0 == 404
+                && azure(&azurite, "GET", "file-system/own/notes/b.txt", b"").1
+                    == b"written to azure"
         },
     );
 }
@@ -3136,7 +3144,7 @@ fn plain_disk_round_trips_on_fake_gcs() {
         return;
     };
     let upload = format!(
-        "{}/upload/storage/v1/b/byeol/o?uploadType=media&name=own/seed/hello.txt",
+        "{}/upload/storage/v1/b/file-system/o?uploadType=media&name=own/seed/hello.txt",
         gcs.url()
     );
     assert!(ureq::post(&upload).send_bytes(b"from gcs").is_ok());
@@ -3144,7 +3152,7 @@ fn plain_disk_round_trips_on_fake_gcs() {
     let key =
         json!({"disable_oauth": true, "client_email": "", "private_key": "", "private_key_id": ""});
     let plain = json!({
-        "store": "gs://byeol/own",
+        "store": "gs://file-system/own",
         "endpoint": gcs.url(),
         "credentials": {"service_account_key": key.to_string()},
     });
@@ -3215,12 +3223,12 @@ fn import_round_trip_on_minio() {
     import_round_trip(Bucket::minio(&minio), &LOCAL_FAST);
 }
 
-/// The same on a real bucket, when `BYEOL_PLAIN_TEST_STORE` names a prefix there.
+/// The same on a real bucket, when `FILE_SYSTEM_PLAIN_TEST_STORE` names a prefix there.
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn import_round_trip_on_real_bucket() {
-    if std::env::var("BYEOL_PLAIN_TEST_STORE").is_err() {
-        eprintln!("skipped: BYEOL_PLAIN_TEST_STORE is not set");
+    if std::env::var("FILE_SYSTEM_PLAIN_TEST_STORE").is_err() {
+        eprintln!("skipped: FILE_SYSTEM_PLAIN_TEST_STORE is not set");
         return;
     }
     import_round_trip(Bucket::from_env(), &FAST);
@@ -3234,7 +3242,7 @@ fn import_never_reads_an_object_changed_before_its_copy() {
     let bucket = Bucket::new();
     bucket.write("kept.txt", b"kept");
     bucket.write("edited.txt", b"before the import");
-    let server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "hold-import")]);
+    let server = Harness::start_with_env(&FAST, &[("FILE_SYSTEM_FAULT", "hold-import")]);
     create_import(&server, "imp", &bucket);
     bucket.write("edited.txt", b"after the listing, longer");
     let mut client = server
@@ -3297,7 +3305,7 @@ fn an_import_ends_without_an_object_that_no_file_reads() {
     for key in changed.iter().chain(&["kept.txt"]) {
         bucket.write(key, b"old");
     }
-    let mut server = Harness::start_with_env(&FAST, &[("BYEOL_FAULT", "hold-import")]);
+    let mut server = Harness::start_with_env(&FAST, &[("FILE_SYSTEM_FAULT", "hold-import")]);
     create_import(&server, "imp", &bucket);
     for key in changed {
         bucket.write(key, b"changed too early");
@@ -3410,7 +3418,7 @@ fn import_round_trip(bucket: Bucket, flags: &[&str]) {
     bucket.write("data/big.bin", &big);
     bucket.write("data/deep/leaf.txt", b"leaf");
     bucket.write("gone.txt", b"removed on the disk");
-    let mut server = Harness::start_with_env(flags, &[("BYEOL_FAULT", "hold-import")]);
+    let mut server = Harness::start_with_env(flags, &[("FILE_SYSTEM_FAULT", "hold-import")]);
     let created = create_import(&server, "imp", &bucket);
     assert_eq!(created["import"]["state"], "copying", "{created}");
     assert_eq!(created["import"]["files"], 4, "{created}");

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Real applications on one Byeol FUSE mount: git, npm ci, SQLite, rsync, tar and, when its
-# binaries are found, PostgreSQL killed mid-run. Rows are added to posix-results.tsv as in
+# Real applications on one FUSE mount of the file system: git, npm ci, SQLite, rsync, tar and, when
+# its binaries are found, PostgreSQL killed mid-run. Rows are added to posix-results.tsv as in
 # run.sh.
 # Needs /dev/fuse, fusermount3, curl, python3, git, rsync, tar, node and npm. Not as root:
 # PostgreSQL refuses root.
-# Usage: tests/posix/apps.sh. BYEOL: the binary (target/release/byeol).
+# Usage: tests/posix/apps.sh. FILE_SYSTEM: the binary (target/release/file-system).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/lib.sh"
 RESULTS=$(realpath "${RESULTS:-posix-results.tsv}")
-WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/byeol-apps.XXXX")
+WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/file-system-apps.XXXX")
 PG_BIN=${PG_BIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1 || true)}
 SRC=$WORK/src
 
@@ -159,8 +159,8 @@ pg_stop() {
 	fi
 }
 
-trap 'cd /; pg_stop; byeol_down; rm -rf "$WORK"' EXIT
-byeol_up
+trap 'cd /; pg_stop; file_system_down; rm -rf "$WORK"' EXIT
+file_system_up
 PG_DATA=$MNT/pg
 make_tree
 check git_clone_status_commit

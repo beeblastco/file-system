@@ -1,9 +1,9 @@
-# Sourced by tests/posix/*.sh and bench/workloads.sh: one `byeol serve` on a file:// store and
-# one `byeol mount` of its disk `bench`, all under $WORK, and the result rows of a run.
+# Sourced by tests/posix/*.sh and bench/workloads.sh: one `file-system serve` on a file:// store and
+# one `file-system mount` of its disk `bench`, all under $WORK, and the result rows of a run.
 
-BYEOL=$(realpath "${BYEOL:-target/release/byeol}")
-export BYEOL_TOKEN_SECRET=posix-token-secret-at-least-32-bytes
-export BYEOL_ADMIN_SECRET=posix-admin-secret-at-least-32-bytes
+FILE_SYSTEM=$(realpath "${FILE_SYSTEM:-target/release/file-system}")
+export FILE_SYSTEM_TOKEN_SECRET=posix-token-secret-at-least-32-bytes
+export FILE_SYSTEM_ADMIN_SECRET=posix-admin-secret-at-least-32-bytes
 SERVE_PID=
 MOUNT_PID=
 
@@ -17,30 +17,30 @@ free_address() {
 }
 
 # Starts the server in $WORK, creates disk `bench` with an open root, and mounts it at $MNT.
-# The array SERVE_ARGS holds more `byeol serve` flags.
-byeol_up() {
+# The array SERVE_ARGS holds more `file-system serve` flags.
+file_system_up() {
 	mkdir -p "$WORK/mnt"
 	MNT=$WORK/mnt
 	LISTEN=$(free_address)
 	ADMIN=$(free_address)
-	"$BYEOL" serve --listen "$LISTEN" --admin "$ADMIN" --data-dir "$WORK/data" \
+	"$FILE_SYSTEM" serve --listen "$LISTEN" --admin "$ADMIN" --data-dir "$WORK/data" \
 		--store "file://$WORK/store" ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"} >"$WORK/serve.log" 2>&1 &
 	SERVE_PID=$!
 	for _ in $(seq 200); do
 		curl -sf "http://$ADMIN/healthz" >/dev/null && break
 		sleep 0.05
 	done
-	curl -sf -X PUT -H "Authorization: Bearer $BYEOL_ADMIN_SECRET" \
+	curl -sf -X PUT -H "Authorization: Bearer $FILE_SYSTEM_ADMIN_SECRET" \
 		"http://$ADMIN/v1/disks/bench?mode=511" >/dev/null || die "cannot create the disk"
-	byeol_mount
+	file_system_mount
 }
 
 # Mounts disk `bench` at $MNT with a cache of its own, so the mount starts cold. The array
-# MOUNT_ARGS holds more `byeol mount` flags.
-byeol_mount() {
+# MOUNT_ARGS holds more `file-system mount` flags.
+file_system_mount() {
 	local cache
 	cache=$(mktemp -d "$WORK/cache.XXXX")
-	BYEOL_TOKEN=$("$BYEOL" token bench 86400) "$BYEOL" mount --server "$LISTEN" \
+	FILE_SYSTEM_TOKEN=$("$FILE_SYSTEM" token bench 86400) "$FILE_SYSTEM" mount --server "$LISTEN" \
 		--cache-dir "$cache" ${MOUNT_ARGS[@]+"${MOUNT_ARGS[@]}"} "$MNT" 2>>"$WORK/mount.log" &
 	MOUNT_PID=$!
 	for _ in $(seq 400); do
@@ -50,7 +50,7 @@ byeol_mount() {
 	die "the mount did not come up: $(tail -3 "$WORK/mount.log")"
 }
 
-byeol_unmount() {
+file_system_unmount() {
 	[ -n "$MOUNT_PID" ] || return 0
 	for _ in $(seq 100); do
 		fusermount3 -u "$MNT" 2>/dev/null && break
@@ -61,8 +61,8 @@ byeol_unmount() {
 	MOUNT_PID=
 }
 
-byeol_down() {
-	byeol_unmount
+file_system_down() {
+	file_system_unmount
 	if [ -n "$SERVE_PID" ]; then
 		kill "$SERVE_PID" 2>/dev/null || true
 		wait "$SERVE_PID" 2>/dev/null || true

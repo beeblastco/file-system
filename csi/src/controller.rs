@@ -1,4 +1,4 @@
-//! The controller plugin: a PVC of the `byeol` StorageClass becomes a Byeol disk made through
+//! The controller plugin: a PVC of the `file-system` StorageClass becomes a disk made through
 //! the admin API, and deleting the PV moves that disk to the server's trash.
 
 use crate::admin::Admin;
@@ -68,7 +68,7 @@ impl ControllerApi for Controller {
         check_capabilities(&request.volume_capabilities)?;
         if request.volume_content_source.is_some() {
             return Err(Status::invalid_argument(
-                "Byeol volumes cannot start from a snapshot or another volume yet",
+                "file-system volumes cannot start from a snapshot or another volume yet",
             ));
         }
         let id = disk_id(&request.name);
@@ -145,7 +145,7 @@ impl ControllerApi for Controller {
     }
 }
 
-/// Every access mode works: Byeol's leases keep one file tree across any number of writers.
+/// Every access mode works: the server's leases keep one file tree across any number of writers.
 /// Only raw block volumes are refused.
 pub fn check_capabilities(capabilities: &[VolumeCapability]) -> Result<(), Status> {
     if capabilities.is_empty() {
@@ -156,7 +156,7 @@ pub fn check_capabilities(capabilities: &[VolumeCapability]) -> Result<(), Statu
             Some(AccessType::Mount(_)) => {}
             Some(AccessType::Block(_)) => {
                 return Err(Status::invalid_argument(
-                    "Byeol volumes are filesystems, not block devices",
+                    "file-system volumes are mounts, not block devices",
                 ));
             }
             None => return Err(Status::invalid_argument("no access type")),

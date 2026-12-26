@@ -1,5 +1,5 @@
 {
-  "name": "byeol-posix-npm",
+  "name": "file-system-posix-npm",
   "private": true,
   "dependencies": {
     "express": "5.1.0",

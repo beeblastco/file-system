@@ -6,9 +6,9 @@
 # Usage: deploy/helm/test-kind.sh. KEEP=1 keeps the cluster for debugging.
 set -eu
 
-CLUSTER=${CLUSTER:-byeol-csi-test}
-NS=byeol
-IMAGE=byeol-csi:kind-test
+CLUSTER=${CLUSTER:-file-system-csi-test}
+NS=file-system
+IMAGE=file-system-csi:kind-test
 ROOT=$(realpath "$(dirname "$0")/../..")
 WORK=$(mktemp -d)
 # The cluster's credentials stay in $WORK, never in the user's kubeconfig.
@@ -70,7 +70,7 @@ check_rwx_across_nodes() {
 		metadata: { name: shared }
 		spec:
 		  accessModes: [ReadWriteMany]
-		  storageClassName: byeol
+		  storageClassName: file-system
 		  resources: { requests: { storage: 1Gi } }
 	EOF
 	kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Bound pvc/shared --timeout=120s >/dev/null
@@ -91,7 +91,7 @@ check_rwx_across_nodes() {
 check_session_revoked() {
 	step "deleting a pod revokes its session on the disk"
 	for _ in $(seq 30); do
-		kubectl -n "$NS" exec deploy/byeol -- cat "/data/store/disks/$1/revoked" 2>/dev/null |
+		kubectl -n "$NS" exec deploy/file-system -- cat "/data/store/disks/$1/revoked" 2>/dev/null |
 			grep -q "\"$2\"" && return 0
 		sleep 1
 	done
@@ -104,13 +104,13 @@ check_static_pv() {
 	kubectl apply -f - >/dev/null <<-EOF
 		apiVersion: v1
 		kind: PersistentVolume
-		metadata: { name: byeol-static }
+		metadata: { name: file-system-static }
 		spec:
 		  capacity: { storage: 1Gi }
 		  accessModes: [ReadWriteMany]
 		  persistentVolumeReclaimPolicy: Retain
 		  storageClassName: ""
-		  csi: { driver: byeol.csi.beeblast.co, volumeHandle: static-disk }
+		  csi: { driver: file-system.csi.beeblast.co, volumeHandle: static-disk }
 		---
 		apiVersion: v1
 		kind: PersistentVolumeClaim
@@ -118,7 +118,7 @@ check_static_pv() {
 		spec:
 		  accessModes: [ReadWriteMany]
 		  storageClassName: ""
-		  volumeName: byeol-static
+		  volumeName: file-system-static
 		  resources: { requests: { storage: 1Gi } }
 	EOF
 	pod static-writer "$WORKER_B" static false
@@ -129,33 +129,33 @@ check_static_pv() {
 	[ "$(admin GET '/v1/disks/static-disk/file?path=s.txt')" = static ] ||
 		fail "the static disk does not hold what the pod wrote"
 	kubectl -n "$NS" delete pvc static --wait=true >/dev/null
-	kubectl delete pv byeol-static --wait=true >/dev/null
+	kubectl delete pv file-system-static --wait=true >/dev/null
 }
 
 install_chart() {
 	step "installing the chart with TLS"
 	kubectl create namespace "$NS" >/dev/null
-	openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=byeol-test-ca \
+	openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=file-system-test-ca \
 		-keyout "$WORK/ca.key" -out "$WORK/ca.crt" 2>/dev/null
-	openssl req -newkey rsa:2048 -nodes -subj /CN=byeol -keyout "$WORK/tls.key" \
+	openssl req -newkey rsa:2048 -nodes -subj /CN=file-system -keyout "$WORK/tls.key" \
 		-out "$WORK/tls.csr" 2>/dev/null
-	printf 'subjectAltName=DNS:byeol.%s.svc,DNS:byeol-admin.%s.svc,DNS:localhost\n' "$NS" "$NS" \
+	printf 'subjectAltName=DNS:file-system.%s.svc,DNS:file-system-admin.%s.svc,DNS:localhost\n' "$NS" "$NS" \
 		>"$WORK/san.ext"
 	openssl x509 -req -in "$WORK/tls.csr" -CA "$WORK/ca.crt" -CAkey "$WORK/ca.key" \
 		-CAcreateserial -days 1 -extfile "$WORK/san.ext" -out "$WORK/tls.crt" 2>/dev/null
-	kubectl -n "$NS" create secret generic byeol-tls --from-file="$WORK/tls.crt" \
+	kubectl -n "$NS" create secret generic file-system-tls --from-file="$WORK/tls.crt" \
 		--from-file="$WORK/tls.key" --from-file="$WORK/ca.crt" >/dev/null
-	helm install byeol "$ROOT/deploy/helm/byeol" -n "$NS" --wait --timeout 5m \
+	helm install file-system "$ROOT/deploy/helm/file-system" -n "$NS" --wait --timeout 5m \
 		--set server.store=file:///data/store \
-		--set server.tls.secretName=byeol-tls \
-		--set server.image.repository=byeol-csi --set server.image.tag=kind-test \
+		--set server.tls.secretName=file-system-tls \
+		--set server.image.repository=file-system-csi --set server.image.tag=kind-test \
 		--set server.image.pullPolicy=Never \
-		--set csi.image.repository=byeol-csi --set csi.image.tag=kind-test \
+		--set csi.image.repository=file-system-csi --set csi.image.tag=kind-test \
 		--set csi.image.pullPolicy=Never >/dev/null
 	WORKER_A=$CLUSTER-worker
 	WORKER_B=$CLUSTER-worker2
-	ADMIN_SECRET=$(kubectl -n "$NS" get secret byeol-secrets -o jsonpath='{.data.admin-secret}' | base64 -d)
-	kubectl -n "$NS" port-forward svc/byeol-admin "$ADMIN_PORT:7071" >"$WORK/forward.log" 2>&1 &
+	ADMIN_SECRET=$(kubectl -n "$NS" get secret file-system-secrets -o jsonpath='{.data.admin-secret}' | base64 -d)
+	kubectl -n "$NS" port-forward svc/file-system-admin "$ADMIN_PORT:7071" >"$WORK/forward.log" 2>&1 &
 	FORWARD=$!
 	for _ in $(seq 50); do
 		curl -sf --cacert "$WORK/ca.crt" "https://localhost:$ADMIN_PORT/healthz" >/dev/null && return 0
@@ -218,7 +218,7 @@ pod() {
 }
 
 sidecar_images() {
-	helm show values "$ROOT/deploy/helm/byeol" | awk '/image: registry.k8s.io/ { print $2 }'
+	helm show values "$ROOT/deploy/helm/file-system" | awk '/image: registry.k8s.io/ { print $2 }'
 }
 
 step() {

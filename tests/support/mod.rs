@@ -1,9 +1,9 @@
-//! Shared by the client tests: a running `byeol serve`, a running `byeol mount` and a listing
-//! of what a mount shows.
+//! Shared by the client tests: a running `file-system serve`, a running `file-system mount` and a
+//! listing of what a mount shows.
 
 #![allow(dead_code)]
 
-use byeol::proto::{Audience, Claims, mint_token, unix_now};
+use file_system::proto::{Audience, Claims, mint_token, unix_now};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -23,7 +23,7 @@ const TOKEN_SECRET: &str = "token-secret-for-client-tests-32-bytes";
 /// How often `Mount::unmount` tries, 50 ms apart, before it unmounts lazily.
 const UNMOUNT_TRIES: usize = 200;
 
-/// One running `byeol mount`. Dropping it unmounts, so a failed test leaves nothing behind.
+/// One running `file-system mount`. Dropping it unmounts, so a failed test leaves nothing behind.
 pub struct Mount {
     child: Option<Child>,
     /// Holds `mnt` and `cache`.
@@ -39,7 +39,7 @@ pub struct Proxy {
     streams: Arc<Mutex<Vec<TcpStream>>>,
 }
 
-/// A running `byeol serve` on a file store with one disk `main` that anyone may write.
+/// A running `file-system serve` on a file store with one disk `main` that anyone may write.
 pub struct Server {
     pub admin: String,
     pub cert: Option<PathBuf>,
@@ -68,7 +68,7 @@ impl Mount {
         Mount::launch(server, Some(token), extra)
     }
 
-    /// Starts a mount that reads its token from `token_file` instead of BYEOL_TOKEN.
+    /// Starts a mount that reads its token from `token_file` instead of FILE_SYSTEM_TOKEN.
     pub fn start_with_token_file(server: &str, token_file: &Path, extra: &[&str]) -> Option<Mount> {
         let mut args = vec!["--token-file", token_file.to_str().unwrap()];
         args.extend_from_slice(extra);
@@ -97,7 +97,8 @@ impl Mount {
         self.unmount()
     }
 
-    /// Spawns `byeol mount` with BYEOL_TOKEN set to `token`, or unset, and waits until it is up.
+    /// Spawns `file-system mount` with FILE_SYSTEM_TOKEN set to `token`, or unset, and waits until
+    /// it is up.
     fn launch(server: &str, token: Option<&str>, extra: &[&str]) -> Option<Mount> {
         if !Path::new("/dev/fuse").exists() {
             eprintln!("skipped: no /dev/fuse");
@@ -105,16 +106,16 @@ impl Mount {
         }
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("mnt")).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_file-system"));
         command
             .args(["mount", "--server", server, "--cache-dir"])
             .arg(dir.path().join("cache"))
             .args(extra)
             .arg(dir.path().join("mnt"))
-            .env_remove("BYEOL_TOKEN")
+            .env_remove("FILE_SYSTEM_TOKEN")
             .stderr(Stdio::piped());
         if let Some(token) = token {
-            command.env("BYEOL_TOKEN", token);
+            command.env("FILE_SYSTEM_TOKEN", token);
         }
         let child = command.spawn().unwrap();
         let mount = Mount {
@@ -242,7 +243,7 @@ impl Server {
         let dir = tempfile::tempdir().unwrap();
         let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
         let (mounts, admin) = (free_address(), free_address());
-        let mut command = Command::new(env!("CARGO_BIN_EXE_byeol"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_file-system"));
         command
             .args([
                 "serve",
@@ -257,9 +258,9 @@ impl Server {
                 "--store",
                 &format!("file://{}", dir.path().join("store").display()),
             ])
-            .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
-            .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
-            .envs(fault.map(|fault| ("BYEOL_FAULT", fault)))
+            .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
+            .env("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET)
+            .envs(fault.map(|fault| ("FILE_SYSTEM_FAULT", fault)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if tls {
@@ -329,8 +330,8 @@ impl Server {
                 .args(["-c", "read -r go && exec \"$0\" \"$@\""])
                 .arg(self.command.get_program())
                 .args(self.command.get_args())
-                .env("BYEOL_TOKEN_SECRET", TOKEN_SECRET)
-                .env("BYEOL_ADMIN_SECRET", ADMIN_SECRET)
+                .env("FILE_SYSTEM_TOKEN_SECRET", TOKEN_SECRET)
+                .env("FILE_SYSTEM_ADMIN_SECRET", ADMIN_SECRET)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

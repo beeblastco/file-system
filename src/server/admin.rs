@@ -1,5 +1,5 @@
 //! The admin HTTP API: disks, snapshots, branches and files, as JSON, behind the
-//! `BYEOL_ADMIN_SECRET` bearer. Paths are resolved through the inode table only.
+//! `FILE_SYSTEM_ADMIN_SECRET` bearer. Paths are resolved through the inode table only.
 
 use super::archive;
 use super::budget::{self, Growing, Pace, SMALL_BYTES};
@@ -70,12 +70,12 @@ const MAX_SNAPSHOT_NAME_BYTES: usize = 64;
 /// The most entries one page of a diff asks for with `max_keys`.
 const MAX_DIFF_PAGE: usize = 10_000;
 /// The header a patch page answers with when more pages follow: the cursor of the next one.
-const NEXT_CURSOR_HEADER: &str = "x-byeol-next-cursor";
+const NEXT_CURSOR_HEADER: &str = "x-file-system-next-cursor";
 const STREAM_CHUNK: u64 = 4 << 20;
 /// The header a file read answers with: the file's version, `<inode>-<ctime>`, which changes with
 /// every change to its content or metadata and names the file, so a path that comes to name
 /// another file has another version. A write passes it back as `if_version`. Opaque to callers.
-const VERSION_HEADER: &str = "x-byeol-version";
+const VERSION_HEADER: &str = "x-file-system-version";
 
 type Api<T> = Result<T, ApiError>;
 type App = State<Arc<Server>>;
@@ -1079,7 +1079,7 @@ async fn delete_file(
 }
 
 /// The paths that differ between two tables, one page of them, as JSON or as a patch. The next
-/// page starts after `next_cursor` (in the JSON, or the `x-byeol-next-cursor` header).
+/// page starts after `next_cursor` (in the JSON, or the `x-file-system-next-cursor` header).
 async fn diff(
     State(server): App,
     Path(id): Path<String>,

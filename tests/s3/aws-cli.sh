@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The official AWS CLI against `byeol serve --s3-listen`, next to a FUSE mount of the same disk:
-# ls, cp, multipart, sync, presign, virtual-hosted style, rm, and that the mount sees what S3
+# The official AWS CLI against `file-system serve --s3-listen`, next to a FUSE mount of the same
+# disk: ls, cp, multipart, sync, presign, virtual-hosted style, rm, and that the mount sees what S3
 # wrote and S3 reads what the mount wrote right after fsync. Uses `aws` when installed, else a
 # pinned amazon/aws-cli container. Writes s3-results.tsv and fails on any failed check.
 # Needs /dev/fuse, fusermount3, curl, python3. Run from the repository root after
@@ -17,10 +17,10 @@ S3=$(free_address)
 SERVE_ARGS=(--s3-listen "$S3" --s3-domain localhost)
 
 main() {
-	trap 'byeol_down; rm -rf "$WORK"' EXIT
-	byeol_up
+	trap 'file_system_down; rm -rf "$WORK"' EXIT
+	file_system_up
 	local key
-	key=$(curl -sf -X POST -H "Authorization: Bearer $BYEOL_ADMIN_SECRET" "http://$ADMIN/v1/disks/bench/s3-keys")
+	key=$(curl -sf -X POST -H "Authorization: Bearer $FILE_SYSTEM_ADMIN_SECRET" "http://$ADMIN/v1/disks/bench/s3-keys")
 	AWS_ACCESS_KEY_ID=$(field "$key" access_key_id)
 	AWS_SECRET_ACCESS_KEY=$(field "$key" secret_access_key)
 	export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=us-east-1
