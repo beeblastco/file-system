@@ -2600,6 +2600,101 @@ fn prefetch_warms_bucket_bytes() {
     );
 }
 
+/// The keys Broods hands out may use only `own/*`: the prefix has an object of its own name, as the S3
+/// console makes one for a folder, and what it stands for lies outside.
+#[test]
+fn keys_for_one_prefix_list_it_and_its_own_marker() {
+    scoped_keys(true);
+}
+
+/// Keys that may list only `own/` itself hear 403 for every key that is not there.
+#[test]
+fn keys_that_hear_403_for_what_is_not_there_work_all_the_same() {
+    scoped_keys(false);
+}
+
+fn scoped_keys(by_name: bool) {
+    let s3 = FakeS3::start();
+    let there: [(&str, &[u8]); 5] = [
+        ("own/", b""),
+        ("own/dir/file", b"content"),
+        ("own/dir/old", b"old"),
+        ("own/empty/", b""),
+        ("own/nothing", b""),
+    ];
+    for (key, body) in there {
+        s3.set(key, Some(body));
+    }
+    s3.scope("own/", by_name);
+    let server = Harness::start(&[
+        "--allow-private-endpoints",
+        "--plain-quiet-secs",
+        "0",
+        "--plain-relist-secs",
+        "2",
+    ]);
+    let store = json!({
+        "store": "s3://bucket/own",
+        "region": "us-east-1",
+        "endpoint": format!("http://{}", s3.address),
+        "credentials": {"access_key_id": "test", "secret_access_key": "test", "expires_at": unix_now() + 3600},
+    });
+    let all = ["/dir", "/dir/file", "/dir/old", "/empty", "/nothing"];
+    create_plain(&server, "own", store.clone());
+    eventually("the listing", Duration::from_secs(10), || {
+        paths(&server, "own") == all
+    });
+    let status = |disk: &str| {
+        let path = format!("/v1/disks/{disk}");
+
+        server.json("GET", &path, None).1
+    };
+    let plain = &status("own")["plain"];
+    assert_eq!(plain["credentials"], "valid", "{plain}");
+    assert_eq!(plain["not_imported_count"], 0, "{plain}");
+
+    let made = server.json("PUT", "/v1/disks/i", Some(json!({ "import": store })));
+    assert_eq!(made.0, 201, "{}", made.1);
+    eventually("the import", Duration::from_secs(20), || {
+        status("i")["import"]["state"] == "complete"
+    });
+    assert_eq!(paths(&server, "i"), all);
+
+    // New files, a rename that is a copy in the bucket, a delete, and one of an object that is gone.
+    put_file(&server, "own", "/new", b"new");
+    let moved = json!({ "from": "/dir/file", "to": "/dir/moved" });
+    let renamed = server.json("POST", "/v1/disks/own/rename", Some(moved));
+    assert_eq!(renamed.0, 200, "{}", renamed.1);
+    s3.set("own/dir/old", None);
+    let gone = server.http("DELETE", "/v1/disks/own/file?path=/dir/old", None, &[]);
+    assert_eq!(gone.0, 200);
+    eventually("the bucket", Duration::from_secs(20), || {
+        s3.object("own/new").is_some()
+            && s3.object("own/dir/moved").as_deref() == Some(b"content")
+            && s3.object("own/dir/file").is_none()
+            && status("own")["plain"]["pending"] == 0
+    });
+    assert_eq!(s3.object("own/").as_deref(), Some(&b""[..]));
+
+    let report = server.json("POST", "/v1/disks/i/import/verify", None).1;
+    let mismatched = report["mismatched"].as_array().unwrap();
+    let gone = |file: &serde_json::Value| file["reason"] == "gone from the bucket";
+    assert!(
+        mismatched.len() == 2 && mismatched.iter().all(gone),
+        "{report}"
+    );
+
+    // One that is there and forbidden is not taken for one that is not there.
+    s3.seal("own/theirs", b"theirs");
+    put_file(&server, "own", "/theirs", b"ours");
+    eventually("the refusal", Duration::from_secs(10), || {
+        status("own")["plain"]["credentials"] == "rejected"
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(s3.object("own/theirs").as_deref(), Some(&b"theirs"[..]));
+    assert_eq!(read_file(&server, "own", "/theirs").1, b"ours");
+}
+
 /// A file of `len` bytes that no other offset repeats within 251 bytes.
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)

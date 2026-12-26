@@ -716,7 +716,8 @@ async fn check(
         return Err(mismatch("the copy does not match its checksum"));
     }
     let key = plain::object_path(&file.key).map_err(|_| mismatch("not a valid key"))?;
-    match bucket.store.head(&key).await {
+    let found = bucket.store.head(&key).await;
+    match bucket.or_absent(&key, found).await {
         Ok(meta) if same_etag(meta.e_tag.as_deref(), &file.etag) && meta.size == file.size => {
             Ok(())
         }
@@ -743,7 +744,8 @@ async fn copy(
         if_match: Some(file.etag.clone()),
         ..GetOptions::default()
     };
-    let got = match bucket.store.get_opts(&key, options).await {
+    let got = bucket.store.get_opts(&key, options).await;
+    let got = match bucket.or_absent(&key, got).await {
         Ok(got) => got,
         Err(object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. }) => {
             return Err(Failed::Changed);

@@ -21,6 +21,15 @@ pub struct Recorded {
 struct State {
     objects: BTreeMap<String, Vec<u8>>,
     requests: Vec<Recorded>,
+    scope: Option<Scope>,
+    sealed: Option<String>,
+}
+
+/// Keys that may use only what lies below `prefix`. S3 answers them 403 for the rest, and with
+/// `by_name` off, when they may list only `prefix` itself, for a key that is not there too.
+struct Scope {
+    prefix: String,
+    by_name: bool,
 }
 
 pub struct FakeS3 {
@@ -38,6 +47,34 @@ impl FakeS3 {
             ("AWS_SECRET_ACCESS_KEY", "test".to_string()),
             ("AWS_REGION", "us-east-1".to_string()),
         ]
+    }
+
+    /// The object `key` as it is, whatever the keys may do.
+    pub fn object(&self, key: &str) -> Option<Vec<u8>> {
+        self.state.lock().unwrap().objects.get(key).cloned()
+    }
+
+    /// Puts `body` at `key`, or removes it with None, whatever the keys may do.
+    pub fn set(&self, key: &str, body: Option<&[u8]>) {
+        let objects = &mut self.state.lock().unwrap().objects;
+        match body {
+            Some(body) => objects.insert(key.to_string(), body.to_vec()),
+            None => objects.remove(key),
+        };
+    }
+
+    /// Puts `body` at `key`, which the listing shows and no key may read.
+    pub fn seal(&self, key: &str, body: &[u8]) {
+        self.set(key, Some(body));
+        self.state.lock().unwrap().sealed = Some(key.to_string());
+    }
+
+    /// From now on the keys may use only what lies below `prefix`, see `Scope`.
+    pub fn scope(&self, prefix: &str, by_name: bool) {
+        self.state.lock().unwrap().scope = Some(Scope {
+            prefix: prefix.to_string(),
+            by_name: by_name,
+        });
     }
 
     pub fn requests(&self) -> Vec<Recorded> {
@@ -130,16 +167,35 @@ fn answer(
     body: Vec<u8>,
 ) -> (&'static str, Vec<(String, String)>, Vec<u8>) {
     let etag = |data: &[u8]| format!("\"{:x}-{}\"", crc32fast::hash(data), data.len());
+    let denied = state.scope.as_ref().is_some_and(|scope| {
+        let read = matches!(method, "GET" | "HEAD");
+        match query.get("prefix") {
+            Some(prefix) if scope.by_name => !prefix.starts_with(&scope.prefix),
+            Some(prefix) => *prefix != scope.prefix,
+            None if query.contains_key("delete") => false,
+            None if !key.starts_with(&scope.prefix) => true,
+            None => read && !scope.by_name && !state.objects.contains_key(key),
+        }
+    });
+    let sealed = matches!(method, "GET" | "HEAD") && state.sealed.as_deref() == Some(key);
+    if denied || sealed {
+        let body = b"<Error><Code>AccessDenied</Code></Error>".to_vec();
+        return ("403 Forbidden", Vec::new(), body);
+    }
     match method {
         "GET" if query.contains_key("list-type") => {
             let prefix = query.get("prefix").cloned().unwrap_or_default();
             let delimiter = query.get("delimiter").cloned();
+            let after = query.get("start-after").cloned().unwrap_or_default();
             let mut contents = String::new();
             let mut prefixes = std::collections::BTreeSet::new();
             for (name, data) in state.objects.range(prefix.clone()..) {
                 let Some(rest) = name.strip_prefix(&prefix) else {
                     break;
                 };
+                if *name <= after {
+                    continue;
+                }
                 match delimiter.as_deref().and_then(|d| rest.find(d)) {
                     Some(at) => {
                         prefixes.insert(format!("{prefix}{}", &rest[..=at]));
@@ -197,9 +253,21 @@ fn answer(
             if refused {
                 return ("412 Precondition Failed", Vec::new(), Vec::new());
             }
+            let source = headers.get("x-amz-copy-source").map(|source| {
+                let source = percent_decode(source.trim_start_matches('/'));
+                let (_, key) = source.split_once('/').unwrap();
+
+                state.objects[key].clone()
+            });
+            let copied = source.is_some();
+            let body = source.unwrap_or(body);
             let tag = etag(&body);
             state.objects.insert(key.to_string(), body);
-            ("200 OK", vec![("etag".into(), tag)], Vec::new())
+            let answer = match copied {
+                true => format!("<CopyObjectResult><ETag>{tag}</ETag></CopyObjectResult>"),
+                false => String::new(),
+            };
+            ("200 OK", vec![("etag".into(), tag)], answer.into_bytes())
         }
         "POST" if query.contains_key("delete") => {
             let body = String::from_utf8_lossy(&body);

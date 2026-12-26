@@ -750,6 +750,7 @@ impl Plain {
         let path = object_path(&source.key).map_err(disk::storage)?;
         let storage = |error: object_store::Error| disk::storage(bucket.scrub(error));
         let found = bucket.store.get_opts(&path, options).await;
+        let found = bucket.or_absent(&path, found).await;
         bucket.heard(found.as_ref().err().map(ToString::to_string));
         let found = match found {
             Ok(found) => found.bytes().await.map_err(storage)?,
@@ -1121,6 +1122,10 @@ impl Plain {
         let mut listing = bucket.store.list(None);
         while let Some(meta) = listing.try_next().await? {
             let key = meta.location.as_ref().to_string();
+            // The object `prefix/` is the root itself.
+            if key.is_empty() {
+                continue;
+            }
             if let Some((dir, by_pattern)) = prefixes.hidden(&key) {
                 if by_pattern && hidden.len() < self.caps.objects {
                     hidden.insert(format!("{dir}/"));
@@ -1434,6 +1439,45 @@ impl Bucket {
             .store(error.is_some_and(refused), Ordering::SeqCst);
     }
 
+    /// True when the bucket has the `dir/` object `key`.
+    async fn holds(&self, key: &str) -> bool {
+        match &self.signer {
+            Some(signer) => signer.send(Method::HEAD, key).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// `found`, what a request for `path` brought, with a 403 made `NotFound` when the listing does not
+    /// have `path` either. S3 answers 403 for a missing key to keys that may not list by its name.
+    pub(super) async fn or_absent<T>(
+        &self,
+        path: &Path,
+        found: object_store::Result<T>,
+    ) -> object_store::Result<T> {
+        let denied = matches!(found, Err(object_store::Error::PermissionDenied { .. }));
+        if !denied || self.signer.is_none() {
+            return found;
+        }
+        // The listing goes on after a key: one just before `path`.
+        let mut before = path.to_string();
+        before.pop();
+        let before = Path::parse(before).unwrap_or_default();
+        let mut listing = self.store.list_with_offset(None, &before);
+        loop {
+            match listing.try_next().await {
+                Ok(Some(meta)) if meta.location < *path => {}
+                Ok(Some(meta)) if meta.location == *path => return found,
+                Err(_) => return found,
+                Ok(_) => {
+                    return Err(object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "the bucket's listing does not have it".into(),
+                    });
+                }
+            }
+        }
+    }
+
     /// Error text with every credential value cut out.
     pub(super) fn scrub(&self, text: impl std::fmt::Display) -> String {
         scrub(&self.secrets, text)
@@ -1441,8 +1485,8 @@ impl Bucket {
 }
 
 impl Signer {
-    /// Puts or deletes the empty object `key`, which ends in `/`. A delete of a missing object
-    /// succeeds.
+    /// Puts, deletes or looks for the empty object `key`, which ends in `/`. A delete of a missing
+    /// object succeeds.
     async fn send(&self, method: Method, key: &str) -> anyhow::Result<()> {
         let full = match self.prefix.is_empty() {
             true => key.to_string(),
@@ -2239,7 +2283,8 @@ async fn delete(
         (true, None) => bail!("this bucket cannot hold directory objects"),
         (false, _) => {
             let path = object_path(key)?;
-            match bucket.store.head(&path).await {
+            let found = bucket.store.head(&path).await;
+            match bucket.or_absent(&path, found).await {
                 Ok(found) if !is_known(&found, known) => return Err(Moved(key.to_string()).into()),
                 Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(error) => return Err(error.into()),
@@ -2499,11 +2544,9 @@ async fn keep(disk: &Disk, bucket: &Bucket, ino: Ino, source: &Source) -> anyhow
         if_match: source.etag.clone(),
         ..GetOptions::default()
     };
-    let got = match bucket
-        .store
-        .get_opts(&object_path(&source.key)?, options)
-        .await
-    {
+    let path = object_path(&source.key)?;
+    let got = bucket.store.get_opts(&path, options).await;
+    let got = match bucket.or_absent(&path, got).await {
         Ok(got) => got,
         Err(object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. }) => {
             disk.keep_orphan(ino, source, None);
@@ -2735,15 +2778,24 @@ fn parents_among(empty: &[ObjectMeta], seen: &HashSet<String>) -> HashSet<String
 async fn probe(bucket: &Bucket, meta: ObjectMeta) -> anyhow::Result<Option<(String, Found)>> {
     let key = meta.location.as_ref().to_string();
     if meta.size == 0 {
-        return match bucket.store.head(&meta.location).await {
-            Ok(_) => Ok(Some((key, found_file(&meta)))),
-            Err(object_store::Error::NotFound { .. }) => {
-                Ok(Some((format!("{key}/"), Found::Marker)))
+        let marker = format!("{key}/");
+        let is_marker = match bucket.store.head(&meta.location).await {
+            Ok(_) => false,
+            Err(object_store::Error::NotFound { .. }) => true,
+            // Some keys hear 403 for what is not there, but not for the `dir/` object.
+            Err(object_store::Error::PermissionDenied { .. }) if bucket.holds(&marker).await => {
+                true
             }
-            Err(error) => Err(error.into()),
+            Err(error) => return Err(error.into()),
         };
+
+        return Ok(Some(match is_marker {
+            true => (marker, Found::Marker),
+            false => (key, found_file(&meta)),
+        }));
     }
-    let got = match bucket.store.get(&meta.location).await {
+    let got = bucket.store.get(&meta.location).await;
+    let got = match bucket.or_absent(&meta.location, got).await {
         Ok(got) => got,
         Err(object_store::Error::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -2982,7 +3034,8 @@ async fn put(
         ) => {}
         Err(error) => return Err(error.into()),
     }
-    match bucket.store.get(path).await {
+    let found = bucket.store.get(path).await;
+    match bucket.or_absent(path, found).await {
         Ok(found) if found.meta.size == body.len() as u64 => {
             let etag = found.meta.e_tag.clone();
             match found.bytes().await? == body {
@@ -3001,7 +3054,8 @@ async fn unmoved(
     path: &Path,
     known: Option<&Stored>,
 ) -> anyhow::Result<Option<ObjectMeta>> {
-    match (bucket.store.head(path).await, known) {
+    let found = bucket.store.head(path).await;
+    match (bucket.or_absent(path, found).await, known) {
         (Ok(found), Some(_)) if is_known(&found, known) => Ok(Some(found)),
         (Err(object_store::Error::NotFound { .. }), None) => Ok(None),
         (Ok(_) | Err(object_store::Error::NotFound { .. }), _) => {
