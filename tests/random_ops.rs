@@ -584,6 +584,10 @@ impl<'a> Bay<'a> {
         self.acted = false;
         if self.restored && self.heard.is_none() && self.replaced_by_restore().is_some() {
             self.heard = Some(now());
+            // It took back the permissions set before it.
+            for inode in self.model.inodes.values_mut() {
+                inode.mode = None;
+            }
         }
         let (name, other) = (self.pick(random), self.pick(random));
         for name in [&name, &other] {
