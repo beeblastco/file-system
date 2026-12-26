@@ -8,7 +8,7 @@ mod common;
 mod support;
 
 use common::s3::FakeS3;
-use common::{Harness, create};
+use common::{Harness, create, rename};
 use file_system::proto::{Kind, Lease, Node, Op, ROOT_INO, Request, Response, unix_now};
 use serde_json::json;
 use std::fs;
@@ -982,6 +982,100 @@ fn a_delete_never_drops_a_change_it_has_not_seen() {
         bucket.object("f.txt").as_deref(),
         Some(&b"still in use elsewhere"[..])
     );
+}
+
+/// Another tool changes an object after this server's look and just before its write: a PUT, the end of
+/// an upload in parts, a copy or a delete. The store takes conditions, so both changes stay.
+#[test]
+fn no_change_is_lost_between_a_look_and_a_write() {
+    let s3 = FakeS3::start();
+    for name in ["small", "large", "deleted", "source"] {
+        s3.set(&format!("own/{name}"), Some(b"as listed"));
+    }
+    let server = Harness::start(&["--allow-private-endpoints", "--plain-quiet-secs", "1"]);
+    let created = create_plain(&server, "own", fake_bucket(&s3));
+    // Nobody knows this store, so nothing is promised for it.
+    let nothing = json!({ "put": false, "large_put": false, "copy": false, "delete": false });
+    assert_eq!(created["plain"]["store_checks"], nothing, "{created}");
+    let settled = |what: &str| {
+        eventually(what, Duration::from_secs(60), || {
+            pending(&server, "own") == 0
+        });
+    };
+    let both = |name: &str, ours: &[u8]| {
+        eventually(name, Duration::from_secs(60), || {
+            let mut kept = conflicts(&server, "own", name);
+            kept.extend(s3.object(&format!("own/{name}")));
+            kept.sort();
+            let mut wanted = vec![ours.to_vec(), b"theirs".to_vec()];
+            wanted.sort();
+
+            kept == wanted
+        });
+        settled(name);
+    };
+    s3.meddle("PUT", "own/small", b"theirs");
+    put_file(&server, "own", "/small", b"ours");
+    both("small", b"ours");
+
+    s3.meddle("PUT", "own/new", b"theirs");
+    put_file(&server, "own", "/new", b"ours");
+    both("new", b"ours");
+
+    let large = pattern(65 << 20, 3);
+    s3.meddle("POST", "own/large", b"theirs");
+    put_large(&server, "own", "/large", &large);
+    both("large", &large);
+
+    s3.meddle("PUT", "own/moved", b"theirs");
+    let mut mount = server.connect(&server.token("own", true), "m").unwrap();
+    mount.commit(vec![rename(ROOT_INO, "source", ROOT_INO, "moved")], true);
+    mount.bye();
+    both("moved", b"as listed");
+
+    s3.meddle("DELETE", "own/deleted", b"theirs");
+    let path = "/v1/disks/own/file?path=/deleted";
+    assert_eq!(server.http("DELETE", path, None, &[]).0, 200);
+    eventually("the file back", Duration::from_secs(60), || {
+        read_file(&server, "own", "/deleted").1 == b"theirs"
+    });
+    assert_eq!(s3.object("own/deleted").as_deref(), Some(&b"theirs"[..]));
+}
+
+/// A store that refuses a write on a condition gets it without one.
+#[test]
+fn a_store_without_conditions_still_takes_writes() {
+    let s3 = FakeS3::start();
+    for name in ["kept", "deleted", "source"] {
+        s3.set(&format!("own/{name}"), Some(b"as listed"));
+    }
+    s3.refuse_conditions();
+    let server = Harness::start(&["--allow-private-endpoints", "--plain-quiet-secs", "1"]);
+    create_plain(&server, "own", fake_bucket(&s3));
+    put_file(&server, "own", "/kept", b"ours");
+    let large = pattern(65 << 20, 4);
+    put_large(&server, "own", "/large", &large);
+    let mut mount = server.connect(&server.token("own", true), "m").unwrap();
+    mount.commit(vec![rename(ROOT_INO, "source", ROOT_INO, "moved")], true);
+    mount.bye();
+    let path = "/v1/disks/own/file?path=/deleted";
+    assert_eq!(server.http("DELETE", path, None, &[]).0, 200);
+    eventually("all of it", Duration::from_secs(60), || {
+        let objects = s3.objects();
+        let keys: Vec<&str> = objects.keys().map(String::as_str).collect();
+        keys == ["own/kept", "own/large", "own/moved"] && objects["own/kept"] == b"ours"
+    });
+    assert!(s3.object("own/large") == Some(large));
+}
+
+/// The bucket of `s3` as the `plain` of a create.
+fn fake_bucket(s3: &FakeS3) -> serde_json::Value {
+    json!({
+        "store": "s3://bucket/own",
+        "region": "us-east-1",
+        "endpoint": format!("http://{}", s3.address),
+        "credentials": {"access_key_id": "test", "secret_access_key": "test", "expires_at": unix_now() + 3600},
+    })
 }
 
 /// A file that keeps bytes of an object another tool replaced has lost them: it steps aside for

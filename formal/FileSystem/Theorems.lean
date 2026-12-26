@@ -651,6 +651,16 @@ theorem no_object_is_lost_to_a_wrong_answer (checks : Bool) (s : Absent.Store) (
   ⟨Absent.put_harms_nobody checks s o path known body answer listing file early lists honest,
     Absent.delete_harms_nobody s o path known answer listing file early lists honest⟩
 
+/-- Another tool may have changed anything between the server's look and its write (`now`): where the
+store checks the condition itself, a put, a copy and a delete leave every object as it is but for the one
+the disk knows, and change nothing when their key moved.
+`Controls.AB_an_unchecked_write_loses_a_change_since_the_look`. -/
+theorem no_change_since_the_look_is_lost (now : Absent.Store) (path : Absent.Key)
+    (known c : Option Absent.Content) :
+    Absent.Kept now (Absent.arrive true now path known c).2 path known ∧
+      (now path ≠ known → Absent.arrive true now path known c = (.moved, now)) :=
+  Absent.a_checked_write_harms_nobody now path known c
+
 /-- An object that is there and forbidden makes a put and a delete end in an error and stays. (A store
 that checks the condition itself may still take a put over the object the disk knows.) -/
 theorem a_forbidden_object_stays_an_error (checks : Bool) (s : Absent.Store) (o path : Absent.Key)

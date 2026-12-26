@@ -23,6 +23,9 @@ struct State {
     objects: BTreeMap<String, Vec<u8>>,
     requests: Vec<Recorded>,
     delay: Duration,
+    meddler: Option<Meddler>,
+    parts: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
+    refuses_conditions: bool,
     denies: Denies,
     scope: Option<Scope>,
     sealed: BTreeSet<String>,
@@ -35,6 +38,14 @@ pub struct Denies {
     pub missing: bool,
     pub lookups: bool,
     pub listings: bool,
+}
+
+/// Another tool that puts `body` at `key` just before a write to it by `method`: after whatever look the
+/// server took.
+struct Meddler {
+    method: &'static str,
+    key: String,
+    body: Vec<u8>,
 }
 
 /// Keys that may use only what lies below `prefix`. S3 answers them 403 for the rest, and with
@@ -102,6 +113,21 @@ impl FakeS3 {
     /// From now on every answer takes `delay`, as one of a bucket far away does.
     pub fn delay(&self, delay: Duration) {
         self.state.lock().unwrap().delay = delay;
+    }
+
+    /// Another tool puts `body` at `key` just before the next write to it by `method`: a PUT or a copy, a
+    /// DELETE, or the POST that ends an upload in parts.
+    pub fn meddle(&self, method: &'static str, key: &str, body: &[u8]) {
+        self.state.lock().unwrap().meddler = Some(Meddler {
+            method: method,
+            key: key.to_string(),
+            body: body.to_vec(),
+        });
+    }
+
+    /// From now on the endpoint answers 501 to a write on a condition, as some stores do.
+    pub fn refuse_conditions(&self) {
+        self.state.lock().unwrap().refuses_conditions = true;
     }
 
     pub fn requests(&self) -> Vec<Recorded> {
@@ -220,6 +246,30 @@ fn answer(
         let body = b"<Error><Code>AccessDenied</Code></Error>".to_vec();
         return ("403 Forbidden", Vec::new(), body);
     }
+    let writes = match method {
+        "PUT" => !query.contains_key("partNumber"),
+        "POST" => query.contains_key("uploadId"),
+        "DELETE" => !query.contains_key("uploadId"),
+        _ => false,
+    };
+    let comes = |meddler: &mut Meddler| writes && meddler.method == method && meddler.key == key;
+    if let Some(meddler) = state.meddler.take_if(comes) {
+        state.objects.insert(meddler.key, meddler.body);
+    }
+    if writes {
+        let current = state.objects.get(key).map(|data| etag(data));
+        let unmet = match (headers.get("if-none-match"), headers.get("if-match")) {
+            (None, None) => false,
+            _ if state.refuses_conditions => {
+                return ("501 Not Implemented", Vec::new(), Vec::new());
+            }
+            (Some(_), _) => current.is_some(),
+            (_, wanted) => current.as_ref() != wanted,
+        };
+        if unmet {
+            return ("412 Precondition Failed", Vec::new(), Vec::new());
+        }
+    }
     match method {
         "GET" if query.contains_key("list-type") => {
             let prefix = query.get("prefix").cloned().unwrap_or_default();
@@ -284,16 +334,36 @@ fn answer(
                 }
             }
         },
+        "PUT" if query.contains_key("partNumber") => {
+            assert!(
+                !headers.contains_key("if-match") && !headers.contains_key("if-none-match"),
+                "a part takes no condition"
+            );
+            let parts = state.parts.get_mut(&query["uploadId"]).unwrap();
+            let tag = etag(&body);
+            parts.insert(query["partNumber"].parse().unwrap(), body);
+            ("200 OK", vec![("etag".into(), tag)], Vec::new())
+        }
+        "POST" if query.contains_key("uploads") => {
+            let id = format!("upload-{}", state.parts.len());
+            state.parts.insert(id.clone(), BTreeMap::new());
+            let xml = format!(
+                "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>{key}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+            );
+            ("200 OK", Vec::new(), xml.into_bytes())
+        }
+        "POST" if query.contains_key("uploadId") => {
+            let parts = std::mem::take(state.parts.get_mut(&query["uploadId"]).unwrap());
+            let whole: Vec<u8> = parts.into_values().flatten().collect();
+            let tag = etag(&whole);
+            state.objects.insert(key.to_string(), whole);
+            let xml = format!(
+                "<CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>{key}</Key><ETag>{tag}</ETag></CompleteMultipartUploadResult>"
+            );
+            ("200 OK", Vec::new(), xml.into_bytes())
+        }
+        "DELETE" if query.contains_key("uploadId") => ("204 No Content", Vec::new(), Vec::new()),
         "PUT" => {
-            let current = state.objects.get(key).map(|data| etag(data));
-            let refused = match (headers.get("if-none-match"), headers.get("if-match")) {
-                (Some(_), _) => current.is_some(),
-                (_, Some(wanted)) => current.as_ref() != Some(wanted),
-                _ => false,
-            };
-            if refused {
-                return ("412 Precondition Failed", Vec::new(), Vec::new());
-            }
             let source = headers.get("x-amz-copy-source").map(|source| {
                 let source = percent_decode(source.trim_start_matches('/'));
                 let (_, key) = source.split_once('/').unwrap();

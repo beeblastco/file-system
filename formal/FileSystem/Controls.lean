@@ -806,6 +806,15 @@ theorem AB_a_listing_from_one_key_too_far_loses_a_forbidden_object :
       (Absent.put {} false theirs [120] none [1] .denied (listing false)).1 = .error := by
   decide
 
+/-- A store that ignores the condition of a write: what another tool put at the key since the look is
+gone, by a put and by a delete. One that checks it refuses both. -/
+theorem AB_an_unchecked_write_loses_a_change_since_the_look :
+    (Absent.arrive false theirs [120] (some [1]) (some [2])).2 [120] = some [2] ∧
+      (Absent.arrive false theirs [120] (some [1]) none).2 [120] = none ∧
+      (Absent.arrive true theirs [120] (some [1]) (some [2])).2 [120] = some [7] ∧
+      (Absent.arrive true theirs [120] (some [1]) none).2 [120] = some [7] := by
+  decide
+
 /-- Every 403 taken for "not there" makes a folder of an empty file it may not read. -/
 theorem AB_every_403_as_absent_makes_a_folder_of_a_file :
     Absent.probe { deniedIsAbsent := true } false .denied = .folder ∧

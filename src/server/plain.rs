@@ -30,11 +30,13 @@ use super::store;
 use super::table::{self, Body, LogOp, Owner, Place, PlainOp, Refusal, Source, Stored, Table};
 use crate::proto::{Ino, Kind, Op, ROOT_INO, unix_now};
 use anyhow::{Context, bail};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential};
-use object_store::azure::{AzureCredential, MicrosoftAzureBuilder};
+use object_store::azure::{
+    AzureAccessKey, AzureAuthorizer, AzureCredential, MicrosoftAzureBuilder,
+};
 use object_store::client::{
     ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
     HttpRequestBody, HttpResponse, HttpService,
@@ -224,14 +226,44 @@ impl std::fmt::Display for Moved {
 
 impl Error for Moved {}
 
+tokio::task_local! {
+    /// The condition for the request that this task is about to send, where object_store takes none.
+    /// `Conditional` puts it on.
+    static CONDITION: (HeaderName, HeaderValue);
+}
+
 /// How a bucket takes a PUT on a condition: `Etag` on the etag a listing gave (S3, R2), `Head` on
-/// what a HEAD just before answers (GCS has generations, Azure quotes etags), `No` not at all or
-/// not known: then that HEAD is the only check.
+/// what a HEAD just before answers (GCS has generations, Azure quotes etags), `No` when that is not
+/// known: the condition goes along, and that HEAD is the only check to count on.
 #[derive(Clone, Copy, Debug)]
 enum Conditions {
     Etag,
     Head,
     No,
+}
+
+/// Which writes the bucket's own store refuses when another tool changed the object meanwhile. For the
+/// others the server looks just before, and what comes between that look and the write is lost.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct StoreChecks {
+    pub put: bool,
+    /// The last request of an upload in parts.
+    pub large_put: bool,
+    pub copy: bool,
+    pub delete: bool,
+}
+
+/// Whose names the conditions of a write go by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Dialect {
+    /// S3, Azure and whatever else follows HTTP.
+    Http,
+    /// As `Http`, with headers of its own for the object that a copy replaces.
+    R2,
+    /// Generations in place of etags.
+    Gcs,
+    /// None is sent: to a `file://` bucket, and to GCS by its S3 names, which are not its conditions'.
+    Bare,
 }
 
 /// A listing that was given up because it went over `ListingCaps`.
@@ -297,6 +329,7 @@ pub struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bucket_region: Option<String>,
     pub credentials: &'static str,
+    pub store_checks: StoreChecks,
     pub pending: usize,
     pub not_mirrored: Vec<Skipped>,
     pub not_mirrored_count: usize,
@@ -328,6 +361,7 @@ enum Arrival {
 pub(super) struct Bucket {
     pub(super) store: Arc<dyn ObjectStore>,
     conditions: Conditions,
+    dialect: Dialect,
     expires_at: Option<u64>,
     /// Set while the bucket answers 401 or 403 with these keys.
     rejected: Arc<AtomicBool>,
@@ -409,7 +443,8 @@ struct Plan {
 }
 
 /// Signs the requests object_store cannot make: those for `dir/` keys, which its paths cannot
-/// end in. `base` is the bucket's URL.
+/// end in, and the delete of one object, which it sends as a batch that takes no condition. `base` is
+/// the bucket's URL.
 #[derive(Clone)]
 struct Signer {
     client: HttpClient,
@@ -1007,6 +1042,7 @@ impl Plain {
         let not_mirrored_count = skipped.len();
         let not_mirrored = skipped.into_iter().take(MAX_LISTED).map(skipped_entry);
         let (not_imported, not_imported_count) = self.not_imported();
+        let store_checks = dialect(&config).1;
 
         Status {
             store: config.store,
@@ -1017,6 +1053,7 @@ impl Plain {
             anonymous: config.anonymous,
             bucket_region: config.bucket_region,
             credentials: self.credentials(),
+            store_checks: store_checks,
             pending: behind + extra,
             not_mirrored: not_mirrored.collect(),
             not_mirrored_count: not_mirrored_count,
@@ -1481,6 +1518,37 @@ impl Bucket {
         }
     }
 
+    /// The condition that a write to a key is taken on while that holds `found` still, or nothing. None
+    /// where there is no way to say so.
+    fn condition(
+        &self,
+        found: Option<&ObjectMeta>,
+        copy: bool,
+    ) -> Option<(HeaderName, HeaderValue)> {
+        let value = |of: &Option<String>| HeaderValue::from_str(of.as_deref()?).ok();
+        let (same, none) = match (self.dialect, copy) {
+            (Dialect::Bare, _) => return None,
+            (Dialect::Gcs, _) => {
+                let name = HeaderName::from_static("x-goog-if-generation-match");
+                let generation = match found {
+                    Some(found) => value(&found.version)?,
+                    None => HeaderValue::from_static("0"),
+                };
+                return Some((name, generation));
+            }
+            (Dialect::R2, true) => (
+                HeaderName::from_static("cf-copy-destination-if-match"),
+                HeaderName::from_static("cf-copy-destination-if-none-match"),
+            ),
+            _ => (header::IF_MATCH, header::IF_NONE_MATCH),
+        };
+
+        Some(match found {
+            Some(found) => (same, value(&found.e_tag)?),
+            None => (none, HeaderValue::from_static("*")),
+        })
+    }
+
     /// Error text with every credential value cut out.
     pub(super) fn scrub(&self, text: impl std::fmt::Display) -> String {
         scrub(&self.secrets, text)
@@ -1488,8 +1556,8 @@ impl Bucket {
 }
 
 impl Signer {
-    /// Puts, deletes or looks for the empty object `key`, which ends in `/`. A delete of a missing
-    /// object succeeds.
+    /// Puts, deletes or looks for the empty object `key`, which ends in `/`, or deletes any object. A
+    /// delete of a missing object succeeds.
     async fn send(&self, method: Method, key: &str) -> anyhow::Result<()> {
         let full = match self.prefix.is_empty() {
             true => key.to_string(),
@@ -1503,6 +1571,10 @@ impl Signer {
         AwsAuthorizer::new(&self.credential, "s3", &self.region)
             .try_authorize(&mut request, None)?;
         let status = self.client.execute(request).await?.status();
+        // 409 is what S3 answers when another write to the key is under way.
+        if [StatusCode::PRECONDITION_FAILED, StatusCode::CONFLICT].contains(&status) {
+            return Err(Moved(key.to_string()).into());
+        }
         let gone = method == Method::DELETE && status == StatusCode::NOT_FOUND;
         if !status.is_success() && !gone {
             bail!("{method} {key} was answered {status}");
@@ -1874,9 +1946,16 @@ fn azure_store(
     if container.is_empty() {
         bail!("the store names no container: use az://account/container/prefix");
     }
+    let mut connector = connector(config, reach)?;
+    if let Some(key) = keys.and_then(|keys| keys.account_key.as_deref()) {
+        connector.account = Some(Account {
+            name: account.to_string(),
+            key: AzureAccessKey::try_new(key)?,
+        });
+    }
     let mut builder = MicrosoftAzureBuilder::new()
         .with_client_options(ClientOptions::new().with_allow_http(takes_http(config)))
-        .with_http_connector(connector(config, reach)?)
+        .with_http_connector(connector)
         .with_account(account)
         .with_container_name(container);
     if let Some(endpoint) = &config.endpoint {
@@ -2114,22 +2193,51 @@ fn connector(config: &Config, reach: Reach) -> anyhow::Result<NoRedirects> {
     }
 
     Ok(NoRedirects {
+        account: None,
+        bare_too: dialect(config).1 == StoreChecks::default(),
         http: takes_http(config),
         private: reach.private,
     })
 }
 
-/// True for a store known to check `If-Match` and `If-None-Match` on a PUT: AWS and R2. Another
-/// S3-compatible one may refuse or ignore them.
-fn checks_etags(config: &Config) -> bool {
-    config.endpoint.as_deref().is_none_or(|endpoint| {
-        let url = url::Url::parse(endpoint).ok();
-        let host = url.and_then(|url| url.host_str().map(str::to_string));
-
-        host.is_some_and(|host| {
-            host.ends_with(".amazonaws.com") || host.ends_with(".r2.cloudflarestorage.com")
-        })
-    })
+/// What the store of `config` calls its conditions, and which writes its documentation says it checks
+/// itself. Another S3-compatible store than AWS and R2 may check a condition, refuse it or, as MinIO does
+/// for a copy and a delete, ignore it without a word, so nothing is promised for one.
+fn dialect(config: &Config) -> (Dialect, StoreChecks) {
+    let all = StoreChecks {
+        put: true,
+        large_put: true,
+        copy: true,
+        delete: true,
+    };
+    let endpoint = config.endpoint.as_deref().map(url::Url::parse);
+    let host = endpoint.map(|url| url.ok()?.host_str().map(str::to_string));
+    let is_at = |domain: &str| {
+        host.as_ref()
+            .is_some_and(|host| host.as_ref().is_some_and(|host| host.ends_with(domain)))
+    };
+    match config.store.split("://").next() {
+        Some("s3") if host.is_none() || is_at(".amazonaws.com") => (Dialect::Http, all),
+        Some("s3") if is_at(".r2.cloudflarestorage.com") => (
+            Dialect::R2,
+            StoreChecks {
+                delete: false,
+                ..all
+            },
+        ),
+        Some("s3") if is_at("storage.googleapis.com") => (Dialect::Bare, StoreChecks::default()),
+        Some("s3") => (Dialect::Http, StoreChecks::default()),
+        // A multipart upload of its XML API takes no preconditions.
+        Some("gs") => (
+            Dialect::Gcs,
+            StoreChecks {
+                large_put: false,
+                ..all
+            },
+        ),
+        Some("az") => (Dialect::Http, all),
+        _ => (Dialect::Bare, StoreChecks::default()),
+    }
 }
 
 /// Commits `op` with `data` to file `ino` while it still has ctime `ctime_ns`, checked under the
@@ -2211,8 +2319,9 @@ fn connect(
     let (store, signer) =
         built.map_err(|error| anyhow::anyhow!(scrub(&secrets, format!("{error:#}"))))?;
 
+    let (dialect, checks) = dialect(config);
     let conditions = match url.scheme() {
-        "s3" if checks_etags(config) => Conditions::Etag,
+        "s3" if checks.put => Conditions::Etag,
         "gs" | "az" => Conditions::Head,
         _ => Conditions::No,
     };
@@ -2220,6 +2329,7 @@ fn connect(
     Ok(Bucket {
         store: store,
         conditions: conditions,
+        dialect: dialect,
         expires_at: expires_at,
         rejected: Arc::new(AtomicBool::new(false)),
         secrets: Arc::new(Zeroizing::new(secrets)),
@@ -2245,10 +2355,37 @@ async fn copy(
     if current.size > MAX_COPY_BYTES {
         return Ok(None);
     }
-    unmoved(bucket, to, known).await?;
-    bucket.store.copy(&from, to).await?;
+    let there = unmoved(bucket, to, known).await?;
+    let condition = bucket.condition(there.as_ref(), true);
+    let refused = match on(condition, bucket.store.copy(&from, to)).await {
+        Ok(()) => false,
+        Err(error) if is_refused(&error) => true,
+        Err(error) => return Err(error.into()),
+    };
+    match bucket.store.head(to).await {
+        // A copy whose answer got lost is refused when it is sent again, and is the one there.
+        Ok(made) if !refused || same_etag(&made.e_tag, &source.etag) => Ok(Some(made)),
+        Err(error) if !refused => Err(error.into()),
+        _ => Err(Moved(to.to_string()).into()),
+    }
+}
 
-    Ok(Some(bucket.store.head(to).await?))
+/// True when a store did not write because its condition does not hold.
+fn is_refused(error: &object_store::Error) -> bool {
+    matches!(
+        error,
+        object_store::Error::Precondition { .. }
+            | object_store::Error::AlreadyExists { .. }
+            | object_store::Error::NotModified { .. }
+    )
+}
+
+/// Does `write`, which sends one request that matters, on `condition` when there is one.
+async fn on<T>(condition: Option<(HeaderName, HeaderValue)>, write: impl Future<Output = T>) -> T {
+    match condition {
+        Some(condition) => CONDITION.scope(condition, write).await,
+        None => write.await,
+    }
 }
 
 /// The op that makes a file, directory or symlink for an object of the bucket.
@@ -2287,14 +2424,24 @@ async fn delete(
         (false, _) => {
             let path = object_path(key)?;
             let found = bucket.store.head(&path).await;
-            match bucket.or_absent(&path, found).await {
+            let found = match bucket.or_absent(&path, found).await {
                 Ok(found) if !is_known(&found, known) => return Err(Moved(key.to_string()).into()),
-                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Ok(found) => Some(found),
+                Err(object_store::Error::NotFound { .. }) => None,
                 Err(error) => return Err(error.into()),
-            }
-            match bucket.store.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(error) => return Err(error.into()),
+            };
+            if let Some(found) = found {
+                let condition = bucket.condition(Some(&found), false);
+                match &bucket.signer {
+                    Some(signer) => on(condition, signer.send(Method::DELETE, key)).await?,
+                    None => match on(condition, bucket.store.delete(&path)).await {
+                        Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                        Err(error) if is_refused(&error) => {
+                            return Err(Moved(key.to_string()).into());
+                        }
+                        Err(error) => return Err(error.into()),
+                    },
+                }
             }
         }
     }
@@ -3000,18 +3147,23 @@ async fn put(
     body: Bytes,
     attributes: Attributes,
 ) -> anyhow::Result<Option<String>> {
+    let mut condition = None;
     let version = match (bucket.conditions, known) {
         (Conditions::Etag, None) => None,
         (Conditions::Etag, Some(known)) => Some(UpdateVersion {
             e_tag: known.etag.clone(),
             version: None,
         }),
-        _ => unmoved(bucket, path, known)
-            .await?
-            .map(|found| UpdateVersion {
+        (conditions, _) => {
+            let found = unmoved(bucket, path, known).await?;
+            if matches!(conditions, Conditions::No) {
+                condition = bucket.condition(found.as_ref(), false);
+            }
+            found.map(|found| UpdateVersion {
                 e_tag: found.e_tag,
                 version: found.version,
-            }),
+            })
+        }
     };
     let mode = match (bucket.conditions, version) {
         (Conditions::No, _) => PutMode::Overwrite,
@@ -3024,11 +3176,8 @@ async fn put(
         attributes: attributes,
         ..PutOptions::default()
     };
-    match bucket
-        .store
-        .put_opts(path, body.clone().into(), options)
-        .await
-    {
+    let sent = bucket.store.put_opts(path, body.clone().into(), options);
+    match on(condition, sent).await {
         Ok(put) => return Ok(put.e_tag),
         Err(
             object_store::Error::Precondition { .. }
@@ -3119,12 +3268,23 @@ async fn upload(
         let _ = writer.abort().await;
         return Err(error.into());
     }
-    if let Err(error) = unmoved(bucket, path, known).await {
-        let _ = writer.abort().await;
-        return Err(error);
+    let there = match unmoved(bucket, path, known).await {
+        Ok(there) => there,
+        Err(error) => {
+            let _ = writer.abort().await;
+            return Err(error);
+        }
+    };
+    // GCS answers a condition here with an error, not a check.
+    let condition = match bucket.dialect {
+        Dialect::Gcs => None,
+        _ => bucket.condition(there.as_ref(), false),
+    };
+    match on(condition, writer.finish()).await {
+        Ok(put) => Ok(put.e_tag),
+        Err(error) if is_refused(&error) => Err(Moved(path.to_string()).into()),
+        Err(error) => Err(error.into()),
     }
-
-    Ok(writer.finish().await?.e_tag)
 }
 
 /// At a key this server was uploading to when it last stopped, the ops for `found` when the
@@ -3382,8 +3542,10 @@ pub(super) async fn within<T>(
 /// address given as an IP, which no resolver sees; reaches public addresses only unless
 /// `private`; and takes plain HTTP only with `http`. object_store's own client cannot be told
 /// not to follow redirects.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct NoRedirects {
+    account: Option<Account>,
+    bare_too: bool,
     http: bool,
     private: bool,
 }
@@ -3407,10 +3569,72 @@ impl HttpConnector for NoRedirects {
                 source: Box::new(error),
             })?;
 
-        Ok(match self.private {
+        let client = match self.private {
             true => HttpClient::new(client),
             false => HttpClient::new(PublicHosts(client)),
-        })
+        };
+
+        Ok(HttpClient::new(Conditional {
+            account: self.account.clone(),
+            bare_too: self.bare_too,
+            client: client,
+            refuses: AtomicBool::new(false),
+        }))
+    }
+}
+
+/// A client that puts the `CONDITION` of a task on its request. A header like that need not be signed for
+/// S3 or with a bearer token; with an Azure account key it has to be. With `bare_too`, for a store that
+/// nothing is promised for, a request it does not take goes again without, and `refuses` is set when that
+/// helped.
+#[derive(Debug)]
+struct Conditional {
+    account: Option<Account>,
+    bare_too: bool,
+    client: HttpClient,
+    refuses: AtomicBool,
+}
+
+/// An Azure storage account and its key, which signs the condition of a request too.
+#[derive(Clone)]
+struct Account {
+    name: String,
+    key: AzureAccessKey,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpService for Conditional {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let condition = CONDITION.try_with(Clone::clone).ok();
+        let Some((name, value)) = condition.filter(|_| !self.refuses.load(Ordering::SeqCst)) else {
+            return self.client.execute(request).await;
+        };
+        let mut asked = request.clone();
+        asked.headers_mut().insert(name, value);
+        if let Some(account) = &self.account {
+            asked.headers_mut().remove(header::AUTHORIZATION);
+            let key = AzureCredential::AccessKey(account.key.clone());
+            AzureAuthorizer::new(&key, &account.name)
+                .try_authorize(&mut asked)
+                .map_err(|error| HttpError::new(HttpErrorKind::Unknown, error))?;
+        }
+        let answer = self.client.execute(asked).await?;
+        let refusals = [StatusCode::BAD_REQUEST, StatusCode::NOT_IMPLEMENTED];
+        if !self.bare_too || !refusals.contains(&answer.status()) {
+            return Ok(answer);
+        }
+        let bare = self.client.execute(request).await?;
+        if !refusals.contains(&bare.status()) {
+            self.refuses.store(true, Ordering::SeqCst);
+        }
+
+        Ok(bare)
     }
 }
 
@@ -3550,6 +3774,8 @@ mod tests {
     #[tokio::test]
     async fn no_request_goes_to_a_private_literal() {
         let connector = NoRedirects {
+            account: None,
+            bare_too: false,
             http: true,
             private: false,
         };
@@ -3681,6 +3907,7 @@ mod tests {
         let bucket = Bucket {
             store: Arc::new(object_store::memory::InMemory::new()),
             conditions: conditions,
+            dialect: Dialect::Http,
             expires_at: None,
             rejected: Arc::new(AtomicBool::new(false)),
             secrets: Arc::new(Zeroizing::new(Vec::new())),
@@ -3728,6 +3955,44 @@ mod tests {
             let done = put(&bucket, &path, Some(&known), body.into(), Attributes::new());
             done.await.unwrap();
         }
+    }
+
+    /// What each store checks itself: its documentation says so, and for MinIO a try did not.
+    #[test]
+    fn a_store_is_known_by_its_host() {
+        let of = |store: &str, endpoint: Option<&str>| {
+            let mut config = serde_json::json!({ "store": store });
+            if let Some(endpoint) = endpoint {
+                config["endpoint"] = serde_json::json!(endpoint);
+            }
+            let (dialect, checks) = dialect(&serde_json::from_value(config).unwrap());
+            let StoreChecks {
+                put,
+                large_put,
+                copy,
+                delete,
+            } = checks;
+
+            (dialect, [put, large_put, copy, delete])
+        };
+        let all = [true; 4];
+        assert_eq!(of("s3://b/p", None), (Dialect::Http, all));
+        let aws = "https://s3.eu-west-1.amazonaws.com";
+        assert_eq!(of("s3://b/p", Some(aws)), (Dialect::Http, all));
+        let r2 = "https://account.r2.cloudflarestorage.com";
+        let no_delete = [true, true, true, false];
+        assert_eq!(of("s3://b/p", Some(r2)), (Dialect::R2, no_delete));
+        for other in ["http://127.0.0.1:9000", "https://amazonaws.com.example"] {
+            assert_eq!(of("s3://b/p", Some(other)), (Dialect::Http, [false; 4]));
+        }
+        let gcs = "https://storage.googleapis.com";
+        assert_eq!(of("s3://b/p", Some(gcs)), (Dialect::Bare, [false; 4]));
+        assert_eq!(
+            of("gs://b/p", None),
+            (Dialect::Gcs, [true, false, true, true])
+        );
+        assert_eq!(of("az://account/c/p", None), (Dialect::Http, all));
+        assert_eq!(of("file:///b", None), (Dialect::Bare, [false; 4]));
     }
 
     #[test]

@@ -9,7 +9,8 @@ before the key.
 
 Abstractions: an object is its content, as an etag names one content (A9). A listing shows the folder
 object `x/` under the name `x`, as object_store does. Nobody else changes the key between the look and
-the write that follows it, except where the store checks the condition itself (`checks`).
+the write that follows it, but for `arrive`: there the bucket has become anything else by the time the
+write comes in.
 
 Assumptions, each a hypothesis: `Honest`, a store that brings an object has it and one that says 404
 does not, while a 403 or a failure says nothing; `Lists`, a listing asked to go on after `o` brings
@@ -26,6 +27,9 @@ Claims:
 5. `folder_is_there`: an empty object is taken for a folder only when the bucket has the folder object.
    A forbidden empty file of the same name then goes unnamed
    (`Controls.AB_a_forbidden_file_hides_behind_its_folder_object`).
+6. `a_checked_write_harms_nobody`: a write whose condition the store checks itself replaces only the
+   object that the disk knows, whatever another tool did since the look. One that it does not check
+   replaces what is there (`Controls.AB_an_unchecked_write_loses_a_change_since_the_look`).
 -/
 
 namespace FileSystem.Absent
@@ -104,6 +108,12 @@ def delete (b : Broken) (s : Store) (path : Key) (known : Option Content) (answe
   | heard => match look known heard with
     | .fits => (.fits, set s path none)
     | other => (other, s)
+
+/-- A put, a copy (`c` is some content) or a delete (none) that went out after a look as `now` comes in.
+`checks` is whether the store holds it to its condition, that the key has what the disk knows of it
+(`StoreChecks`). -/
+def arrive (checks : Bool) (now : Store) (path : Key) (known c : Option Content) : Look × Store :=
+  if checks && now path != known then (.moved, now) else (.fits, set now path c)
 
 inductive Found where
   | file
@@ -282,6 +292,18 @@ theorem delete_harms_nobody (s : Store) (o path : Key) (known : Option Content) 
     · rename_i h
       exact kept_set s path known _ (look_fits s o path listing answer known file early lists honest h)
     · exact kept_same s path known
+
+/-- Claim 6. -/
+theorem a_checked_write_harms_nobody (now : Store) (path : Key) (known c : Option Content) :
+    Kept now (arrive true now path known c).2 path known ∧
+      (now path ≠ known → arrive true now path known c = (.moved, now)) := by
+  unfold arrive
+  by_cases h : now path = known
+  · simp only [h, bne_self_eq_false, Bool.and_false, Bool.false_eq_true, ite_false]
+    exact ⟨kept_set now path known c h, fun no => absurd rfl no⟩
+  · have moved : (now path != known) = true := by simpa using h
+    simp only [moved, Bool.and_true, ite_true]
+    exact ⟨kept_same now path known, fun _ => trivial⟩
 
 /-- Claim 3. A store that takes the condition with the write may still take one over the object the
 disk knows. -/
