@@ -33,9 +33,11 @@ echo "== injected faults (each must disagree)"
 out=$(mktemp)
 faults=(revocation-le no-exclude-check no-restore-stamp no-if-version store-only-recovery
   old-exclude-check ctime-only-version two-record-restore labels-ignored accessed-stamps
-  no-replace-check no-hold numbers-reused)
+  no-replace-check no-hold numbers-reused copy-any-version read-any-version verify-without-hash
+  delete-left-out complete-early lists-on-top root-is-a-file import-ignores-exclude denied-is-absent
+  offset-too-far)
 for fault in "${faults[@]}"; do
-  if "$bin" --fault "$fault" "${traces[@]}" > "$out"; then
+  if "$bin" --fault "$fault" "${traces[@]}" > "$out" || ! grep -q DISAGREE "$out"; then
     echo "NOT CAUGHT $fault"; failed=1
   else
     echo "caught $fault: $(grep -c DISAGREE "$out") disagreements, first: $(grep -m1 DISAGREE "$out" | sed 's/^ *//')"

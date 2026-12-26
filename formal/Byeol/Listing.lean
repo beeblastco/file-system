@@ -29,22 +29,23 @@ inductive Try where
   | goesThrough
   deriving Repr, DecidableEq
 
-/-- What an import takes of a bucket: the keys no excluded prefix hides. -/
-def wanted (exclude bucket : List Plain.Key) : List Plain.Key :=
-  bucket.filter fun key => !Plain.hidden exclude key
+/-- What an import takes of a bucket: the keys no excluded prefix hides. The empty key is the object
+`prefix/`, which is the root of the disk itself; `root` is the fault that takes it for a file. -/
+def wanted (exclude bucket : List Plain.Key) (root : Bool := false) : List Plain.Key :=
+  bucket.filter fun key => (root || !key.isEmpty) && !Plain.hidden exclude key
 
 /-- A create, and whether it answered success. `anyway` is the fault that lists again on top of a
-listing that was partly taken in. -/
-def create (exclude bucket : List Plain.Key) (d : Disk) (how : Try) (anyway : Bool := false) :
-    Disk × Bool :=
+listing that was partly taken in, `root` the one of `wanted`. -/
+def create (exclude bucket : List Plain.Key) (d : Disk) (how : Try) (anyway : Bool := false)
+    (root : Bool := false) : Disk × Bool :=
   let left := if anyway then d.taken else []
   if d.listed then (d, true)
   else match how with
     | .failsToList => ({ d with taken := left }, false)
     | .stopsAfter keys =>
-      ({ d with taken := left ++ (wanted exclude bucket).take keys, committing := true }, false)
+      ({ d with taken := left ++ (wanted exclude bucket root).take keys, committing := true }, false)
     | .goesThrough =>
-      ({ taken := left ++ wanted exclude bucket, committing := true, listed := true }, true)
+      ({ taken := left ++ wanted exclude bucket root, committing := true, listed := true }, true)
 
 /-- What a mount, a file call or a checkpoint gets of the disk. -/
 def served (d : Disk) : Option (List Plain.Key) := if d.listed then some d.taken else none
@@ -81,11 +82,11 @@ theorem new_good (exclude : List Plain.Key) : Good exclude new :=
   ⟨fun _ => ⟨rfl, rfl⟩, fun e => by simp [new] at e⟩
 
 /-- A disk whose create said it was made holds exactly what one listing of the bucket had below
-no excluded prefix, however many creates failed before. -/
+no excluded prefix, without the root object, however many creates failed before. -/
 theorem listed_is_whole (exclude : List Plain.Key) (tries : List (List Plain.Key × Try))
     (h : (creates exclude new tries).listed = true) :
     ∃ bucket, (creates exclude new tries).taken = wanted exclude bucket ∧
-      ∀ key ∈ (creates exclude new tries).taken, Plain.hidden exclude key = false := by
+      ∀ key ∈ (creates exclude new tries).taken, key ≠ [] ∧ Plain.hidden exclude key = false := by
   have good := creates_good exclude tries new (new_good exclude)
   obtain ⟨bucket, e⟩ := good.2 h
   refine ⟨bucket, e, ?_⟩

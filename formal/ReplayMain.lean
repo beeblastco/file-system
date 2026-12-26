@@ -5,6 +5,9 @@ import Byeol.Token
 import Byeol.Replace
 import Byeol.Hold
 import Byeol.Numbers
+import Byeol.Import
+import Byeol.Listing
+import Byeol.Absent
 
 /-!
 `lake exe byeol-replay [--fault <name>]... <trace.jsonl>...` runs the model over steps the real
@@ -38,6 +41,17 @@ structure Faults where
   accessedStamps : Bool := false
   /-- A restarted server goes on with the number after the ones its log knows. -/
   numbersReused : Bool := false
+  /-- The variants of `Import.Broken`. -/
+  imports : Import.Broken := {}
+  /-- A create lists again on top of a listing that was cut short. -/
+  listsOnTop : Bool := false
+  /-- The object `prefix/` is a file. -/
+  rootIsFile : Bool := false
+  excludeIgnored : Bool := false
+  /-- Every 403 is "not there". -/
+  deniedIsAbsent : Bool := false
+  /-- The listing that tells what a 403 means goes on from the key itself. -/
+  offsetTooFar : Bool := false
 
 structure DiskM where
   table : Table
@@ -63,6 +77,23 @@ structure DiskM where
   /-- The ranges `[first, end)` set aside, each with the mount that asked. -/
   pools : List (String × Nat × Nat) := []
 
+/-- A disk that imports a bucket. Keys are relative to the prefix, so "" is the object `prefix/`. -/
+structure ImportM where
+  /-- Every object of the bucket. -/
+  bucket : List (String × List Nat) := []
+  made : Listing.Disk := Listing.new
+  /-- The files of the listing. -/
+  files : List (String × Import.File) := []
+  /-- The files removed on the disk: nothing reads their objects any more. -/
+  gone : List String := []
+  /-- What the copier found changed: it does not ask again before the server starts anew. -/
+  failed : List String := []
+  /-- The files that the latest round of the copier left out. -/
+  leftOut : List String := []
+  complete : Bool := false
+  deleting : Bool := false
+  deleted : Option Nat := none
+
 structure ConnM where
   disk : String
   write : Bool
@@ -76,6 +107,7 @@ structure St where
   step : Nat
   disks : List (String × DiskM)
   conns : List (String × ConnM)
+  imports : List (String × ImportM) := []
   problems : Array String
   checks : Nat
 
@@ -304,6 +336,177 @@ def addConn (name : String) (c : ConnM) : M Unit :=
 
 def advance (c : ConnM) (now : Nat) : ConnM :=
   { c with token := Token.step c.token (.wait (now - c.token.now)) }
+
+def strings (j : Json) (k : String) : List String :=
+  ((field j k).getArr?.toOption.getD #[]).toList.map (·.getStr?.toOption.getD "")
+
+def sorted (l : List String) : List String := l.mergeSort (· ≤ ·)
+
+def keysOf (j : Json) (k : String) : List String :=
+  sorted (((field j k).getArr?.toOption.getD #[]).toList.map (str · "key"))
+
+/-- The folders above and at a key: `a/` and `a/b/` for `a/b/` and `a/b/c`. -/
+def foldersOf (key : String) : List String :=
+  let parts := (key.splitOn "/").dropLast
+  (List.range parts.length).map fun i => "/".intercalate (parts.take (i + 1)) ++ "/"
+
+def text (b : List Nat) : String := String.fromUTF8! (ByteArray.mk (b.map (·.toUInt8)).toArray)
+
+/-- One file as the model reads it whole: from its copy once that is made, else from the bucket. -/
+def readImported (b : Import.Broken) (f : Import.File) : Option (List Nat) :=
+  Import.read b f ((List.range f.orig.length).map (·, f.sum.isSome))
+
+/-- The steps of an importing disk (`Import.lean`, `Listing.lean`). -/
+def runImport (op id : String) (step answer : Json) : M Unit := do
+  let st ← get
+  let broken := st.faults.imports
+  let m := (st.imports.lookup id).getD {}
+  let save (m : ImportM) : M Unit :=
+    modify fun s => { s with imports := (id, m) :: s.imports.filter (·.1 != id) }
+  let on (key : String) (input : Import.Input) (m : ImportM) : ImportM :=
+    { m with files := m.files.map fun (k, f) => if k == key then (k, Import.step broken f input) else (k, f) }
+  let status := nat answer "status"
+  let json := field answer "json"
+  let key := str step "key"
+  let path := str step "path"
+  -- A file that was removed counts as written over: no byte of its object is read any more.
+  let overwrite (key : String) (offset : Nat) (body : List Nat) (m : ImportM) : ImportM :=
+    (body.zipIdx offset).foldl (fun m (x, i) => on key (.write i x) m) m
+  let shown := (Listing.served m.made).map fun _ => m.files.filter (!m.gone.contains ·.1)
+  let reportOf (report : Json) : M Unit := do
+    let kept := m.files.filter (!Import.leftOut ·.2)
+    let bad := kept.filter fun (_, f) => !Import.verifyOk broken m.deleting [f]
+    expect "verified" bad.isEmpty ((report.getObjValAs? Bool "verified").toOption.getD false)
+    expect "files" kept.length (nat report "files")
+    expect "bytes" (kept.map (·.2.orig.length)).sum (nat report "bytes")
+    expect "matched" (kept.length - bad.length) (nat report "matched")
+    expect "mismatched" (sorted (bad.map (·.1))) (keysOf report "mismatched")
+    expect "left out" (sorted m.leftOut) (keysOf report "left_out")
+  match op with
+  | "bucket_set" =>
+    let others := m.bucket.filter (·.1 != key)
+    match optStr step "body" with
+    | some b => save (on key (.put (bytes b)) { m with bucket := (key, bytes b) :: others })
+    | none => save (on key .remove { m with bucket := others })
+  | "bucket_objects" =>
+    let seen := ((field answer "objects").getArr?.toOption.getD #[]).toList.map fun pair =>
+      ((pair.getArrVal? 0).toOption.bind (·.getStr?.toOption) |>.getD "",
+        (pair.getArrVal? 1).toOption.bind (·.getStr?.toOption) |>.getD "")
+    let model := m.bucket.map fun (k, b) => (k, text b)
+    expect "bucket" (model.mergeSort (·.1 ≤ ·.1)) (seen.mergeSort (·.1 ≤ ·.1))
+  | "import_create" =>
+    let exclude := if st.faults.excludeIgnored then [] else (strings step "exclude").map String.toList
+    let bucket := (sorted (m.bucket.map (·.1))).map String.toList
+    let how : Listing.Try := match str step "how" with
+      | "fails" => .failsToList
+      | "stops" => .stopsAfter bucket.length
+      | _ => .goesThrough
+    let (made, ok) := Listing.create exclude bucket m.made how st.faults.listsOnTop st.faults.rootIsFile
+    let keys := made.taken.map String.ofList
+    let files := keys.filter (fun k => k.isEmpty || !k.endsWith "/") |>.map fun k =>
+      (k, Import.init ((m.bucket.lookup k).getD []))
+    save { m with made := made, files := files }
+    if how != .stopsAfter bucket.length then
+      expect "status" (if !ok then 502 else if m.made.listed then 200 else 201) status
+  | "import_status" =>
+    let i := field json "import"
+    let state := if !m.made.listed then "listing" else if m.complete then "complete" else "copying"
+    expect "state" state (str i "state")
+    if m.made.listed then
+      expect "files" m.files.length (nat i "files")
+      expect "files done" (m.files.filter (·.2.sum.isSome)).length (nat i "files_done")
+      expect "errors" (sorted (m.failed.filter (!m.leftOut.contains ·))) (keysOf i "errors")
+      expect "left out" (sorted m.leftOut) (keysOf i "left_out")
+      expect "deleted" m.deleted (i.getObjValAs? Nat "source_deleted").toOption
+  | "import_tree" =>
+    match shown with
+    | none => expect "status" 503 status
+    | some files =>
+      expect "status" 200 status
+      let folders := (m.made.taken.map String.ofList).flatMap foldersOf |>.eraseDups
+      expect "paths" (sorted (folders ++ files.map (·.1))) (sorted (strings answer "paths"))
+  | "import_read" =>
+    match shown.map (·.lookup path) with
+    | none => expect "status" 503 status
+    | some none => expect "status" 404 status
+    | some (some f) =>
+      match readImported broken f with
+      | none => expect "status" (Admin.status Errno.EIO) status
+      | some b =>
+        expect "status" 200 status
+        expect s!"content of {path}" (text b) (str answer "text")
+  | "import_write" =>
+    expect "status" 200 status
+    save (overwrite path (nat step "offset") (bytes (str step "body")) m)
+  | "import_delete" =>
+    expect "status" 200 status
+    let size := ((m.files.lookup path).map (·.orig.length)).getD 0
+    save { overwrite path 0 (List.replicate size 0) m with gone := path :: m.gone }
+  | "import_damage" => save (on key (.damage (bytes (str step "body"))) m)
+  | "import_copy" =>
+    let files := m.files.map fun (k, f) =>
+      (k, if f.sum.isSome || m.failed.contains k then f else Import.step broken f .copy)
+    let failed := files.filter (·.2.sum.isNone)
+    save { m with files := files, failed := failed.map (·.1),
+                  leftOut := (failed.filter (Import.leftOut ·.2)).map (·.1),
+                  complete := Import.complete broken (files.map (·.2)) }
+  | "import_verify" =>
+    if !m.complete then expect "status" 409 status
+    else
+      expect "status" 200 status
+      reportOf json
+  | "import_delete_source" =>
+    if !m.complete then expect "status" 409 status
+    else match Import.deleteSource broken m.deleting (m.files.map (·.2)) with
+      | none =>
+        expect "status" 409 status
+        reportOf (field json "report")
+      | some after =>
+        let count := (m.files.filter (!Import.leftOut ·.2)).length
+        expect "status" 200 status
+        expect "deleted" count (nat json "deleted")
+        let files := (m.files.map (·.1)).zip after
+        let took := (files.filter (·.2.bucket.isNone)).map (·.1)
+        save { m with files := files, bucket := m.bucket.filter (!took.contains ·.1),
+                      deleting := true, deleted := some count }
+  | other => problem s!"unknown step {other}"
+
+/-- What a store answers a look for a key, and the listing that tells what a 403 means
+(`Absent.lean`). The key is `x`. -/
+def runAbsent (op : String) (step answer : Json) : M Unit := do
+  let faults := (← get).faults
+  let broken : Absent.Broken := { deniedIsAbsent := faults.deniedIsAbsent }
+  let flag (k : String) : Bool := (step.getObjValAs? Bool k).toOption.getD false
+  let x : Absent.Key := bytes "x"
+  let folder := x ++ [Absent.slash]
+  let there := if op == "empty_object" then (if flag "file" then some "" else none) else optStr step "there"
+  let store : Absent.Store := fun key =>
+    if key = x then there.map bytes else if key = folder && flag "folder" then some [] else none
+  let ask (key : Absent.Key) (forbidden : Bool) : Absent.Answer := match store key with
+    | some c => if forbidden then .denied else .object c
+    | none => if flag "missing_denied" then .denied else .missing
+  match op with
+  | "at_a_key" =>
+    let after := Absent.offset x faults.offsetTooFar
+    let keys := [x, folder].filter fun key => (store key).isSome && decide (after < key)
+    let listing := if flag "lookup_fails" then [none] else keys.map some
+    let known := (optStr step "known").map bytes
+    let heard := ask x (flag "forbidden")
+    let (went, left) := if str step "act" == "put"
+      then Absent.put broken false store x known (bytes "mine") heard listing
+      else Absent.delete broken store x known heard listing
+    expect "done" (went == .fits) ((answer.getObjValAs? Bool "done").toOption.getD false)
+    expect "object" ((left x).map text) (optStr answer "object")
+  | "empty_object" =>
+    let holds := match ask folder false with | .object _ => true | _ => false
+    match Absent.probe broken holds (ask x (flag "forbidden")) with
+    | .error => expect "status" 502 (nat answer "status")
+    | found =>
+      expect "status" 201 (nat answer "status")
+      expect "kind" (if found == .folder then "dir" else "file") (str answer "kind")
+      -- A folder object beside a file is named as left out. A forbidden file beside one is not (F8).
+      expect "left out" (if found == .file && flag "folder" then 1 else 0) (nat answer "left_out")
+  | other => problem s!"unknown step {other}"
 
 def run1 (step answer : Json) : M Unit := do
   let st ← get
@@ -551,6 +754,9 @@ def run1 (step answer : Json) : M Unit := do
     modify fun s => { s with conns := s.conns.filter (·.1 != conn) }
   | "wait" => pure ()
   | "restart" =>
+    modify fun s => { s with
+      imports := s.imports.map fun (n, m) =>
+        (n, if m.complete then m else { m with failed := [], leftOut := [] }) }
     modify fun s => { s with conns := [], disks := s.disks.map (fun (n, d) => (n, { d with restarted := true, hold := {} })) }
   | "bucket_keys" =>
     let some d ← getDisk id | return
@@ -558,7 +764,9 @@ def run1 (step answer : Json) : M Unit := do
     let model := (Admin.wantedKeys d.table exclude).mergeSort (· ≤ ·)
     let seen := ((field answer "keys").getArr?.toOption.getD #[]).toList.map (fun j => j.getStr?.toOption.getD "")
     expect "bucket keys" model (seen.mergeSort (· ≤ ·))
-  | other => problem s!"unknown step {other}"
+  | other =>
+    if other == "at_a_key" || other == "empty_object" then runAbsent other step answer
+    else runImport other id step answer
 
 def parseFaults : List String → Faults → Except String (Faults × List String)
   | "--fault" :: name :: rest, f =>
@@ -576,6 +784,16 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "store-only-recovery" => some { f with storeOnlyRecovery := true }
       | "no-replace-check" => some { f with noReplaceCheck := true }
       | "no-hold" => some { f with noHold := true }
+      | "copy-any-version" => some { f with imports.copyAny := true }
+      | "read-any-version" => some { f with imports.readAny := true }
+      | "verify-without-hash" => some { f with imports.verifyNoSum := true }
+      | "delete-left-out" => some { f with imports.deleteLeftOut := true }
+      | "complete-early" => some { f with imports.completeEarly := true }
+      | "lists-on-top" => some { f with listsOnTop := true }
+      | "root-is-a-file" => some { f with rootIsFile := true }
+      | "import-ignores-exclude" => some { f with excludeIgnored := true }
+      | "denied-is-absent" => some { f with deniedIsAbsent := true }
+      | "offset-too-far" => some { f with offsetTooFar := true }
       | _ => none
     match f with
     | some f => parseFaults rest f

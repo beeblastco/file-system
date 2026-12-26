@@ -1,4 +1,34 @@
-AUDIT PASSED: 5678 declarations, 2642 theorems, standard axioms only
+AUDIT PASSED: 5915 declarations, 2750 theorems, standard axioms only
+Byeol.Controls.AB_a_forbidden_file_hides_behind_its_folder_object
+  Byeol.Absent.probe { } true Byeol.Absent.Answer.denied = Byeol.Absent.Found.folder ∧
+  Byeol.Absent.probe { } true (Byeol.Absent.Answer.object []) = Byeol.Absent.Found.file
+
+Byeol.Controls.AB_a_listing_from_one_key_too_far_loses_a_forbidden_object
+  have listing := fun far => List.map some (List.filter (fun x => decide (Byeol.Absent.offset [120] far < x)) [[120]]);
+(Byeol.Absent.put { } false Byeol.Controls.theirs [120] none [1] Byeol.Absent.Answer.denied (listing true)).snd [120] =
+    some [1] ∧
+  (Byeol.Absent.put { } false Byeol.Controls.theirs [120] none [1] Byeol.Absent.Answer.denied (listing false)).fst =
+    Byeol.Absent.Look.error
+
+Byeol.Controls.AB_every_403_as_absent_loses_a_forbidden_object
+  have listing := [some [120]];
+(Byeol.Absent.put { deniedIsAbsent := true } false Byeol.Controls.theirs [120] none [1] Byeol.Absent.Answer.denied
+          listing).snd
+      [120] =
+    some [1] ∧
+  (Byeol.Absent.delete { deniedIsAbsent := true } Byeol.Controls.theirs [120] (some [1]) Byeol.Absent.Answer.denied
+            listing).snd
+        [120] =
+      none ∧
+    (Byeol.Absent.put { } false Byeol.Controls.theirs [120] none [1] Byeol.Absent.Answer.denied listing).fst =
+        Byeol.Absent.Look.error ∧
+      (Byeol.Absent.delete { } Byeol.Controls.theirs [120] (some [1]) Byeol.Absent.Answer.denied listing).fst =
+        Byeol.Absent.Look.error
+
+Byeol.Controls.AB_every_403_as_absent_makes_a_folder_of_a_file
+  Byeol.Absent.probe { deniedIsAbsent := true } false Byeol.Absent.Answer.denied = Byeol.Absent.Found.folder ∧
+  Byeol.Absent.probe { } false Byeol.Absent.Answer.denied = Byeol.Absent.Found.error
+
 Byeol.Controls.EX_join_ignoring_the_holder_lets_a_second_writer_in
   have inputs :=
   [Byeol.Exclusive.Input.join 1 Byeol.Exclusive.Mode.exclusive, Byeol.Exclusive.Input.join 2 Byeol.Exclusive.Mode.auto];
@@ -109,6 +139,13 @@ have half := (Byeol.Listing.create [] bucket Byeol.Listing.new (Byeol.Listing.Tr
   (Byeol.Listing.create [] bucket half Byeol.Listing.Try.goesThrough).fst.taken = bucket ∧
     half.taken = [Byeol.Controls.nm "a"] ∧ Byeol.Listing.served half = none
 
+Byeol.Controls.G_the_root_object_is_no_file
+  (Byeol.Listing.create [] [[], Byeol.Controls.nm "a"] Byeol.Listing.new Byeol.Listing.Try.goesThrough false
+          true).fst.taken =
+    [[], Byeol.Controls.nm "a"] ∧
+  (Byeol.Listing.create [] [[], Byeol.Controls.nm "a"] Byeol.Listing.new Byeol.Listing.Try.goesThrough).fst.taken =
+    [Byeol.Controls.nm "a"]
+
 Byeol.Controls.H_sending_without_holding_back_loses_a_line
   have inputs :=
   [Byeol.Hold.Input.join 1, Byeol.Hold.Input.join 2, Byeol.Hold.Input.ask, Byeol.Hold.Input.flush 2,
@@ -159,6 +196,11 @@ Byeol.Import.deleteSource { } false [copied, file] = none ∧
         [{ orig := copied.orig, bucket := none, copy := copied.copy, sum := copied.sum, over := copied.over }, whole] ∧
     whole.bucket = some [9]
 
+Byeol.Controls.IM_complete_too_early_leaves_a_file_without_its_bytes
+  have fs := [Byeol.Import.run { } (Byeol.Import.init [1]) [Byeol.Import.Input.put [9], Byeol.Import.Input.copy]];
+Byeol.Import.complete { completeEarly := true } fs = true ∧
+  Byeol.Import.complete { } fs = false ∧ List.map (fun x => Byeol.Import.readByte { } x 0 true) fs = [none]
+
 Byeol.Controls.IM_copy_without_etag_passes_verify
   have fs :=
   [Byeol.Import.run { copyAny := true } (Byeol.Import.init [1])
@@ -170,6 +212,15 @@ Byeol.Controls.IM_copy_without_etag_shows_a_later_version
   Byeol.Import.run { copyAny := true } (Byeol.Import.init [1, 2])
     [Byeol.Import.Input.put [9, 9], Byeol.Import.Input.copy];
 Byeol.Import.read { } f [(0, true), (1, true)] = some [9, 9] ∧ Byeol.Import.visible f 0 = some 1
+
+Byeol.Controls.IM_deleting_what_was_left_out_loses_the_newer_object
+  have whole :=
+  Byeol.Import.run { } (Byeol.Import.init [1])
+    [Byeol.Import.Input.put [9], Byeol.Import.Input.copy, Byeol.Import.Input.write 0 5];
+Option.map (fun x => List.map (fun x => x.bucket) x)
+      (Byeol.Import.deleteSource { deleteLeftOut := true } false [whole]) =
+    some [none] ∧
+  Byeol.Import.deleteSource { } false [whole] = some [whole] ∧ whole.bucket = some [9]
 
 Byeol.Controls.IM_read_without_etag_mixes_two_versions
   have f := Byeol.Import.run { } (Byeol.Import.init [1, 2]) [Byeol.Import.Input.copy, Byeol.Import.Input.put [9, 9]];
@@ -682,6 +733,26 @@ Byeol.Theorems.a_disk_takes_only_its_own_writes
   ∀ (inputs : List Byeol.Birth.Input) (w : Nat),
   w ∈ (Byeol.Birth.run { } inputs).took → (Byeol.Birth.run { } inputs).disk = some w
 
+Byeol.Theorems.a_folder_is_taken_only_from_its_object
+  ∀ (s : Byeol.Absent.Store) (path : Byeol.Absent.Key) (answer : Byeol.Absent.Answer) (holds : Bool),
+  (s path).isSome = true ∨ (s (path ++ [Byeol.Absent.slash])).isSome = true →
+    Byeol.Absent.Honest s path answer →
+      (holds = true → (s (path ++ [Byeol.Absent.slash])).isSome = true) →
+        Byeol.Absent.probe { } holds answer = Byeol.Absent.Found.folder →
+          (s (path ++ [Byeol.Absent.slash])).isSome = true
+
+Byeol.Theorems.a_forbidden_object_stays_an_error
+  ∀ (checks : Bool) (s : Byeol.Absent.Store) (o path : Byeol.Absent.Key) (known : Option Byeol.Absent.Content)
+  (body c : Byeol.Absent.Content) (listing : List (Option Byeol.Absent.Key)),
+  Byeol.Absent.shown path = path →
+    o < path →
+      Byeol.Absent.Lists s o listing →
+        s path = some c →
+          (checks = true → known ≠ some c) →
+            Byeol.Absent.put { } checks s path known body Byeol.Absent.Answer.denied listing =
+                (Byeol.Absent.Look.error, s) ∧
+              Byeol.Absent.delete { } s path known Byeol.Absent.Answer.denied listing = (Byeol.Absent.Look.error, s)
+
 Byeol.Theorems.a_full_disk_holds_nothing_up
   ∀ (limit : Nat) (s : Byeol.Full.State),
   s.harmed = false →
@@ -699,6 +770,13 @@ Byeol.Theorems.a_full_disk_holds_nothing_up
 Byeol.Theorems.a_late_hello_takes_no_place
   ∀ (s : Byeol.Lease.Leases) (c conn : Nat) (r : Byeol.Lease.Resume) (st : Bool) (now : Nat),
   (s.expire now).late c conn = true → s.join c conn r st now = (s.expire now, Byeol.Lease.Join.late)
+
+Byeol.Theorems.a_missing_key_is_found_out
+  ∀ (s : Byeol.Absent.Store) (path : Byeol.Absent.Key) (keys : List Byeol.Absent.Key),
+  (∀ (key : Byeol.Absent.Key), key ∈ keys → (s key).isSome = true) →
+    s path = none →
+      s (path ++ [Byeol.Absent.slash]) = none →
+        Byeol.Absent.orAbsent { } path (List.map some keys) Byeol.Absent.Answer.denied = Byeol.Absent.Answer.missing
 
 Byeol.Theorems.a_mount_is_told_exactly_when_it_lost
   ∀ (stride : Byeol.Numbers.Stride) (before after : List Byeol.Numbers.Input) (known : Nat),
@@ -727,6 +805,15 @@ Byeol.Theorems.a_rule_hides_all_and_loses_nothing_unsaid
     ∀ (line : Nat),
       Byeol.Hide.Input.write line ∈ inputs →
         line ∈ after.pending ∨ after.shown = true ∧ line ∈ after.tree ∨ line ∈ after.bucket ∨ line ∈ after.named
+
+Byeol.Theorems.absent_only_when_absent
+  ∀ (s : Byeol.Absent.Store) (o path : Byeol.Absent.Key) (listing : List (Option Byeol.Absent.Key))
+  (answer : Byeol.Absent.Answer),
+  Byeol.Absent.shown path = path →
+    o < path →
+      Byeol.Absent.Lists s o listing →
+        Byeol.Absent.Honest s path answer →
+          Byeol.Absent.orAbsent { } path listing answer = Byeol.Absent.Answer.missing → s path = none
 
 Byeol.Theorems.acked_fsync_survives_crash
   ∀ (inputs : List Byeol.Wal.Input) (keep : Nat),
@@ -956,6 +1043,22 @@ Byeol.Theorems.import_after_delete_reads_everything
                 ∀ (c : Bool),
                   Byeol.Import.readByte { } g i c = Byeol.Import.visible g i ∧ (Byeol.Import.visible g i).isSome = true
 
+Byeol.Theorems.import_complete_needs_no_bucket
+  ∀ (files : List (List Nat × List Byeol.Import.Input)),
+  Byeol.Import.complete { } (List.map (fun p => Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) files) = true →
+    ∀ (p : List Nat × List Byeol.Import.Input),
+      p ∈ files →
+        ∀ (after : List Byeol.Import.Input),
+          (∀ (c : List Nat), ¬Byeol.Import.Input.damage c ∈ p.snd ∧ ¬Byeol.Import.Input.damage c ∈ after) →
+            have f := Byeol.Import.run { } (Byeol.Import.run { } (Byeol.Import.init p.fst) p.snd) after;
+            ∀ (i : Nat),
+              i < f.orig.length →
+                ∀ (c : Bool),
+                  Byeol.Import.readByte { }
+                        { orig := f.orig, bucket := none, copy := f.copy, sum := f.sum, over := f.over } i c =
+                      Byeol.Import.visible f i ∧
+                    (Byeol.Import.visible f i).isSome = true
+
 Byeol.Theorems.import_delete_only_when_verified
   ∀ (files : List (List Nat × List Byeol.Import.Input)) (deleting : Bool) (after : List Byeol.Import.File),
   Byeol.Import.deleteSource { } deleting
@@ -990,7 +1093,8 @@ Byeol.Theorems.import_takes_one_whole_listing
     ∃ bucket,
       (Byeol.Listing.creates exclude Byeol.Listing.new tries).taken = Byeol.Listing.wanted exclude bucket ∧
         ∀ (key : Byeol.Plain.Key),
-          key ∈ (Byeol.Listing.creates exclude Byeol.Listing.new tries).taken → Byeol.Plain.hidden exclude key = false
+          key ∈ (Byeol.Listing.creates exclude Byeol.Listing.new tries).taken →
+            key ≠ [] ∧ Byeol.Plain.hidden exclude key = false
 
 Byeol.Theorems.lazy_equals_eager_after_pull
   ∀ {K V : Type} (S : Byeol.Lazy.History K V) (s : Nat) (answers : List (Byeol.Lazy.Answer K)) (h : Nat)
@@ -1046,6 +1150,16 @@ Byeol.Theorems.locks_stay_capped_and_exclusive
         after.held.length ≤ maxDisk ∧
           (s.held.length < after.held.length → Byeol.Locks.countOf after l.client ≤ maxClient) ∧
             (l.write = true → Byeol.Locks.request maxClient maxDisk true s l false now = s)
+
+Byeol.Theorems.no_object_is_lost_to_a_wrong_answer
+  ∀ (checks : Bool) (s : Byeol.Absent.Store) (o path : Byeol.Absent.Key) (known : Option Byeol.Absent.Content)
+  (body : Byeol.Absent.Content) (answer : Byeol.Absent.Answer) (listing : List (Option Byeol.Absent.Key)),
+  Byeol.Absent.shown path = path →
+    o < path →
+      Byeol.Absent.Lists s o listing →
+        Byeol.Absent.Honest s path answer →
+          Byeol.Absent.Kept s (Byeol.Absent.put { } checks s path known body answer listing).snd path known ∧
+            Byeol.Absent.Kept s (Byeol.Absent.delete { } s path known answer listing).snd path known
 
 Byeol.Theorems.nobody_sees_half_a_listing
   ∀ (exclude : List Byeol.Plain.Key) (tries : List (List Byeol.Plain.Key × Byeol.Listing.Try))
@@ -1302,6 +1416,9 @@ Byeol.Theorems.the_last_copy_stays
                   (∃ other,
                       Byeol.Full.leads (Byeol.Full.apply at' (Byeol.Full.Op.unlink name was heir)).names other = heir) ∧
                     ¬heir ∈ at'.short
+
+Byeol.Theorems.the_listing_starts_before_the_key
+  ∀ (path : Byeol.Absent.Key), path ≠ [] → Byeol.Absent.offset path < path
 
 Byeol.Theorems.token_admission_complete
   ∀ {c : Byeol.Token.Claims} {now before : Nat},

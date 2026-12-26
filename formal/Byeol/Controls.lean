@@ -31,6 +31,7 @@ import Byeol.Refused
 import Byeol.Rules
 import Byeol.Numbers
 import Byeol.Listing
+import Byeol.Absent
 
 /-!
 Controls, checked by the kernel: a deliberately broken variant of the model fails a theorem the
@@ -757,6 +758,56 @@ theorem IM_a_partly_written_file_is_not_left_out :
       whole.bucket = some [9] := by
   decide
 
+/-- A delete that takes every object of the listing loses the newer one of a file that was left out. -/
+theorem IM_deleting_what_was_left_out_loses_the_newer_object :
+    let whole := Import.run {} (Import.init [1]) [.put [9], .copy, .write 0 5]
+    (Import.deleteSource { deleteLeftOut := true } false [whole]).map (·.map (·.bucket)) = some [none] ∧
+      Import.deleteSource {} false [whole] = some [whole] ∧ whole.bucket = some [9] := by
+  decide
+
+/-- An import complete with its first round no longer reads the bucket, and a file whose object changed
+before its copy then has nothing to read. The code's stays open for that file. -/
+theorem IM_complete_too_early_leaves_a_file_without_its_bytes :
+    let fs := [Import.run {} (Import.init [1]) [.put [9], .copy]]
+    Import.complete { completeEarly := true } fs = true ∧ Import.complete {} fs = false ∧
+      fs.map (Import.readByte {} · 0 true) = [none] := by
+  decide
+
+/-! ### What counts as not there -/
+
+/-- `x`, which only somebody else's object is at. -/
+def theirs : Absent.Store := fun key => if key = [120] then some [7] else none
+
+/-- Every 403 taken for "not there": a put writes over an object it may not read, and a delete takes
+it. The code's listing brings the key, and both end in an error. -/
+theorem AB_every_403_as_absent_loses_a_forbidden_object :
+    let listing := [some [120]]
+    (Absent.put { deniedIsAbsent := true } false theirs [120] none [1] .denied listing).2 [120] = some [1] ∧
+      (Absent.delete { deniedIsAbsent := true } theirs [120] (some [1]) .denied listing).2 [120] = none ∧
+      (Absent.put {} false theirs [120] none [1] .denied listing).1 = .error ∧
+      (Absent.delete {} theirs [120] (some [1]) .denied listing).1 = .error := by
+  decide
+
+/-- A listing that goes on after the key itself never brings it: the same loss. The code's starts
+before it. -/
+theorem AB_a_listing_from_one_key_too_far_loses_a_forbidden_object :
+    let listing (far : Bool) := ([[120]].filter (Absent.offset [120] far < ·)).map some
+    (Absent.put {} false theirs [120] none [1] .denied (listing true)).2 [120] = some [1] ∧
+      (Absent.put {} false theirs [120] none [1] .denied (listing false)).1 = .error := by
+  decide
+
+/-- Every 403 taken for "not there" makes a folder of an empty file it may not read. -/
+theorem AB_every_403_as_absent_makes_a_folder_of_a_file :
+    Absent.probe { deniedIsAbsent := true } false .denied = .folder ∧
+      Absent.probe {} false .denied = .error := by
+  decide
+
+/-- What the rule costs: an empty file that is forbidden, beside a folder object of its name, is taken
+for that folder, where an error would name it (FINDINGS F8). Allowed, it is the file. -/
+theorem AB_a_forbidden_file_hides_behind_its_folder_object :
+    Absent.probe {} true .denied = .folder ∧ Absent.probe {} true (.object []) = .file := by
+  decide
+
 /-! ### Extended attributes -/
 
 /-- A commit that keeps the ops before the one refused: what the server answers then differs
@@ -1022,6 +1073,13 @@ theorem G_listing_over_a_partial_one_takes_keys_twice :
     ((Listing.create [] bucket half .goesThrough true).1.taken = [nm "a", nm "a", nm "b"]) ∧
       (Listing.create [] bucket half .goesThrough).1.taken = bucket ∧
       half.taken = [nm "a"] ∧ Listing.served half = none := by
+  decide
+
+/-- An object `prefix/`, as the S3 console makes one for a folder, taken for a file gives the disk one
+without a name. -/
+theorem G_the_root_object_is_no_file :
+    (Listing.create [] [[], nm "a"] Listing.new .goesThrough false true).1.taken = [[], nm "a"] ∧
+      (Listing.create [] [[], nm "a"] Listing.new .goesThrough).1.taken = [nm "a"] := by
   decide
 
 /-! ### Locks without caps -/

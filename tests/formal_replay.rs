@@ -9,13 +9,14 @@ use byeol::proto::{
     Audience, Claims, Greeting, Kind, Op, Request, Response, mint_token, read_frame, unix_now,
     write_frame,
 };
+use common::s3::{Denies, FakeS3};
 use common::{ADMIN_SECRET, Harness, TOKEN_SECRET};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FAST_PLAIN: [&str; 4] = ["--plain-quiet-secs", "1", "--plain-relist-secs", "2"];
 
@@ -1162,5 +1163,476 @@ fn replay_labels_and_exclude_changes() {
     trace.bye("m1");
     change_exclude(&mut trace, &server, "ex", &[], &["chat/b/", "deep/x/y/"]);
     write_file(&mut trace, &server, "ex", "/chat/b/x", "now yes", None);
+    trace.save();
+}
+
+// Imports and plain disks over the test S3. The model holds the bucket too, so every change another
+// tool makes to it is a step.
+
+const IMPORTED: &str = "imp";
+/// One listing, at the create.
+const ONE_LISTING: [&str; 5] = [
+    "--allow-private-endpoints",
+    "--plain-quiet-secs",
+    "0",
+    "--plain-relist-secs",
+    "3600",
+];
+
+/// A disk that imports `s3://bucket/own` of the test S3.
+struct Imported {
+    s3: FakeS3,
+    server: Harness,
+    trace: Trace,
+}
+
+impl Imported {
+    fn new(scenario: &str, fault: &str) -> Imported {
+        Imported {
+            s3: FakeS3::start(),
+            server: Harness::start_with_env(&ONE_LISTING, &[("BYEOL_FAULT", fault)]),
+            trace: Trace::new(scenario),
+        }
+    }
+
+    /// Another tool puts `body` at `key`, or removes it with None.
+    fn bucket(&mut self, key: &str, body: Option<&str>) {
+        let step = json!({ "op": "bucket_set", "disk": IMPORTED, "key": key, "body": body });
+        self.s3.set(&format!("own/{key}"), body.map(str::as_bytes));
+        self.trace.push(step, Value::Null);
+    }
+
+    /// Everything the bucket holds.
+    fn bucket_objects(&mut self) {
+        let objects: Vec<_> = self.s3.objects().into_iter().collect();
+        let objects = objects.iter().map(|(key, body)| {
+            json!([
+                key.strip_prefix("own/").unwrap(),
+                String::from_utf8_lossy(body)
+            ])
+        });
+        let answer = json!({ "objects": objects.collect::<Vec<_>>() });
+        self.trace
+            .push(json!({ "op": "bucket_objects", "disk": IMPORTED }), answer);
+    }
+
+    fn call(&mut self, step: Value, method: &str, path: &str, body: Option<Value>) -> Value {
+        let mut step = step;
+        step["disk"] = json!(IMPORTED);
+        let body = body.map(|body| body.to_string().into_bytes());
+        let url = format!("/v1/disks/{IMPORTED}{path}");
+
+        self.trace
+            .api(&self.server, step, method, &url, body.as_deref())
+    }
+
+    /// The create, with `.private/` left out. `how` is what became of the listing.
+    fn create(&mut self, how: &str) {
+        let exclude = [".private/"];
+        let step =
+            json!({ "op": "import_create", "disk": IMPORTED, "how": how, "exclude": exclude });
+        let mut import = source(&self.s3, "own");
+        import["exclude"] = json!(exclude);
+        let body = json!({ "import": import });
+        if how != "stops" {
+            self.call(step, "PUT", "", Some(body));
+            return;
+        }
+        let server = &self.server;
+        let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            server.json("PUT", &format!("/v1/disks/{IMPORTED}"), Some(body))
+        }));
+        assert!(asked.is_err(), "the server did not stop: {asked:?}");
+        self.trace.push(step, Value::Null);
+    }
+
+    /// One round of the copier, which new credentials start: over once the status fits `over`.
+    fn copy(&mut self, over: impl Fn(&Value) -> bool) {
+        let mut keys = source(&self.s3, "own");
+        let named = keys["credentials"].take();
+        for name in ["access_key_id", "secret_access_key"] {
+            keys[name] = named[name].clone();
+        }
+        keys.as_object_mut().unwrap().remove("credentials");
+        let path = format!("/v1/disks/{IMPORTED}/credentials");
+        assert_eq!(self.server.json("PUT", &path, Some(keys)).0, 204);
+        let path = format!("/v1/disks/{IMPORTED}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !over(&self.server.json("GET", &path, None).1["import"]) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.trace.push(
+            json!({ "op": "import_copy", "disk": IMPORTED }),
+            Value::Null,
+        );
+        self.status();
+    }
+
+    /// The server is killed and comes back on the same data dir, without a fault.
+    fn restart(&mut self) {
+        self.server.kill();
+        self.trace.push(json!({ "op": "restart" }), Value::Null);
+        self.server.restart_with_env(&[]);
+    }
+
+    fn status(&mut self) {
+        self.call(json!({ "op": "import_status" }), "GET", "", None);
+    }
+
+    /// Every path of the disk, folders with a `/` at the end.
+    fn tree(&mut self) {
+        let mut dirs = vec![String::new()];
+        let (mut paths, mut status) = (Vec::new(), 200);
+        while let Some(dir) = dirs.pop() {
+            let url = format!("/v1/disks/{IMPORTED}/files?path=/{dir}");
+            let (code, listing) = self.server.json("GET", &url, None);
+            status = status.max(code);
+            for file in listing["files"].as_array().into_iter().flatten() {
+                let path = format!("{dir}{}", file["name"].as_str().unwrap());
+                if file["kind"] == "dir" {
+                    dirs.push(format!("{path}/"));
+                    paths.push(format!("{path}/"));
+                } else {
+                    paths.push(path);
+                }
+            }
+        }
+        self.trace.push(
+            json!({ "op": "import_tree", "disk": IMPORTED }),
+            json!({ "status": status, "paths": paths }),
+        );
+    }
+
+    fn read(&mut self, paths: &[&str]) {
+        for path in paths {
+            let step = json!({ "op": "import_read", "path": path });
+            self.call(step, "GET", &format!("/file?path=/{path}"), None);
+        }
+    }
+
+    /// Writes a file over whole, with as many bytes as it had.
+    fn write(&mut self, path: &str, body: &str) {
+        let step = json!({ "op": "import_write", "disk": IMPORTED, "path": path, "offset": 0,
+            "body": body });
+        let url = format!("/v1/disks/{IMPORTED}/file?path=/{path}");
+        self.trace
+            .api(&self.server, step, "PUT", &url, Some(body.as_bytes()));
+    }
+
+    /// A mount writes a part of a file in the root.
+    fn patch(&mut self, path: &str, offset: u64, body: &str) {
+        let token = self.server.token(IMPORTED, true);
+        let mut mount = self.server.connect(&token, "patcher").unwrap();
+        let nodes = mount.tree();
+        let mut entries = nodes
+            .iter()
+            .filter_map(|node| node.entries.as_ref())
+            .flatten();
+        let (_, ino) = entries.find(|(name, _)| name == path.as_bytes()).unwrap();
+        mount.commit(vec![write_op(*ino, offset, body.as_bytes())], true);
+        mount.bye();
+        let step = json!({ "op": "import_write", "disk": IMPORTED, "path": path,
+            "offset": offset, "body": body });
+        self.trace.push(step, json!({ "status": 200 }));
+    }
+
+    fn delete(&mut self, path: &str) {
+        let step = json!({ "op": "import_delete", "path": path });
+        self.call(step, "DELETE", &format!("/file?path=/{path}"), None);
+    }
+
+    fn verify(&mut self) {
+        self.call(
+            json!({ "op": "import_verify" }),
+            "POST",
+            "/import/verify",
+            None,
+        );
+    }
+
+    fn delete_source(&mut self) {
+        let step = json!({ "op": "import_delete_source" });
+        self.call(step, "POST", "/import/delete-source", None);
+    }
+
+    /// The store's copy of `key`, which holds `was`, turns into `body`.
+    fn damage(&mut self, key: &str, was: &str, body: &str) {
+        let store = self.server.store.strip_prefix("file://").unwrap();
+        let copies = Path::new(store).join(format!("disks/{IMPORTED}/import/obj"));
+        let mut copies = std::fs::read_dir(copies).unwrap().flatten();
+        let copy = copies.find(|copy| std::fs::read(copy.path()).unwrap() == was.as_bytes());
+        std::fs::write(copy.unwrap().path(), body).unwrap();
+        let step = json!({ "op": "import_damage", "disk": IMPORTED, "key": key, "body": body });
+        self.trace.push(step, Value::Null);
+    }
+}
+
+/// `s3://bucket/<prefix>` of the test S3, as a create names it.
+fn source(s3: &FakeS3, prefix: &str) -> Value {
+    json!({
+        "store": format!("s3://bucket/{prefix}"),
+        "region": "us-east-1",
+        "endpoint": format!("http://{}", s3.address),
+        "credentials": { "access_key_id": "test", "secret_access_key": "test" },
+    })
+}
+
+/// An import from the first create to the delete of its source, with the bucket changed, emptied and
+/// added to at every stage, writes and deletes on the disk, and a server that is killed in the middle.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn replay_import() {
+    let mut imp = Imported::new("import", "hold-import");
+    let first = [
+        ("", ""),
+        (".private/secret", "not for this disk"),
+        ("after", "changed after the import"),
+        ("dir/deep", "deep"),
+        ("dir/empty/", ""),
+        ("early", "changed before its copy"),
+        ("gone", "removed before its copy"),
+        ("just", "written over once copied"),
+        ("kept", "kept"),
+        ("late", "changed after its copy"),
+        ("lost", "removed after its copy"),
+        ("part", "written over in part"),
+        ("whole", "written over whole"),
+        ("zero", ""),
+        ("zero-early", ""),
+    ];
+    for (key, body) in first {
+        imp.bucket(key, Some(body));
+    }
+
+    imp.create("goes");
+    imp.status();
+    imp.tree();
+    imp.read(&["kept", "dir/deep", "zero", "just", ".private/secret"]);
+
+    // Before any copy.
+    for key in ["early", "part", "whole", "zero-early"] {
+        imp.bucket(key, Some("another tool's, too early"));
+    }
+    imp.bucket("gone", None);
+    imp.bucket("new", Some("added after the listing"));
+    imp.read(&["early", "gone", "part", "whole", "zero-early", "new"]);
+    imp.write("whole", "WRITTEN OVER WHOLE");
+    imp.patch("part", 0, "WRITTEN");
+    imp.read(&["whole", "part"]);
+    imp.verify();
+    imp.delete_source();
+    imp.copy(|import| import["error_count"] == 3 && import["left_out_count"] == 2);
+
+    // Some files are copied, some never will be.
+    imp.bucket("late", Some("another tool's, too late"));
+    imp.bucket("lost", None);
+    imp.read(&["late", "lost", "early", "gone", "part", "whole"]);
+    imp.delete("gone");
+    imp.read(&["gone"]);
+    imp.verify();
+    imp.copy(|import| import["left_out_count"] == 3);
+    imp.patch("part", 7, " OVER IN PART");
+    imp.read(&["part"]);
+    imp.copy(|import| import["left_out_count"] == 4);
+    imp.delete_source();
+    imp.restart();
+    imp.read(&["kept", "early", "part"]);
+    imp.bucket("early", Some("changed before its copy"));
+    imp.copy(|import| import["state"] == "complete");
+
+    // Complete: nothing the bucket does reaches the disk any more.
+    imp.tree();
+    imp.bucket("after", Some("another tool's, after the import"));
+    let files = [
+        "after",
+        "dir/deep",
+        "early",
+        "gone",
+        "just",
+        "kept",
+        "late",
+        "lost",
+        "new",
+        "part",
+        "whole",
+        "zero",
+        "zero-early",
+    ];
+    imp.read(&files);
+    imp.verify();
+    imp.delete_source();
+    imp.bucket_objects();
+    imp.bucket("after", Some("changed after the import"));
+    imp.bucket("late", Some("changed after its copy"));
+    imp.bucket("lost", Some("removed after its copy"));
+    imp.damage("kept", "kept", "KEPT");
+    imp.verify();
+    imp.delete_source();
+    imp.bucket_objects();
+    imp.damage("kept", "KEPT", "kept");
+    imp.verify();
+    imp.write("just", "WRITTEN OVER ONCE COPIED");
+    imp.delete_source();
+    imp.bucket_objects();
+    imp.status();
+    imp.delete_source();
+    imp.bucket("kept", Some("put there after the delete"));
+    imp.verify();
+    imp.delete_source();
+    imp.bucket_objects();
+    imp.restart();
+    imp.tree();
+    imp.read(&files);
+    imp.trace.save();
+}
+
+/// A listing that fails, then a server that dies while it takes one in: nobody sees nothing or the half,
+/// and the create asked again takes in the bucket as it is then.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn replay_import_cut_off() {
+    let mut imp = Imported::new("import_cut_off", "crash-in-listing");
+    let first = [
+        ("", ""),
+        (".private/secret", "not for this disk"),
+        ("dir/removed", "removed while the server is away"),
+        ("same", "same"),
+    ];
+    for (key, body) in first {
+        imp.bucket(key, Some(body));
+    }
+    imp.s3.deny(Denies {
+        listings: true,
+        ..Denies::default()
+    });
+    imp.create("fails");
+    imp.status();
+    imp.tree();
+    imp.read(&["same"]);
+    imp.bucket("late", Some("added after the first try"));
+    imp.s3.deny(Denies::default());
+    imp.create("stops");
+    imp.restart();
+    imp.status();
+    imp.tree();
+    imp.read(&["same"]);
+    imp.bucket("dir/removed", None);
+    imp.bucket("added", Some("added while the server is away"));
+    imp.create("goes");
+    imp.copy(|import| import["state"] == "complete");
+    imp.tree();
+    imp.read(&["same", "added", "late", "dir/removed", ".private/secret"]);
+    imp.trace.save();
+}
+
+/// What a plain disk does at one key, for every pairing of what is there, what the disk knows of it,
+/// what the bucket says of a key that is not there and whether the listing that has to tell comes
+/// through. Then what an empty object is taken for.
+#[test]
+fn replay_not_there() {
+    const THEIRS: &str = "another tool's";
+    let mut trace = Trace::new("not_there");
+    let server = Harness::start(&ONE_LISTING);
+    let endpoints = [(false, false), (false, true), (true, false), (true, true)]
+        .map(|(missing, lookups)| (missing, lookups, FakeS3::start()));
+    let mut asked = Vec::new();
+    for (missing, lookups, s3) in &endpoints {
+        for (act, known) in [("put", None), ("put", Some("old")), ("delete", Some("old"))] {
+            for (there, forbidden, folder) in [
+                (None, false, false),
+                (None, false, true),
+                (Some("old"), false, false),
+                (Some("old"), true, false),
+                (Some(THEIRS), false, false),
+                (Some(THEIRS), true, false),
+            ] {
+                let disk = format!("d{}", asked.len());
+                let key = format!("{disk}/x");
+                s3.set(&key, known.map(str::as_bytes));
+                let made = json!({ "plain": source(s3, &disk) });
+                let made = server.json("PUT", &format!("/v1/disks/{disk}"), Some(made));
+                assert_eq!(made.0, 201, "{}", made.1);
+                s3.set(&key, there.map(str::as_bytes));
+                if folder {
+                    s3.set(&format!("{key}/"), Some(b""));
+                }
+                if forbidden {
+                    s3.seal(&key, there.unwrap().as_bytes());
+                }
+                let step = json!({ "op": "at_a_key", "act": act, "known": known, "there": there,
+                    "forbidden": forbidden, "folder": folder, "missing_denied": missing,
+                    "lookup_fails": lookups });
+                asked.push((s3, disk, act, step));
+            }
+        }
+    }
+    // From here on a listing of the whole disk fails, so what the first try left stays as it is.
+    for (missing, lookups, s3) in &endpoints {
+        s3.deny(Denies {
+            missing: *missing,
+            lookups: *lookups,
+            listings: true,
+        });
+    }
+    for (_, disk, act, _) in &asked {
+        let path = format!("/v1/disks/{disk}/file?path=/x");
+        let answered = match *act {
+            "put" => server.http("PUT", &path, Some(b"mine"), &[]).0,
+            _ => server.http("DELETE", &path, None, &[]).0,
+        };
+        assert_eq!(answered, 200);
+    }
+    for (s3, disk, _, step) in asked {
+        let mut done = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let status = server.json("GET", &format!("/v1/disks/{disk}"), None).1;
+            done = status["plain"]["pending"] == 0;
+            if done || status["plain"]["credentials"] == "rejected" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let object = s3.object(&format!("{disk}/x"));
+        let object = object.map(|body| String::from_utf8_lossy(&body).to_string());
+        trace.push(step, json!({ "done": done, "object": object }));
+    }
+
+    for (missing, _, s3) in &endpoints[1..3] {
+        s3.deny(Denies {
+            missing: *missing,
+            ..Denies::default()
+        });
+        for (file, folder) in [(true, false), (false, true), (true, true)] {
+            for forbidden in [false, true] {
+                let disk = format!("e{missing}-{file}-{folder}-{forbidden}");
+                let key = format!("{disk}/x");
+                if file {
+                    s3.set(&key, Some(b""));
+                }
+                if folder {
+                    s3.set(&format!("{key}/"), Some(b""));
+                }
+                if forbidden && file {
+                    s3.seal(&key, b"");
+                }
+                let made = json!({ "plain": source(s3, &disk) });
+                let made = server
+                    .json("PUT", &format!("/v1/disks/{disk}"), Some(made))
+                    .0;
+                let status = server.json("GET", &format!("/v1/disks/{disk}"), None).1;
+                let tree = server
+                    .json("GET", &format!("/v1/disks/{disk}/files?path=/"), None)
+                    .1;
+                trace.push(
+                    json!({ "op": "empty_object", "file": file, "folder": folder,
+                        "forbidden": forbidden && file, "missing_denied": missing }),
+                    json!({ "status": made, "kind": tree["files"][0]["kind"],
+                        "left_out": status["plain"]["not_imported_count"] }),
+                );
+            }
+        }
+    }
     trace.save();
 }

@@ -1,7 +1,7 @@
 """Makes damaged copies of recorded traces, one damage per copy, for the replay controls.
 
 Each damage changes one answer the real server gave: a status, a file's content, a version, a
-created inode number, where a run began or an errno. The replay must disagree with every copy.
+created inode number, where a run began, an errno, or what a bucket or an import holds. The replay must disagree with every copy.
 """
 
 import json
@@ -32,9 +32,11 @@ def damages(lines):
         ("status", lambda l: isinstance(l["answer"], dict) and isinstance(l["answer"].get("status"), int)
             and l["do"]["op"] not in ("bucket_keys",),
          lambda a: a.__setitem__("status", 599)),
-        ("content", lambda l: l["do"]["op"] == "read_file" and l["answer"].get("status") == 200,
+        ("content", lambda l: l["do"]["op"] in ("read_file", "import_read") and l["answer"].get("status") == 200,
          lambda a: a.__setitem__("text", a["text"] + "!")),
-        ("version", lambda l: isinstance(l["answer"], dict) and isinstance(l["answer"].get("version"), str),
+        # The versions of an import's files are not modelled.
+        ("version", lambda l: isinstance(l["answer"], dict) and isinstance(l["answer"].get("version"), str)
+            and not l["do"]["op"].startswith("import_"),
          lambda a: a.__setitem__("version", bump(a["version"]))),
         ("created", lambda l: isinstance(l["answer"], dict) and l["answer"].get("created"),
          lambda a: a["created"].__setitem__(0, a["created"][0] + 1)),
@@ -48,6 +50,20 @@ def damages(lines):
          lambda a: a["held"].clear()),
         ("bucket", lambda l: l["do"]["op"] == "bucket_keys",
          lambda a: a["keys"].append("agent/evil")),
+        ("objects", lambda l: l["do"]["op"] == "bucket_objects",
+         lambda a: a["objects"].pop()),
+        ("paths", lambda l: l["do"]["op"] == "import_tree" and l["answer"]["paths"],
+         lambda a: a["paths"].pop()),
+        ("left-out", lambda l: l["do"]["op"] == "import_status" and l["answer"]["json"]["import"]["left_out"],
+         lambda a: a["json"]["import"]["left_out"].pop()),
+        ("mismatched", lambda l: l["do"]["op"] == "import_verify" and l["answer"]["json"].get("mismatched"),
+         lambda a: a["json"]["mismatched"].pop()),
+        ("done", lambda l: l["do"]["op"] == "at_a_key",
+         lambda a: a.__setitem__("done", not a["done"])),
+        ("object", lambda l: l["do"]["op"] == "at_a_key" and l["answer"]["object"],
+         lambda a: a.__setitem__("object", None)),
+        ("kind", lambda l: l["do"]["op"] == "empty_object" and l["answer"]["kind"],
+         lambda a: a.__setitem__("kind", "symlink")),
     ]
     for name, pred, change in checks:
         index = first(pred)

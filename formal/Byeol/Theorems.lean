@@ -594,6 +594,75 @@ theorem import_after_delete_reads_everything (fs after : List Import.File) (dele
       (Import.visible g i).isSome = true :=
   Import.after_delete_reads_everything fs after deleting h long copied
 
+/-- An import is complete only when no file reads its object any more: from then on, whatever becomes of
+the bucket and the disk (`after`), every byte of every file reads without the bucket.
+`Controls.IM_complete_too_early_*`. -/
+theorem import_complete_needs_no_bucket (files : List (List Nat × List Import.Input))
+    (done : Import.complete {} (files.map fun p => Import.run {} (Import.init p.1) p.2) = true)
+    (p : List Nat × List Import.Input) (file : p ∈ files) (after : List Import.Input)
+    (nd : ∀ c, .damage c ∉ p.2 ∧ .damage c ∉ after) :
+    let f := Import.run {} (Import.run {} (Import.init p.1) p.2) after
+    ∀ i < f.orig.length, ∀ c, Import.readByte {} { f with bucket := none } i c = Import.visible f i ∧
+      (Import.visible f i).isSome = true :=
+  Import.complete_needs_no_bucket files done p file after nd
+
+/-! ## What counts as not there in a customer's bucket (`Absent.lean`)
+
+`honest`: an object a store brings is there, and one it says 404 for is not; a 403 or a failure says
+nothing. `lists`: a listing asked to go on after `o` brings every key above `o` in order, and says so
+where it stops early. The code asks from `Absent.offset path`, which lies before `path`
+(`the_listing_starts_before_the_key`). -/
+
+/-- Whatever the store answered, a key is called absent only when it is.
+`Controls.AB_every_403_as_absent_*`, `Controls.AB_a_listing_from_one_key_too_far_*`. -/
+theorem absent_only_when_absent (s : Absent.Store) (o path : Absent.Key)
+    (listing : List (Option Absent.Key)) (answer : Absent.Answer) (file : Absent.shown path = path)
+    (early : o < path) (lists : Absent.Lists s o listing) (honest : Absent.Honest s path answer)
+    (h : Absent.orAbsent {} path listing answer = .missing) : s path = none :=
+  Absent.absent_is_absent s o path listing answer file early lists honest h
+
+theorem the_listing_starts_before_the_key (path : Absent.Key) (h : path ≠ []) :
+    Absent.offset path < path :=
+  Absent.offset_before path h
+
+/-- Whatever the store answered, a put and a delete leave every object as it is, but for the one at
+their key while it is the one the disk knows. -/
+theorem no_object_is_lost_to_a_wrong_answer (checks : Bool) (s : Absent.Store) (o path : Absent.Key)
+    (known : Option Absent.Content) (body : Absent.Content) (answer : Absent.Answer)
+    (listing : List (Option Absent.Key)) (file : Absent.shown path = path) (early : o < path)
+    (lists : Absent.Lists s o listing) (honest : Absent.Honest s path answer) :
+    Absent.Kept s (Absent.put {} checks s path known body answer listing).2 path known ∧
+      Absent.Kept s (Absent.delete {} s path known answer listing).2 path known :=
+  ⟨Absent.put_harms_nobody checks s o path known body answer listing file early lists honest,
+    Absent.delete_harms_nobody s o path known answer listing file early lists honest⟩
+
+/-- An object that is there and forbidden makes a put and a delete end in an error and stays. (A store
+that checks the condition itself may still take a put over the object the disk knows.) -/
+theorem a_forbidden_object_stays_an_error (checks : Bool) (s : Absent.Store) (o path : Absent.Key)
+    (known : Option Absent.Content) (body c : Absent.Content) (listing : List (Option Absent.Key))
+    (file : Absent.shown path = path) (early : o < path) (lists : Absent.Lists s o listing)
+    (there : s path = some c) (other : checks = true → known ≠ some c) :
+    Absent.put {} checks s path known body .denied listing = (.error, s) ∧
+      Absent.delete {} s path known .denied listing = (.error, s) :=
+  Absent.forbidden_is_an_error checks s o path known body c listing file early lists there other
+
+/-- A key that is not there is called absent for all the 403s, once a listing gets through, but for one
+that has the name of a folder object: that stays an error. -/
+theorem a_missing_key_is_found_out (s : Absent.Store) (path : Absent.Key) (keys : List Absent.Key)
+    (all : ∀ key ∈ keys, (s key).isSome) (gone : s path = none)
+    (noFolder : s (path ++ [Absent.slash]) = none) :
+    Absent.orAbsent {} path (keys.map some) .denied = .missing :=
+  Absent.missing_is_found_out s path keys all gone noFolder
+
+/-- An empty object is taken for a folder only when the bucket has the folder object.
+`Controls.AB_every_403_as_absent_makes_a_folder_of_a_file`. -/
+theorem a_folder_is_taken_only_from_its_object (s : Absent.Store) (path : Absent.Key)
+    (answer : Absent.Answer) (holds : Bool)
+    (listed : (s path).isSome ∨ (s (path ++ [Absent.slash])).isSome)
+    (honest : Absent.Honest s path answer) (held : holds = true → (s (path ++ [Absent.slash])).isSome)
+    (h : Absent.probe {} holds answer = .folder) : (s (path ++ [Absent.slash])).isSome :=
+  Absent.folder_is_there s path answer holds listed honest held h
+
 /-! ## Extended attributes (`Xattr.lean`) -/
 
 /-- Extended attributes ride the commit path: the log replayed over a checkpoint gives exactly
@@ -774,12 +843,13 @@ theorem a_late_hello_takes_no_place (s : Lease.Leases) (c conn : Nat) (r : Lease
 /-! ## The first listing of a disk over a bucket (`Listing.lean`) -/
 
 /-- However many creates failed or were cut short before, a disk said to be made holds what one
-listing of the bucket had, once, and nothing below an excluded prefix. -/
+listing of the bucket had, once: nothing below an excluded prefix, and not the object `prefix/`, which
+is its own root. `Controls.G_the_root_object_is_no_file`. -/
 theorem import_takes_one_whole_listing (exclude : List Plain.Key)
     (tries : List (List Plain.Key × Listing.Try))
     (h : (Listing.creates exclude Listing.new tries).listed = true) :
     ∃ bucket, (Listing.creates exclude Listing.new tries).taken = Listing.wanted exclude bucket ∧
-      ∀ key ∈ (Listing.creates exclude Listing.new tries).taken, Plain.hidden exclude key = false :=
+      ∀ key ∈ (Listing.creates exclude Listing.new tries).taken, key ≠ [] ∧ Plain.hidden exclude key = false :=
   Listing.listed_is_whole exclude tries h
 
 /-- Whatever a mount or a call gets of such a disk is one whole listing of its bucket. -/

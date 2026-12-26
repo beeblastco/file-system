@@ -17,6 +17,8 @@ Claims:
    so every copy is the listed object. A file without a copy that the disk wrote over whole is
    left out of that, and `left_out_is_never_deleted`.
 3. `after_delete_reads_everything`: once the objects are deleted every byte still reads.
+4. `complete_needs_no_bucket`: once an import is complete every byte reads without the bucket, whatever
+   becomes of the bucket and the disk after that.
 -/
 
 namespace Byeol.Import
@@ -46,12 +48,15 @@ inductive Input where
   | damage (c : List Nat)
   deriving Repr, DecidableEq
 
-/-- Broken variants for the controls: the copier or a read without the etag condition, and a
-verify that does not compare the copy with its checksum. -/
+/-- Broken variants for the controls: the copier or a read without the etag condition, a verify that
+does not compare the copy with its checksum, a delete that takes what was left out too, and an import
+that is complete with its first round. -/
 structure Broken where
   copyAny : Bool := false
   readAny : Bool := false
   verifyNoSum : Bool := false
+  deleteLeftOut : Bool := false
+  completeEarly : Bool := false
 
 def step (b : Broken) (f : File) : Input → File
   | .write i x => { f with over := f.over.set i (some x) }
@@ -102,11 +107,15 @@ def verifyOk (b : Broken) (deleting : Bool) (fs : List File) : Bool :=
 /-- Never copied, and no byte is read from its object any more: the import ends without it. -/
 def leftOut (f : File) : Bool := f.sum.isNone && f.over.all (·.isSome)
 
+/-- The import is complete (`Import::pass`): every file was copied or is left out. -/
+def complete (b : Broken) (fs : List File) : Bool :=
+  b.completeEarly || fs.all fun f => f.sum.isSome || leftOut f
+
 /-- `delete_source`: the objects of the files that were copied go, only when `verify` passes for
 all of them; None is a refusal. -/
 def deleteSource (b : Broken) (deleting : Bool) (fs : List File) : Option (List File) :=
   if verifyOk b deleting (fs.filter (!leftOut ·)) then
-    some (fs.map fun f => if leftOut f then f else { f with bucket := none })
+    some (fs.map fun f => if leftOut f && !b.deleteLeftOut then f else { f with bucket := none })
   else none
 
 /-- The copy, if any, is the listed object. -/
@@ -285,7 +294,7 @@ theorem after_delete_reads_everything (fs after : List File) (deleting : Bool)
     obtain ⟨f, hf, rfl⟩ := List.mem_map.1 hg
     cases out : leftOut f with
     | true =>
-      simp only [out, ite_true] at hi ⊢
+      simp only [out, Bool.not_false, Bool.and_true, ite_true] at hi ⊢
       have hl : i < f.over.length := by rw [long f hf]; exact hi
       have all := (Bool.and_eq_true _ _ ▸ out).2
       have some_ := List.all_eq_true.1 all f.over[i] (List.getElem_mem hl)
@@ -293,7 +302,7 @@ theorem after_delete_reads_everything (fs after : List File) (deleting : Bool)
       have ho : f.over[i]? = some (some x) := by rw [List.getElem?_eq_getElem hl, hx]
       simp [readByte, visible, ho]
     | false =>
-      simp only [out, Bool.false_eq_true, ite_false] at hi ⊢
+      simp only [out, Bool.false_and, Bool.false_eq_true, ite_false] at hi ⊢
       have hc := copied f hf out
       have ho : f.orig[i]? = some f.orig[i] := List.getElem?_eq_getElem hi
       unfold readByte visible
@@ -302,5 +311,97 @@ theorem after_delete_reads_everything (fs after : List File) (deleting : Bool)
       · simp only [hc, Option.bind_some, ho]
         cases c <;> simp
   · cases h
+
+/-- A file is copied whole or not at all, and keeps its size. -/
+def Whole (f : File) : Prop :=
+  ((f.sum = none ∧ f.copy = none) ∨ (f.sum = some f.orig ∧ f.copy = some f.orig)) ∧
+    f.over.length = f.orig.length
+
+theorem whole_step (f : File) (h : Whole f) (i : Input) (nd : ∀ c, i ≠ .damage c) :
+    Whole (step {} f i) := by
+  cases i with
+  | copy =>
+    simp only [step]
+    split
+    · split
+      · rename_i hd
+        simp only [Bool.false_or, beq_iff_eq] at hd
+        subst hd
+        exact ⟨.inr ⟨rfl, rfl⟩, h.2⟩
+      · exact h
+    · exact h
+  | write i x => exact ⟨h.1, by simpa [step] using h.2⟩
+  | put => exact h
+  | remove => exact h
+  | damage c => exact absurd rfl (nd c)
+
+theorem whole_run (f : File) (h : Whole f) (inputs : List Input) (nd : ∀ c, .damage c ∉ inputs) :
+    Whole (run {} f inputs) := by
+  induction inputs generalizing f with
+  | nil => exact h
+  | cons i rest ih =>
+    refine ih _ (whole_step f h i (fun c he => nd c (he ▸ List.mem_cons_self))) ?_
+    intro c hc
+    exact nd c (List.mem_cons_of_mem _ hc)
+
+/-- What a complete import holds of a file: its copy, or every byte as the disk wrote it. -/
+def Settled (f : File) : Prop := f.sum.isSome ∨ f.over.all (·.isSome) = true
+
+theorem settled_step (f : File) (h : Settled f) (i : Input) : Settled (step {} f i) := by
+  cases i with
+  | copy =>
+    simp only [step]
+    split
+    · split
+      · exact .inl rfl
+      · exact h
+    · exact h
+  | write i x =>
+    rcases h with h | h
+    · exact .inl h
+    · refine .inr (List.all_eq_true.2 fun y hy => ?_)
+      rcases List.mem_or_eq_of_mem_set hy with hy | hy
+      · exact List.all_eq_true.1 h y hy
+      · subst hy; rfl
+  | put => exact h
+  | remove => exact h
+  | damage => exact h
+
+theorem settled_run (f : File) (h : Settled f) (inputs : List Input) : Settled (run {} f inputs) := by
+  induction inputs generalizing f with
+  | nil => exact h
+  | cons i rest ih => exact ih _ (settled_step f h i)
+
+/-- Claim 4. `before` is what happened until the import was complete, `after` what happened since. -/
+theorem complete_needs_no_bucket (files : List (List Nat × List Input))
+    (done : complete {} (files.map fun p => run {} (init p.1) p.2) = true)
+    (p : List Nat × List Input) (file : p ∈ files) (after : List Input)
+    (nd : ∀ c, .damage c ∉ p.2 ∧ .damage c ∉ after) :
+    let f := run {} (run {} (init p.1) p.2) after
+    ∀ i < f.orig.length, ∀ c, readByte {} { f with bucket := none } i c = visible f i ∧
+      (visible f i).isSome := by
+  intro f i hi c
+  have whole : Whole f := whole_run _ (whole_run _ ⟨.inl ⟨rfl, rfl⟩, by simp [init]⟩ _ fun c => (nd c).1) _
+    fun c => (nd c).2
+  have settled : Settled f := by
+    refine settled_run _ ?_ after
+    simp only [complete, Bool.false_or] at done
+    have h := List.all_eq_true.1 done _ (List.mem_map.2 ⟨p, file, rfl⟩)
+    simp only [leftOut, Bool.or_eq_true, Bool.and_eq_true] at h
+    exact h.imp id And.right
+  have ho : f.orig[i]? = some f.orig[i] := List.getElem?_eq_getElem hi
+  rcases whole.1 with ⟨noSum, _⟩ | ⟨_, copied⟩
+  · rcases settled with h | h
+    · simp [noSum] at h
+    · have hl : i < f.over.length := by rw [whole.2]; exact hi
+      obtain ⟨x, hx⟩ := Option.isSome_iff_exists.1 (List.all_eq_true.1 h f.over[i] (List.getElem_mem hl))
+      have written : f.over[i]? = some (some x) := by rw [List.getElem?_eq_getElem hl, hx]
+      simp [readByte, visible, written]
+  · unfold readByte visible
+    dsimp only
+    split
+    · simp
+    · simp only [copied, Option.bind_some, ho]
+      cases c <;> simp
 
 end Byeol.Import

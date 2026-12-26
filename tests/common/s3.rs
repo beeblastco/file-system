@@ -1,7 +1,7 @@
 //! An S3 endpoint in memory that records the headers of every request, for checking what the
 //! server asks of its store. Path style, no auth check, one bucket.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -21,8 +21,18 @@ pub struct Recorded {
 struct State {
     objects: BTreeMap<String, Vec<u8>>,
     requests: Vec<Recorded>,
+    denies: Denies,
     scope: Option<Scope>,
-    sealed: Option<String>,
+    sealed: BTreeSet<String>,
+}
+
+/// What the endpoint answers 403: a look for a key that is `missing`, a listing that goes on after a
+/// key (`lookups`) and one of everything from the start (`listings`).
+#[derive(Clone, Copy, Default)]
+pub struct Denies {
+    pub missing: bool,
+    pub lookups: bool,
+    pub listings: bool,
 }
 
 /// Keys that may use only what lies below `prefix`. S3 answers them 403 for the rest, and with
@@ -49,6 +59,16 @@ impl FakeS3 {
         ]
     }
 
+    /// From now on the endpoint refuses what `denies` says, below any scope.
+    pub fn deny(&self, denies: Denies) {
+        self.state.lock().unwrap().denies = denies;
+    }
+
+    /// Every object, by its key.
+    pub fn objects(&self) -> BTreeMap<String, Vec<u8>> {
+        self.state.lock().unwrap().objects.clone()
+    }
+
     /// The object `key` as it is, whatever the keys may do.
     pub fn object(&self, key: &str) -> Option<Vec<u8>> {
         self.state.lock().unwrap().objects.get(key).cloned()
@@ -66,7 +86,7 @@ impl FakeS3 {
     /// Puts `body` at `key`, which the listing shows and no key may read.
     pub fn seal(&self, key: &str, body: &[u8]) {
         self.set(key, Some(body));
-        self.state.lock().unwrap().sealed = Some(key.to_string());
+        self.state.lock().unwrap().sealed.insert(key.to_string());
     }
 
     /// From now on the keys may use only what lies below `prefix`, see `Scope`.
@@ -177,8 +197,17 @@ fn answer(
             None => read && !scope.by_name && !state.objects.contains_key(key),
         }
     });
-    let sealed = matches!(method, "GET" | "HEAD") && state.sealed.as_deref() == Some(key);
-    if denied || sealed {
+    let looks = matches!(method, "GET" | "HEAD") && !query.contains_key("list-type");
+    let refused = match query.contains_key("start-after") {
+        _ if looks && state.objects.contains_key(key) => state.sealed.contains(key),
+        _ if looks => state.denies.missing,
+        true => state.denies.lookups,
+        false => {
+            let whole = query.contains_key("list-type") && !query.contains_key("delimiter");
+            whole && state.denies.listings
+        }
+    };
+    if denied || refused {
         let body = b"<Error><Code>AccessDenied</Code></Error>".to_vec();
         return ("403 Forbidden", Vec::new(), body);
     }
@@ -188,7 +217,7 @@ fn answer(
             let delimiter = query.get("delimiter").cloned();
             let after = query.get("start-after").cloned().unwrap_or_default();
             let mut contents = String::new();
-            let mut prefixes = std::collections::BTreeSet::new();
+            let mut prefixes = BTreeSet::new();
             for (name, data) in state.objects.range(prefix.clone()..) {
                 let Some(rest) = name.strip_prefix(&prefix) else {
                     break;
@@ -224,6 +253,9 @@ fn answer(
             ),
             Some(data) => {
                 let tag = etag(data);
+                if headers.get("if-match").is_some_and(|wanted| *wanted != tag) {
+                    return ("412 Precondition Failed", Vec::new(), Vec::new());
+                }
                 match headers
                     .get("range")
                     .and_then(|range| range.strip_prefix("bytes="))
