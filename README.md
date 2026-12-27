@@ -82,7 +82,7 @@ Take `file-system-<arch>-unknown-linux-gnu` where glibc is 2.34 or newer (Amazon
 `install.sh` holds the release's version and the SHA-256 of every file, and refuses a download whose hash differs. It picks apt, dnf, microdnf, yum, zypper or apk, or installs the static binary in `/usr/local/bin` (`FILE_SYSTEM_STATIC=1` forces that). Check the script itself before running it:
 
 ```sh
-curl -fsSLO https://github.com/beeblastco/file-system/releases/download/v0.2.0/install.sh
+curl -fsSLO https://github.com/beeblastco/file-system/releases/download/v0.2.1/install.sh
 gh attestation verify install.sh --repo beeblastco/file-system
 sh install.sh
 ```
@@ -277,7 +277,7 @@ helm install file-system deploy/helm/file-system --namespace file-system \
   --set server.envFrom[0].secretRef.name=file-system-aws
 ```
 
-Each `v*` tag pushes, once the release is out, the images `ghcr.io/beeblastco/file-system` and `ghcr.io/beeblastco/file-system-csi` for linux/amd64 and linux/arm64, tagged with the version (no `v`), with build provenance and an SBOM in the image and, from a public repository, a GitHub attestation: `gh attestation verify oci://ghcr.io/beeblastco/file-system:0.2.0 --repo beeblastco/file-system`.
+Each `v*` tag pushes, once the release is out, the images `ghcr.io/beeblastco/file-system` and `ghcr.io/beeblastco/file-system-csi` for linux/amd64 and linux/arm64, tagged with the version (no `v`), with build provenance and an SBOM in the image and, from a public repository, a GitHub attestation: `gh attestation verify oci://ghcr.io/beeblastco/file-system:0.2.1 --repo beeblastco/file-system`.
 
 The certificate names both Services: `<release>.<namespace>.svc` and `<release>-admin.<namespace>.svc` (the release name gets a `-file-system` suffix when it does not contain `file-system`).
 

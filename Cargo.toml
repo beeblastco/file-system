@@ -1,6 +1,6 @@
 [package]
 name = "file-system"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license-file = "LICENSE.md"
 description = "Shared POSIX filesystem for agent sandboxes, backed by object storage"
