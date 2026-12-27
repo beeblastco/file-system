@@ -7,6 +7,7 @@ mod support;
 
 use common::Harness;
 use file_system::client::replace::{REPLACE_IF, encode};
+use file_system::proto::{Kind, ROOT_INO};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -239,6 +240,127 @@ fn an_edit_is_refused_after_any_api_change() {
         let refused = edit(&file, "edit", change);
         assert_eq!(refused.status.code(), CHANGED, "{what}: {refused:?}");
         assert_eq!(server.read("/f.txt").as_deref(), left, "{what}");
+    }
+}
+
+/// `"replace": false` moves nothing onto anything, whatever is at the destination, and leaves both as they
+/// were. A rename onto itself, one to a name in other letters and one without the field stay as they are.
+#[test]
+fn a_rename_that_may_not_replace_leaves_what_is_there() {
+    let harness = Harness::start(&[]);
+    assert_eq!(harness.json("PUT", "/v1/disks/main", None).0, 201);
+    let file = |method: &str, path: &str, body: Option<&[u8]>| {
+        let path = format!("/v1/disks/main/file?path={path}");
+        harness.http(method, &path, body, &[])
+    };
+    let put = |path: &str| assert_eq!(file("PUT", path, Some(path.as_bytes())).0, 200);
+    let rename = |from: &str, to: &str, replace: Option<bool>| {
+        let mut body = serde_json::json!({ "from": from, "to": to });
+        if let Some(replace) = replace {
+            body["replace"] = replace.into();
+        }
+        let answer = harness.json("POST", "/v1/disks/main/rename", Some(body));
+        let said = |name: &str| answer.1[name].as_str().unwrap_or_default();
+        (answer.0, format!("{} {}", said("code"), said("path")))
+    };
+    let tree = || {
+        let path = "/v1/disks/main/files?path=/&recursive=1";
+        harness.json("GET", path, None).1["files"].clone()
+    };
+    for path in ["/a", "/b", "/full/x", "/dir/y", "/empty/z"] {
+        put(path);
+    }
+    assert_eq!(file("DELETE", "/empty/z", None).0, 200);
+    let mount = harness.connect(&harness.token("main", true), "m");
+    let mut mount = mount.unwrap();
+    mount.commit_create(ROOT_INO, "pipe", Kind::Fifo);
+    mount.bye();
+
+    let before = tree();
+    let onto = [
+        ("/a", "/b", "/b"),
+        ("/a", "/empty", "/empty"),
+        ("/a", "/full", "/full"),
+        ("/a", "/pipe", "/pipe"),
+        ("/dir", "/empty", "/empty"),
+        ("/dir", "/full", "/full"),
+        ("/dir", "/b", "/b"),
+        // A file above the destination is in the way too.
+        ("/a", "/b/below/it", "/b"),
+        ("/dir", "/full/x/y", "/full/x"),
+    ];
+    for (from, to, path) in onto {
+        let exists = (409, format!("exists {path}"));
+        assert_eq!(rename(from, to, Some(false)), exists, "{from} {to}");
+    }
+    assert_eq!(rename("/nothing", "/b", Some(false)).0, 404);
+    assert_eq!(tree(), before);
+    for (from, to) in [("/a", "/a"), ("/dir", "/dir")] {
+        for replace in [None, Some(true), Some(false)] {
+            assert_eq!(rename(from, to, replace).0, 200, "{from}");
+        }
+    }
+    assert_eq!(rename("/dir", "/dir/below", Some(false)).0, 400);
+    assert_eq!(rename("/a", "/A", Some(false)).0, 200);
+    assert_eq!(rename("/A", "/made/for/it", Some(false)).0, 200);
+    assert_eq!(rename("/made/for/it", "/full", None).0, 400);
+    assert_eq!(rename("/made/for/it", "/dir/y/z", None).0, 400);
+    assert_eq!(rename("/made/for/it", "/b", None).0, 200);
+    assert_eq!(file("GET", "/b", None), (200, b"/a".to_vec()));
+}
+
+/// Several files are renamed to one name at the same time: one gets it, the others hear that it is taken,
+/// and each of them is still where it was.
+#[test]
+fn of_renames_to_one_name_a_single_one_goes_through() {
+    let harness = Harness::start(&[]);
+    assert_eq!(harness.json("PUT", "/v1/disks/main", None).0, 201);
+    for round in 0..30 {
+        let answers: Vec<u16> = std::thread::scope(|scope| {
+            let racers = [0, 1, 2, 3].map(|racer| {
+                let from = format!("/{round}-{racer}");
+                let path = format!("/v1/disks/main/file?path={from}");
+                let put = harness.http("PUT", &path, Some(from.as_bytes()), &[]);
+                assert_eq!(put.0, 200);
+                let to = format!("/{round}");
+                let body = serde_json::json!({ "from": from, "to": to, "replace": false });
+                let harness = &harness;
+                scope.spawn(move || harness.json("POST", "/v1/disks/main/rename", Some(body)).0)
+            });
+
+            racers.map(|racer| racer.join().unwrap()).into()
+        });
+        let won = answers.iter().filter(|status| **status == 200).count();
+        assert_eq!(won, 1, "{answers:?}");
+        for (racer, status) in answers.iter().enumerate() {
+            let path = format!("/v1/disks/main/file?path=/{round}-{racer}");
+            let left = harness.http("GET", &path, None, &[]).0;
+            assert_eq!(
+                (*status, left),
+                if left == 404 { (200, 404) } else { (409, 200) }
+            );
+        }
+    }
+}
+
+/// A mount makes the destination and has not sent it when the rename comes: the server has it send that
+/// first, so the rename sees it. It never replaces what a program was told is written.
+#[test]
+fn a_rename_sees_what_a_mount_made_at_the_destination() {
+    let server = Server::start(false);
+    let Some(mount) = Mount::start(&server.mounts, &server.token(), &[]) else {
+        return;
+    };
+    for round in 0..10 {
+        let (from, to) = (format!("/from-{round}"), format!("/to-{round}"));
+        assert!(server.put(&from, b"moved"));
+        eventually("the file", || mount.path().join(&from[1..]).exists());
+        fs::write(mount.path().join(&to[1..]), b"made by the mount").unwrap();
+        let body = serde_json::json!({ "from": from, "to": to, "replace": false });
+        let renamed = server.post_json("/v1/disks/main/rename", &body);
+        assert!(renamed.is_none(), "{round}");
+        assert_eq!(server.read(&to).as_deref(), Some(&b"made by the mount"[..]));
+        assert_eq!(server.read(&from).as_deref(), Some(&b"moved"[..]));
     }
 }
 

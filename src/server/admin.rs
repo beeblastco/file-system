@@ -334,6 +334,7 @@ struct Prefetched {
 struct RenameRequest {
     from: String,
     to: String,
+    replace: Option<bool>,
 }
 
 /// With `save_as` a restore saves the head as that snapshot first.
@@ -1703,7 +1704,9 @@ async fn relist(State(server): App, Path(id): Path<String>) -> Api<Json<disk::St
 
 /// Moves a file or a directory in one commit, the way a mount's rename does: the entry keeps
 /// its inode, and a file or an empty directory at `to` is replaced. Missing directories above
-/// `to` are created, as an upload creates them. `if_version` is checked against `from`.
+/// `to` are created, as an upload creates them. `if_version` is checked against `from`. With
+/// `"replace": false` whatever is at `to`, or is above it and no directory, refuses the rename: 409 with
+/// `"code": "exists"` and its path. The commit that moves checks that.
 async fn rename_file(
     State(server): App,
     Path(id): Path<String>,
@@ -1713,6 +1716,7 @@ async fn rename_file(
     let disk = ready(&server, &id).await?;
     let (from, to) = (components(&body.from)?, components(&body.to)?);
     let moved = AtomicU64::new(0);
+    let blocker = Mutex::new(None);
     let committed = commit_if(&disk, &from, &condition, |table| {
         let (name, parents) = from
             .split_last()
@@ -1723,6 +1727,13 @@ async fn rename_file(
         let (new_name, new_parents) = to
             .split_last()
             .ok_or_else(|| Refusal::new(libc::EINVAL, "the root cannot be replaced"))?;
+        if body.replace == Some(false) && from != to {
+            table.resolve(&from)?;
+            if let Some(path) = in_the_way(table, &to) {
+                *super::lock(&blocker) = Some(path);
+                return Err(Refusal::new(libc::EEXIST, "the destination exists"));
+            }
+        }
         let (mut ops, new_parent) =
             parent_ops(table, new_parents, &OwnerQuery::default(), now_ns())?;
         ops.push(LogOp::Change(Op::Rename {
@@ -1734,7 +1745,16 @@ async fn rename_file(
 
         Ok(Change::Ops(ops, Vec::new()))
     })
-    .await?;
+    .await;
+    let blocker = blocker.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let committed = committed.map_err(|mut error| {
+        if let Some(path) = blocker {
+            error.body["code"] = json!("exists");
+            error.body["path"] = json!(path);
+        }
+
+        error
+    })?;
 
     Ok(Json(json!({
         "seq": committed.seq,
@@ -2196,6 +2216,21 @@ async fn commit_if<'a>(
         }),
         (committed, _) => Ok(committed?),
     }
+}
+
+/// The path of what keeps `names` from being new: the entry there, or the first one above it that is no
+/// directory.
+fn in_the_way(table: &Table, names: &[Vec<u8>]) -> Option<String> {
+    let depth = (1..=names.len()).find(|depth| {
+        let found = table.resolve(&names[..*depth]);
+
+        found.is_ok_and(|ino| *depth == names.len() || table.dir(ino).is_err())
+    })?;
+
+    Some(format!(
+        "/{}",
+        String::from_utf8_lossy(&names[..depth].join(&b'/'))
+    ))
 }
 
 /// Up to `limit` entries below directory `top`, each with its path from there: a directory

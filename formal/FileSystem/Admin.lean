@@ -91,6 +91,21 @@ def renameOps (t : Table) (src dst : List Name) : Except Nat (List Op) := do
   let parent ← t.resolve src.dropLast
   pure (ops ++ [.rename parent name newParent newName])
 
+/-- `in_the_way`: whether something is at `names`, or above it and no directory. -/
+def inTheWay (t : Table) (names : List Name) : Bool :=
+  (List.range names.length).any fun i =>
+    match t.resolve (names.take (i + 1)) with
+    | .ok ino => i + 1 == names.length || !t.isDir ino
+    | .error _ => false
+
+/-- A rename with `"replace": false`. -/
+def renameApartOps (t : Table) (src dst : List Name) : Except Nat (List Op) := do
+  if src.isEmpty || dst.isEmpty then throw Errno.EINVAL
+  if src != dst then
+    let _ ← t.resolve src
+    if inTheWay t dst then throw Errno.EEXIST
+  renameOps t src dst
+
 /-- Keys a plain disk's mirror wants in a `file://` bucket for `t`: every file and symlink,
 not hidden by `exclude` (plain.rs:1161; a `file://` bucket keeps no `dir/` markers). -/
 def wantedKeys (t : Table) (exclude : List Plain.Key) : List String :=

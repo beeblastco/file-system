@@ -474,8 +474,21 @@ fn read(trace: &mut Trace, server: &Harness, disk: &str, path: &str) -> Value {
 }
 
 fn rename(trace: &mut Trace, server: &Harness, disk: &str, from: &str, to: &str) -> Value {
-    let step = json!({ "op": "rename", "disk": disk, "from": from, "to": to });
-    let body = json!({ "from": from, "to": to }).to_string();
+    rename_as(trace, server, disk, json!({ "from": from, "to": to }))
+}
+
+/// `rename` that may not replace anything.
+fn rename_apart(trace: &mut Trace, server: &Harness, disk: &str, from: &str, to: &str) -> Value {
+    let body = json!({ "from": from, "to": to, "replace": false });
+
+    rename_as(trace, server, disk, body)
+}
+
+fn rename_as(trace: &mut Trace, server: &Harness, disk: &str, body: Value) -> Value {
+    let mut step = body.clone();
+    step["op"] = json!("rename");
+    step["disk"] = json!(disk);
+    let body = body.to_string();
     trace.api(
         server,
         step,
@@ -658,6 +671,22 @@ fn replay_file_api() {
     read(&mut trace, &server, "files", "/a/b");
     rename(&mut trace, &server, "files", "/a", "/a/b/inside");
     rename(&mut trace, &server, "files", "/", "/x");
+    write_file(&mut trace, &server, "files", "/c", "c", None);
+    for (from, to) in [
+        ("/a/b", "/c"),
+        ("/a/b", "/a"),
+        ("/a", "/c"),
+        ("/none", "/c"),
+        ("/a/b", "/c/below"),
+        ("/c", "/c"),
+        ("/a/b", "/new/d"),
+        ("/", "/c"),
+    ] {
+        rename_apart(&mut trace, &server, "files", from, to);
+    }
+    list(&mut trace, &server, "files", "/");
+    read(&mut trace, &server, "files", "/c");
+    read(&mut trace, &server, "files", "/new/d");
     trace.save();
 }
 

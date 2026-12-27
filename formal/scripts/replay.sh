@@ -33,7 +33,7 @@ echo "== injected faults (each must disagree)"
 out=$(mktemp)
 faults=(revocation-le no-exclude-check no-restore-stamp no-if-version store-only-recovery
   old-exclude-check ctime-only-version two-record-restore labels-ignored accessed-stamps
-  no-replace-check no-hold numbers-reused copy-any-version read-any-version verify-without-hash
+  no-replace-check replaces-anyway no-hold numbers-reused copy-any-version read-any-version verify-without-hash
   delete-left-out complete-early lists-on-top root-is-a-file import-ignores-exclude denied-is-absent
   offset-too-far no-fence whole-seconds purge-forgotten no-seq no-identity switch-puts-nothing store-is-local)
 for fault in "${faults[@]}"; do

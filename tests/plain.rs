@@ -947,6 +947,45 @@ fn newer_change_wins_between_a_mount_and_the_bucket() {
     }
 }
 
+/// On a plain disk a rename that may not replace sees what the disk knows of the bucket. An object that came
+/// since the last listing it cannot see: the rename goes through, and both files stay, one of them beside
+/// the name.
+#[test]
+fn a_rename_that_may_not_replace_on_a_plain_disk() {
+    let s3 = FakeS3::start();
+    for key in ["own/a.txt", "own/b.txt", "own/known.txt"] {
+        s3.set(key, Some(key.as_bytes()));
+    }
+    let flags = ["--allow-private-endpoints", "--plain-quiet-secs", "1"];
+    let server = Harness::start(&flags);
+    create_plain(&server, "own", fake_bucket(&s3));
+    let rename = |from: &str, to: &str| {
+        let body = json!({ "from": from, "to": to, "replace": false });
+        server.json("POST", "/v1/disks/own/rename", Some(body))
+    };
+    let refused = rename("/a.txt", "/known.txt");
+    assert_eq!((refused.0, &refused.1["code"]), (409, &json!("exists")));
+    assert_eq!(rename("/a.txt", "/free.txt").0, 200);
+    s3.set("own/unseen.txt", Some(b"theirs, since the listing"));
+    assert_eq!(rename("/b.txt", "/unseen.txt").0, 200);
+    let all = |body: &[u8]| s3.objects().values().any(|object| object == body);
+    eventually("both files", Duration::from_secs(30), || {
+        all(b"theirs, since the listing")
+            && all(b"own/b.txt")
+            && s3.object("own/b.txt").is_none()
+            && pending(&server, "own") == 0
+    });
+    assert_eq!(
+        s3.object("own/free.txt").as_deref(),
+        Some(&b"own/a.txt"[..])
+    );
+    assert_eq!(
+        s3.object("own/known.txt").as_deref(),
+        Some(&b"own/known.txt"[..])
+    );
+    println!("{:?}", s3.objects().keys());
+}
+
 /// A purge with `files=1` also deletes the files of the disk from the customer's bucket: not what a rule
 /// hides, not what is outside its prefix, and not an object that someone changed or made since the disk
 /// last looked. Cut off half way, it is finished by the next one or by the server itself, and what someone

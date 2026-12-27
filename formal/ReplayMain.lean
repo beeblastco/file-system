@@ -37,6 +37,8 @@ structure Faults where
   storeOnlyRecovery : Bool := false
   /-- `Request::Replace` renames without the check. -/
   noReplaceCheck : Bool := false
+  /-- A rename with `"replace": false` replaces. -/
+  replacesAnyway : Bool := false
   /-- `Request::Replace` checks the version and waits for no other mount. -/
   noHold : Bool := false
   twoRecordRestore : Bool := false
@@ -724,9 +726,11 @@ def run1 (step answer : Json) : M Unit := do
     match components (names (str step "to")) with
     | .error e => expect "status" (Admin.status e) (nat answer "status")
     | .ok dst =>
+      let replaces := (← get).faults.replacesAnyway
       apiWrite id (str step "from") none answer (fun t => do
         let src ← components (names (str step "from"))
-        Admin.renameOps t src dst)
+        let replace := (step.getObjValAs? Bool "replace").toOption.getD true
+        if replace || replaces then Admin.renameOps t src dst else Admin.renameApartOps t src dst)
   | "read_file" => apiRead id (str step "path") answer
   | "list" => apiList id (str step "path") answer
   | "snapshot" =>
@@ -912,6 +916,7 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "no-if-version" => some { f with noIfVersion := true }
       | "store-only-recovery" => some { f with storeOnlyRecovery := true }
       | "no-replace-check" => some { f with noReplaceCheck := true }
+      | "replaces-anyway" => some { f with replacesAnyway := true }
       | "no-hold" => some { f with noHold := true }
       | "copy-any-version" => some { f with imports.copyAny := true }
       | "read-any-version" => some { f with imports.readAny := true }
