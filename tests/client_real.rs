@@ -460,6 +460,9 @@ fn tls_mount_needs_the_private_ca() {
         .arg(dir.path().join("cache"))
         .arg(dir.path().join("mnt"))
         .env("FILE_SYSTEM_TOKEN", server.token())
+        // The roots that are built in, whatever this machine trusts.
+        .env("SSL_CERT_FILE", "/dev/null")
+        .env_remove("SSL_CERT_DIR")
         .output()
         .unwrap();
     let printed = String::from_utf8_lossy(&refused.stderr);
