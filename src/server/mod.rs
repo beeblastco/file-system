@@ -460,7 +460,7 @@ impl Server {
             if !self.standing(&id).await.is_ok_and(|kept| is_due(&kept)) {
                 continue;
             }
-            match admin::purge(self, &id, None, Default::default()).await {
+            match admin::purge(self, &id, Default::default()).await {
                 Ok(()) => eprintln!("file-system: disk {id}: purged from the trash"),
                 Err(error) => {
                     eprintln!("file-system: disk {id}: not purged from the trash yet: {error}")
@@ -534,6 +534,11 @@ impl Server {
     /// The disks in the trash.
     fn trash(&self) -> BTreeMap<String, Standing> {
         lock(&self.trash).clone()
+    }
+
+    /// The record of disk `id` when it is in the trash.
+    fn trash_of(&self, id: &str) -> Option<Standing> {
+        lock(&self.trash).get(id).copied()
     }
 
     fn trashed(&self, id: &str) -> bool {

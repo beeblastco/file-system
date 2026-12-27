@@ -1139,7 +1139,12 @@ fn a_purge_goes_on_when_the_bucket_takes_deletes_again() {
     let path = purge_path(&server, "own");
     s3.refuse_deletes(true);
     assert_eq!(server.json("DELETE", &path, None).0, 503);
-    assert_eq!(server.json("GET", "/v1/disks/own", None).0, 404);
+    let halfway = server.json("GET", "/v1/disks/own", None);
+    assert_eq!(
+        (halfway.0, &halfway.1["code"]),
+        (404, &json!("purging")),
+        "until the same call ends it"
+    );
     s3.set("own/later.txt", Some(b"theirs"));
     s3.refuse_deletes(false);
     assert_eq!(

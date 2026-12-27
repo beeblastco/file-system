@@ -1001,6 +1001,18 @@ theorem a_write_goes_only_with_a_purge_that_saw_it (inputs : List Purge.Input) :
       ∃ seen, (seen, w) ∈ s.lost ∧ seen.identity = w.identity ∧ w.seq ≤ seen.seq :=
   Purge.answered_is_kept inputs
 
+/-- A user deletes a workspace while others close it: whatever purge that names what it saw arrives, before,
+after or in between, the restore gets every disk back with its files. -/
+theorem a_restore_gets_every_disk_of_a_workspace_back (disks : Nat → Purge.State)
+    (inputs : List (Nat × Purge.Input))
+    (deleted : ∀ n, ∃ identity writes, Purge.Waits identity writes (disks n))
+    (back : ∀ n, (n, .restore) ∉ inputs) (n : Nat) :
+    ∃ before after, (disks n).disk = some before ∧
+      (Purge.step Purge.Real (Purge.runAll disks inputs n) .restore).disk = some after ∧
+      after.identity = before.identity ∧ after.writes = before.writes ∧
+      after.trashed = false ∧ after.purging = false :=
+  Purge.a_restore_gets_every_disk_back disks inputs deleted back n
+
 /-! ## A mount on a full disk (`Full.lean`) -/
 
 /-- Whatever a mount holds and however full the disk is: the queue ends empty, each change is on the

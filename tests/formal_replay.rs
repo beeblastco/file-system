@@ -1632,7 +1632,7 @@ fn replay_import_cut_off() {
 /// Deletes, undeletes and purges of one disk with their fences: in order, late, twice, without a fence, cut
 /// off half way, and across a restart, with an upload, a read and a mount after each. Then a disk made
 /// again under the same id, and purges that name the disk they saw: this one, the one before it at the same
-/// seq, and this one before its latest write.
+/// seq, this one before its latest write, and this one in the trash.
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn replay_fence() {
@@ -1700,6 +1700,15 @@ fn replay_fence() {
     fenced.ask("delete", Some(1), None);
     fenced.purge(None, &now);
     fenced.ask("undelete", Some(1), None);
+    fenced.looks(&[]);
+    // A user deleted it since: a purge that names what it saw leaves it there, and its fence.
+    let seen = fenced.sees();
+    fenced.ask("delete", Some(2), None);
+    fenced.purge(None, &seen);
+    fenced.purge(Some(4), &seen);
+    fenced.purge(None, &old);
+    fenced.purge(Some(1), &seen);
+    fenced.ask("undelete", Some(3), None);
     fenced.looks(&[]);
     let last = fenced.sees();
     fenced.half_purge(&last);

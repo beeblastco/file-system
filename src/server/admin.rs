@@ -47,6 +47,7 @@ use tokio::task::block_in_place;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+const BEING_PURGED: &str = "the disk is being purged: its id is free again soon";
 const CHECKPOINTS_REFUSED: &str = "checkpoints are not available on a workspace in your own bucket";
 const DEFAULT_ROOT_MODE: u32 = 0o755;
 /// Entries in one page of a recursive listing when the caller names no `limit`, and at most.
@@ -59,6 +60,8 @@ const DELETE_BATCH: usize = 10_000;
 const DEFAULT_FILE_MODE: u32 = 0o666;
 /// How long the `pause-delete` test hook holds a delete after it started, to let a mount try.
 const FAULT_PAUSE: Duration = Duration::from_secs(2);
+/// The `code` of every answer about a disk whose purge began and has not ended.
+const PURGING: &str = "purging";
 /// How long a purge waits before it asks a store again that did not answer whether it began.
 const STORE_POLL: Duration = Duration::from_secs(1);
 /// The first Unix millisecond of March 1973. A time in seconds is below it until the year 5138.
@@ -153,10 +156,12 @@ struct DeleteQuery {
     files: Option<u8>,
 }
 
-/// What a purge asks: with `seen` it goes through only while the disk is as it was then, and with `files`
-/// the files of a plain disk go from its bucket too.
+/// What a delete, a purge or an undelete asks. One with a `fence` lower than the disk's came late. A purge
+/// with `seen` goes through only while the disk is as it was then and not in the trash, and with `files` the
+/// files of a plain disk go from its bucket too.
 #[derive(Clone, Default)]
 pub(super) struct Terms {
+    fence: Option<u64>,
     seen: Option<disk::Seen>,
     files: bool,
 }
@@ -952,6 +957,7 @@ async fn delete_disk(
     let turn = server.turn(&id);
     let half = query.if_seq.is_some() != query.if_identity.is_some();
     let terms = Terms {
+        fence: query.fence,
         seen: query
             .if_seq
             .zip(query.if_identity)
@@ -972,16 +978,16 @@ async fn delete_disk(
         let purged = tokio::spawn(async move {
             let _alone = turn.write().await;
 
-            purge(&server, &id, query.fence, terms).await
+            purge(&server, &id, terms).await
         });
         purged.await.map_err(internal)??;
         return Ok(StatusCode::NO_CONTENT);
     }
     let _alone = turn.write().await;
     let kept = server.standing(&id).await?;
-    fits(&kept, query.fence)?;
-    if kept.purging || (kept.deleted_at.is_some() && query.fence.is_none()) {
-        return Err(refuse(StatusCode::NOT_FOUND, "no such disk"));
+    fits(&kept, &terms)?;
+    if kept.purging || (kept.deleted_at.is_some() && terms.fence.is_none()) {
+        return Err(missing(&server, &id));
     }
     let disk = there(&server, &id).await?;
     let now = unix_now_ms();
@@ -991,7 +997,7 @@ async fn delete_disk(
             std::process::abort();
         }
     }
-    change_standing(&server, &id, query.fence, |kept| Standing {
+    change_standing(&server, &id, &terms, |kept| Standing {
         deleted_at: kept.deleted_at.or(Some(now)),
         ..kept
     })
@@ -1012,9 +1018,16 @@ async fn undelete_disk(
     check_millis(query.before)?;
     let turn = server.turn(&id);
     let _alone = turn.write().await;
+    let terms = Terms {
+        fence: query.fence,
+        ..Default::default()
+    };
     let kept = server.standing(&id).await?;
-    fits(&kept, query.fence)?;
-    if kept.purging || (kept.deleted_at.is_none() && query.fence.is_none()) {
+    fits(&kept, &terms)?;
+    if kept.purging {
+        return Err(missing(&server, &id));
+    }
+    if kept.deleted_at.is_none() && terms.fence.is_none() {
         return Err(refuse(
             StatusCode::NOT_FOUND,
             "the disk is not in the trash",
@@ -1027,7 +1040,7 @@ async fn undelete_disk(
             std::process::abort();
         }
     }
-    change_standing(&server, &id, query.fence, |kept| Standing {
+    change_standing(&server, &id, &terms, |kept| Standing {
         deleted_at: None,
         ..kept
     })
@@ -1039,9 +1052,9 @@ async fn undelete_disk(
 /// Deletes disk `id` for good, in the trash or not. Once that began the disk stays closed even when this
 /// fails, as part of its data may be gone: a second purge finishes the job, on the terms of the first. The
 /// caller holds the disk's turn alone and lets this run to its end.
-pub(super) async fn purge(server: &Server, id: &str, fence: Option<u64>, terms: Terms) -> Api<()> {
+pub(super) async fn purge(server: &Server, id: &str, terms: Terms) -> Api<()> {
     let kept = server.standing(id).await?;
-    fits(&kept, fence)?;
+    fits(&kept, &terms)?;
     let Some(disk) = server.open_disk(id).await? else {
         if !kept.purging {
             return Err(refuse(StatusCode::NOT_FOUND, "no such disk"));
@@ -1053,7 +1066,7 @@ pub(super) async fn purge(server: &Server, id: &str, fence: Option<u64>, terms: 
     };
     let began = match kept.purging {
         true => Ok(kept.files),
-        false => begin_purge(server, &disk, fence, terms).await,
+        false => begin_purge(server, &disk, terms).await,
     };
     let files = began.inspect_err(|_| {
         disk.cancel_delete();
@@ -1077,7 +1090,7 @@ pub(super) async fn purge(server: &Server, id: &str, fence: Option<u64>, terms: 
 /// writable mount holds the disk or a branch reads it, and with `changed` when it is not as `terms` says
 /// it was seen. From that check on no change is taken, so none is answered that the purge then takes away.
 /// After an error nothing began, and the caller lets writers in again.
-async fn begin_purge(server: &Server, disk: &Disk, fence: Option<u64>, terms: Terms) -> Api<bool> {
+async fn begin_purge(server: &Server, disk: &Disk, terms: Terms) -> Api<bool> {
     let files = terms.files && disk.plain.is_some();
     if let Some(plain) = disk.plain.as_ref().filter(|_| files) {
         plain.stand_still().await?;
@@ -1120,7 +1133,7 @@ async fn begin_purge(server: &Server, disk: &Disk, fence: Option<u64>, terms: Te
     }
     let (id, now) = (disk.id.as_str(), unix_now_ms());
     let before = server.standing(id).await?;
-    let written = change_standing(server, id, fence, |kept| Standing {
+    let written = change_standing(server, id, &terms, |kept| Standing {
         deleted_at: kept.deleted_at.or(Some(now)),
         purging: true,
         files: files,
@@ -1318,7 +1331,8 @@ async fn get_disk(State(server): App, Path(id): Path<String>) -> Api<Json<disk::
 }
 
 /// Every disk id that starts with `prefix`, sorted, the labels of those that have one, and the
-/// disks in the trash with when each was deleted (they are not in `disks`). With `usage=1` also
+/// disks in the trash with when each was deleted (they are not in `disks`), and `purging` for one whose
+/// purge began, which does not come back. With `usage=1` also
 /// what each of them holds, the ones in the trash included, without opening a disk: one that
 /// was never measured is not in `usage`.
 async fn list_disks(
@@ -1338,8 +1352,12 @@ async fn list_disks(
     let trash: serde_json::Map<String, serde_json::Value> = trash
         .into_iter()
         .filter_map(|(id, standing)| {
-            let deleted_at = standing.deleted_at? / 1000;
-            Some((id, json!({ "deleted_at": deleted_at })))
+            let mut entry = json!({ "deleted_at": standing.deleted_at? / 1000 });
+            if standing.purging {
+                entry["purging"] = json!(true);
+            }
+
+            Some((id, entry))
         })
         .collect();
     let mut answer = json!({ "disks": disks, "labels": labels, "trash": trash });
@@ -2296,14 +2314,20 @@ pub(super) fn components(path: &str) -> Result<Vec<Vec<u8>>, Refusal> {
         .collect()
 }
 
+/// The 404 for a disk that is not there for a request, with a code for one in the trash.
+fn missing(server: &Server, id: &str) -> ApiError {
+    match server.trash_of(id) {
+        Some(kept) if kept.purging => coded(StatusCode::NOT_FOUND, PURGING, BEING_PURGED),
+        Some(_) => coded(StatusCode::NOT_FOUND, "trashed", "the disk is in the trash"),
+        None => refuse(StatusCode::NOT_FOUND, "no such disk"),
+    }
+}
+
 /// The open disk for a request, or the 404 that says it does not exist or is in the trash.
 pub(super) async fn existing(server: &Server, id: &str) -> Api<Arc<Disk>> {
     check_disk_id(id)?;
 
-    server
-        .disk(id)
-        .await?
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))
+    server.disk(id).await?.ok_or_else(|| missing(server, id))
 }
 
 /// `existing` for a call on the files or checkpoints of the disk: refused until it has listed its
@@ -2517,13 +2541,18 @@ async fn settle(server: &Server, disk: &Disk, request: &CreateRequest) -> Api<()
 /// The disk a create asks for when it is there and done, with what the request sets in force.
 /// None when it has yet to be made or to list its bucket for the first time: only a caller
 /// that holds the disk's turn alone may do that. 409 for one in the trash or over another
-/// bucket.
+/// bucket, 503 for one that is being purged: its id is free again once that ended.
 async fn settled(server: &Server, id: &str, request: &CreateRequest) -> Api<Option<Arc<Disk>>> {
     let conflict = |message: &str| refuse(StatusCode::CONFLICT, message);
-    if server.trashed(id) {
-        return Err(conflict(
-            "the disk is in the trash: undelete it, or delete it with ?purge=1",
-        ));
+    if let Some(kept) = server.trash_of(id) {
+        return Err(match kept.purging {
+            true => coded(StatusCode::SERVICE_UNAVAILABLE, PURGING, BEING_PURGED),
+            false => coded(
+                StatusCode::CONFLICT,
+                "trashed",
+                "the disk is in the trash: undelete it, or delete it with ?purge=1",
+            ),
+        });
     }
     if !server.knows(id) {
         return Ok(None);
@@ -2706,12 +2735,12 @@ async fn born() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
-/// Changes whether disk `id` is in the trash and raises its fence to `fence`, in one step. The fence is
-/// checked again here: another server may have written since the caller looked.
+/// Changes whether disk `id` is in the trash and raises its fence to that of `terms`, in one step. What
+/// `fits` asks is checked again here: another server may have written since the caller looked.
 async fn change_standing(
     server: &Server,
     id: &str,
-    fence: Option<u64>,
+    terms: &Terms,
     change: impl Fn(Standing) -> Standing,
 ) -> Api<()> {
     if super::fault("pause-fence") {
@@ -2719,15 +2748,15 @@ async fn change_standing(
     }
     let kept = server
         .stand(id, |kept| {
-            fits(&kept, fence).ok()?;
+            fits(&kept, terms).ok()?;
             Some(Standing {
-                fence: fence.unwrap_or(kept.fence),
+                fence: terms.fence.unwrap_or(kept.fence),
                 ..change(kept)
             })
         })
         .await?;
 
-    fits(&kept, fence)
+    fits(&kept, terms)
 }
 
 /// Refuses a time that is not in Unix milliseconds: seconds would revoke nothing.
@@ -2741,19 +2770,28 @@ fn check_millis(time: Option<u64>) -> Api<()> {
     }
 }
 
-/// Refuses a `fence` lower than the disk's.
-fn fits(kept: &Standing, fence: Option<u64>) -> Api<()> {
-    match fence.is_some_and(|fence| fence < kept.fence) {
-        true => Err(ApiError {
+/// Refuses a fence lower than the disk's, and a purge with `seen` of a disk in the trash, which may come
+/// back. One whose purge began does not: that purge is finished, whatever is asked.
+fn fits(kept: &Standing, terms: &Terms) -> Api<()> {
+    if terms.fence.is_some_and(|fence| fence < kept.fence) {
+        return Err(ApiError {
             status: StatusCode::CONFLICT,
             body: json!({
                 "error": "a later delete or undelete of this disk was accepted",
                 "code": "fenced",
                 "fence": kept.fence,
             }),
-        }),
-        false => Ok(()),
+        });
     }
+    if terms.seen.is_some() && kept.deleted_at.is_some() && !kept.purging {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "trashed",
+            "the disk is in the trash and may come back: only a purge without if_seq takes it",
+        ));
+    }
+
+    Ok(())
 }
 
 /// The disk `id`, in the trash or not.
@@ -2761,6 +2799,14 @@ async fn there(server: &Server, id: &str) -> Api<Arc<Disk>> {
     let disk = server.open_disk(id).await?;
 
     disk.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))
+}
+
+/// `refuse` with a `code` for programs.
+fn coded(status: StatusCode, code: &str, message: &str) -> ApiError {
+    let mut error = refuse(status, message);
+    error.body["code"] = json!(code);
+
+    error
 }
 
 fn refuse(status: StatusCode, message: &str) -> ApiError {

@@ -1417,4 +1417,16 @@ theorem without_the_identity_a_purge_takes_a_new_disk :
     (Purge.run Purge.Real {} Purge.story).lost.any (·.2.identity == 1) = false :=
   Purge.story_needs_the_identity
 
+/-- A purge that does not ask for the trash takes a disk that a user can still get back. -/
+theorem without_a_look_at_the_trash_a_restore_finds_no_disk :
+    let late : List Purge.Input := [.make, .write, .trash, .check ⟨0, 1⟩, .record, .finish, .restore]
+    (Purge.run { trashToo := true } {} late).disk = none ∧ (Purge.run Purge.Real {} late).lost = [] :=
+  Purge.the_trash_must_be_asked_for
+
+/-- One that asks only as it starts takes a disk that another server put there meanwhile. -/
+theorem with_one_look_at_the_trash_a_restore_finds_no_disk :
+    let between : List Purge.Input := [.make, .write, .check ⟨0, 1⟩, .trash, .record, .finish, .restore]
+    (Purge.run { oneLook := true } {} between).disk = none ∧ (Purge.run Purge.Real {} between).lost = [] :=
+  Purge.the_trash_must_be_asked_for_twice
+
 end FileSystem.Controls

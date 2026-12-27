@@ -674,16 +674,20 @@ async fn verify(
     }
     let Some(disk) = server.disk(&claims.disk).await? else {
         // Looked for once more, as an undelete may have come between the two looks.
-        let trashed = server.trashed(&claims.disk);
+        let trashed = server.trash_of(&claims.disk);
         return Err(match trashed {
-            true => Refusal::new(
+            Some(kept) if kept.purging => Refusal::new(
+                DISK_TRASHED,
+                "the workspace was deleted and is being purged",
+            ),
+            Some(_) => Refusal::new(
                 DISK_TRASHED,
                 "the workspace was deleted and is in the trash",
             ),
-            false if server.open_disk(&claims.disk).await?.is_none() => {
+            None if server.open_disk(&claims.disk).await?.is_none() => {
                 Refusal::new(DISK_GONE, "no such disk")
             }
-            false => Refusal::new(libc::EAGAIN, "the disk was just undeleted, try again"),
+            None => Refusal::new(libc::EAGAIN, "the disk was just undeleted, try again"),
         });
     };
 

@@ -538,7 +538,9 @@ def runFence (op : String) (step answer : Json) : M Unit := do
   let broken := st.faults.fence
   let now := nat step "now"
   let status := nat answer "status"
-  let save (d : Option Fence.Disk) : M Unit := modify fun s => { s with fenced := d }
+  let save (d : Option Fence.Disk) : M Unit := modify fun s =>
+    let there := s.purged.disk.map ({ · with trashed := d.any (·.trashed) })
+    { s with fenced := d, purged := { s.purged with disk := there } }
   let file := (bytes (str step "name")).headD 0
   let request (d : Fence.Disk) : Fence.Request :=
     { fence := ((step.getObjValAs? Nat "fence").toOption).getD d.fence,
@@ -585,14 +587,17 @@ def runFence (op : String) (step answer : Json) : M Unit := do
       ((st.identities.reverse.findIdx? (· == name)).getD st.identities.length)
     let seen : Option Purge.Seen := (step.getObjValAs? Nat "if_seq").toOption.map fun seq =>
       { identity := number (str step "if_identity"), seq := seq }
-    let refused := match purged.disk, seen with
-      | some e, some seen => !d.purging && !Purge.fits st.faults.purge e seen
-      | _, _ => false
+    let refused : Purge.Answer := match purged.disk, seen with
+      | some e, some seen => if d.purging then .goes else Purge.asks st.faults.purge e seen
+      | _, _ => .goes
     if !broken.noFence && r.fence < d.fence then
       expect "status" 409 status
       expect "code" "fenced" (str (field answer "json") "code")
       expect "fence" d.fence (nat (field answer "json") "fence")
-    else if r.act == .purge && refused then
+    else if r.act == .purge && refused == .trashed then
+      expect "status" 409 status
+      expect "code" "trashed" (str (field answer "json") "code")
+    else if r.act == .purge && refused == .changed then
       expect "status" 409 status
       expect "code" "changed" (str (field answer "json") "code")
       expect "head_seq" ((purged.disk.map (·.seq)).getD 0) (nat (field answer "json") "head_seq")
@@ -933,6 +938,7 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "purge-forgotten" => some { f with fence.noMark := true }
       | "no-seq" => some { f with purge.noSeq := true }
       | "no-identity" => some { f with purge.noIdentity := true }
+      | "purges-the-trash" => some { f with purge.trashToo := true }
       | "switch-puts-nothing" => some { f with switchPutsNothing := true }
       | "store-is-local" => some { f with storeIsLocal := true }
       | _ => none

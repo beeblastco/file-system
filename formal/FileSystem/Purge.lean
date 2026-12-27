@@ -2,7 +2,8 @@
 A purge that names the disk its caller saw (`begin_purge` and `purge` in `src/server/admin.rs`,
 `begin_delete` and `commit_with` in `src/server/disk.rs`): its identity and the seq it stood at. The steps
 of a purge are apart here, with writes, crashes and other purges between them. A disk made again under the
-same id has another identity, and its seqs start at 0 again.
+same id has another identity, and its seqs start at 0 again. Deletes to the trash and restores come between
+them too, from another server as well: a disk in the trash may come back, so no purge here takes it.
 
 The purges here all have terms. One without takes whatever is there, which `Fence.lean` is about.
 -/
@@ -28,6 +29,8 @@ structure Disk where
   writes : List Write := []
   /-- The purge that passed the check, in the server's memory. No commit is taken meanwhile. -/
   begun : Option Seen := none
+  /-- The store says that it is in the trash. -/
+  trashed : Bool := false
   /-- The store says that a purge began: from here on it only ends. -/
   purging : Bool := false
   deriving DecidableEq, Repr
@@ -49,6 +52,10 @@ structure Broken where
   noIdentity : Bool := false
   /-- A write is taken after the check. -/
   lateWrites : Bool := false
+  /-- A disk in the trash is purged like any other. -/
+  trashToo : Bool := false
+  /-- The store is not asked for the trash again as it is told that the purge began. -/
+  oneLook : Bool := false
   deriving Repr
 
 inductive Input where
@@ -56,6 +63,10 @@ inductive Input where
   | write
   /-- A commit that is no write: numbers for a mount, a note on an upload. -/
   | note
+  /-- A user deletes the workspace: the disk goes to the trash. -/
+  | trash
+  /-- The user takes it back. -/
+  | restore
   | check (seen : Seen)
   /-- The store is told that the purge that passed the check began. -/
   | record
@@ -71,24 +82,45 @@ inductive Input where
 def fits (b : Broken) (d : Disk) (seen : Seen) : Bool :=
   (b.noSeq || decide (seen.seq = d.seq)) && (b.noIdentity || decide (seen.identity = d.identity))
 
+/-- What the check of a purge answers. -/
+inductive Answer where
+  | goes
+  | trashed
+  | changed
+  deriving DecidableEq, Repr
+
+def asks (b : Broken) (d : Disk) (seen : Seen) : Answer :=
+  if d.trashed && !b.trashToo then .trashed else if fits b d seen then .goes else .changed
+
+theorem goes_fits (b : Broken) (d : Disk) (seen : Seen) (h : asks b d seen = .goes) :
+    fits b d seen = true := by
+  unfold asks at h
+  split at h
+  · cases h
+  · split at h
+    · assumption
+    · cases h
+
 def step (b : Broken) (s : State) (i : Input) : State :=
   match s.disk, i with
   | none, .make => { s with next := s.next + 1, disk := some { identity := s.next } }
   | some d, .write =>
-    if d.purging ∨ (d.begun ≠ none ∧ b.lateWrites = false) then s
+    if d.purging ∨ (d.begun ≠ none ∧ b.lateWrites = false) ∨ d.trashed then s
     else
       let w : Write := { identity := d.identity, seq := d.seq + 1 }
       { s with disk := some { d with seq := d.seq + 1, writes := w :: d.writes },
                answered := w :: s.answered }
   | some d, .note =>
     if d.purging ∨ d.begun ≠ none then s else { s with disk := some { d with seq := d.seq + 1 } }
+  | some d, .trash => if d.purging then s else { s with disk := some { d with trashed := true } }
+  | some d, .restore => if d.purging then s else { s with disk := some { d with trashed := false } }
   | some d, .check seen =>
-    if d.purging = false ∧ d.begun = none ∧ fits b d seen = true
+    if d.purging = false ∧ d.begun = none ∧ asks b d seen = .goes
     then { s with disk := some { d with begun := some seen } } else s
   | some d, .record =>
     match d.begun with
     | some seen =>
-      if d.purging then s
+      if d.purging ∨ (d.trashed ∧ b.trashToo = false ∧ b.oneLook = false) then s
       else { s with disk := some { d with purging := true },
                     lost := d.writes.map (seen, ·) ++ s.lost }
     | none => s
@@ -179,6 +211,16 @@ theorem step_inv (s : State) (i : Input) (inv : Inv s) : Inv (step Real s i) := 
           · exact .inl h
           · rw [hd] at he; cases he; exact .inr ⟨_, rfl, hw⟩
         · intro e he hp; cases he; simp [free.1] at hp
+    | trash =>
+      simp only [step, hd]
+      split
+      · exact same
+      · exact still d { d with trashed := true } hd rfl rfl rfl rfl (begun d hd)
+    | restore =>
+      simp only [step, hd]
+      split
+      · exact same
+      · exact still d { d with trashed := false } hd rfl rfl rfl rfl (begun d hd)
     | check seen =>
       simp only [step, hd]
       split
@@ -186,7 +228,7 @@ theorem step_inv (s : State) (i : Input) (inv : Inv s) : Inv (step Real s i) := 
         refine still d { d with begun := some seen } hd rfl rfl rfl rfl ?_
         intro other h
         simp only [Option.some.injEq] at h
-        have := ok.2.2
+        have := goes_fits _ _ _ ok.2.2
         simp only [fits, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at this
         subst h; exact ⟨this.2, this.1⟩
       · exact same
@@ -257,6 +299,69 @@ theorem answered_is_kept (inputs : List Input) :
   · exact .inr ⟨seen, h, (inv.lost _ h).1.symm, (inv.lost _ h).2⟩
   · exact .inl h
 
+/-- In the trash with these writes, and no purge began. -/
+def Waits (identity : Nat) (writes : List Write) (s : State) : Prop :=
+  ∃ d, s.disk = some d ∧ d.identity = identity ∧ d.writes = writes ∧ d.trashed = true ∧ d.purging = false
+
+theorem step_waits (identity : Nat) (writes : List Write) (s : State) (i : Input)
+    (h : Waits identity writes s) (back : i ≠ .restore) : Waits identity writes (step Real s i) := by
+  have same := h
+  obtain ⟨d, hd, identity', writes', trashed, purging⟩ := h
+  cases i with
+  | restore => exact absurd rfl back
+  | make => simp only [step, hd]; exact same
+  | write => simp only [step, hd, trashed]; simpa using same
+  | note =>
+    simp only [step, hd]
+    split
+    · exact same
+    · exact ⟨_, rfl, identity', writes', trashed, purging⟩
+  | trash => simp only [step, hd, purging]; exact ⟨_, rfl, identity', writes', rfl, rfl⟩
+  | check seen => simp only [step, hd, asks, trashed]; simpa using same
+  | record =>
+    simp only [step, hd]
+    split
+    · simp only [trashed, purging]; simpa using same
+    · exact same
+  | cancel => simp only [step, hd, purging]; exact ⟨_, rfl, identity', writes', trashed, rfl⟩
+  | crash => simp only [step, hd]; exact ⟨_, rfl, identity', writes', trashed, purging⟩
+  | finish => simp only [step, hd, purging]; simpa using same
+
+theorem run_waits (identity : Nat) (writes : List Write) (inputs : List Input) (s : State)
+    (h : Waits identity writes s) (back : .restore ∉ inputs) :
+    Waits identity writes (run Real s inputs) := by
+  induction inputs generalizing s with
+  | nil => exact h
+  | cons i rest ih =>
+    simp only [List.mem_cons, not_or] at back
+    exact ih _ (step_waits identity writes s i h (Ne.symm back.1)) back.2
+
+/-- A workspace has several disks, and what arrives for one of them says which. -/
+def runAll (disks : Nat → State) (inputs : List (Nat × Input)) : Nat → State := fun n =>
+  run Real (disks n) (inputs.filterMap fun (m, i) => if m = n then some i else none)
+
+/-- A user deletes a workspace while others close it: a purge may have looked at each of its disks before or
+after. Whatever arrives until the restore, every disk that went to the trash comes back with its files. -/
+theorem a_restore_gets_every_disk_back (disks : Nat → State) (inputs : List (Nat × Input))
+    (deleted : ∀ n, ∃ identity writes, Waits identity writes (disks n))
+    (back : ∀ n, (n, .restore) ∉ inputs) (n : Nat) :
+    ∃ before after, (disks n).disk = some before ∧
+      (step Real (runAll disks inputs n) .restore).disk = some after ∧
+      after.identity = before.identity ∧ after.writes = before.writes ∧
+      after.trashed = false ∧ after.purging = false := by
+  obtain ⟨identity, writes, waits⟩ := deleted n
+  have ⟨before, hb, ib, wb, _, _⟩ := waits
+  have none : .restore ∉ inputs.filterMap fun (m, i) => if m = n then some i else none := by
+    intro h
+    obtain ⟨⟨m, i⟩, hm, hi⟩ := List.mem_filterMap.mp h
+    by_cases e : m = n
+    · simp only [e, ite_true, Option.some.injEq] at hi
+      subst e; subst hi; exact back m hm
+    · simp [e] at hi
+  obtain ⟨d, hd, id, wd, _, pd⟩ := run_waits identity writes _ _ waits none
+  refine ⟨before, { d with trashed := false }, hb, ?_, id.trans ib.symm, wd.trans wb.symm, rfl, pd⟩
+  simp only [runAll, step, hd, pd]; rfl
+
 /-- Two closes of one workspace: the first saw the disk, the second purged it, a new one came to the same
 seq. The first purge takes the new disk's write when only the seq is checked. -/
 def story : List Input :=
@@ -275,5 +380,15 @@ theorem check_must_shut_the_door :
     let between : List Input := [.make, .write, .check ⟨0, 1⟩, .write, .record]
     (run { lateWrites := true } {} between).lost.any (·.2.seq == 2) = true ∧
     (run Real {} between).lost.any (·.2.seq == 2) = false := by decide
+
+/-- The close looked, the user deleted the workspace, and the purge arrives. -/
+theorem the_trash_must_be_asked_for :
+    let late : List Input := [.make, .write, .trash, .check ⟨0, 1⟩, .record, .finish, .restore]
+    (run { trashToo := true } {} late).disk = none ∧ (run Real {} late).lost = [] := by decide
+
+/-- The delete comes from another server, between the check of the purge and its record. -/
+theorem the_trash_must_be_asked_for_twice :
+    let between : List Input := [.make, .write, .check ⟨0, 1⟩, .trash, .record, .finish, .restore]
+    (run { oneLook := true } {} between).disk = none ∧ (run Real {} between).lost = [] := by decide
 
 end FileSystem.Purge
