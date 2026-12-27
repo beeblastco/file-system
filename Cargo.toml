@@ -53,9 +53,6 @@ zeroize = "1"
 # FILE_SYSTEM_FAULT test hooks; tests that need them are ignored without it.
 faults = []
 
-[profile.release]
-debug = 1
-
 [dev-dependencies]
 tempfile = "3.27.0"
 ureq = "2"

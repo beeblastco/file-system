@@ -1,22 +1,41 @@
 #!/bin/sh
-# Installs each package in <dist> in a clean container (debian:stable, AL2023 minimal, alpine)
-# and runs roundtrip.sh there; with install.sh in <dist>, also runs it in ubuntu against <dist>
-# served on 127.0.0.1. Needs docker that may run --privileged, and python3 for the server.
-# Usage: packaging/test.sh <dist dir> <version> <x86_64|aarch64> [install-only]
+# Tests what is in <dist> in clean containers, with roundtrip.sh in each. `gnu`: the glibc binary
+# asks for nothing newer than glibc 2.34 and runs in AL2023. `musl`: each package installs in
+# debian:stable, AL2023 minimal and alpine. `install`: install.sh works in ubuntu and AL2023
+# minimal against <dist> served on 127.0.0.1.
+# Needs docker that may run --privileged, objdump for `gnu` and python3 for `install`.
+# Usage: packaging/test.sh <dist dir> <version> <x86_64|aarch64> <gnu|musl|install>
 set -eu
 
 DIST=$(realpath "$1")
 VERSION=$2
 ARCH=$3
-MODE=${4:-all}
+WHAT=$4
 HERE=$(realpath "$(dirname "$0")")
 PORT=$((20000 + $$ % 20000))
 failed=0
 
 main() {
-	[ "$MODE" = install-only ] || packages
-	[ -f "$DIST/install.sh" ] && installer
+	case "$WHAT" in
+	gnu) gnu ;;
+	musl) packages ;;
+	install) installer ;;
+	*) echo "unknown test $WHAT" >&2 && exit 1 ;;
+	esac
 	[ "$failed" = 0 ] || exit 1
+}
+
+gnu() {
+	binary=file-system-$ARCH-unknown-linux-gnu
+	newest=$(objdump -T "$DIST/$binary" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+	if [ -n "$newest" ] && [ "$(printf '%s\n' GLIBC_2.34 "$newest" | sort -V | tail -1)" = GLIBC_2.34 ]; then
+		echo "pass $binary needs $newest"
+	else
+		echo "FAIL $binary needs ${newest:-an unknown glibc}, expected GLIBC_2.34 at most"
+		failed=1
+	fi
+	check gnu public.ecr.aws/amazonlinux/amazonlinux:2023 \
+		"dnf install -y -q fuse3 && install /dist/$binary /usr/local/bin/file-system"
 }
 
 # install.sh against <dist> served on 127.0.0.1, then against a copy whose .deb is damaged,

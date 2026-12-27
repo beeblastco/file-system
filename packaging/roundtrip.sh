@@ -10,7 +10,9 @@ ADMIN=127.0.0.1:$3
 export FILE_SYSTEM_TOKEN_SECRET=package-test-token-secret-32-bytes-long
 export FILE_SYSTEM_ADMIN_SECRET=package-test-admin-secret-32-bytes-long
 
-if command -v dpkg-query >/dev/null; then
+if [ -f /usr/local/bin/file-system ]; then
+	installed=$(file-system --version | sed 's/^file-system //')
+elif command -v dpkg-query >/dev/null; then
 	installed=$(dpkg-query -W -f '${Version}' file-system)
 elif command -v rpm >/dev/null; then
 	installed=$(rpm -q --qf '%{VERSION}' file-system)

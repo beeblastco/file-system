@@ -1,13 +1,11 @@
 #!/bin/sh
 # Builds file-system-<version>-<arch>.deb, .rpm and .apk from a static musl binary into <out dir>.
-# The packaged copy has no debug info (about 100 MB less); the bare binary keeps it.
-# Usage: packaging/package.sh <binary> <version> <x86_64|aarch64> <out dir>. Needs nfpm, strip.
+# Usage: packaging/package.sh <binary> <version> <x86_64|aarch64> <out dir>. Needs nfpm.
 set -eu
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-BINARY=$WORK/file-system
-strip --strip-debug -o "$BINARY" "$1"
+cp "$1" "$WORK/file-system"
 VERSION=$2
 ARCH=$3
 OUT=$(realpath "$4")
