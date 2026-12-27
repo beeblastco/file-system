@@ -93,6 +93,8 @@ structure ImportM where
   /-- Every object of the bucket. -/
   bucket : List (String × List Nat) := []
   made : Listing.Disk := Listing.new
+  /-- A create was asked for before: also one whose listing failed or was cut off made the disk. -/
+  asked : Bool := false
   /-- The files of the listing. -/
   files : List (String × Import.File) := []
   /-- The files removed on the disk: nothing reads their objects any more. -/
@@ -424,9 +426,9 @@ def runImport (op id : String) (step answer : Json) : M Unit := do
     let keys := made.taken.map String.ofList
     let files := keys.filter (fun k => k.isEmpty || !k.endsWith "/") |>.map fun k =>
       (k, Import.init ((m.bucket.lookup k).getD []))
-    save { m with made := made, files := files }
+    save { m with made := made, files := files, asked := true }
     if how != .stopsAfter bucket.length then
-      expect "status" (if !ok then 502 else if m.made.listed then 200 else 201) status
+      expect "status" (if !ok then 502 else if m.asked then 200 else 201) status
   | "import_status" =>
     let i := field json "import"
     let state := if !m.made.listed then "listing" else if m.complete then "complete" else "copying"
