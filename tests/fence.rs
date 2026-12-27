@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const FILE: &str = "/v1/disks/d/file?path=/";
+/// The terms of a purge that no disk fits: it only finishes one that began.
+const NO_DISK: &str = "purge=1&if_seq=0&if_identity=none";
 
 /// A request of the generated test as it was sent, which may arrive at any later time.
 #[derive(Clone, Debug)]
@@ -396,10 +398,10 @@ fn a_purge_takes_only_what_its_caller_saw() {
 
     let seen = seen + 1;
     let mut writer = server.connect(&server.token("d", true), "writer").unwrap();
-    for if_seq in [seen, seen - 1] {
-        let held = delete(&server, &terms(&server, Some(if_seq)));
-        assert_eq!((held.0, &held.1["code"]), (409, &Value::Null), "{}", held.1);
-    }
+    let held = delete(&server, &terms(&server, Some(seen)));
+    assert_eq!((held.0, &held.1["code"]), (409, &Value::Null), "{}", held.1);
+    let refused = delete(&server, &terms(&server, Some(seen - 1)));
+    assert!(changed(&refused, seen), "{refused:?}");
     writer.commit_create(ROOT_INO, "c", Kind::File);
     writer.bye();
     let late = delete(&server, &terms(&server, Some(seen)));
@@ -419,6 +421,33 @@ fn a_purge_takes_only_what_its_caller_saw() {
     let query = format!("fence=5&{}", terms(&server, None));
     assert_eq!(delete(&server, &query).0, 204);
     assert_eq!(delete(&server, &query).0, 404);
+}
+
+/// A caller that wants a purge finished, and nothing else purged, names a disk that cannot be. The live one
+/// stays as it is and takes writes, made a moment ago or again under the id, and with a mount that writes.
+#[test]
+fn terms_that_no_disk_fits_purge_no_live_disk() {
+    let server = Harness::start(&[]);
+    for _ in 0..2 {
+        assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+        let made = server.json("GET", "/v1/disks/d", None).1;
+        assert_eq!(made["head_seq"], 0, "{made}");
+        let refused = delete(&server, NO_DISK);
+        assert!(changed(&refused, 0), "{refused:?}");
+        let after = server.json("GET", "/v1/disks/d", None).1;
+        assert_eq!(after["identity"], made["identity"]);
+
+        let mut writer = server.connect(&server.token("d", true), "writer").unwrap();
+        let refused = delete(&server, NO_DISK);
+        assert!(changed(&refused, 0), "{refused:?}");
+        writer.commit_create(ROOT_INO, "a", Kind::File);
+        writer.bye();
+        let refused = delete(&server, NO_DISK);
+        assert!(changed(&refused, 1), "{refused:?}");
+        assert_eq!(write(&server, "b"), 200);
+        assert_eq!(delete(&server, "purge=1").0, 204);
+    }
+    assert_eq!(delete(&server, NO_DISK).0, 404, "there is none");
 }
 
 /// A user deleted the workspace after the one who closes it looked: the disk in the trash can come back, so
@@ -551,6 +580,7 @@ fn a_purge_that_began_is_finished_by_the_next_one() {
     for again in [
         None,
         Some("purge=1&if_seq=99999&if_identity=x"),
+        Some(NO_DISK),
         Some("purge=1"),
     ] {
         let mut server = Harness::start(&["--trash-days", "30"]);

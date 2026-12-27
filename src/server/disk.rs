@@ -873,17 +873,19 @@ impl Disk {
 
     /// Starts a delete: refused while a writable mount is connected or within its grace. From then on no
     /// writable mount may join and nobody's change is taken (`commit_with`), until `cancel_delete`. When
-    /// the disk is not as `seen`, nothing starts and this answers the seq it stands at.
+    /// the disk is not as `seen`, nothing starts and this answers the seq it stands at, mounted or not.
     pub fn begin_delete(&self, seen: Option<&Seen>) -> Result<Option<u64>, Refusal> {
         let mut state = self.lock();
+        let seq = state.head.seq;
+        if seen.is_some_and(|seen| seen.seq != seq || seen.identity != self.birth.identity) {
+            return Ok(Some(seq));
+        }
         if state.leases.busy(Instant::now()) {
             return Err(Refusal::new(libc::EBUSY, "a client has the disk mounted"));
         }
-        let seq = state.head.seq;
-        state.deleting =
-            seen.is_none_or(|seen| seen.seq == seq && seen.identity == self.birth.identity);
+        state.deleting = true;
 
-        Ok((!state.deleting).then_some(seq))
+        Ok(None)
     }
 
     /// Lets writers in again after a delete that did not go through.
