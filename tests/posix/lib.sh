@@ -94,7 +94,8 @@ check_results() {
 		fi
 		printf '%s\t%s\t%s\n' "$name" "$status" "$detail" >>"$checked"
 	done <"$RESULTS"
-	mv "$checked" "$RESULTS"
+	cat "$checked" >"$RESULTS"
+	rm "$checked"
 	awk -F'\t' '{ count[$2]++ } END { printf "pass %d, skip %d, fail %d\n", count["pass"], count["skip"], count["fail"] }' "$RESULTS"
 	return "$failed"
 }
