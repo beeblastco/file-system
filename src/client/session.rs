@@ -247,6 +247,11 @@ fn run(command: &str, options: &Options) -> anyhow::Result<Vec<Answer>> {
 fn on_mount(command: &str, options: &Options, given: &Path) -> (Option<Session>, Answer) {
     let mut session = match Session::find(command == "up", options, given) {
         Ok(Some(session)) => session,
+        Ok(None) if command == "flush" && !options.all => {
+            let why = "no workspace was ever mounted here, so nothing was saved";
+            let stop = Stop(Outcome::Failed, "down", why.to_string());
+            return (None, answer(given, None, Err(stop)));
+        }
         Ok(None) => return (None, answer(given, None, Ok("down"))),
         Err(stop) => return (None, answer(given, None, Err(stop))),
     };
@@ -1140,6 +1145,14 @@ fn parse(args: &[String]) -> anyhow::Result<(String, Options)> {
         bail!("{USAGE}");
     }
     options.path = paths.remove(0);
+    // An empty root would take every mount of this user.
+    let named = match options.all {
+        true => !options.path.as_os_str().is_empty(),
+        false => options.path.file_name().is_some(),
+    };
+    if !named {
+        bail!("{:?} is no mount point", options.path);
+    }
 
     Ok((command.clone(), options))
 }

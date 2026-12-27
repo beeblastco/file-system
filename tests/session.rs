@@ -358,7 +358,7 @@ fn every_state_times_every_command() {
             "never mounted",
             [
                 (DONE, "down"),
-                (DONE, "down"),
+                (FAILED, "down"),
                 (DONE, "up"),
                 (DONE, "down"),
                 (DONE, "down"),
@@ -670,6 +670,44 @@ fn every_state_times_every_command() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A script whose variable is empty gets no yes: what it writes next would stay on this machine. No
+/// command takes a path without a name, such as `.`, for a folder where nothing is mounted.
+#[test]
+fn a_path_that_names_no_mount_point_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_file-system"));
+        let command = command.args(args).current_dir(dir.path());
+        let output = command.env("FILE_SYSTEM_TOKEN", "none").output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+
+        (output.status.code().unwrap(), said)
+    };
+    for path in ["", ".", "..", "/", "a/.."] {
+        for args in [
+            &["session", "up", "--server", "127.0.0.1:9", "--tls", path][..],
+            &["session", "flush", path],
+            &["session", "status", path],
+            &["session", "down", "--clear", path],
+        ] {
+            let (code, said) = run(args);
+            let named = said.contains(&format!("{path:?} is no mount point"));
+            assert!(code == FAILED && named, "{args:?}: {code} {said}");
+        }
+    }
+    let (code, said) = run(&["session", "status", "--all", ""]);
+    assert!(code == FAILED && said.contains("is no"), "{code} {said}");
+    for args in [
+        &["mount", "--server", "127.0.0.1:9", ""][..],
+        &["session", "exec", "", "--", "true"],
+        &["status", ""],
+    ] {
+        let (code, said) = run(args);
+        assert!(code != DONE && !said.is_empty(), "{args:?}: {code}");
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 /// A mount of another sandbox (a copied disk or a fork) is replaced once it saved what it held,

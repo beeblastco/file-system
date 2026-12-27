@@ -10,10 +10,12 @@ file-system session down [--stop-users <seconds>] [--discard] [--clear] <mountpo
 file-system session exec <mountpoint> -- <command> [<argument>...]
 ```
 
+A `<mountpoint>` has a name: an empty path, `.`, `..` and `/` are refused with 7, and so is an empty `<root>`.
+
 Every command but `exec` takes `--ack <notice id>`, `--timeout <seconds>` (default 30, for each mount) and `--json`. `up` takes `--token-file <path>` instead of `FILE_SYSTEM_TOKEN`. A token is never an argument and never in a log.
 
 - `up` leaves the mount up and gives it the new token. A mount for another server, disk, session (`sub`), root or right to write, all read from the token, saves what it holds and is replaced. So is one that lost its place or died. It makes the mount point and its parents. When it gives up (5) on a mount that is still starting, that mount may come up later: the next `up` then ends the work, so it says `fresh` and moves aside what lies under the mount.
-- `flush` returns once everything written before it is on the server.
+- `flush` returns once everything written before it is on the server. Where no workspace was ever mounted it answers 7: nothing was saved.
 - `status` asks the server first, for at most a second.
 - `down` saves, unmounts and waits until the mount process is gone. It refuses while a process uses the mount. With `--stop-users` it first ends those processes (SIGTERM, SIGKILL after half the time), but never itself or the processes it runs under. `--clear` then removes the mount point and the folder with the token, also for a mount that is long gone, once every mount is down. It also finishes a `--clear` that was stopped half-way. A folder with files in it where no session ever was is left alone, by every `down`.
 - `--all <root>` takes every file-system mount of this user on the machine (as root, of every user), wherever it is mounted, and every mount point below `<root>` where one was. A `<root>` that is not there is no error. It looks for those that are no longer mounted down to 8 directories below `<root>`, not inside other mounts. A directory that vanishes meanwhile is passed over, and so is one this user may not enter, as no mount of this user can be in it. One this user may enter and not list is an error (7).
@@ -65,7 +67,7 @@ A notice also tells of files that were written into the bare mount point while n
 
 | State | `status` | `flush` | `up` | `down` | `down --discard` |
 | ----- | -------- | ------- | ---- | ------ | -- |
-| never mounted | 0 down | 0 down | 0 up | 0 down | 0 down |
+| never mounted | 0 down | 7 down | 0 up | 0 down | 0 down |
 | idle | 0 up | 0 up | 0 up | 0 down | 0 down |
 | just wrote | 0 up | 0 up | 0 up | 0 down | 0 down |
 | in use | 0 up | 0 up | 0 up | 4 up | 0 down |
