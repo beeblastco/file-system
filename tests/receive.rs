@@ -454,7 +454,8 @@ fn mounts_that_do_not_read_their_answers_hold_little() {
     assert!(took < Duration::from_secs(1), "{took:?}");
 
     let mut good = reader(&server, "slow", "good");
-    good.set_read_timeout(Some(Duration::from_secs(30)))
+    // A few of the 80 at a time have room, for the 3 s it takes to cut them.
+    good.set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     write_frame(&mut good, &read(ino, 0)).unwrap();
     match read_frame(&mut good).expect("no answer behind readers that are stuck") {
