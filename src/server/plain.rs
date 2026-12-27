@@ -143,6 +143,7 @@ impl Config {
 /// or an app's `tenant_id`, `client_id` and `client_secret`. `expires_at` is in Unix seconds.
 /// They live in memory only, are never logged, and are wiped when dropped.
 #[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Credentials {
     #[serde(default)]
     pub access_key_id: String,

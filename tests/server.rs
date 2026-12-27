@@ -10,7 +10,7 @@ use file_system::proto::{
     REVOKED_FOR_GOOD, ROOT_INO, Request, Response, Was, mint_token, read_claims, read_frame,
     read_frame_and, unix_now, unix_now_ms, write_frame,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -3819,6 +3819,152 @@ fn old_client_is_refused_with_upgrade_message() {
     }
     assert!(matches!(hello("0.2.0"), Response::Welcome { .. }));
     assert!(matches!(hello("1.0.0"), Response::Welcome { .. }));
+}
+
+/// A caller that asks for something this server does not know hears so, by name, and nothing is done: a
+/// condition that was dropped would let through what it was there to stop.
+#[test]
+fn what_the_server_does_not_know_is_refused() {
+    let server = Harness::start(&[]);
+    let bucket = tempfile::tempdir().unwrap();
+    let store = format!("file://{}", bucket.path().display());
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    for (path, body) in [("/a", "one"), ("/b", "two")] {
+        let path = format!("/v1/disks/d/file?path={path}");
+        assert_eq!(server.http("PUT", &path, Some(body.as_bytes()), &[]).0, 200);
+    }
+    let made = server.json(
+        "POST",
+        "/v1/disks/d/snapshots",
+        Some(json!({ "name": "s" })),
+    );
+    assert_eq!(made.0, 201, "{}", made.1);
+    let before = server.json("GET", "/v1/disks/d", None).1;
+
+    let refused = |method: &str, path: &str, body: Option<Value>| {
+        let (status, answer) = server.json(method, path, body);
+        let why = answer["error"].as_str().unwrap_or_default();
+        assert!(
+            status == 400 && why.contains("`new_rule`"),
+            "{method} {path}: {status} {answer}"
+        );
+    };
+    let queries = [
+        ("GET", ""),
+        ("PUT", "/new"),
+        ("GET", "/d"),
+        ("DELETE", "/d"),
+        ("DELETE", "/d?purge=1"),
+        ("GET", "/d/archive"),
+        ("GET", "/d/changes?since=0"),
+        ("GET", "/d/clients"),
+        ("GET", "/d/delegations"),
+        ("DELETE", "/d/delegations?path=/"),
+        ("GET", "/d/diff?from=s"),
+        ("GET", "/d/file?path=/a"),
+        ("PUT", "/d/file?path=/a"),
+        ("POST", "/d/file?path=/a&append=1"),
+        ("PATCH", "/d/file?path=/a&mode=384"),
+        ("DELETE", "/d/file?path=/a"),
+        ("GET", "/d/files?path=/"),
+        ("POST", "/d/gc"),
+        ("GET", "/d/leases"),
+        ("POST", "/d/relist"),
+        ("DELETE", "/d/s3-keys/x"),
+        ("GET", "/d/snapshots"),
+        ("DELETE", "/d/snapshots/s"),
+        ("POST", "/d/snapshots/s/restore"),
+        ("POST", "/d/undelete"),
+    ];
+    for (method, path) in queries {
+        let sign = if path.contains('?') { '&' } else { '?' };
+        refused(method, &format!("/v1/disks{path}{sign}new_rule=1"), None);
+    }
+    // One that the call beside it knows is as unknown here.
+    let other = server.json("PATCH", "/v1/disks/d/file?path=/a&mode=384&uid=1", None);
+    assert_eq!(other.0, 400, "{}", other.1);
+
+    let plain = json!({ "store": store });
+    let bodies = [
+        ("PATCH", "/d", json!({ "immutable": true })),
+        ("PUT", "/new", json!({ "label": "l" })),
+        (
+            "PUT",
+            "/new",
+            json!({ "limits": { "bytes": 1, "new_rule": 1 } }),
+        ),
+        (
+            "PUT",
+            "/new",
+            json!({ "plain": { "store": store, "new_rule": 1 } }),
+        ),
+        (
+            "PUT",
+            "/new",
+            json!({ "plain": { "store": store, "credentials": { "new_rule": 1 } } }),
+        ),
+        ("PUT", "/d/credentials", plain),
+        ("POST", "/d/branches", json!({ "new_disk": "new" })),
+        ("POST", "/d/exclude", json!({ "add": ["x/"] })),
+        (
+            "POST",
+            "/d/grep",
+            json!({ "directory": "", "pattern": "x" }),
+        ),
+        ("POST", "/d/leases/release", json!({ "client": "c" })),
+        (
+            "PUT",
+            "/d/network",
+            json!({ "allowed_ips": ["10.0.0.0/8"] }),
+        ),
+        ("POST", "/d/prefetch", json!({ "ranges": [] })),
+        (
+            "POST",
+            "/d/prefetch",
+            json!({ "ranges": [{ "path": "/a", "new_rule": 1 }] }),
+        ),
+        ("PUT", "/d/principals", json!({ "principals": [] })),
+        (
+            "PUT",
+            "/d/principals",
+            json!({ "principals": [{ "type": "aws", "arn": "a", "new_rule": 1 }] }),
+        ),
+        ("POST", "/d/rename", json!({ "from": "/a", "to": "/b" })),
+        ("POST", "/d/revoke", json!({ "sub": "s" })),
+        ("POST", "/d/s3-keys", json!({ "read_only": true })),
+        ("POST", "/d/snapshots", json!({ "name": "t" })),
+    ];
+    for (method, path, mut body) in bodies {
+        if !body.to_string().contains("new_rule") {
+            body["new_rule"] = json!(1);
+        }
+        refused(method, &format!("/v1/disks{path}"), Some(body));
+    }
+
+    let after = server.json("GET", "/v1/disks/d", None).1;
+    for what in ["head_seq", "identity", "revoked", "immutable"] {
+        assert_eq!(after[what], before[what], "{what}");
+    }
+    let listed = server.json("GET", "/v1/disks", None).1;
+    assert_eq!(listed["disks"], json!(["d"]), "{listed}");
+    assert_eq!(listed["trash"], json!({}), "{listed}");
+    let read = server.http("GET", "/v1/disks/d/file?path=/b", None, &[]);
+    assert_eq!(read, (200, b"two".to_vec()));
+}
+
+/// A key made read-only is read-only whether or not the request says that its body is JSON.
+#[test]
+fn a_key_request_without_a_content_type_counts() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    let made = server.http(
+        "POST",
+        "/v1/disks/d/s3-keys",
+        Some(br#"{"read_only": true}"#),
+        &[("Content-Type", "application/octet-stream")],
+    );
+    let key: Value = serde_json::from_slice(&made.1).unwrap();
+    assert_eq!((made.0, &key["read_only"]), (200, &json!(true)));
 }
 
 /// A mount of another protocol revision is told so in words. One from before there were revisions

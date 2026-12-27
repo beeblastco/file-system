@@ -6,6 +6,7 @@ use super::budget::{self, Growing, Pace, SMALL_BYTES};
 use super::conn::{Admission, cut_stuck};
 use super::disk::{self, Change, Committed, Disk, FileView, Standing};
 use super::grep;
+use super::identity::{Jwks, Principal, Trust};
 use super::import;
 use super::patch;
 use super::plain::{self, Credentials, Plain};
@@ -13,11 +14,15 @@ use super::table::{self, LogOp, Owner, Refusal, Table};
 use super::{Server, is_disk_id};
 use crate::proto::{Attr, DISK_LISTING, Ino, Kind, MAX_COMMIT_BYTES, Op, ROOT_INO, unix_now_ms};
 use axum::body::{Body, BodyDataStream, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, RawPathParams, Request, State};
+use axum::extract::{
+    self, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, RawPathParams,
+    Request, State,
+};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, EXPECT, RANGE,
     RETRY_AFTER, TRANSFER_ENCODING,
 };
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -28,6 +33,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::{Stream, StreamExt};
 use ipnet::IpNet;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -104,6 +110,7 @@ impl std::fmt::Display for ApiError {
 /// A change of a disk's settings: `immutable` refuses every change, or lets them in again;
 /// `ack` is when durable commits are acknowledged.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DiskChange {
     immutable: Option<bool>,
     ack: Option<disk::Ack>,
@@ -111,18 +118,67 @@ struct DiskChange {
 
 /// The workload identities that mount a disk without a token, in place of the ones before.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PrincipalsRequest {
-    principals: Vec<super::identity::Principal>,
+    principals: Vec<PrincipalRequest>,
+}
+
+/// `identity::Principal` as a request has it. The keys of an issuer may hold more than the server reads,
+/// as they are passed on the way the issuer serves them.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum PrincipalRequest {
+    Oidc {
+        issuer: String,
+        audience: String,
+        subject: String,
+        jwks: Jwks,
+        #[serde(default)]
+        write: bool,
+    },
+    Aws {
+        arn: String,
+        #[serde(default)]
+        write: bool,
+    },
+}
+
+impl From<PrincipalRequest> for Principal {
+    fn from(request: PrincipalRequest) -> Self {
+        match request {
+            PrincipalRequest::Oidc {
+                issuer,
+                audience,
+                subject,
+                jwks,
+                write,
+            } => Self {
+                trust: Trust::Oidc {
+                    issuer: issuer,
+                    audience: audience,
+                    subject: subject,
+                    jwks: jwks,
+                },
+                write: write,
+            },
+            PrincipalRequest::Aws { arn, write } => Self {
+                trust: Trust::Aws { arn: arn },
+                write: write,
+            },
+        }
+    }
 }
 
 /// The networks mounts of a disk may come from: CIDRs or single addresses. Empty allows any.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NetworkRequest {
     allowed_ips: Vec<String>,
 }
 
 /// Where a change feed call starts and how many paths it answers at most.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChangesQuery {
     since: u64,
     limit: Option<usize>,
@@ -131,6 +187,7 @@ struct ChangesQuery {
 /// What an archive holds: the disk or the path `prefix` on it, as the head or the checkpoint `at`
 /// has it.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ArchiveQuery {
     at: Option<String>,
     prefix: Option<String>,
@@ -139,6 +196,7 @@ struct ArchiveQuery {
 /// The directory whose delegation an operator takes back; `force=1` takes its holder's place
 /// at once instead of asking it to give the delegation up.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DelegationQuery {
     path: String,
     force: Option<u8>,
@@ -148,6 +206,7 @@ struct DelegationQuery {
 /// the deletes and undeletes of a disk: one lower than the highest accepted changes nothing. `if_seq`
 /// with `if_identity`, and `files`, are for a purge, see `Terms`.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeleteQuery {
     fence: Option<u64>,
     purge: Option<u8>,
@@ -166,14 +225,22 @@ pub(super) struct Terms {
     files: bool,
 }
 
-/// Flags of a POST to a file: `append=1` is required, `create=1` makes a missing file first.
+/// A POST to a file: `append=1` is required, `create=1` makes a missing file first, with this mode and
+/// owner. With `if_version` a write goes through only while the file has that version.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AppendQuery {
+    path: String,
     append: Option<u8>,
     create: Option<u8>,
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    if_version: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BranchRequest {
     new_disk: String,
     from_snapshot: Option<String>,
@@ -186,17 +253,27 @@ struct BranchRequest {
 /// the disk for people; sent again it replaces the one there is. `ack: "store"` acknowledges
 /// durable commits once the store holds them, and counts only in the request that makes the disk.
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateRequest {
     plain: Option<PlainRequest>,
     import: Option<PlainRequest>,
     label: Option<String>,
-    limits: Option<disk::DiskLimits>,
+    limits: Option<LimitsRequest>,
     ack: Option<disk::Ack>,
+}
+
+/// `disk::DiskLimits` as a request has them.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsRequest {
+    bytes: Option<u64>,
+    inodes: Option<u64>,
 }
 
 /// A change of what a plain disk excludes: `add` goes in, then `remove` comes out, and the same of
 /// its patterns.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExcludeChange {
     #[serde(default)]
     add: Vec<String>,
@@ -211,6 +288,7 @@ struct ExcludeChange {
 /// New keys for a plain disk with the store, region and endpoint they are for, which must be
 /// the disk's. A missing store matches no disk.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CredentialsRequest {
     store: Option<String>,
     region: Option<String>,
@@ -223,6 +301,7 @@ struct CredentialsRequest {
 /// (the last path of the page before) and `max_keys` page through the list; `format=patch`
 /// answers a patch for `git apply` instead of JSON.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DiffQuery {
     from: String,
     to: Option<String>,
@@ -250,6 +329,7 @@ struct FileInfo {
 /// Mode and owner for what a request creates. A missing owner comes from the parent directory.
 /// `mode` is for the disk root or the file: a new directory takes its parent's mode.
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct OwnerQuery {
     pub(super) mode: Option<u32>,
     pub(super) uid: Option<u32>,
@@ -264,13 +344,18 @@ pub(super) struct Parent {
     next_ino: Ino,
 }
 
+/// The new mode of the file at `path`.
 #[derive(Deserialize)]
-struct PathQuery {
+#[serde(deny_unknown_fields)]
+struct ModeQuery {
     path: String,
+    mode: Option<u32>,
+    if_version: Option<String>,
 }
 
 /// A path to read or list, and with `at` the checkpoint to read it from instead of the head.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadQuery {
     path: String,
     at: Option<String>,
@@ -278,6 +363,7 @@ struct ReadQuery {
 
 /// Which disks to list, and with `usage=1` with what each holds.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DisksQuery {
     prefix: Option<String>,
     usage: Option<u8>,
@@ -285,6 +371,7 @@ struct DisksQuery {
 
 /// A directory to list, as `ReadQuery`; `recursive=1` lists all below it, page by page.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListQuery {
     path: String,
     at: Option<String>,
@@ -293,14 +380,18 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-/// `recursive=1` deletes a directory with what is in it.
+/// The entry to delete; `recursive=1` deletes a directory with what is in it.
 #[derive(Deserialize)]
-struct TreeQuery {
+#[serde(deny_unknown_fields)]
+struct UnlinkQuery {
+    path: String,
     recursive: Option<u8>,
+    if_version: Option<String>,
 }
 
 /// Where a plain disk's bucket is and the keys to reach it.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlainRequest {
     #[serde(flatten)]
     config: plain::Config,
@@ -309,12 +400,14 @@ struct PlainRequest {
 
 /// Up to `MAX_PREFETCH_RANGES` file ranges to bring into the server's read cache.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PrefetchRequest {
     ranges: Vec<PrefetchRange>,
 }
 
 /// Bytes `offset..offset + length` of the file at `path`, to its end without `length`.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PrefetchRange {
     path: String,
     #[serde(default)]
@@ -336,6 +429,7 @@ struct Prefetched {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RenameRequest {
     from: String,
     to: String,
@@ -344,12 +438,14 @@ struct RenameRequest {
 
 /// With `save_as` a restore saves the head as that snapshot first.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RestoreQuery {
     save_as: Option<String>,
 }
 
 /// The writer whose leases an operator takes away, by the name `/clients` shows.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReleaseRequest {
     client: String,
 }
@@ -357,6 +453,7 @@ struct ReleaseRequest {
 /// The fence of an undelete, and with `before` the tokens it ends: those issued at or before that Unix
 /// millisecond.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UndeleteQuery {
     before: Option<u64>,
     fence: Option<u64>,
@@ -364,12 +461,14 @@ struct UndeleteQuery {
 
 /// Tokens of a disk issued before `before`, in Unix milliseconds, are refused.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RevokeRequest {
     before: Option<u64>,
     sub: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnapshotRequest {
     name: String,
 }
@@ -389,8 +488,52 @@ struct Admitted {
 
 /// With `if_version` a write goes through only while the file has that version.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VersionQuery {
     if_version: Option<String>,
+}
+
+/// The file to write whole, and its mode and owner, as `OwnerQuery` has them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteQuery {
+    path: String,
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    if_version: Option<String>,
+}
+
+/// The JSON body of a request. One with a field that this server does not know is refused: a condition
+/// that was dropped would let through what it was there to stop.
+struct Given<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Given<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Api<Self> {
+        match Json::from_request(request, state).await {
+            Ok(Json(body)) => Ok(Self(body)),
+            Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+                Err(refuse(StatusCode::BAD_REQUEST, &error.body_text()))
+            }
+            Err(error) => Err(refuse(error.status(), &error.body_text())),
+        }
+    }
+}
+
+/// The query of a request, as strict as `Given`. The calls that have one are in `takes_query`.
+struct Query<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Query<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Api<Self> {
+        extract::Query::from_request_parts(parts, state)
+            .await
+            .map(|extract::Query(query)| Self(query))
+            .map_err(|error| refuse(StatusCode::BAD_REQUEST, &error.body_text()))
+    }
 }
 
 impl From<Refusal> for ApiError {
@@ -694,25 +837,27 @@ async fn next_bytes(body: &mut BodyDataStream, pace: &mut Pace) -> Api<Option<By
 async fn append_file(
     State(server): App,
     Path(id): Path<String>,
-    Query(query): Query<PathQuery>,
-    Query(flags): Query<AppendQuery>,
-    Query(owner): Query<OwnerQuery>,
-    Query(condition): Query<VersionQuery>,
+    Query(query): Query<AppendQuery>,
     body: Bytes,
 ) -> Api<Json<serde_json::Value>> {
-    if flags.append != Some(1) {
+    if query.append != Some(1) {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
             "a POST to a file appends to it: pass append=1",
         ));
     }
+    let owner = OwnerQuery {
+        mode: query.mode,
+        uid: query.uid,
+        gid: query.gid,
+    };
     check_mode(&owner)?;
     let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
-    let create = flags.create == Some(1);
+    let create = query.create == Some(1);
     let size = AtomicU64::new(0);
     let written = Mutex::new(None);
-    let committed = commit_if(&disk, &names, &condition, |table| {
+    let committed = commit_if(&disk, &names, &query.if_version, |table| {
         let (ops, end, ino) = append_ops(table, &names, &owner, create, body.len() as u64)?;
         size.store(end, Ordering::Relaxed);
         let unchanged = ops.is_empty().then(|| version(table, &names)).flatten();
@@ -790,7 +935,7 @@ async fn authorize(State(server): App, request: Request, next: Next) -> Response
 async fn change_disk(
     State(server): App,
     Path(id): Path<String>,
-    Json(body): Json<DiskChange>,
+    Given(body): Given<DiskChange>,
 ) -> Api<Json<disk::Status>> {
     let disk = existing(&server, &id).await?;
     if let Some(immutable) = body.immutable {
@@ -807,11 +952,9 @@ async fn change_disk(
 async fn chmod_file(
     State(server): App,
     Path(id): Path<String>,
-    Query(query): Query<PathQuery>,
-    Query(owner): Query<OwnerQuery>,
-    Query(condition): Query<VersionQuery>,
+    Query(query): Query<ModeQuery>,
 ) -> Api<Json<serde_json::Value>> {
-    let mode = owner.mode.filter(|mode| *mode <= MAX_MODE).ok_or_else(|| {
+    let mode = query.mode.filter(|mode| *mode <= MAX_MODE).ok_or_else(|| {
         refuse(
             StatusCode::BAD_REQUEST,
             "mode is required, in decimal, at most 4095 (07777)",
@@ -820,7 +963,7 @@ async fn chmod_file(
     let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
     let target = AtomicU64::new(0);
-    let committed = commit_if(&disk, &names, &condition, |table| {
+    let committed = commit_if(&disk, &names, &query.if_version, |table| {
         let ino = table.resolve(&names)?;
         target.store(ino, Ordering::Relaxed);
         let chmod = Op::SetAttr {
@@ -846,7 +989,7 @@ async fn chmod_file(
 async fn create_branch(
     State(server): App,
     Path(id): Path<String>,
-    Json(body): Json<BranchRequest>,
+    Given(body): Given<BranchRequest>,
 ) -> Api<Response> {
     let parent = ready(&server, &id).await?;
     checkpoints(&parent)?;
@@ -897,11 +1040,7 @@ async fn create_disk(
 ) -> Api<Response> {
     check_disk_id(&id)?;
     check_mode(&owner)?;
-    let request: CreateRequest = match body.is_empty() {
-        true => CreateRequest::default(),
-        false => serde_json::from_slice(&body)
-            .map_err(|error| refuse(StatusCode::BAD_REQUEST, &format!("bad body: {error}")))?,
-    };
+    let request: CreateRequest = optional(&body)?;
     check_create(&request)?;
     let turn = server.turn(&id);
     {
@@ -925,7 +1064,7 @@ async fn create_disk(
 async fn create_snapshot(
     State(server): App,
     Path(id): Path<String>,
-    Json(body): Json<SnapshotRequest>,
+    Given(body): Given<SnapshotRequest>,
 ) -> Api<Response> {
     let disk = ready(&server, &id).await?;
     checkpoints(&disk)?;
@@ -1228,14 +1367,12 @@ async fn delete_import_source(
 async fn delete_file(
     State(server): App,
     Path(id): Path<String>,
-    Query(query): Query<PathQuery>,
-    Query(flags): Query<TreeQuery>,
-    Query(condition): Query<VersionQuery>,
+    Query(query): Query<UnlinkQuery>,
 ) -> Api<Json<serde_json::Value>> {
     let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
-    if flags.recursive == Some(1) {
-        if condition.if_version.is_some() {
+    if query.recursive == Some(1) {
+        if query.if_version.is_some() {
             return Err(refuse(
                 StatusCode::BAD_REQUEST,
                 "if_version is for one entry, not with recursive",
@@ -1243,7 +1380,7 @@ async fn delete_file(
         }
         return delete_tree(&disk, &names).await;
     }
-    let committed = commit_if(&disk, &names, &condition, |table| {
+    let committed = commit_if(&disk, &names, &query.if_version, |table| {
         let (name, parents) = names
             .split_last()
             .ok_or_else(|| Refusal::new(libc::EINVAL, "the root cannot be deleted"))?;
@@ -1374,7 +1511,7 @@ async fn list_disks(
 async fn change_exclude(
     State(server): App,
     Path(id): Path<String>,
-    Json(body): Json<ExcludeChange>,
+    Given(body): Given<ExcludeChange>,
 ) -> Api<Json<serde_json::Value>> {
     plain::check_exclude(&body.add, &body.add_patterns)?;
     let disk = existing(&server, &id).await?;
@@ -1414,7 +1551,7 @@ async fn change_exclude(
 async fn grep_disk(
     State(server): App,
     Path(id): Path<String>,
-    Json(request): Json<grep::GrepRequest>,
+    Given(request): Given<grep::GrepRequest>,
 ) -> Api<Json<grep::GrepAnswer>> {
     let disk = ready(&server, &id).await?;
     let (table, _) = disk.head();
@@ -1427,7 +1564,7 @@ async fn grep_disk(
 async fn prefetch(
     State(server): App,
     Path(id): Path<String>,
-    Json(request): Json<PrefetchRequest>,
+    Given(request): Given<PrefetchRequest>,
 ) -> Api<Json<serde_json::Value>> {
     if request.ranges.len() > MAX_PREFETCH_RANGES {
         return Err(Refusal::new(libc::E2BIG, "at most 1000 ranges").into());
@@ -1730,13 +1867,13 @@ async fn rename_file(
     State(server): App,
     Path(id): Path<String>,
     Query(condition): Query<VersionQuery>,
-    Json(body): Json<RenameRequest>,
+    Given(body): Given<RenameRequest>,
 ) -> Api<Json<serde_json::Value>> {
     let disk = ready(&server, &id).await?;
     let (from, to) = (components(&body.from)?, components(&body.to)?);
     let moved = AtomicU64::new(0);
     let blocker = Mutex::new(None);
-    let committed = commit_if(&disk, &from, &condition, |table| {
+    let committed = commit_if(&disk, &from, &condition.if_version, |table| {
         let (name, parents) = from
             .split_last()
             .ok_or_else(|| Refusal::new(libc::EINVAL, "the root cannot be renamed"))?;
@@ -1793,7 +1930,7 @@ async fn rename_file(
 async fn release_leases(
     State(server): App,
     Path(id): Path<String>,
-    Json(body): Json<ReleaseRequest>,
+    Given(body): Given<ReleaseRequest>,
 ) -> Api<Json<serde_json::Value>> {
     let disk = existing(&server, &id).await?;
     if !disk.release(&body.client) {
@@ -1844,7 +1981,7 @@ async fn restore_snapshot(
 async fn revoke_tokens(
     State(server): App,
     Path(id): Path<String>,
-    Json(body): Json<RevokeRequest>,
+    Given(body): Given<RevokeRequest>,
 ) -> Api<Json<serde_json::Value>> {
     if body.before.is_none() && body.sub.is_none() {
         return Err(refuse(StatusCode::BAD_REQUEST, "give before, sub or both"));
@@ -1943,6 +2080,7 @@ fn router(server: Arc<Server>) -> Router {
         )
         .layer(DefaultBodyLimit::max(MAX_COMMIT_BYTES))
         .layer(axum::middleware::from_fn_with_state(server.clone(), admit))
+        .layer(axum::middleware::from_fn(no_stray_query))
         .layer(axum::middleware::from_fn_with_state(
             server.clone(),
             authorize,
@@ -1954,12 +2092,45 @@ fn router(server: Arc<Server>) -> Router {
         .with_state(server)
 }
 
+/// Refuses a query on a call that has none.
+async fn no_stray_query(path: Option<MatchedPath>, request: Request, next: Next) -> Response {
+    let query = request.uri().query().unwrap_or_default();
+    let name = query.split(['=', '&']).next().unwrap_or_default();
+    let takes = path.is_none_or(|path| takes_query(request.method(), path.as_str()));
+    if name.is_empty() || takes {
+        return next.run(request).await;
+    }
+
+    refuse(
+        StatusCode::BAD_REQUEST,
+        &format!("unknown field `{name}`: this call takes no query"),
+    )
+    .into_response()
+}
+
+/// The calls that take a query. A new one that is not in here refuses it.
+fn takes_query(method: &Method, path: &str) -> bool {
+    let Some(call) = path.strip_prefix("/v1/disks") else {
+        return true;
+    };
+    match call {
+        "/{id}/file" => true,
+        "" | "/{id}/archive" | "/{id}/changes" | "/{id}/diff" | "/{id}/files" => {
+            [Method::GET, Method::HEAD].contains(method)
+        }
+        "/{id}" => [Method::PUT, Method::DELETE].contains(method),
+        "/{id}/delegations" => method == Method::DELETE,
+        "/{id}/rename" | "/{id}/undelete" | "/{id}/snapshots/{name}/restore" => true,
+        _ => false,
+    }
+}
+
 /// Replaces the bucket credentials of a plain disk. The request names the store, region and
 /// endpoint they are for, which must be the disk's, so keys never go to another bucket.
 async fn set_credentials(
     State(server): App,
     Path(id): Path<String>,
-    Json(request): Json<CredentialsRequest>,
+    Given(request): Given<CredentialsRequest>,
 ) -> Api<StatusCode> {
     // Also for one whose purge deletes its files and waits for keys that work.
     let disk = there(&server, &id).await?;
@@ -1996,20 +2167,20 @@ async fn set_credentials(
 async fn set_principals(
     State(server): App,
     Path(id): Path<String>,
-    Json(body): Json<PrincipalsRequest>,
+    Given(body): Given<PrincipalsRequest>,
 ) -> Api<Json<serde_json::Value>> {
-    super::identity::check(&body.principals)
-        .map_err(|error| refuse(StatusCode::BAD_REQUEST, &error))?;
+    let principals: Vec<Principal> = body.principals.into_iter().map(Principal::from).collect();
+    super::identity::check(&principals).map_err(|error| refuse(StatusCode::BAD_REQUEST, &error))?;
     let disk = existing(&server, &id).await?;
-    disk.set_principals(body.principals.clone()).await?;
+    disk.set_principals(principals.clone()).await?;
 
-    Ok(Json(json!({ "principals": body.principals })))
+    Ok(Json(json!({ "principals": principals })))
 }
 
 async fn set_network(
     State(server): App,
     Path(id): Path<String>,
-    Json(body): Json<NetworkRequest>,
+    Given(body): Given<NetworkRequest>,
 ) -> Api<Json<serde_json::Value>> {
     if body.allowed_ips.len() > MAX_ALLOWED_IPS {
         return Err(refuse(StatusCode::BAD_REQUEST, "at most 100 networks"));
@@ -2043,16 +2214,19 @@ async fn verify_import(State(server): App, Path(id): Path<String>) -> Api<Json<i
 async fn write_file(
     State(server): App,
     Path(id): Path<String>,
-    Query(query): Query<PathQuery>,
-    Query(owner): Query<OwnerQuery>,
-    Query(condition): Query<VersionQuery>,
+    Query(query): Query<WriteQuery>,
     body: Bytes,
 ) -> Api<Json<serde_json::Value>> {
+    let owner = OwnerQuery {
+        mode: query.mode,
+        uid: query.uid,
+        gid: query.gid,
+    };
     check_mode(&owner)?;
     let disk = ready(&server, &id).await?;
     let names = components(&query.path)?;
     let target = AtomicU64::new(0);
-    let committed = commit_if(&disk, &names, &condition, |table| {
+    let committed = commit_if(&disk, &names, &query.if_version, |table| {
         let (ops, ino) = upload_ops(table, &names, &owner, body.len() as u64)?;
         target.store(ino, Ordering::Relaxed);
         Ok(Change::Ops(ops, vec![&body[..]]))
@@ -2211,18 +2385,18 @@ fn checkpoints(disk: &Disk) -> Api<()> {
 async fn commit_if<'a>(
     disk: &Disk,
     names: &[Vec<u8>],
-    condition: &VersionQuery,
+    if_version: &Option<String>,
     build: impl Fn(&Table) -> Result<Change<'a>, Refusal>,
 ) -> Api<Committed> {
     let changed: Mutex<Option<Option<String>>> = Mutex::new(None);
-    let target = |table: &Table| match &condition.if_version {
+    let target = |table: &Table| match if_version {
         Some(wanted) if version(table, names).as_ref() == Some(wanted) => table.resolve(names).ok(),
         _ => None,
     };
     let committed = disk
         .commit_settled(None, target, |table| {
             let current = version(table, names);
-            if let Some(wanted) = &condition.if_version
+            if let Some(wanted) = if_version
                 && current.as_ref() != Some(wanted)
             {
                 *changed.lock().unwrap_or_else(PoisonError::into_inner) = Some(current);
@@ -2532,6 +2706,10 @@ async fn settle(server: &Server, disk: &Disk, request: &CreateRequest) -> Api<()
         server.note_label(&disk.id, Some(label.clone()));
     }
     if let Some(limits) = request.limits {
+        let limits = disk::DiskLimits {
+            bytes: limits.bytes,
+            inodes: limits.inodes,
+        };
         disk.set_limits(limits).await?;
     }
 
@@ -2799,6 +2977,15 @@ async fn there(server: &Server, id: &str) -> Api<Arc<Disk>> {
     let disk = server.open_disk(id).await?;
 
     disk.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such disk"))
+}
+
+/// The JSON body of a call that can go without one, whatever the request says that it is.
+pub(super) fn optional<T: Default + DeserializeOwned>(body: &[u8]) -> Api<T> {
+    match body.is_empty() {
+        true => Ok(T::default()),
+        false => serde_json::from_slice(body)
+            .map_err(|error| refuse(StatusCode::BAD_REQUEST, &format!("bad body: {error}"))),
+    }
 }
 
 /// `refuse` with a `code` for programs.

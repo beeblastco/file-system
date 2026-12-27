@@ -3,7 +3,8 @@
 //! so mounts see them at once and quotas, exclude prefixes and read-only keys apply.
 
 use super::admin::{
-    ApiError, OwnerQuery, body_length, existing, now_ns, parent_ops, pieces, upload_ops, version_of,
+    ApiError, OwnerQuery, body_length, existing, now_ns, optional, parent_ops, pieces, upload_ops,
+    version_of,
 };
 use super::budget::{Growing, Pace, SMALL_BYTES};
 use super::conn::{Admission, cut_stuck};
@@ -13,6 +14,7 @@ use super::{Server, is_disk_id, random_id};
 use crate::proto::{Attr, DISK_LISTING, Ino, Kind, Op, ROOT_INO, kid, unix_now, unix_now_ms};
 use anyhow::{Context, bail};
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -138,6 +140,7 @@ struct Found {
 
 /// The body of a key create. A read-only key only reads; `ttl_secs` bounds its life.
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct KeyRequest {
     read_only: Option<bool>,
     ttl_secs: Option<u64>,
@@ -1304,9 +1307,9 @@ pub(super) async fn bind(
 pub(super) async fn create_key(
     State(server): State<Arc<Server>>,
     Path(id): Path<String>,
-    body: Option<Json<KeyRequest>>,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let request = body.map(|Json(request)| request).unwrap_or_default();
+    let request: KeyRequest = optional(&body)?;
     if request
         .ttl_secs
         .is_some_and(|ttl| ttl == 0 || ttl > MAX_TTL_SECS)
