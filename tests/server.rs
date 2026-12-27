@@ -4910,9 +4910,18 @@ fn oidc_key(kid: &str) -> (ring::signature::EcdsaKeyPair, serde_json::Value) {
 
 /// An ES256 ID token with `claims`, signed by `key`.
 fn id_token(key: &ring::signature::EcdsaKeyPair, kid: &str, claims: serde_json::Value) -> String {
+    let header = json!({ "alg": "ES256", "kid": kid, "typ": "JWT" });
+
+    id_token_with(key, header, claims)
+}
+
+fn id_token_with(
+    key: &ring::signature::EcdsaKeyPair,
+    header: serde_json::Value,
+    claims: serde_json::Value,
+) -> String {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let header = json!({ "alg": "ES256", "kid": kid, "typ": "JWT" });
     let signed = format!(
         "{}.{}",
         b64.encode(header.to_string()),
@@ -4927,8 +4936,8 @@ fn id_token(key: &ring::signature::EcdsaKeyPair, kid: &str, claims: serde_json::
 
 /// A disk trusts OIDC principals: an ID token of a trusted subject mounts it without a mount
 /// token, writable or read-only as its principal says, and opens no other disk. A token for
-/// another audience, issuer or subject, an expired one, one another key signed, a changed one
-/// and one with `alg: none` are refused. The trust survives a restart, and a revocation by
+/// another audience, issuer or subject, an expired one, one another key signed, a changed one,
+/// one with `alg: none` and one with a `crit` are refused. The trust survives a restart, and a revocation by
 /// issue time reaches identity mounts too.
 #[test]
 fn oidc_token_mounts_bound_disk_only() {
@@ -5002,6 +5011,10 @@ fn oidc_token_mounts_bound_disk_only() {
         "{none}.{}.",
         b64.encode(claims("writer").to_string())
     ));
+    for crit in [json!(["path"]), json!([]), json!(null)] {
+        let header = json!({ "alg": "ES256", "kid": "k1", "crit": crit, "path": "/a" });
+        refused.push(id_token_with(&key, header, claims("writer")));
+    }
     for jwt in &refused {
         assert_eq!(hello(&server, "a", jwt), Err(libc::EACCES), "{jwt}");
     }

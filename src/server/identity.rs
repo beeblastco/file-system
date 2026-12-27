@@ -7,7 +7,7 @@
 
 use super::table::Refusal;
 use crate::identity::{AWS_LIFE_SECS, CALLER_IDENTITY, DISK_HEADER, SignedRequest};
-use crate::proto::{Audience, Claims, MAX_IAT_AHEAD_SECS};
+use crate::proto::{Audience, Claims, MAX_IAT_AHEAD_SECS, has_crit};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -170,6 +170,7 @@ pub fn admit_oidc(
     };
     let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).ok();
     let header: JwtHeader = decode(header)
+        .filter(|bytes| !has_crit(bytes))
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(refused)?;
     let claims: JwtClaims = decode(payload)

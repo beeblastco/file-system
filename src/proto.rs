@@ -657,6 +657,13 @@ pub fn read_claims(token: &str) -> anyhow::Result<Claims> {
     Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?)
 }
 
+/// True when `part`, the JSON of a token, has `crit` (RFC 7515, 4.1.11): names in it that a server has to
+/// know or refuse the token. This one knows none, so it refuses every token with a `crit`.
+pub fn has_crit(part: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(part)
+        .is_ok_and(|fields| fields.contains_key("crit"))
+}
+
 /// A token's key id, claims part and signature part, and the body the signature covers.
 fn token_parts(token: &str) -> anyhow::Result<(&str, &str, &str)> {
     let rest = token.strip_prefix("v2.").context("unknown token version")?;
@@ -804,7 +811,8 @@ pub fn unix_now_ms() -> u64 {
 pub const MAX_IAT_AHEAD_SECS: u64 = 60;
 
 /// The claims of a token signed with one of `secrets` (the current and the previous one),
-/// picked by its key id, not expired and not issued in the future.
+/// picked by its key id, not expired, not issued in the future and without a `crit`, which stands
+/// among the claims as these tokens have no header.
 pub fn verify_token(secrets: &[&[u8]], token: &str) -> anyhow::Result<Claims> {
     let (kid_part, claims_part, signature) = token_parts(token)?;
     let secret = secrets
@@ -820,6 +828,9 @@ pub fn verify_token(secrets: &[&[u8]], token: &str) -> anyhow::Result<Claims> {
     )
     .ok()
     .context("bad token signature")?;
+    if has_crit(&URL_SAFE_NO_PAD.decode(claims_part)?) {
+        bail!("token with a crit that this server does not know");
+    }
     let claims = read_claims(token)?;
     if claims.exp < unix_now() {
         bail!("token expired");
@@ -914,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn tokens_without_a_known_audience_or_iat_ms_do_not_parse() {
+    fn a_token_without_a_known_audience_or_iat_ms_or_with_a_crit_is_refused() {
         let sign = |json: &str| {
             let body = format!("v2.{}.{}", kid(b"secret"), URL_SAFE_NO_PAD.encode(json));
             let mut mac = Hmac::<Sha256>::new_from_slice(b"secret").unwrap();
@@ -926,9 +937,12 @@ mod tests {
             )
         };
         let exp = unix_now() + 60;
-        let files = sign(&format!(
-            r#"{{"aud":"files","disk":"d1","exp":{exp},"iat":1,"iat_ms":1000,"write":true}}"#
-        ));
+        let files_with = |more: &str| {
+            format!(
+                r#"{{"aud":"files","disk":"d1","exp":{exp},"iat_ms":1000,"write":true,{more}}}"#
+            )
+        };
+        let files = sign(&files_with(r#""iat":1"#));
         assert_eq!(
             verify_token(&[b"secret"], &files).unwrap().aud,
             Audience::Files
@@ -937,6 +951,9 @@ mod tests {
             format!(r#"{{"disk":"d1","exp":{exp},"iat_ms":1000,"write":true}}"#),
             format!(r#"{{"aud":"other","disk":"d1","exp":{exp},"iat_ms":1000,"write":true}}"#),
             format!(r#"{{"aud":"mount","disk":"d1","exp":{exp},"iat":1,"write":true}}"#),
+            files_with(r#""crit":["path"],"path":"/a""#),
+            files_with(r#""crit":[]"#),
+            files_with(r#""crit":null"#),
         ] {
             assert!(verify_token(&[b"secret"], &sign(&json)).is_err(), "{json}");
         }
