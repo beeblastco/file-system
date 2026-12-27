@@ -1479,15 +1479,18 @@ async fn get_disk(State(server): App, Path(id): Path<String>) -> Api<Json<disk::
     Ok(Json(existing(&server, &id).await?.status()))
 }
 
-/// Every disk id that starts with `prefix`, sorted, the labels of those that have one, and the
-/// disks in the trash with when each was deleted (they are not in `disks`), and `purging` for one whose
-/// purge began, which does not come back. With `usage=1` also
-/// what each of them holds, the ones in the trash included, without opening a disk: one that
-/// was never measured is not in `usage`.
+/// Every disk id that starts with `prefix`, sorted, the labels of those that have one, and the disks in the
+/// trash with when each was deleted (they are not in `disks`), and `purging` for one whose purge began, which
+/// does not come back. `now` is the server's time before it looked, in Unix milliseconds, for `made_before`.
+/// With `usage=1` also what each of them holds, the ones in the trash included, without opening a disk: one
+/// that was never measured is not in `usage`.
 async fn list_disks(
     State(server): App,
     Query(query): Query<DisksQuery>,
 ) -> Json<serde_json::Value> {
+    let now = unix_now_ms();
+    // No disk made once this looked has `now` as its time.
+    born().await;
     let prefix = query.prefix.as_deref().unwrap_or_default();
     let mut trash = server.trash();
     trash.retain(|id, _| id.starts_with(prefix));
@@ -1509,7 +1512,7 @@ async fn list_disks(
             Some((id, entry))
         })
         .collect();
-    let mut answer = json!({ "disks": disks, "labels": labels, "trash": trash });
+    let mut answer = json!({ "disks": disks, "labels": labels, "now": now, "trash": trash });
     if query.usage == Some(1) {
         answer["usage"] = json!(server.usages(prefix));
     }

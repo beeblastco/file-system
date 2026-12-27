@@ -508,6 +508,27 @@ fn a_delete_leaves_a_disk_made_since_alone() {
     assert_eq!(delete(&server, &after).0, 404);
 }
 
+/// Whoever deletes what a list shows takes the time from the list: it reaches a disk made right before, and
+/// none that is made after, however close.
+#[test]
+fn the_time_of_a_list_reaches_what_it_lists_and_nothing_since() {
+    let server = Harness::start(&[]);
+    for _ in 0..20 {
+        assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+        let listed = server.json("GET", "/v1/disks", None).1;
+        assert_eq!(listed["disks"], json!(["d"]));
+        let now = listed["now"].as_u64().unwrap();
+        assert!(now.abs_diff(unix_now_ms()) < 10_000, "{listed}");
+        let query = format!("purge=1&made_before={}", now + 1);
+        assert_eq!(delete(&server, &query).0, 204);
+
+        assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+        let refused = delete(&server, &query);
+        assert_eq!((refused.0, &refused.1["code"]), (409, &json!("changed")));
+        assert_eq!(delete(&server, "purge=1").0, 204);
+    }
+}
+
 /// A user deleted the workspace after the one who closes it looked: the disk in the trash can come back, so
 /// a purge with terms leaves it there as it is, its fence too. One without terms takes it, as ever.
 #[test]

@@ -7,7 +7,8 @@ them too, from another server as well: a disk in the trash may come back, so no 
 
 The purges here all have terms. One without takes whatever is there, which `Fence.lean` is about.
 
-A delete may name the time its caller looked instead (`made_before`, `is_older` in `src/server/admin.rs`). The
+A delete may name the time its caller looked instead (`made_before`, `is_older` in `src/server/admin.rs`).
+That is the server's own time, which its list of disks answers (`now`), so there is one clock here. The
 fence of a disk goes with it, so a delete that arrives after a purge meets the next disk with no fence that
 would refuse it. The time does: that disk was made since.
 -/
