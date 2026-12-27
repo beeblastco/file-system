@@ -440,7 +440,7 @@ impl<'a> Bay<'a> {
                 );
                 std::thread::sleep(Duration::from_secs(86_400));
             }
-            let leases = ask(self.server, "/leases", "/").unwrap_or_default();
+            let leases = ask(self.server, "/leases", "").unwrap_or_default();
             let leases = String::from_utf8_lossy(&leases).into_owned();
             panic!("{what} hangs, {leases}\n{}", self.story())
         });
@@ -1587,14 +1587,18 @@ impl Drop for Bay<'_> {
     }
 }
 
+/// The answer of a GET on the disk, about the file at `path` when there is one.
 fn ask(server: &Server, what: &str, path: &str) -> Option<Vec<u8>> {
     let url = format!("http://{}/v1/disks/main{what}", server.admin);
-    let request = ureq::get(&url).timeout(HANGS).set(
+    let mut request = ureq::get(&url).timeout(HANGS).set(
         "Authorization",
         &format!("Bearer {}", support::ADMIN_SECRET),
     );
+    if !path.is_empty() {
+        request = request.query("path", path);
+    }
     let mut body = Vec::new();
-    let answer = match request.query("path", path).call() {
+    let answer = match request.call() {
         Ok(answer) => answer,
         Err(ureq::Error::Status(404, _)) => return None,
         Err(ureq::Error::Status(code, answer)) => {
@@ -1681,7 +1685,7 @@ fn limit(server: &Server, limits: Value) {
 
 /// Some limit near what the disk holds now, or none.
 fn tighten(server: &Server, random: &mut Random) -> Value {
-    let status: Value = serde_json::from_slice(&ask(server, "", "/").unwrap()).unwrap();
+    let status: Value = serde_json::from_slice(&ask(server, "", "").unwrap()).unwrap();
     let (bytes, inodes) = (status["bytes"].as_u64(), status["inodes"].as_u64());
     let room = *random.pick(&[0, 10, 3_000, 60_000, 250_000, 1_000_000]);
     let limits = match random.below(5) {
@@ -1759,7 +1763,7 @@ impl Visitor {
 fn uploaded(server: &Server) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        let status: Value = serde_json::from_slice(&ask(server, "", "/").unwrap()).unwrap();
+        let status: Value = serde_json::from_slice(&ask(server, "", "").unwrap()).unwrap();
         if status["in_store"] == true {
             return true;
         }

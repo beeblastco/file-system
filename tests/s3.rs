@@ -938,7 +938,7 @@ fn the_port_has_the_caps_of_the_mount_port() {
 fn reserved_keys_are_not_read() {
     let s3 = S3::start();
     s3.disk("kept");
-    let key = s3.key("kept", json!({ "write": true }));
+    let key = s3.key("kept", json!({}));
     let started = s3.call(&key, "POST", "/kept/big", &[("uploads", "")], &[], b"");
     assert_eq!(started.status, 200, "{}", started.text());
     let id = started.text();

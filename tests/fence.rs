@@ -474,7 +474,8 @@ fn a_purge_of_what_was_seen_leaves_the_trash_alone() {
         );
         assert!(reads(&server, "a"));
         assert_eq!(write(&server, "b"), 200);
-        assert!(server.connect(&server.token("d", true), "writer").is_ok());
+        let writer = server.connect(&server.token("d", true), "writer");
+        writer.unwrap().bye();
 
         assert_eq!(delete(&server, "fence=3").0, 204);
         let listed = server.json("GET", "/v1/disks", None).1;
