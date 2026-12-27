@@ -10,6 +10,8 @@ permissions:
   contents: read
 
 env:
+  # The commit that `file-system --version` names.
+  FILE_SYSTEM_COMMIT: ${{ github.sha }}
   NFPM_VERSION: 2.49.2
 
 jobs:

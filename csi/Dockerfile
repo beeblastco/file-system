@@ -4,6 +4,7 @@ FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e12534
 WORKDIR /src
 COPY . .
 ARG CARGO_BUILD_JOBS
+ARG FILE_SYSTEM_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p file-system -p file-system-csi \

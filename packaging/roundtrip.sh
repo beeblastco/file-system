@@ -1,7 +1,8 @@
 #!/bin/sh
 # Runs in a test container once file-system is installed: checks the installed version, then writes
 # a file through a mount of a local `file-system serve` and reads it back through the admin API.
-# Usage: roundtrip.sh <version> <listen port> <admin port>. Needs curl and /dev/fuse.
+# Usage: roundtrip.sh <version> <listen port> <admin port>. Needs curl and /dev/fuse. With
+# FILE_SYSTEM_COMMIT set the binary has to name that commit.
 set -eu
 
 VERSION=$1
@@ -11,7 +12,7 @@ export FILE_SYSTEM_TOKEN_SECRET=package-test-token-secret-32-bytes-long
 export FILE_SYSTEM_ADMIN_SECRET=package-test-admin-secret-32-bytes-long
 
 if [ -f /usr/local/bin/file-system ]; then
-	installed=$(file-system --version | sed 's/^file-system //')
+	installed=$(file-system --version | sed 's/^file-system //; s/ .*//')
 elif command -v dpkg-query >/dev/null; then
 	installed=$(dpkg-query -W -f '${Version}' file-system)
 elif command -v rpm >/dev/null; then
@@ -27,7 +28,7 @@ case "$installed" in
 	;;
 esac
 if file-system --version >/dev/null 2>&1; then
-	file-system --version | grep -qF "$VERSION"
+	file-system --version | grep -qF "file-system $VERSION (${FILE_SYSTEM_COMMIT:+$(printf %.9s "$FILE_SYSTEM_COMMIT"))}"
 fi
 
 work=$(mktemp -d)

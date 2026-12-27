@@ -81,7 +81,7 @@ check() {
 	image=$2
 	install=$3
 	PORT=$((PORT + 2))
-	if docker run --rm --privileged --network host -v "$DIST:/dist:ro" -v "$HERE:/packaging:ro" \
+	if docker run --rm --privileged --network host -e FILE_SYSTEM_COMMIT -v "$DIST:/dist:ro" -v "$HERE:/packaging:ro" \
 		"$image" sh -c "$install >/dev/null && sh /packaging/roundtrip.sh $VERSION $PORT $((PORT + 1))" \
 		>"$DIST/test-$name.log" 2>&1; then
 		echo "pass $name on $image: $(tail -1 "$DIST/test-$name.log")"

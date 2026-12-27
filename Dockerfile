@@ -1,6 +1,8 @@
 FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 WORKDIR /src
 COPY . .
+# What `file-system --version` names, "unknown" without it.
+ARG FILE_SYSTEM_COMMIT
 RUN cargo build --release --locked && mkdir /data
 
 # TLS and secrets come from flags and env: FILE_SYSTEM_TOKEN_SECRET, FILE_SYSTEM_TOKEN_SECRET_PREVIOUS and

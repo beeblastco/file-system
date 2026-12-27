@@ -21,7 +21,7 @@ fn main() -> ExitCode {
         Some("token") => file_system::proto::token_main(&args[1..]),
         Some("revoke-self") => file_system::client::revoke_self_main(&args[1..]),
         Some("--version" | "version") => {
-            println!("file-system {}", env!("CARGO_PKG_VERSION"));
+            println!("file-system {}", file_system::proto::build());
             Ok(())
         }
         Some(

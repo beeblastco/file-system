@@ -976,9 +976,10 @@ async fn run(
     }
     let s3 = s3::bind(config.s3_listen.as_deref(), tls.is_some(), config.insecure).await?;
     println!(
-        "file-system: serving mounts on {} and the admin API on {}",
+        "file-system: serving mounts on {} and the admin API on {}, version {}",
         mounts.local_addr()?,
-        admin.local_addr()?
+        admin.local_addr()?,
+        crate::proto::build()
     );
 
     tokio::select! {

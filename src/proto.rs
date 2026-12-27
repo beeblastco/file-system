@@ -575,6 +575,17 @@ impl Greeting<'_> {
 
 /// This build's version, for `Greeting`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The commit this build is of, as whoever built it said in `FILE_SYSTEM_COMMIT`.
+const COMMIT: Option<&str> = option_env!("FILE_SYSTEM_COMMIT");
+
+/// This build for people: its version and the start of its commit. Builds from source before a release
+/// have the version of that release, so only the commit tells them apart.
+pub fn build() -> String {
+    let commit = COMMIT.filter(|commit| !commit.is_empty());
+    let commit = commit.map_or("unknown", |commit| commit.get(..9).unwrap_or(commit));
+
+    format!("{VERSION} ({commit})")
+}
 
 /// The answer to a `Hello` with a good token for a disk that is in the trash.
 pub const DISK_TRASHED: i32 = libc::ENOMEDIUM;

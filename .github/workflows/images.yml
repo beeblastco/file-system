@@ -46,6 +46,7 @@ jobs:
           context: .
           file: ${{ matrix.image.dockerfile }}
           platforms: ${{ matrix.platform.name }}
+          build-args: FILE_SYSTEM_COMMIT=${{ github.sha }}
           provenance: ${{ env.PUSH == 'true' && 'mode=max' || 'false' }}
           sbom: ${{ env.PUSH == 'true' }}
           outputs: ${{ env.PUSH == 'true' && format('type=image,name=ghcr.io/beeblastco/{0},push-by-digest=true,name-canonical=true,push=true', matrix.image.name) || 'type=cacheonly' }}

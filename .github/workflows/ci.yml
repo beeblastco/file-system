@@ -9,6 +9,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The commit that `file-system --version` names.
+  FILE_SYSTEM_COMMIT: ${{ github.sha }}
 
 jobs:
   fmt:

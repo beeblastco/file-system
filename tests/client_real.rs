@@ -776,9 +776,11 @@ fn a_token_of_another_session_is_not_used() {
     assert!(!printed.contains(&theirs), "a token was logged");
 }
 
+/// The version comes first, for whoever reads it, then the commit that the build was told.
 #[test]
 fn version_prints_crate_version() {
-    let expected = format!("file-system {}\n", env!("CARGO_PKG_VERSION"));
+    let commit = option_env!("FILE_SYSTEM_COMMIT").map_or("unknown", |commit| &commit[..9]);
+    let expected = format!("file-system {} ({commit})\n", env!("CARGO_PKG_VERSION"));
     for flag in ["--version", "version"] {
         assert_eq!(file_system(&[flag], ""), (true, expected.clone()));
     }
