@@ -763,7 +763,7 @@ async fn admit(
     let disk = params.iter().find(|(name, _)| *name == "id");
     let disk = disk.map_or("", |(_, id)| id);
     let known = (length != usize::MAX).then_some(length.min(MAX_COMMIT_BYTES));
-    let waits = request.headers().contains_key(EXPECT);
+    let sends = sends_unasked(request.headers());
     let (parts, body) = request.into_parts();
     let mut body = body.into_data_stream();
     let mut pace = Pace::new(server.limits.idle);
@@ -796,7 +796,7 @@ async fn admit(
         Ok(data) => next.run(Request::from_parts(parts, data.into())).await,
         Err(refusal) => {
             drop(room);
-            if refusal.status == StatusCode::SERVICE_UNAVAILABLE && !(waits && known.is_some()) {
+            if refusal.status == StatusCode::SERVICE_UNAVAILABLE && sends {
                 drain(&mut body, &mut pace).await;
             }
 
@@ -805,9 +805,15 @@ async fn admit(
     }
 }
 
+/// Whether the client of a request with `headers` may be in the middle of its body when it is refused: all
+/// but one that says how long it is and waits to be asked for it.
+pub(super) fn sends_unasked(headers: &HeaderMap) -> bool {
+    !headers.contains_key(EXPECT) || body_length(headers) == usize::MAX
+}
+
 /// Reads and drops the rest of a body that found no room: a client in the middle of sending it
 /// would see its connection break and not the answer.
-async fn drain(body: &mut BodyDataStream, pace: &mut Pace) {
+pub(super) async fn drain(body: &mut BodyDataStream, pace: &mut Pace) {
     let mut read = 0;
     while read <= MAX_COMMIT_BYTES
         && let Ok(Some(bytes)) = next_bytes(body, pace).await

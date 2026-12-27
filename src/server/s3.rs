@@ -3,18 +3,18 @@
 //! so mounts see them at once and quotas, exclude prefixes and read-only keys apply.
 
 use super::admin::{
-    ApiError, OwnerQuery, body_length, existing, now_ns, optional, parent_ops, pieces, upload_ops,
-    version_of,
+    ApiError, OwnerQuery, body_length, drain, existing, now_ns, optional, parent_ops, pieces,
+    sends_unasked, upload_ops, version_of,
 };
 use super::budget::{Growing, Pace, SMALL_BYTES};
 use super::conn::{Admission, cut_stuck};
 use super::disk::{Change, Disk, FileView, KEY_SESSION_PREFIX, Revocation};
 use super::table::{LogOp, Refusal, Table, check_name};
-use super::{Server, is_disk_id, random_id};
+use super::{Server, is_disk_id, lock, random_id};
 use crate::proto::{Attr, DISK_LISTING, Ino, Kind, Op, ROOT_INO, kid, unix_now, unix_now_ms};
 use anyhow::{Context, bail};
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Path, State};
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -22,8 +22,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
+use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
-use hyper::service::{Service, service_fn};
+use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use s3s::access::{S3Access, S3AccessContext};
@@ -37,14 +38,19 @@ use s3s::crypto::{
 use s3s::dto::{self, ETag, ETagCondition, StreamingBlob, Timestamp};
 use s3s::host::{S3Host, VirtualHost};
 use s3s::path::S3Path;
-use s3s::service::S3ServiceBuilder;
+use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::validation::NameValidation;
-use s3s::{S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, TrailingHeaders, s3_error};
+use s3s::{
+    HttpError, HttpResponse, S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
+    TrailingHeaders, s3_error,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{self, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sync_wrapper::SyncStream;
 use tokio::net::TcpListener;
@@ -279,6 +285,30 @@ impl S3Host for Domain {
             Some(bucket) => VirtualHost::new(host).with_bucket(bucket),
             None => VirtualHost::new(host),
         })
+    }
+}
+
+/// The body of a request, of which the rest can still be read once the S3 layer has dropped it.
+#[derive(Clone)]
+struct SharedBody(Arc<Mutex<Incoming>>);
+
+impl HttpBody for SharedBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Pin::new(&mut *lock(&self.0)).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        lock(&self.0).is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        lock(&self.0).size_hint()
     }
 }
 
@@ -1393,12 +1423,12 @@ pub(super) async fn serve(
             continue;
         };
         cut_stuck(&stream, &server.limits);
-        let (service, tls) = (service.clone(), tls.clone());
+        let (server, service, tls) = (server.clone(), service.clone(), tls.clone());
         let admission = Mutex::new(admission);
-        let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+        let service = service_fn(move |request: hyper::Request<Incoming>| {
             let mut admission = admission.lock().unwrap_or_else(PoisonError::into_inner);
             admission.greeted();
-            Service::call(&service, request)
+            answer(service.clone(), server.limits.idle, request)
         });
         tokio::spawn(async move {
             let mut http = http1::Builder::new();
@@ -1417,6 +1447,29 @@ pub(super) async fn serve(
             };
         });
     }
+}
+
+/// Answers one request. One that found no room gets its answer after the rest of its body, as over the file
+/// API, see `drain`.
+async fn answer(
+    service: S3Service,
+    idle: Duration,
+    request: hyper::Request<Incoming>,
+) -> Result<HttpResponse, HttpError> {
+    let sends = sends_unasked(request.headers());
+    let (parts, body) = request.into_parts();
+    let body = SharedBody(Arc::new(Mutex::new(body)));
+    let request = hyper::Request::from_parts(parts, s3s::Body::http_body(body.clone()));
+    let answer = service.call(request).await?;
+    if answer.status() == StatusCode::SERVICE_UNAVAILABLE && sends {
+        drain(
+            &mut Body::new(body).into_data_stream(),
+            &mut Pace::new(idle),
+        )
+        .await;
+    }
+
+    Ok(answer)
 }
 
 /// Whether a request signed with `key` may go on: `bucket` is the disk it names (None for the

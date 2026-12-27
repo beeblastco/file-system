@@ -961,8 +961,8 @@ fn reserved_keys_are_not_read() {
 }
 
 /// A body the server holds takes room in `--max-receive-bytes`, an XML one too. Without room the
-/// request is told to slow down, also when its whole body is on the way; a form upload, which the
-/// S3 layer would hold whole, is not taken.
+/// request is told to slow down, also when its whole body is on the way, more of it than a connection
+/// holds, but not when it sends for ever; a form upload, which the S3 layer would hold whole, is not taken.
 #[test]
 fn bodies_wait_for_room_and_are_told_to_slow_down() {
     use std::io::Write;
@@ -989,13 +989,27 @@ fn bodies_wait_for_room_and_are_told_to_slow_down() {
     std::thread::sleep(Duration::from_millis(300));
     let small = s3.call(&full, "PUT", "/full/small", &[], &[], &[1u8; 4096]);
     assert_eq!(small.status, 200, "{}", small.text());
-    let put = s3.call(&full, "PUT", "/full/f", &[], &[], &vec![1u8; 8 << 20]);
+    let large = vec![1u8; 48 << 20];
+    let put = s3.call(&full, "PUT", "/full/f", &[], &[], &large);
     assert_eq!(put.status, 503, "{}", put.text());
     assert_eq!(put.header("retry-after"), Some("1"));
     assert!(put.text().contains("SlowDown"), "{}", put.text());
     let trailer = ("x-amz-checksum-md5", "x-amz-checksum-md5", "");
-    let streamed = s3.stream(&full, "/full/f", &[], &vec![1u8; 8 << 20], trailer);
+    let streamed = s3.stream(&full, "/full/f", &[], &large, trailer);
     assert_eq!(streamed.status, 503, "{}", streamed.text());
+    let url = s3.presign(&full, "PUT", "/full/f", 600);
+    let path = url.strip_prefix(&format!("http://{}", s3.address)).unwrap();
+    let mut endless = std::net::TcpStream::connect(&s3.address).unwrap();
+    let head = format!(
+        "PUT {path} HTTP/1.1\r\nhost: {}\r\ncontent-length: {}\r\n\r\n",
+        s3.address,
+        4u64 << 30
+    );
+    endless.write_all(head.as_bytes()).unwrap();
+    let taken = (0..4096)
+        .take_while(|_| endless.write_all(&large[..1 << 20]).is_ok())
+        .count();
+    assert!((64..192).contains(&taken), "{taken} MiB");
     let xml = format!(
         "<Delete>{}</Delete>",
         "<Object><Key>small</Key></Object>".repeat(70_000)
