@@ -370,6 +370,13 @@ fn terms(server: &Harness, seq: Option<u64>) -> String {
     format!("purge=1&if_seq={seq}&if_identity={identity}")
 }
 
+/// The millisecond that the disk was made in, as long as nothing revoked its tokens.
+fn made_at(server: &Harness) -> u64 {
+    let status = server.json("GET", "/v1/disks/d", None).1;
+
+    status["tokens_from"].as_u64().unwrap() - 1
+}
+
 /// What a purge gets that names another `head_seq` than the disk's: nothing changed, and the one there is.
 fn changed(answer: &(u16, Value), head_seq: u64) -> bool {
     answer.0 == 409 && answer.1["code"] == "changed" && answer.1["head_seq"] == head_seq
@@ -448,6 +455,57 @@ fn terms_that_no_disk_fits_purge_no_live_disk() {
         assert_eq!(delete(&server, "purge=1").0, 204);
     }
     assert_eq!(delete(&server, NO_DISK).0, 404, "there is none");
+}
+
+/// A delete is under way while its workspace is restored and purged, which takes the fence away with the disk,
+/// and made again: the disk there is now is not the one it is about. It keeps its tokens, its files and its
+/// fence, in the trash too, also when it was made in the very millisecond that the caller looked.
+#[test]
+fn a_delete_leaves_a_disk_made_since_alone() {
+    let mut server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    let looked = made_at(&server) + 1;
+    let late = format!("fence=1&made_before={looked}");
+    assert_eq!(delete(&server, &late).0, 204);
+    assert_eq!(delete(&server, &late).0, 204, "sent again");
+    assert_eq!(undelete(&server, "fence=2").0, 204);
+    let fenced = delete(&server, &format!("fence=1&made_before={}", looked - 1));
+    assert_eq!((fenced.0, &fenced.1["code"]), (409, &json!("fenced")));
+    assert_eq!(delete(&server, "fence=3&purge=1").0, 204);
+
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    assert_eq!(write(&server, "a"), 200);
+    let made = made_at(&server);
+    assert!(made >= looked);
+    let writer = token(made + 1);
+    let same = format!("purge=1&made_before={made}");
+    let seen = format!("{}&made_before={made}", terms(&server, None));
+    let refused = [&late, &format!("{late}&purge=1"), &same, &seen];
+    let left_alone = |server: &Harness| {
+        for query in refused {
+            let answer = delete(server, query);
+            assert_eq!(
+                (answer.0, &answer.1["code"]),
+                (409, &json!("changed")),
+                "{query}: {}",
+                answer.1
+            );
+        }
+    };
+    left_alone(&server);
+    server.restart();
+    left_alone(&server);
+    assert!(reads(&server, "a") && opens(&server, &writer));
+
+    assert_eq!(delete(&server, "fence=0").0, 204, "the fence is as it was");
+    left_alone(&server);
+    assert_eq!(undelete(&server, "fence=0").0, 204);
+    assert!(reads(&server, "a"));
+    let seconds = delete(&server, &format!("made_before={}", unix_now()));
+    assert_eq!(seconds.0, 400, "{}", seconds.1);
+    let after = format!("purge=1&made_before={}", made + 1);
+    assert_eq!(delete(&server, &after).0, 204);
+    assert_eq!(delete(&server, &after).0, 404);
 }
 
 /// A user deleted the workspace after the one who closes it looked: the disk in the trash can come back, so
@@ -582,6 +640,7 @@ fn a_purge_that_began_is_finished_by_the_next_one() {
         None,
         Some("purge=1&if_seq=99999&if_identity=x"),
         Some(NO_DISK),
+        Some("purge=1&made_before=1000000000000"),
         Some("purge=1"),
     ] {
         let mut server = Harness::start(&["--trash-days", "30"]);

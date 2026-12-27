@@ -1429,4 +1429,12 @@ theorem with_one_look_at_the_trash_a_restore_finds_no_disk :
     (Purge.run { oneLook := true } {} between).disk = none ∧ (Purge.run Purge.Real {} between).lost = [] :=
   Purge.the_trash_must_be_asked_for_twice
 
+/-- The fence goes with the disk: a late delete that is not asked when the disk was made trashes a new one. -/
+theorem without_the_birth_a_late_delete_takes_a_new_disk :
+    let since : List Purge.Input :=
+      [.make, .tick, .late 1, .restore, .check ⟨0, 0⟩, .record, .finish, .make, .write, .late 1]
+    (Purge.run { noBirth := true } {} since).disk.map (·.trashed) = some true ∧
+    (Purge.run Purge.Real {} since).disk.map (·.trashed) = some false :=
+  Purge.a_late_delete_must_ask_when_the_disk_was_made
+
 end FileSystem.Controls

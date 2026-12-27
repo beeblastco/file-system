@@ -1013,6 +1013,15 @@ theorem a_restore_gets_every_disk_of_a_workspace_back (disks : Nat → Purge.Sta
       after.trashed = false ∧ after.purging = false :=
   Purge.a_restore_gets_every_disk_back disks inputs deleted back n
 
+/-- A delete that says when its caller looked changes nothing, however late it arrives and whatever came in
+between, when the disk of the id was not there at the look. -/
+theorem a_late_delete_leaves_a_disk_made_since_alone (s : Purge.State) (inputs : List Purge.Input)
+    (d : Purge.Disk) (there : (Purge.run Purge.Real s inputs).disk = some d)
+    (new : s.next ≤ d.identity) (old : ∀ e, s.disk = some e → e.identity < s.next) :
+    Purge.older Purge.Real d s.now = false ∧
+      Purge.step Purge.Real (Purge.run Purge.Real s inputs) (.late s.now) = Purge.run Purge.Real s inputs :=
+  Purge.a_late_delete_leaves_a_new_disk_alone s inputs d there new old
+
 /-! ## A mount on a full disk (`Full.lean`) -/
 
 /-- Whatever a mount holds and however full the disk is: the queue ends empty, each change is on the

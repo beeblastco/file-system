@@ -203,24 +203,27 @@ struct DelegationQuery {
 }
 
 /// Flags of a disk delete: `purge=1` deletes it now instead of moving it to the trash. `fence` orders
-/// the deletes and undeletes of a disk: one lower than the highest accepted changes nothing. `if_seq`
-/// with `if_identity`, and `files`, are for a purge, see `Terms`.
+/// the deletes and undeletes of a disk: one lower than the highest accepted changes nothing. With
+/// `made_before`, in Unix milliseconds, a disk made at that time or later is left alone. `if_seq` with
+/// `if_identity`, and `files`, are for a purge, see `Terms`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeleteQuery {
     fence: Option<u64>,
+    made_before: Option<u64>,
     purge: Option<u8>,
     if_seq: Option<u64>,
     if_identity: Option<String>,
     files: Option<u8>,
 }
 
-/// What a delete, a purge or an undelete asks. One with a `fence` lower than the disk's came late. A purge
-/// with `seen` goes through only while the disk is as it was then and not in the trash, and with `files` the
+/// What a delete, a purge or an undelete asks. One with a `fence` lower than the disk's came late, and one
+/// with `made_before` is not about a disk made since, whose fence starts at 0 again. A purge with `seen` goes through only while the disk is as it was then and not in the trash, and with `files` the
 /// files of a plain disk go from its bucket too.
 #[derive(Clone, Default)]
 pub(super) struct Terms {
     fence: Option<u64>,
+    made_before: Option<u64>,
     seen: Option<disk::Seen>,
     files: bool,
 }
@@ -1093,10 +1096,12 @@ async fn delete_disk(
     Query(query): Query<DeleteQuery>,
 ) -> Api<StatusCode> {
     check_disk_id(&id)?;
+    check_millis(query.made_before)?;
     let turn = server.turn(&id);
     let half = query.if_seq.is_some() != query.if_identity.is_some();
     let terms = Terms {
         fence: query.fence,
+        made_before: query.made_before,
         seen: query
             .if_seq
             .zip(query.if_identity)
@@ -1125,10 +1130,14 @@ async fn delete_disk(
     let _alone = turn.write().await;
     let kept = server.standing(&id).await?;
     fits(&kept, &terms)?;
-    if kept.purging || (kept.deleted_at.is_some() && terms.fence.is_none()) {
+    if kept.purging {
         return Err(missing(&server, &id));
     }
     let disk = there(&server, &id).await?;
+    is_older(&disk, &terms).await?;
+    if kept.deleted_at.is_some() && terms.fence.is_none() {
+        return Err(missing(&server, &id));
+    }
     let now = unix_now_ms();
     if kept.deleted_at.is_none() {
         disk.revoke(Some(now + 1), None).await?;
@@ -1193,7 +1202,7 @@ async fn undelete_disk(
 /// caller holds the disk's turn alone and lets this run to its end.
 pub(super) async fn purge(server: &Server, id: &str, terms: Terms) -> Api<()> {
     let kept = server.standing(id).await?;
-    fits(&kept, &terms)?;
+    is_not_late(&kept, &terms)?;
     let Some(disk) = server.open_disk(id).await? else {
         if !kept.purging {
             return Err(refuse(StatusCode::NOT_FOUND, "no such disk"));
@@ -1203,6 +1212,10 @@ pub(super) async fn purge(server: &Server, id: &str, terms: Terms) -> Api<()> {
 
         return Ok(());
     };
+    if !kept.purging {
+        is_older(&disk, &terms).await?;
+    }
+    fits(&kept, &terms)?;
     let began = match kept.purging {
         true => Ok(kept.files),
         false => begin_purge(server, &disk, terms).await,
@@ -1267,7 +1280,8 @@ async fn begin_purge(server: &Server, disk: &Disk, terms: Terms) -> Api<bool> {
     if disk.plain.is_some() && !files {
         disk.flush().await?;
     }
-    if terms.seen.is_some() {
+    let names_a_disk = terms.seen.is_some() || terms.made_before.is_some();
+    if names_a_disk {
         disk.check_owner().await?;
     }
     let (id, now) = (disk.id.as_str(), unix_now_ms());
@@ -1285,9 +1299,7 @@ async fn begin_purge(server: &Server, disk: &Disk, terms: Terms) -> Api<bool> {
             return Err(error);
         }
     }
-    if terms.seen.is_some()
-        && let Err(lost) = disk.check_owner().await
-    {
+    if names_a_disk && let Err(lost) = disk.check_owner().await {
         // The other server may have answered writes by now, and nothing is gone yet.
         let back = |kept| Standing {
             deleted_at: before.deleted_at,
@@ -2942,7 +2954,7 @@ fn check_millis(time: Option<u64>) -> Api<()> {
     match time.is_some_and(|time| time < FIRST_MILLIS) {
         true => Err(refuse(
             StatusCode::BAD_REQUEST,
-            "before is in Unix milliseconds",
+            "before and made_before are in Unix milliseconds",
         )),
         false => Ok(()),
     }
@@ -2951,16 +2963,7 @@ fn check_millis(time: Option<u64>) -> Api<()> {
 /// Refuses a fence lower than the disk's, and a purge with `seen` of a disk in the trash, which may come
 /// back. One whose purge began does not: that purge is finished, whatever is asked.
 fn fits(kept: &Standing, terms: &Terms) -> Api<()> {
-    if terms.fence.is_some_and(|fence| fence < kept.fence) {
-        return Err(ApiError {
-            status: StatusCode::CONFLICT,
-            body: json!({
-                "error": "a later delete or undelete of this disk was accepted",
-                "code": "fenced",
-                "fence": kept.fence,
-            }),
-        });
-    }
+    is_not_late(kept, terms)?;
     if terms.seen.is_some() && kept.deleted_at.is_some() && !kept.purging {
         return Err(coded(
             StatusCode::CONFLICT,
@@ -2970,6 +2973,39 @@ fn fits(kept: &Standing, terms: &Terms) -> Api<()> {
     }
 
     Ok(())
+}
+
+/// Refuses a fence lower than the disk's.
+fn is_not_late(kept: &Standing, terms: &Terms) -> Api<()> {
+    match terms.fence.is_some_and(|fence| fence < kept.fence) {
+        true => Err(ApiError {
+            status: StatusCode::CONFLICT,
+            body: json!({
+                "error": "a later delete or undelete of this disk was accepted",
+                "code": "fenced",
+                "fence": kept.fence,
+            }),
+        }),
+        false => Ok(()),
+    }
+}
+
+/// Refuses what is about disks made before `made_before` when `disk` was made in that millisecond or
+/// later, or is one that another server took over and may have purged and made again.
+async fn is_older(disk: &Disk, terms: &Terms) -> Api<()> {
+    let Some(before) = terms.made_before else {
+        return Ok(());
+    };
+    // `tokens_from` is the millisecond after the one it was made in.
+    if disk.birth.tokens_from > before {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "changed",
+            "this disk was made at made_before or later",
+        ));
+    }
+
+    Ok(disk.check_owner().await?)
 }
 
 /// The disk `id`, in the trash or not.

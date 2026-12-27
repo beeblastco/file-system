@@ -6,6 +6,10 @@ same id has another identity, and its seqs start at 0 again. Deletes to the tras
 them too, from another server as well: a disk in the trash may come back, so no purge here takes it.
 
 The purges here all have terms. One without takes whatever is there, which `Fence.lean` is about.
+
+A delete may name the time its caller looked instead (`made_before`, `is_older` in `src/server/admin.rs`). The
+fence of a disk goes with it, so a delete that arrives after a purge meets the next disk with no fence that
+would refuse it. The time does: that disk was made since.
 -/
 
 namespace FileSystem.Purge
@@ -24,6 +28,8 @@ structure Write where
 
 structure Disk where
   identity : Nat
+  /-- When it was made. -/
+  made : Nat := 0
   seq : Nat := 0
   /-- What the disk holds. -/
   writes : List Write := []
@@ -36,6 +42,7 @@ structure Disk where
   deriving DecidableEq, Repr
 
 structure State where
+  now : Nat := 0
   /-- The identity the next disk gets. -/
   next : Nat := 0
   disk : Option Disk := none
@@ -56,15 +63,21 @@ structure Broken where
   trashToo : Bool := false
   /-- The store is not asked for the trash again as it is told that the purge began. -/
   oneLook : Bool := false
+  /-- A delete that names a time reaches a disk made since. -/
+  noBirth : Bool := false
   deriving Repr
 
 inductive Input where
+  /-- A millisecond goes by. -/
+  | tick
   | make
   | write
   /-- A commit that is no write: numbers for a mount, a note on an upload. -/
   | note
   /-- A user deletes the workspace: the disk goes to the trash. -/
   | trash
+  /-- A delete whose caller looked at `look` arrives. -/
+  | late (look : Nat)
   /-- The user takes it back. -/
   | restore
   | check (seen : Seen)
@@ -81,6 +94,10 @@ inductive Input where
 /-- Whether the disk is still as `seen`. -/
 def fits (b : Broken) (d : Disk) (seen : Seen) : Bool :=
   (b.noSeq || decide (seen.seq = d.seq)) && (b.noIdentity || decide (seen.identity = d.identity))
+
+/-- Whether a delete or purge whose caller looked at `look` is about this disk. One made in that very
+millisecond may have come after the look. -/
+def older (b : Broken) (d : Disk) (look : Nat) : Bool := b.noBirth || decide (d.made < look)
 
 /-- What the check of a purge answers. -/
 inductive Answer where
@@ -103,7 +120,8 @@ theorem goes_fits (b : Broken) (d : Disk) (seen : Seen) (h : asks b d seen = .go
 
 def step (b : Broken) (s : State) (i : Input) : State :=
   match s.disk, i with
-  | none, .make => { s with next := s.next + 1, disk := some { identity := s.next } }
+  | _, .tick => { s with now := s.now + 1 }
+  | none, .make => { s with next := s.next + 1, disk := some { identity := s.next, made := s.now } }
   | some d, .write =>
     if d.purging ∨ (d.begun ≠ none ∧ b.lateWrites = false) ∨ d.trashed then s
     else
@@ -113,6 +131,8 @@ def step (b : Broken) (s : State) (i : Input) : State :=
   | some d, .note =>
     if d.purging ∨ d.begun ≠ none then s else { s with disk := some { d with seq := d.seq + 1 } }
   | some d, .trash => if d.purging then s else { s with disk := some { d with trashed := true } }
+  | some d, .late look =>
+    if d.purging ∨ older b d look = false then s else { s with disk := some { d with trashed := true } }
   | some d, .restore => if d.purging then s else { s with disk := some { d with trashed := false } }
   | some d, .check seen =>
     if d.purging = false ∧ d.begun = none ∧ asks b d seen = .goes
@@ -162,7 +182,7 @@ theorem step_inv (s : State) (i : Input) (inv : Inv s) : Inv (step Real s i) := 
     · intro e he hp w hw; cases he; rw [writes] at hw; rw [purging] at hp; exact gone d hd hp w hw
   cases hd : s.disk with
   | none =>
-    cases i <;> simp only [step, hd] <;> try exact same
+    cases i <;> simp only [step, hd] <;> try first | exact same | exact ⟨hd ▸ holds, hd ▸ begun, lost, hd ▸ kept, hd ▸ gone⟩
     refine ⟨?_, ?_, lost, ?_, ?_⟩
     · intro d hd' w hw; cases hd'; cases hw
     · intro d hd' seen hs; cases hd'; cases hs
@@ -173,6 +193,7 @@ theorem step_inv (s : State) (i : Input) (inv : Inv s) : Inv (step Real s i) := 
     · intro d hd' _ w hw; cases hd'; cases hw
   | some d =>
     cases i with
+    | tick => simp only [step]; exact ⟨holds, begun, lost, kept, gone⟩
     | make => simp only [step, hd]; exact same
     | write =>
       simp only [step, hd]
@@ -212,6 +233,11 @@ theorem step_inv (s : State) (i : Input) (inv : Inv s) : Inv (step Real s i) := 
           · rw [hd] at he; cases he; exact .inr ⟨_, rfl, hw⟩
         · intro e he hp; cases he; simp [free.1] at hp
     | trash =>
+      simp only [step, hd]
+      split
+      · exact same
+      · exact still d { d with trashed := true } hd rfl rfl rfl rfl (begun d hd)
+    | late look =>
       simp only [step, hd]
       split
       · exact same
@@ -309,6 +335,12 @@ theorem step_waits (identity : Nat) (writes : List Write) (s : State) (i : Input
   obtain ⟨d, hd, identity', writes', trashed, purging⟩ := h
   cases i with
   | restore => exact absurd rfl back
+  | tick => simp only [step]; exact same
+  | late look =>
+    simp only [step, hd]
+    split
+    · exact same
+    · exact ⟨_, rfl, identity', writes', rfl, purging⟩
   | make => simp only [step, hd]; exact same
   | write => simp only [step, hd, trashed]; simpa using same
   | note =>
@@ -362,6 +394,53 @@ theorem a_restore_gets_every_disk_back (disks : Nat → State) (inputs : List (N
   refine ⟨before, { d with trashed := false }, hb, ?_, id.trans ib.symm, wd.trans wb.symm, rfl, pd⟩
   simp only [runAll, step, hd, pd]; rfl
 
+/-- The disk is one of those that were there before `next`, or was made at `look` or later. -/
+def Since (next look : Nat) (s : State) : Prop :=
+  look ≤ s.now ∧ next ≤ s.next ∧ ∀ d, s.disk = some d → d.identity < next ∨ look ≤ d.made
+
+theorem step_since (next look : Nat) (s : State) (i : Input) (h : Since next look s) :
+    Since next look (step Real s i) := by
+  obtain ⟨hn, hx, hd⟩ := h
+  have still : ∀ d d' : Disk, s.disk = some d → d'.identity = d.identity → d'.made = d.made →
+      ∀ e : Disk, some d' = some e → e.identity < next ∨ look ≤ e.made := by
+    intro d d' h identity made e he
+    cases he; rw [identity, made]; exact hd d h
+  cases hs : s.disk with
+  | none =>
+    cases i <;> simp only [step, hs]
+    case tick => exact ⟨Nat.le_succ_of_le hn, hx, hs ▸ hd⟩
+    case make => exact ⟨hn, Nat.le_succ_of_le hx, by intro e h; cases h; exact .inr hn⟩
+    all_goals exact ⟨hn, hx, hd⟩
+  | some d =>
+    cases i <;> simp only [step, hs] <;> (try split) <;> (try split)
+    case tick => exact ⟨Nat.le_succ_of_le hn, hx, hs ▸ hd⟩
+    all_goals first
+      | exact ⟨hn, hx, hd⟩
+      | exact ⟨hn, hx, still d _ hs rfl rfl⟩
+      | exact ⟨hn, hx, nofun⟩
+
+theorem run_since (next look : Nat) (inputs : List Input) (s : State) (h : Since next look s) :
+    Since next look (run Real s inputs) := by
+  induction inputs generalizing s with
+  | nil => exact h
+  | cons i rest ih => exact ih _ (step_since next look s i h)
+
+/-- Someone looked, whatever happened then, and now their delete arrives. It changes nothing when the disk of
+the id is one that was not there at the look: `s.next` is the identity of the first of those. A purge with
+the same term is refused by the same check. -/
+theorem a_late_delete_leaves_a_new_disk_alone (s : State) (inputs : List Input) (d : Disk)
+    (there : (run Real s inputs).disk = some d) (new : s.next ≤ d.identity)
+    (old : ∀ e, s.disk = some e → e.identity < s.next) :
+    older Real d s.now = false ∧ step Real (run Real s inputs) (.late s.now) = run Real s inputs := by
+  have since : Since s.next s.now s :=
+    ⟨Nat.le_refl _, Nat.le_refl _, fun e he => .inl (old e he)⟩
+  have made : s.now ≤ d.made := by
+    rcases (run_since _ _ inputs s since).2.2 d there with h | h
+    · omega
+    · exact h
+  have no : older Real d s.now = false := by simp [older, Nat.not_lt.mpr made]
+  exact ⟨no, by simp [step, there, no]⟩
+
 /-- Two closes of one workspace: the first saw the disk, the second purged it, a new one came to the same
 seq. The first purge takes the new disk's write when only the seq is checked. -/
 def story : List Input :=
@@ -385,6 +464,13 @@ theorem check_must_shut_the_door :
 theorem the_trash_must_be_asked_for :
     let late : List Input := [.make, .write, .trash, .check ⟨0, 1⟩, .record, .finish, .restore]
     (run { trashToo := true } {} late).disk = none ∧ (run Real {} late).lost = [] := by decide
+
+/-- A delete is under way, the workspace is restored, purged and made again, and the delete arrives. -/
+theorem a_late_delete_must_ask_when_the_disk_was_made :
+    let since : List Input :=
+      [.make, .tick, .late 1, .restore, .check ⟨0, 0⟩, .record, .finish, .make, .write, .late 1]
+    (run { noBirth := true } {} since).disk.map (·.trashed) = some true ∧
+    (run Real {} since).disk.map (·.trashed) = some false := by decide
 
 /-- The delete comes from another server, between the check of the purge and its record. -/
 theorem the_trash_must_be_asked_for_twice :

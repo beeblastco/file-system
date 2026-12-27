@@ -35,7 +35,7 @@ faults=(revocation-le no-exclude-check no-restore-stamp no-if-version store-only
   old-exclude-check ctime-only-version two-record-restore labels-ignored accessed-stamps
   no-replace-check replaces-anyway no-hold numbers-reused copy-any-version read-any-version verify-without-hash
   delete-left-out complete-early lists-on-top root-is-a-file import-ignores-exclude denied-is-absent
-  offset-too-far no-fence whole-seconds purge-forgotten no-seq no-identity purges-the-trash switch-puts-nothing store-is-local)
+  offset-too-far no-fence whole-seconds purge-forgotten no-seq no-identity purges-the-trash no-birth switch-puts-nothing store-is-local)
 for fault in "${faults[@]}"; do
   if "$bin" --fault "$fault" "${traces[@]}" > "$out" || ! grep -q DISAGREE "$out"; then
     echo "NOT CAUGHT $fault"; failed=1

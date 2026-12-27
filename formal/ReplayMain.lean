@@ -556,7 +556,8 @@ def runFence (op : String) (step answer : Json) : M Unit := do
     save (some { cut := from_ })
     let identity := str (field answer "json") "identity"
     expect "an identity of its own" false (st.identities.contains identity)
-    modify fun s => { s with purged := Purge.step {} s.purged .make, identities := identity :: s.identities }
+    let made := { st.purged with now := from_ - 1 }
+    modify fun s => { s with purged := Purge.step {} made .make, identities := identity :: s.identities }
   | "fence_restart" => pure ()
   | "fence_half" => save (st.fenced.map fun d => Fence.first now d (request d))
   | "fence_read" =>
@@ -590,10 +591,16 @@ def runFence (op : String) (step answer : Json) : M Unit := do
     let refused : Purge.Answer := match purged.disk, seen with
       | some e, some seen => if d.purging then .goes else Purge.asks st.faults.purge e seen
       | _, _ => .goes
+    let since := match purged.disk, (step.getObjValAs? Nat "made_before").toOption with
+      | some e, some look => !d.purging && !Purge.older st.faults.purge e look
+      | _, _ => false
     if !broken.noFence && r.fence < d.fence then
       expect "status" 409 status
       expect "code" "fenced" (str (field answer "json") "code")
       expect "fence" d.fence (nat (field answer "json") "fence")
+    else if since then
+      expect "status" 409 status
+      expect "code" "changed" (str (field answer "json") "code")
     else if r.act == .purge && refused == .trashed then
       expect "status" 409 status
       expect "code" "trashed" (str (field answer "json") "code")
@@ -938,6 +945,7 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "purge-forgotten" => some { f with fence.noMark := true }
       | "no-seq" => some { f with purge.noSeq := true }
       | "no-identity" => some { f with purge.noIdentity := true }
+      | "no-birth" => some { f with purge.noBirth := true }
       | "purges-the-trash" => some { f with purge.trashToo := true }
       | "switch-puts-nothing" => some { f with switchPutsNothing := true }
       | "store-is-local" => some { f with storeIsLocal := true }

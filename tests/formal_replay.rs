@@ -1632,7 +1632,8 @@ fn replay_import_cut_off() {
 /// Deletes, undeletes and purges of one disk with their fences: in order, late, twice, without a fence, cut
 /// off half way, and across a restart, with an upload, a read and a mount after each. Then a disk made
 /// again under the same id, and purges that name the disk they saw: this one, the one before it at the same
-/// seq, this one before its latest write, and this one in the trash.
+/// seq, this one before its latest write, and this one in the trash. Then deletes that say when their
+/// caller looked, before and after the disk was made again.
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn replay_fence() {
@@ -1717,6 +1718,28 @@ fn replay_fence() {
     fenced.write("b");
     fenced.purge(None, &last);
     fenced.looks(&[]);
+    // On its way while the workspace is restored, purged with its fence and made again.
+    let looked = fenced.stamp();
+    fenced.late("delete", Some(1), looked);
+    fenced.ask("undelete", Some(2), None);
+    fenced.late("delete", Some(1), looked);
+    fenced.ask("purge", Some(3), None);
+    fenced.late("delete", Some(1), looked);
+    fenced.create();
+    fenced.write("c");
+    let made = fenced.server.json("GET", "/v1/disks/f", None).1["tokens_from"].clone();
+    let made = made.as_u64().unwrap() - 1;
+    let eighth = fenced.stamp();
+    fenced.late("delete", Some(1), looked);
+    fenced.late("purge", Some(1), looked);
+    fenced.late("purge", None, made);
+    fenced.looks(&[eighth]);
+    fenced.ask("delete", Some(0), None);
+    fenced.late("delete", Some(1), made);
+    fenced.ask("undelete", Some(0), None);
+    fenced.late("delete", None, made + 1);
+    fenced.looks(&[]);
+    fenced.late("purge", None, made + 1);
     fenced.trace.save();
 }
 
@@ -1738,6 +1761,14 @@ impl Fenced {
         let step = json!({ "op": "fence_create", "now": unix_now_ms() });
         self.trace
             .api(&self.server, step, "PUT", "/v1/disks/f", None);
+    }
+
+    /// `act` whose caller looked at `looked`.
+    fn late(&mut self, act: &str, fence: Option<u64>, looked: u64) {
+        let (method, path) = fenced_call(act, fence, None);
+        let path = format!("{path}&made_before={looked}");
+        let step = json!({ "op": "fence_ask", "act": act, "fence": fence, "made_before": looked, "now": unix_now_ms() });
+        self.trace.api(&self.server, step, method, &path, None);
     }
 
     /// A purge on the condition that the disk is as `seen`.
