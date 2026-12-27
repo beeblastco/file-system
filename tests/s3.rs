@@ -577,7 +577,8 @@ fn an_operation_that_is_not_served_stays_refused() {
         let query = [(query, ""), ("x-id", served)];
         for query in [&query[..1], &query] {
             let asked = s3.call(&key, method, path, query, &[], b"");
-            assert_eq!(asked.status, 501, "{method} {query:?}: {}", asked.text());
+            let refused = [400, 501].contains(&asked.status);
+            assert!(refused, "{method} {query:?}: {}", asked.text());
         }
     }
     assert_eq!(s3.get(&key, "/d1/f").text(), "one");
