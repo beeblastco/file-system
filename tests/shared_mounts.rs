@@ -182,13 +182,13 @@ fn hammer(root: &Path, own: &str, seed: u64, stop: &AtomicBool) -> BTreeMap<Stri
         let temp = format!("{own}/temp-{round}");
         let mut file = File::create(root.join(&temp)).unwrap();
         file.write_all(body.as_bytes()).unwrap();
-        if round % 5 == 0 {
+        if round.is_multiple_of(5) {
             file.sync_all().unwrap();
         }
         drop(file);
         fs::rename(root.join(&temp), root.join(&name)).unwrap();
         kept.insert(format!("/{name}"), body.into_bytes());
-        if round % 7 == 0 {
+        if round.is_multiple_of(7) {
             let gone = format!("{own}/file-{}", (round / 7) % 40);
             if fs::remove_file(root.join(&gone)).is_ok() {
                 kept.remove(&format!("/{gone}"));
