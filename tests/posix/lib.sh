@@ -1,11 +1,12 @@
-# Sourced by tests/posix/*.sh and bench/workloads.sh: one `file-system serve` on a file:// store and
-# one `file-system mount` of its disk `bench`, all under $WORK, and the result rows of a run.
+# Sourced by tests/posix/*.sh and bench/workloads.sh: one `file-system serve` on a file:// store under
+# $WORK, one `file-system mount` of its disk `bench`, and the result rows of a run.
 
 FILE_SYSTEM=$(realpath "${FILE_SYSTEM:-target/release/file-system}")
 export FILE_SYSTEM_TOKEN_SECRET=posix-token-secret-at-least-32-bytes
 export FILE_SYSTEM_ADMIN_SECRET=posix-admin-secret-at-least-32-bytes
 SERVE_PID=
 MOUNT_PID=
+MNT=
 
 die() {
 	echo "$*" >&2
@@ -19,8 +20,8 @@ free_address() {
 # Starts the server in $WORK, creates disk `bench` with an open root, and mounts it at $MNT.
 # The array SERVE_ARGS holds more `file-system serve` flags.
 file_system_up() {
-	mkdir -p "$WORK/mnt"
-	MNT=$WORK/mnt
+	# Ubuntu 26.04 lets fusermount3 mount in /tmp, not in /var/tmp.
+	MNT=$(mktemp -d /tmp/file-system-mnt.XXXX)
 	LISTEN=$(free_address)
 	ADMIN=$(free_address)
 	"$FILE_SYSTEM" serve --listen "$LISTEN" --admin "$ADMIN" --data-dir "$WORK/data" \
@@ -68,6 +69,8 @@ file_system_down() {
 		wait "$SERVE_PID" 2>/dev/null || true
 		SERVE_PID=
 	fi
+	[ -z "$MNT" ] || rmdir "$MNT"
+	MNT=
 }
 
 # Appends a row to $RESULTS: name, pass|fail|skip, detail.

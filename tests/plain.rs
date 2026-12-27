@@ -1997,6 +1997,17 @@ fn paths(server: &Harness, disk: &str) -> Vec<String> {
 }
 
 const PRIVATE: &str = "*/own-[0-9a-f]{4}/";
+/// Writes its input to the file it is given as it comes, and syncs once the input ends.
+const WRITE_THEN_SYNC: &str = "
+import os, sys
+file = os.open(sys.argv[1], os.O_WRONLY)
+while data := os.read(0, 512):
+    os.write(file, data)
+try:
+    os.fsync(file)
+except OSError:
+    sys.exit('fsync failed')
+";
 
 /// A disk made with a rule by name never shows what it hides: not at the first listing, not when
 /// it comes later, not after a kill, and nothing goes there. The bucket keeps it all, and a disk of
@@ -2542,12 +2553,9 @@ fn x11_a_write_to_a_hidden_file_is_named_after_a_restart() {
     };
     // A program of its own: with the file open here, no other process starts while the mount is cut
     // off. It syncs once its input ends.
-    let mut program = Command::new("dd")
-        .arg(format!(
-            "of={}",
-            mount.path().join("bob/own-0a1f/log.txt").display()
-        ))
-        .args(["conv=notrunc,fsync", "status=none"])
+    let mut program = Command::new("python3")
+        .args(["-c", WRITE_THEN_SYNC])
+        .arg(mount.path().join("bob/own-0a1f/log.txt"))
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2569,9 +2577,9 @@ fn x11_a_write_to_a_hidden_file_is_named_after_a_restart() {
     drop(input);
     let ended = program.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&ended.stderr);
-    assert!(
-        !ended.status.success() && said.contains("fsync failed"),
-        "{said}"
+    assert_eq!(
+        (ended.status.code(), said.trim()),
+        (Some(1), "fsync failed")
     );
     assert_eq!(bucket.object("bob/own-0a1f/log.txt").unwrap(), b"");
 }

@@ -100,7 +100,9 @@ for journal in ["delete", "wal"]:
     db.execute("create table t (worker int, row int)")
     db.commit()
     db.close()
-    workers = [multiprocessing.Process(target=writer, args=(path, journal, worker)) for worker in range(4)]
+    # The other ways to start a process read this script again, and it came over stdin.
+    fork = multiprocessing.get_context("fork")
+    workers = [fork.Process(target=writer, args=(path, journal, worker)) for worker in range(4)]
     for process in workers:
         process.start()
     for process in workers:

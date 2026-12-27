@@ -30,10 +30,7 @@ main() {
 		  - role: worker
 		  - role: worker
 	EOF
-	for image in "$IMAGE" busybox:1.37 $(sidecar_images); do
-		[ "$image" = "$IMAGE" ] || docker pull -q "$image" >/dev/null
-		kind load docker-image --name "$CLUSTER" "$image" >/dev/null
-	done
+	kind load docker-image --name "$CLUSTER" "$IMAGE" >/dev/null
 	install_chart
 	check_rwx_across_nodes
 	check_read_only
@@ -215,10 +212,6 @@ pod() {
 		      persistentVolumeClaim: { claimName: $3, readOnly: $4 }
 	EOF
 	kubectl -n "$NS" wait --for=condition=Ready "pod/$1" --timeout=120s >/dev/null
-}
-
-sidecar_images() {
-	helm show values "$ROOT/deploy/helm/file-system" | awk '/image: registry.k8s.io/ { print $2 }'
 }
 
 step() {
