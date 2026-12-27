@@ -3957,14 +3957,17 @@ fn what_the_server_does_not_know_is_refused() {
 fn a_key_request_without_a_content_type_counts() {
     let server = Harness::start(&[]);
     assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
-    let made = server.http(
-        "POST",
-        "/v1/disks/d/s3-keys",
-        Some(br#"{"read_only": true}"#),
-        &[("Content-Type", "application/octet-stream")],
-    );
-    let key: Value = serde_json::from_slice(&made.1).unwrap();
-    assert_eq!((made.0, &key["read_only"]), (200, &json!(true)));
+    let octets = [("Content-Type", "application/octet-stream")];
+    for headers in [&[][..], &octets[..]] {
+        let body = br#"{"read_only": true}"#;
+        let made = server.http("POST", "/v1/disks/d/s3-keys", Some(body), headers);
+        let key: Value = serde_json::from_slice(&made.1).unwrap();
+        assert_eq!(
+            (made.0, &key["read_only"]),
+            (200, &json!(true)),
+            "{headers:?}"
+        );
+    }
 }
 
 /// A mount of another protocol revision is told so in words. One from before there were revisions
