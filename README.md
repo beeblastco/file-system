@@ -75,7 +75,7 @@ file-system replace --if-version "$v" .notes.md.new notes.md   # 0 replaced, 3 c
 
 ## Install
 
-Each release has a `.deb`, `.rpm` and `.apk` per arch (x86_64, aarch64), a glibc and a static musl binary, `SHA256SUMS` and `install.sh`. A release made while this repository is public has a GitHub build provenance attestation for every file. The packages need `fuse3` and `ca-certificates` and pull them in.
+Each release has a `.deb`, `.rpm` and `.apk` per arch (x86_64, aarch64), a glibc and a static musl binary, `SHA256SUMS` and `install.sh`. Every file has a GitHub build provenance attestation. The packages need `fuse3` and `ca-certificates` and pull them in.
 
 Take `file-system-<arch>-unknown-linux-gnu` where glibc is 2.34 or newer (Amazon Linux 2023, Debian 12, Ubuntu 22.04): the musl binary, which the packages hold too, runs on any Linux, but it cannot find a server whose DNS answers the IPv6 question with an error, tries only the first 48 addresses of a name, and is up to about a quarter slower with big files.
 
@@ -87,7 +87,7 @@ gh attestation verify install.sh --repo beeblastco/file-system
 sh install.sh
 ```
 
-While the repository is private, a download needs a token, which `install.sh` does not send: get the package or binary with `gh release download v0.2.0 --repo beeblastco/file-system`, or serve the files yourself and set `FILE_SYSTEM_BASE_URL`.
+To install from a place of your own, serve a release's files there and set `FILE_SYSTEM_BASE_URL`.
 
 The packages and `install.sh` also install `mount.file-system`, so a disk mounts from fstab or with `mount -t file-system`, and the systemd unit `file-system-mount@.service`: see [docs/platforms/linux.md](docs/platforms/linux.md) for both, IPv6 included, and [docs/platforms/containers.md](docs/platforms/containers.md) for Docker Compose and sandbox platforms. `--fsname <name>` sets the source `/proc/mounts` shows (`file-system` by default; `mount.file-system` passes its first argument).
 

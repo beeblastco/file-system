@@ -80,7 +80,6 @@ jobs:
         with:
           name: dist-${{ matrix.libc }}-${{ matrix.arch }}
           path: dist/file-system-*
-          retention-days: 1
 
   # install.sh carries the version and every file's SHA-256, so it refuses anything else.
   publish:
