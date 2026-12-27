@@ -46,8 +46,9 @@ use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use object_store::path::Path;
 use object_store::prefix::PrefixStore;
 use object_store::{
-    Attribute, Attributes, GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-    PutOptions, StaticCredentialProvider, UpdateVersion, WriteMultipart,
+    Attribute, AttributeValue, Attributes, GetOptions, GetRange, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, StaticCredentialProvider,
+    UpdateVersion, WriteMultipart,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,6 +91,8 @@ const MAX_PARTS: u64 = 10_000;
 const MAX_PART_BYTES: u64 = 5 << 30;
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MIRRORS_AT_ONCE: usize = 16;
+/// What S3 says of an object that was put without a content type.
+const NO_TYPE: &str = "binary/octet-stream";
 /// The smallest part of a multipart upload; larger files get larger parts, see `part_bytes`.
 const PART_BYTES: usize = 16 << 20;
 const PROBES_AT_ONCE: usize = 32;
@@ -2456,7 +2459,7 @@ async fn copy(
         return Ok(None);
     }
     let there = unmoved(bucket, to, known).await?;
-    let condition = bucket.condition(there.as_ref(), true);
+    let condition = bucket.condition(there.as_ref().map(|there| &there.meta), true);
     let refused = match on(condition, bucket.store.copy(&from, to)).await {
         Ok(()) => false,
         Err(error) if is_refused(&error) => true,
@@ -2785,6 +2788,16 @@ fn join(names: &[Vec<u8>], last: &[u8]) -> String {
         .map(|name| String::from_utf8_lossy(name))
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Has what goes up say the content type of the object it replaces, if that had one.
+fn keep_type(attributes: &mut Attributes, there: Option<&There>) {
+    let had = there.and_then(|there| there.content_type.clone());
+    if let Some(had) = had.filter(|had| had.as_ref() != NO_TYPE)
+        && attributes.get(&Attribute::ContentType).is_some()
+    {
+        attributes.insert(Attribute::ContentType, had);
+    }
 }
 
 /// Copies the object that removed file `ino` still reads into an unlinked file of the data dir
@@ -3245,7 +3258,7 @@ async fn put(
     path: &Path,
     known: Option<&Stored>,
     body: Bytes,
-    attributes: Attributes,
+    mut attributes: Attributes,
 ) -> anyhow::Result<Option<String>> {
     let mut condition = None;
     let version = match (bucket.conditions, known) {
@@ -3256,6 +3269,8 @@ async fn put(
         }),
         (conditions, _) => {
             let found = unmoved(bucket, path, known).await?;
+            keep_type(&mut attributes, found.as_ref());
+            let found = found.map(|there| there.meta);
             if matches!(conditions, Conditions::No) {
                 condition = bucket.condition(found.as_ref(), false);
             }
@@ -3300,15 +3315,28 @@ async fn put(
     }
 }
 
+/// An object that a write is about to replace, with its content type.
+struct There {
+    meta: ObjectMeta,
+    content_type: Option<AttributeValue>,
+}
+
 /// The object at `path`, None for none. `Moved` when it is not `known`.
 async fn unmoved(
     bucket: &Bucket,
     path: &Path,
     known: Option<&Stored>,
-) -> anyhow::Result<Option<ObjectMeta>> {
-    let found = bucket.store.head(path).await;
+) -> anyhow::Result<Option<There>> {
+    let look = GetOptions {
+        head: true,
+        ..GetOptions::default()
+    };
+    let found = bucket.store.get_opts(path, look).await;
     match (bucket.or_absent(path, found).await, known) {
-        (Ok(found), Some(_)) if is_known(&found, known) => Ok(Some(found)),
+        (Ok(found), Some(_)) if is_known(&found.meta, known) => Ok(Some(There {
+            content_type: found.attributes.get(&Attribute::ContentType).cloned(),
+            meta: found.meta,
+        })),
         (Err(object_store::Error::NotFound { .. }), None) => Ok(None),
         (Ok(_) | Err(object_store::Error::NotFound { .. }), _) => {
             Err(Moved(path.to_string()).into())
@@ -3321,7 +3349,8 @@ async fn unmoved(
 /// `known` until then. Large files go up in parts of `part_bytes`, read `PART_BYTES` at a time,
 /// with at most `UPLOAD_BUFFER_BYTES` of parts in flight; the object appears only when the last
 /// part is in, right after a last look at `known`. A failed upload is aborted, so its parts do
-/// not linger. Returns the new object's etag.
+/// not linger. The object says what its name makes of it, or what the one it replaces said when the
+/// server looked at that. Returns the new object's etag.
 async fn upload(
     disk: &Disk,
     bucket: &Bucket,
@@ -3329,14 +3358,24 @@ async fn upload(
     view: &FileView,
     known: Option<&Stored>,
 ) -> anyhow::Result<Option<String>> {
+    let mut attributes = Attributes::new();
+    if bucket.metadata {
+        let content_type = super::s3::type_of(path.as_ref());
+        attributes.insert(Attribute::ContentType, content_type.into());
+    }
     if view.size <= SINGLE_PUT_BYTES {
         let data = read(disk, view, 0, view.size).await?;
-        return put(bucket, path, known, data.into(), Attributes::new()).await;
+        return put(bucket, path, known, data.into(), attributes).await;
     }
     let part = part_bytes(view.size);
     let in_flight = (UPLOAD_BUFFER_BYTES / part).max(1) as usize;
-    unmoved(bucket, path, known).await?;
-    let parts = bucket.store.put_multipart(path).await?;
+    let there = unmoved(bucket, path, known).await?;
+    keep_type(&mut attributes, there.as_ref());
+    let options = PutMultipartOptions {
+        attributes: attributes,
+        ..PutMultipartOptions::default()
+    };
+    let parts = bucket.store.put_multipart_opts(path, options).await?;
     let mut writer = WriteMultipart::new_with_chunk_size(parts, part as usize);
     let mut at = 0;
     while at < view.size {
@@ -3378,7 +3417,7 @@ async fn upload(
     // GCS answers a condition here with an error, not a check.
     let condition = match bucket.dialect {
         Dialect::Gcs => None,
-        _ => bucket.condition(there.as_ref(), false),
+        _ => bucket.condition(there.as_ref().map(|there| &there.meta), false),
     };
     match on(condition, writer.finish()).await {
         Ok(put) => Ok(put.e_tag),

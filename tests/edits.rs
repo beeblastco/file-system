@@ -243,7 +243,7 @@ fn an_edit_is_refused_after_any_api_change() {
     }
 }
 
-/// `"replace": false` moves nothing onto anything, whatever is at the destination, and leaves both as they
+/// `"replace": false` moves nothing onto anything but a directory onto an empty one, and leaves both as they
 /// were. A rename onto itself, one to a name in other letters and one without the field stay as they are.
 #[test]
 fn a_rename_that_may_not_replace_leaves_what_is_there() {
@@ -282,7 +282,6 @@ fn a_rename_that_may_not_replace_leaves_what_is_there() {
         ("/a", "/empty", "/empty"),
         ("/a", "/full", "/full"),
         ("/a", "/pipe", "/pipe"),
-        ("/dir", "/empty", "/empty"),
         ("/dir", "/full", "/full"),
         ("/dir", "/b", "/b"),
         // A file above the destination is in the way too.
@@ -301,6 +300,8 @@ fn a_rename_that_may_not_replace_leaves_what_is_there() {
         }
     }
     assert_eq!(rename("/dir", "/dir/below", Some(false)).0, 400);
+    assert_eq!(rename("/dir", "/empty", Some(false)).0, 200);
+    assert_eq!(rename("/empty", "/dir", Some(false)).0, 200);
     assert_eq!(rename("/a", "/A", Some(false)).0, 200);
     assert_eq!(rename("/A", "/made/for/it", Some(false)).0, 200);
     assert_eq!(rename("/made/for/it", "/full", None).0, 400);

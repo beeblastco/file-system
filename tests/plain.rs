@@ -947,6 +947,49 @@ fn newer_change_wins_between_a_mount_and_the_bucket() {
     }
 }
 
+/// The customer may serve the objects of a plain disk: a new one says what its name makes of it, in one
+/// put or in parts. One that is replaced keeps the type it had where the server looks at it anyway, else it
+/// goes by its name too, and a rename inside the bucket takes the type along.
+#[test]
+fn an_uploaded_file_says_what_it_is() {
+    let s3 = FakeS3::start();
+    for (key, says) in [
+        ("own/page.html", Some("text/html; charset=latin1")),
+        ("own/untyped.html", None),
+        ("own/moves.txt", Some("text/x-own")),
+    ] {
+        s3.set(key, Some(b"theirs"));
+        if let Some(says) = says {
+            s3.set_type(key, says);
+        }
+    }
+    let flags = ["--allow-private-endpoints", "--plain-quiet-secs", "1"];
+    let server = Harness::start(&flags);
+    create_plain(&server, "own", fake_bucket(&s3));
+    for name in ["new.css", "data.json", "noext", "page.html", "untyped.html"] {
+        put_file(&server, "own", &format!("/{name}"), b"ours");
+    }
+    put_large(&server, "own", "/large.png", &pattern(70 << 20, 3));
+    let body = json!({ "from": "/moves.txt", "to": "/moved.bin" });
+    assert_eq!(
+        server.json("POST", "/v1/disks/own/rename", Some(body)).0,
+        200
+    );
+    settles(&server, "own");
+    for (key, says) in [
+        ("new.css", "text/css"),
+        ("data.json", "application/json"),
+        ("noext", "application/octet-stream"),
+        ("page.html", "text/html; charset=latin1"),
+        ("untyped.html", "text/html"),
+        ("large.png", "image/png"),
+        ("moved.bin", "text/x-own"),
+    ] {
+        let found = s3.content_type(&format!("own/{key}"));
+        assert_eq!(found.as_deref(), Some(says), "{key}");
+    }
+}
+
 /// On a plain disk a rename that may not replace sees what the disk knows of the bucket. An object that came
 /// since the last listing it cannot see: the rename goes through, and both files stay, one of them beside
 /// the name.

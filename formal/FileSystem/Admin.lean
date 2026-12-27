@@ -102,8 +102,11 @@ def inTheWay (t : Table) (names : List Name) : Bool :=
 def renameApartOps (t : Table) (src dst : List Name) : Except Nat (List Op) := do
   if src.isEmpty || dst.isEmpty then throw Errno.EINVAL
   if src != dst then
-    let _ ← t.resolve src
-    if inTheWay t dst then throw Errno.EEXIST
+    let moved ← t.resolve src
+    let emptyDir := match t.resolve dst >>= t.dir with
+      | .ok entries => entries.isEmpty
+      | .error _ => false
+    if inTheWay t dst && !(t.isDir moved && emptyDir) then throw Errno.EEXIST
   renameOps t src dst
 
 /-- Keys a plain disk's mirror wants in a `file://` bucket for `t`: every file and symlink,

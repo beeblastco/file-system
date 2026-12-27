@@ -1706,7 +1706,8 @@ async fn relist(State(server): App, Path(id): Path<String>) -> Api<Json<disk::St
 /// its inode, and a file or an empty directory at `to` is replaced. Missing directories above
 /// `to` are created, as an upload creates them. `if_version` is checked against `from`. With
 /// `"replace": false` whatever is at `to`, or is above it and no directory, refuses the rename: 409 with
-/// `"code": "exists"` and its path. The commit that moves checks that.
+/// `"code": "exists"` and its path. Only a directory still goes onto an empty one. The commit that moves
+/// checks that.
 async fn rename_file(
     State(server): App,
     Path(id): Path<String>,
@@ -1728,8 +1729,13 @@ async fn rename_file(
             .split_last()
             .ok_or_else(|| Refusal::new(libc::EINVAL, "the root cannot be replaced"))?;
         if body.replace == Some(false) && from != to {
-            table.resolve(&from)?;
-            if let Some(path) = in_the_way(table, &to) {
+            let moves_dir = table.dir(table.resolve(&from)?).is_ok();
+            let fits = moves_dir
+                && table
+                    .resolve(&to)
+                    .and_then(|ino| table.dir(ino))
+                    .is_ok_and(|entries| entries.is_empty());
+            if let Some(path) = in_the_way(table, &to).filter(|_| !fits) {
                 *super::lock(&blocker) = Some(path);
                 return Err(Refusal::new(libc::EEXIST, "the destination exists"));
             }

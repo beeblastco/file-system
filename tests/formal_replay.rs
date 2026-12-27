@@ -680,6 +680,9 @@ fn replay_file_api() {
         ("/a/b", "/c/below"),
         ("/c", "/c"),
         ("/a/b", "/new/d"),
+        ("/c", "/a"),
+        ("/new", "/a"),
+        ("/a", "/new"),
         ("/", "/c"),
     ] {
         rename_apart(&mut trace, &server, "files", from, to);

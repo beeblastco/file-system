@@ -22,6 +22,8 @@ pub struct Recorded {
 #[derive(Default)]
 struct State {
     objects: BTreeMap<String, Vec<u8>>,
+    /// What the objects say they are. One that said nothing is not in here.
+    types: BTreeMap<String, String>,
     requests: Vec<Recorded>,
     delay: Duration,
     /// How many bytes of requests it takes in a second.
@@ -87,6 +89,17 @@ impl FakeS3 {
     /// Every object, by its key.
     pub fn objects(&self) -> BTreeMap<String, Vec<u8>> {
         self.state.lock().unwrap().objects.clone()
+    }
+
+    /// What the object `key` says it is.
+    pub fn content_type(&self, key: &str) -> Option<String> {
+        self.state.lock().unwrap().types.get(key).cloned()
+    }
+
+    /// Has the object `key` say that it is `content_type`.
+    pub fn set_type(&self, key: &str, content_type: &str) {
+        let types = &mut self.state.lock().unwrap().types;
+        types.insert(key.to_string(), content_type.to_string());
     }
 
     /// The object `key` as it is, whatever the keys may do.
@@ -390,7 +403,12 @@ fn answer(
                         let extra = vec![("etag".into(), tag), ("content-range".into(), range)];
                         ("206 Partial Content", extra, slice)
                     }
-                    None => ("200 OK", vec![("etag".into(), tag)], data.clone()),
+                    None => {
+                        let says = state.types.get(key).cloned();
+                        let says = says.unwrap_or_else(|| "binary/octet-stream".to_string());
+                        let extra = vec![("etag".into(), tag), ("content-type".into(), says)];
+                        ("200 OK", extra, data.clone())
+                    }
                 }
             }
         },
@@ -407,6 +425,7 @@ fn answer(
         "POST" if query.contains_key("uploads") => {
             let id = format!("upload-{}", state.parts.len());
             state.parts.insert(id.clone(), BTreeMap::new());
+            note_type(state, key, headers.get("content-type").cloned());
             let xml = format!(
                 "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>{key}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
             );
@@ -431,6 +450,14 @@ fn answer(
                 state.objects[key].clone()
             });
             let copied = source.is_some();
+            let says = match headers.get("x-amz-copy-source") {
+                Some(source) => {
+                    let source = percent_decode(source.trim_start_matches('/'));
+                    state.types.get(source.split_once('/').unwrap().1).cloned()
+                }
+                None => headers.get("content-type").cloned(),
+            };
+            note_type(state, key, says);
             let body = source.unwrap_or(body);
             let tag = etag(&body);
             state.objects.insert(key.to_string(), body);
@@ -459,6 +486,13 @@ fn answer(
         }
         _ => ("501 Not Implemented", Vec::new(), Vec::new()),
     }
+}
+
+fn note_type(state: &mut State, key: &str, says: Option<String>) {
+    match says {
+        Some(says) => state.types.insert(key.to_string(), says),
+        None => state.types.remove(key),
+    };
 }
 
 fn percent_decode(text: &str) -> String {

@@ -1472,10 +1472,15 @@ fn edited(names: &[Vec<u8>], settle: bool) -> impl Fn(&Table) -> Option<Ino> {
 fn content_type(key: &str, found: &Found) -> String {
     match found.view {
         None => DIRECTORY_TYPE.to_string(),
-        Some(_) => mime_guess::from_path(key)
-            .first_or_octet_stream()
-            .to_string(),
+        Some(_) => type_of(key),
     }
+}
+
+/// The content type that the extension of `key` names.
+pub(super) fn type_of(key: &str) -> String {
+    mime_guess::from_path(key)
+        .first_or_octet_stream()
+        .to_string()
 }
 
 fn denied(denied: Denied) -> S3Error {
