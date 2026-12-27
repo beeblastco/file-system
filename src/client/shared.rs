@@ -3583,7 +3583,8 @@ mod tests {
         Audience, Changed, Claims, Kind, Node, Opened, ROOT_INO, mint_token, read_frame, unix_now,
         unix_now_ms, write_frame,
     };
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::path::Path;
 
     /// How the server of a test finds its disk.
@@ -3738,6 +3739,35 @@ mod tests {
         });
 
         address
+    }
+
+    /// A line to `server` that takes 2 MiB/s, and how many bytes it still takes before it stands still.
+    fn slow_line(server: String) -> (String, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let left = Arc::new(AtomicU64::new(u64::MAX));
+        let line_left = Arc::clone(&left);
+        std::thread::spawn(move || {
+            for mut near in listener.incoming().flatten() {
+                let mut far = TcpStream::connect(&server).unwrap();
+                let (mut back, mut answers) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+                std::thread::spawn(move || std::io::copy(&mut answers, &mut back));
+                let left = Arc::clone(&line_left);
+                std::thread::spawn(move || {
+                    let mut piece = [0u8; 64 << 10];
+                    while let Ok(read @ 1..) = near.read(&mut piece) {
+                        while left.load(Ordering::Relaxed) < read as u64 {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        left.fetch_sub(read as u64, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_secs(1) * read as u32 / (2 << 20));
+                        far.write_all(&piece[..read]).unwrap();
+                    }
+                });
+            }
+        });
+
+        (address, left)
     }
 
     /// A server that hands out the whole lease, then says at the first commit or pull that it was lost.
@@ -4185,6 +4215,64 @@ mod tests {
         let deadline = Some(started + Duration::from_secs(2));
         assert!(lock(&shared.link).call(&Request::Bye, deadline).is_err());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A commit that takes longer to leave than anyone waits for an answer is one upload on one
+    /// connection. When the line stands still in the middle of the next one, the mount notices.
+    #[test]
+    fn a_slow_line_is_no_dead_line() {
+        const WAIT: Duration = Duration::from_secs(1);
+        let mut files = Files::default();
+        let server = serving(move |_, request| {
+            Some(match &request {
+                Request::Commit { ops, .. } => files.commit(ops),
+                request => files.say(request, 0, FIRST),
+            })
+        });
+        let (line, left) = slow_line(server);
+        let cache = tempfile::tempdir().unwrap();
+        let shared = mounted(cache.path(), line);
+        let send = |id: u64| {
+            let mut ops = vec![Op::Create {
+                parent: ROOT_INO,
+                name: id.to_string().into_bytes(),
+                ino: 0,
+                kind: Kind::File,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                target: None,
+                mtime_ns: 0,
+            }];
+            ops.push(Op::Write {
+                ino: 100 + id,
+                offset: 0,
+                data: vec![7; 8 << 20],
+            });
+            let request = Request::Commit {
+                id: id,
+                seen: id - 1,
+                ops: ops,
+                durable: false,
+            };
+            let started = Instant::now();
+            let answer = lock(&shared.link).call(&request, Some(started + WAIT));
+
+            (answer, started.elapsed())
+        };
+
+        let (answer, took) = send(1);
+        assert!(
+            matches!(answer, Ok(Response::Committed { seq: 1, .. })),
+            "{answer:?}"
+        );
+        assert!(took > WAIT * 2, "the line was no slow one: {took:?}");
+        assert_eq!(shared.stats.reconnects.load(Ordering::Relaxed), 0);
+
+        left.store(4 << 20, Ordering::Relaxed);
+        let (answer, took) = send(2);
+        assert!(answer.is_err(), "{answer:?}");
+        assert!(took < WAIT * 6, "noticed after {took:?}");
     }
 
     /// A mount that shares the disk has a directory of its own and no inode number left. A rename that

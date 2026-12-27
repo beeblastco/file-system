@@ -10,8 +10,9 @@ use crate::proto::{
 use anyhow::{Context, anyhow, bail};
 use rustls::pki_types::ServerName;
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,9 +23,12 @@ use std::time::{Duration, Instant};
 const BYE_WAIT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_BACKOFF: Duration = Duration::from_millis(50);
+/// How long the server may be silent while it takes nothing of what it is sent either.
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// The least time an answer gets, when little is left until its deadline.
 const LEAST_WAIT: Duration = Duration::from_secs(1);
+/// How often in that time the mount looks whether what it sent still leaves.
+const LOOKS: u32 = 12;
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// How long a request keeps retrying once the mount is going away.
 const CLOSING_RETRY: Duration = Duration::from_secs(15);
@@ -247,18 +251,87 @@ enum Failure {
 
 trait Stream: Read + Write + Send {
     /// The socket under the stream.
-    fn tcp(&self) -> &TcpStream;
+    fn wire(&mut self) -> &mut Wire;
 }
 
-impl Stream for TcpStream {
-    fn tcp(&self) -> &TcpStream {
+impl Stream for Wire {
+    fn wire(&mut self) -> &mut Wire {
         self
     }
 }
 
-impl Stream for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
-    fn tcp(&self) -> &TcpStream {
-        &self.sock
+impl Stream for rustls::StreamOwned<rustls::ClientConnection, Wire> {
+    fn wire(&mut self) -> &mut Wire {
+        &mut self.sock
+    }
+}
+
+/// A socket on which a call fails once nothing has moved for `wait`: no byte came, and the other side
+/// took none of what was sent. So a slow line gets the time it needs for all that the kernel holds.
+struct Wire {
+    tcp: TcpStream,
+    wait: Duration,
+}
+
+impl Wire {
+    fn new(tcp: TcpStream, wait: Duration) -> io::Result<Wire> {
+        let mut wire = Wire {
+            tcp: tcp,
+            wait: wait,
+        };
+        wire.set_wait(wait)?;
+
+        Ok(wire)
+    }
+
+    fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
+        self.wait = wait;
+        self.tcp.set_read_timeout(Some(wait / LOOKS))?;
+
+        self.tcp.set_write_timeout(Some(wait / LOOKS))
+    }
+
+    /// Makes `call` until it moves bytes, fails, or nothing has moved for `wait`.
+    fn moving(&self, mut call: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+        let (mut moved, mut held) = (Instant::now(), self.held());
+        loop {
+            let error = match call() {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => error,
+                done => return done,
+            };
+            let before = std::mem::replace(&mut held, self.held());
+            if held < before {
+                moved = Instant::now();
+            }
+            if moved.elapsed() >= self.wait {
+                return Err(error);
+            }
+        }
+    }
+
+    /// The bytes sent that the other side has not taken yet.
+    fn held(&self) -> libc::c_int {
+        let mut held = 0;
+        // SAFETY: the kernel writes one int, for a socket `tcp` keeps open.
+        unsafe { libc::ioctl(self.tcp.as_raw_fd(), libc::TIOCOUTQ, &raw mut held) };
+
+        held
+    }
+}
+
+impl Read for Wire {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        self.moving(|| (&self.tcp).read(into))
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.moving(|| (&self.tcp).write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -343,7 +416,7 @@ impl Link {
         if let Some(mut stream) = self.stream.take()
             && write_frame(&mut stream, &Request::Bye).is_ok()
         {
-            let _ = stream.tcp().set_read_timeout(Some(BYE_WAIT));
+            let _ = stream.wire().set_wait(BYE_WAIT);
             let _ = stream.read(&mut [0u8; 1]);
         }
     }
@@ -489,7 +562,7 @@ impl Link {
     /// would wait for it.
     pub fn reach(&mut self) -> bool {
         let ended = |stream: &mut Box<dyn Stream>| {
-            let tcp = stream.tcp();
+            let tcp = &stream.wire().tcp;
             let _ = tcp.set_nonblocking(true);
             let peeked = tcp.peek(&mut [0]);
             let _ = tcp.set_nonblocking(false);
@@ -498,7 +571,7 @@ impl Link {
             !peeked.is_err_and(|error| error.kind() == ErrorKind::WouldBlock)
         };
         if let Some(mut stream) = self.stream.take_if(ended) {
-            let _ = stream.tcp().set_read_timeout(Some(BYE_WAIT));
+            let _ = stream.wire().set_wait(BYE_WAIT);
             let why = match read_answer(&mut stream) {
                 Ok(Response::Error { message, .. }) => message,
                 Ok(_) => "an answer that nothing asked for".to_string(),
@@ -574,7 +647,7 @@ impl Link {
         let started = Instant::now();
         let left = deadline.map(|deadline| deadline.saturating_duration_since(started));
         let wait = left.map_or(IO_TIMEOUT, |left| left.clamp(LEAST_WAIT, IO_TIMEOUT));
-        let _ = stream.tcp().set_read_timeout(Some(wait));
+        let _ = stream.wire().set_wait(wait);
         let responses = exchange(&mut stream, requests).map_err(Failure::Retry)?;
         self.stats.round_trips.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -1175,13 +1248,12 @@ fn open(target: &Target) -> anyhow::Result<Box<dyn Stream>> {
         match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
             Ok(tcp) => {
                 tcp.set_nodelay(true)?;
-                tcp.set_read_timeout(Some(IO_TIMEOUT))?;
-                tcp.set_write_timeout(Some(IO_TIMEOUT))?;
+                let wire = Wire::new(tcp, IO_TIMEOUT)?;
                 if !target.tls {
-                    return Ok(Box::new(tcp));
+                    return Ok(Box::new(wire));
                 }
 
-                return Ok(Box::new(tls(target, tcp)?));
+                return Ok(Box::new(tls(target, wire)?));
             }
             Err(error) => last_error = anyhow!(error).context(format!("connecting to {address}")),
         }
@@ -1206,8 +1278,8 @@ fn system_roots() -> rustls::RootCertStore {
 #[allow(deprecated)]
 fn tls(
     target: &Target,
-    tcp: TcpStream,
-) -> anyhow::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    wire: Wire,
+) -> anyhow::Result<rustls::StreamOwned<rustls::ClientConnection, Wire>> {
     let mut roots = system_roots();
     if let Some(path) = &target.ca {
         roots = rustls::RootCertStore::empty();
@@ -1234,7 +1306,7 @@ fn tls(
     let name = ServerName::try_from(host.to_string()).context("bad server name for TLS")?;
     let connection = rustls::ClientConnection::new(Arc::new(config), name)?;
 
-    Ok(rustls::StreamOwned::new(connection, tcp))
+    Ok(rustls::StreamOwned::new(connection, wire))
 }
 
 #[cfg(test)]
