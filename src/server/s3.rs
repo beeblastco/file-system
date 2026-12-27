@@ -28,7 +28,10 @@ use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{S3Auth, SecretKey};
 use s3s::checksum::ChecksumHasher;
 use s3s::config::{S3Config, StaticConfigProvider};
-use s3s::crypto::{Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256 as Sha256Sum};
+use s3s::crypto::{
+    Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha1, Sha256 as Sha256Sum, Sha512, XxHash3, XxHash64,
+    XxHash128,
+};
 use s3s::dto::{self, ETag, ETagCondition, StreamingBlob, Timestamp};
 use s3s::host::{S3Host, VirtualHost};
 use s3s::path::S3Path;
@@ -46,12 +49,17 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 /// The checksum headers a body may be checked against, as a header or as a trailer.
-const CHECKSUMS: [&str; 5] = [
+const CHECKSUMS: [&str; 10] = [
     "x-amz-checksum-crc32",
     "x-amz-checksum-crc32c",
     "x-amz-checksum-crc64nvme",
     "x-amz-checksum-sha1",
     "x-amz-checksum-sha256",
+    "x-amz-checksum-sha512",
+    "x-amz-checksum-md5",
+    "x-amz-checksum-xxhash64",
+    "x-amz-checksum-xxhash3",
+    "x-amz-checksum-xxhash128",
 ];
 /// Bytes per commit of an object too large for one; a body is read at most this far ahead.
 const CHUNK: usize = 16 << 20;
@@ -1091,7 +1099,7 @@ impl Endpoint {
 
 impl RequestBody {
     /// Reads `body` of at most `limit` bytes, hashing what `headers` and its trailer ask to be
-    /// checked: Content-MD5, x-amz-checksum-* headers, and the one x-amz-trailer names.
+    /// checked: Content-MD5, x-amz-checksum-* headers, and those x-amz-trailer names.
     fn new(
         (server, disk): (&Arc<Server>, &str),
         headers: &HeaderMap,
@@ -1103,14 +1111,22 @@ impl RequestBody {
         let trailed = headers
             .get("x-amz-trailer")
             .and_then(|value| value.to_str().ok())
-            .map(str::to_ascii_lowercase);
-        let named = |name: &str| headers.contains_key(name) || trailed.as_deref() == Some(name);
+            .unwrap_or_default();
+        let named = |name: &str| {
+            let mut trailed = trailed.split(',').map(str::trim);
+            headers.contains_key(name) || trailed.any(|named| named.eq_ignore_ascii_case(name))
+        };
         let hasher = ChecksumHasher {
             crc32: named(CHECKSUMS[0]).then(Crc32::new),
             crc32c: named(CHECKSUMS[1]).then(Crc32c::new),
             crc64nvme: named(CHECKSUMS[2]).then(Crc64Nvme::new),
             sha1: named(CHECKSUMS[3]).then(Sha1::new),
             sha256: named(CHECKSUMS[4]).then(Sha256Sum::new),
+            sha512: named(CHECKSUMS[5]).then(Sha512::new),
+            md5: named(CHECKSUMS[6]).then(Md5::new),
+            xxhash64: named(CHECKSUMS[7]).then(XxHash64::new),
+            xxhash3: named(CHECKSUMS[8]).then(XxHash3::new),
+            xxhash128: named(CHECKSUMS[9]).then(XxHash128::new),
         };
         let expected = CHECKSUMS
             .iter()
@@ -1188,6 +1204,11 @@ impl Source for RequestBody {
             computed.checksum_crc64nvme,
             computed.checksum_sha1,
             computed.checksum_sha256,
+            computed.checksum_sha512,
+            computed.checksum_md5,
+            computed.checksum_xxhash64,
+            computed.checksum_xxhash3,
+            computed.checksum_xxhash128,
         ];
         for (name, sum) in CHECKSUMS.iter().zip(sums) {
             let Some(sum) = sum else {
@@ -1348,6 +1369,12 @@ pub(super) async fn serve(
     let mut config = S3Config::default();
     config.xml_max_body_size = CHUNK;
     config.form_max_fields_size = 0;
+    config.allow_post_signature = false;
+    // A client's x-id does not choose the operation: the request alone does.
+    config.operation_id_routing = false;
+    // `RequestBody` holds the size limit, and takes room as it reads when no length came with the request.
+    config.put_object_max_size = None;
+    config.normalize_content_length = false;
     builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(config))));
     if let Some(domain) = domain {
         builder.set_host(Domain(domain));

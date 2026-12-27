@@ -94,11 +94,49 @@ impl S3 {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Answer {
-        let date = amz_date();
         let payload = hex(&Sha256::digest(body));
+        let request = self.signed(key, method, path, query, headers, &payload);
+
+        answer(request.send_bytes(body))
+    }
+
+    /// `body` as an SDK streams it: in one chunk with `trailer` after it, and without a content-length.
+    fn stream(
+        &self,
+        key: &Key,
+        path: &str,
+        query: &[(&str, &str)],
+        body: &[u8],
+        (names, name, value): (&str, &str, &str),
+    ) -> Answer {
+        let length = body.len().to_string();
+        let headers = [
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", length.as_str()),
+            ("x-amz-trailer", names),
+        ];
+        let payload = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+        let request = self.signed(key, "PUT", path, query, &headers, payload);
+        let head = format!("{:x}\r\n", body.len());
+        let end = format!("\r\n0\r\n{name}:{value}\r\n\r\n");
+
+        answer(request.send(head.as_bytes().chain(body).chain(end.as_bytes())))
+    }
+
+    /// A signed request that waits for its body, whose hash the signature gives as `payload`.
+    fn signed(
+        &self,
+        key: &Key,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        payload: &str,
+    ) -> ureq::Request {
+        let date = amz_date();
         let mut signed: Vec<(String, String)> = vec![
             ("host".to_string(), self.address.clone()),
-            ("x-amz-content-sha256".to_string(), payload.clone()),
+            ("x-amz-content-sha256".to_string(), payload.to_string()),
             ("x-amz-date".to_string(), date.clone()),
         ];
         for (name, value) in headers {
@@ -128,13 +166,13 @@ impl S3 {
         }
         let mut request = ureq::request(method, &url)
             .set("Authorization", &authorization)
-            .set("x-amz-content-sha256", &payload)
+            .set("x-amz-content-sha256", payload)
             .set("x-amz-date", &date);
         for (name, value) in headers {
             request = request.set(name, value);
         }
 
-        answer(request.send_bytes(body))
+        request
     }
 
     /// A presigned URL for `method` on `path`, valid for `expires` seconds.
@@ -481,6 +519,84 @@ fn multipart_and_large_puts_land_whole() {
     );
     assert!(bad_md5.text().contains("BadDigest"), "{}", bad_md5.text());
     assert_eq!(s3.get(&key, "/d1/md5.txt").status, 404);
+}
+
+/// A body is taken only when every checksum sent with it is right, as a header or as a trailer.
+#[test]
+fn a_body_goes_in_only_with_the_checksums_it_came_with() {
+    let s3 = S3::start();
+    s3.disk("d1");
+    let key = s3.key("d1", json!({}));
+    let sha512 =
+        "3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw==";
+    for (name, sum) in [
+        ("crc32", "NSRBwg=="),
+        ("sha512", sha512),
+        ("md5", "kAFQmDzST7DWlj99KOF/cg=="),
+        ("xxhash64", "RLws9a13CZk="),
+        ("xxhash3", "eK9flIkvOVA="),
+        ("xxhash128", "BrBatnM6YYV4r1+UiS85UA=="),
+    ] {
+        let header = format!("x-amz-checksum-{name}");
+        let listed = format!("x-amz-meta-a, {header}");
+        for (body, status) in [(b"abc", 200), (b"abd", 400)] {
+            let path = format!("/d1/{name}-{status}");
+            let put = s3.call(&key, "PUT", &path, &[], &[(&header, sum)], body);
+            let trailers = [&header, &listed].map(|names| {
+                let path = format!("{path}-{}", names.len());
+                s3.stream(&key, &path, &[], body, (names, &header, sum))
+            });
+            for put in [&put, &trailers[0], &trailers[1]] {
+                assert_eq!(put.status, status, "{name}: {}", put.text());
+                assert_eq!(put.text().contains("BadDigest"), status == 400);
+            }
+        }
+        let refused = s3.get(&key, &format!("/d1/{name}-400"));
+        assert_eq!(refused.status, 404, "{name}");
+    }
+}
+
+/// What the request asks for decides the operation, not the name a client puts in `x-id`: an operation
+/// that is not served is not reached by the name of one that is.
+#[test]
+fn an_operation_that_is_not_served_stays_refused() {
+    let s3 = S3::start();
+    s3.disk("d1");
+    let key = s3.key("d1", json!({}));
+    assert_eq!(s3.put(&key, "/d1/f", b"one").status, 200);
+    for (method, path, query, served) in [
+        ("GET", "/d1", "prefix", "ListObjectsV2"),
+        ("GET", "/d1", "abac", "ListObjectsV2"),
+        ("GET", "/d1/f", "acl", "GetObject"),
+        ("GET", "/d1/f", "annotation", "GetObject"),
+        ("PUT", "/d1/f", "tagging", "PutObject"),
+        ("PUT", "/d1/f", "renameObject", "PutObject"),
+        ("PUT", "/d1/f", "annotation", "PutObject"),
+        ("DELETE", "/d1/f", "annotation", "DeleteObject"),
+    ] {
+        let query = [(query, ""), ("x-id", served)];
+        for query in [&query[..1], &query] {
+            let asked = s3.call(&key, method, path, query, &[], b"");
+            assert_eq!(asked.status, 501, "{method} {query:?}: {}", asked.text());
+        }
+    }
+    assert_eq!(s3.get(&key, "/d1/f").text(), "one");
+}
+
+/// Whoever holds a presigned URL can add no `x-amz-*` header to it, and none lasts over 7 days.
+#[test]
+fn a_presigned_url_allows_what_was_signed() {
+    let s3 = S3::start();
+    s3.disk("d1");
+    let key = s3.key("d1", json!({}));
+    assert_eq!(s3.put(&key, "/d1/f", b"one").status, 200);
+    let url = s3.presign(&key, "PUT", "/d1/g", 7 * 86_400);
+    let copied = ureq::put(&url).set("x-amz-copy-source", "/d1/f");
+    assert_eq!(answer(copied.call()).status, 403);
+    assert_eq!(s3.get(&key, "/d1/g").status, 404);
+    assert_eq!(answer(ureq::put(&url).send_bytes(b"two")).status, 200);
+    let long = s3.presign(&key, "GET", "/d1/f", 7 * 86_400 + 1);
+    assert_eq!(answer(ureq::get(&long).call()).status, 400);
 }
 
 #[test]
@@ -876,6 +992,9 @@ fn bodies_wait_for_room_and_are_told_to_slow_down() {
     assert_eq!(put.status, 503, "{}", put.text());
     assert_eq!(put.header("retry-after"), Some("1"));
     assert!(put.text().contains("SlowDown"), "{}", put.text());
+    let trailer = ("x-amz-checksum-md5", "x-amz-checksum-md5", "");
+    let streamed = s3.stream(&full, "/full/f", &[], &vec![1u8; 8 << 20], trailer);
+    assert_eq!(streamed.status, 503, "{}", streamed.text());
     let xml = format!(
         "<Delete>{}</Delete>",
         "<Object><Key>small</Key></Object>".repeat(70_000)
