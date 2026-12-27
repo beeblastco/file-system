@@ -91,6 +91,18 @@ To install from a place of your own, serve a release's files there and set `FILE
 
 The packages and `install.sh` also install `mount.file-system`, so a disk mounts from fstab or with `mount -t file-system`, and the systemd unit `file-system-mount@.service`: see [docs/platforms/linux.md](docs/platforms/linux.md) for both, IPv6 included, and [docs/platforms/containers.md](docs/platforms/containers.md) for Docker Compose and sandbox platforms. `--fsname <name>` sets the source `/proc/mounts` shows (`file-system` by default; `mount.file-system` passes its first argument).
 
+On Ubuntu 26.04 a user who is not root can mount only below the home folder, `/mnt`, `/media`, `/tmp` and `/run/user/<uid>`. Elsewhere the mount fails with `fusermount3: mount failed: Permission denied`: Ubuntu's AppArmor profile of `fusermount3` (`/etc/apparmor.d/fusermount3`) names the folders it may use. Mount in one of them, mount as root (which needs no `fusermount3`), or allow a folder of your own, here `/data`:
+
+```sh
+sudo tee /etc/apparmor.d/local/fusermount3 <<'EOF'
+mount fstype=fuse.file-system options=(nosuid,nodev) options in (ro,rw,noatime) -> /data/{,**/},
+umount /data/{,**/},
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/fusermount3
+```
+
+Outside those folders `fusermount3 -u` is refused as well, for root too and in a container on such a host, privileged or not. As root use `umount <mountpoint>`, or send the mount SIGTERM.
+
 Running a newer release's `install.sh` upgrades. `packaging/test.sh` installs each package in debian:stable, AL2023 minimal and alpine, runs `install.sh` in ubuntu and AL2023 minimal, and does a mount round trip in each, as it does with the glibc binary in AL2023; the release workflow runs it before publishing.
 
 ## Running `file-system serve` in production

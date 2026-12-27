@@ -6,7 +6,7 @@ Every recipe has the same three parts:
 
 1. The token as a file, from the platform's secret store, so it can be replaced without a remount (`--token-file`), or a workload identity the disk trusts (`--disk` with `--oidc-token-file` or `--aws-iam`, see the README).
 2. Mount when the container starts, in the background, and wait until it is mounted.
-3. Unmount on SIGTERM with `fusermount3 -u <mountpoint>`: the mount ships what it kept back before it exits. A platform that kills without SIGTERM loses what was not fsynced; fsync what must survive.
+3. Unmount on SIGTERM with `umount <mountpoint>`, as root: the mount ships what it kept back before it exits. Not with `fusermount3 -u`, which a host with Ubuntu 26.04 refuses for most folders, also in a container (see Install in the README). A platform that kills without SIGTERM loses what was not fsynced; fsync what must survive.
 
 `entrypoint.sh` for an image with `file-system` and `fuse3` installed:
 
@@ -17,7 +17,7 @@ mkdir -p /data
 file-system mount --server "$FILE_SYSTEM_SERVER" --token-file /run/secrets/file-system-token \
   --cache-dir /var/cache/file-system $FILE_SYSTEM_MOUNT_FLAGS /data &
 until mountpoint -q /data; do sleep 0.1; done
-trap 'fusermount3 -u /data; wait' TERM INT
+trap 'umount /data; wait' TERM INT
 "$@" &
 wait $!
 ```

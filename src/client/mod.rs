@@ -79,6 +79,10 @@ use std::time::{Duration, Instant};
 use table::{DEFAULT_READ_AHEAD, Stale, Table};
 
 const DEFAULT_MAX_DIRTY_BYTES: u64 = 1 << 30;
+/// Added when fusermount3 itself was refused, which is what Ubuntu's AppArmor profile of it does.
+const FUSERMOUNT_REFUSED: &str = "Ubuntu 26.04 lets a user who is not root mount only below the \
+home folder, /mnt, /media, /tmp and /run/user/<uid>. Mount there or as root, or allow the folder: \
+see Install in the README";
 /// `statfs` type of ramfs, from linux/magic.h; libc does not name it.
 const RAMFS_MAGIC: u64 = 0x8584_58f6;
 const MAX_CONNECTIONS: usize = 16;
@@ -269,8 +273,14 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
         Err(error) => {
             shared.bye();
             let _ = std::fs::remove_dir_all(&cache_dir);
-            return Err(error)
-                .with_context(|| format!("mounting on {}", options.mountpoint.display()));
+            let refused = error
+                .to_string()
+                .contains("mount failed: Permission denied");
+            return Err(match refused {
+                true => anyhow::anyhow!("{}: {FUSERMOUNT_REFUSED}", error.to_string().trim_end()),
+                false => error.into(),
+            })
+            .with_context(|| format!("mounting on {}", options.mountpoint.display()));
         }
     };
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
