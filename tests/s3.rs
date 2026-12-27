@@ -675,7 +675,7 @@ fn a_disk_that_was_not_listed_serves_no_object() {
         );
     }
     std::fs::remove_file(bucket.path().join("two")).unwrap();
-    assert_eq!(create(), 201);
+    assert_eq!(create(), 200, "the first create made it");
     assert_eq!(s3.get(&key, "/p1/one").text(), "one");
 }
 

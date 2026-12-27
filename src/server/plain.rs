@@ -182,6 +182,8 @@ pub struct Plain {
     /// An anonymous bucket: the mirror only lists, and every change is refused.
     read_only: bool,
     skipped: Mutex<HashSet<String>>,
+    /// Set while the files of the disk are purged: nothing passes the gate (`enter`).
+    stopped: AtomicBool,
     /// Keys the latest listing found that the tree cannot take, with why.
     not_imported: Mutex<BTreeMap<String, String>>,
     /// The directories with keys that only a pattern hid from the latest listing.
@@ -550,9 +552,87 @@ impl Plain {
         self.kick.notify_one();
     }
 
+    /// The turn of whoever brings the tree and the bucket in line, one at a time.
+    async fn enter(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Refusal> {
+        let gate = self.gate.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(Refusal::new(libc::EAGAIN, "the disk is being deleted"));
+        }
+
+        Ok(gate)
+    }
+
+    /// Keeps the tree and the bucket as they are from now on, but for a round in flight.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// `stop` for a purge that takes the files along, once the round in flight is over. Refused when it
+    /// could not go through, as nobody can take back a purge that began: `go_on` undoes it.
+    pub async fn stand_still(&self) -> Result<(), Refusal> {
+        self.stop();
+        drop(self.gate.lock().await);
+        if self.read_only {
+            return Err(Refusal::new(
+                libc::EROFS,
+                "the bucket is anonymous: nothing in it can be deleted",
+            ));
+        }
+        self.bucket().map(drop).map_err(|why| {
+            Refusal::new(
+                libc::EAGAIN,
+                &format!("the files cannot be deleted: credentials are {why}"),
+            )
+        })
+    }
+
+    pub fn go_on(&self) {
+        self.stopped.store(false, Ordering::SeqCst);
+        self.kick.notify_one();
+    }
+
+    /// Deletes from the bucket every object the disk knows of, each on the condition that it is still
+    /// that one, after `stop`. What the disk hides stays, as does what someone changed since the disk
+    /// last looked.
+    pub async fn delete_files(&self, disk: &Disk) -> Result<(), Refusal> {
+        let bucket = self.bucket().map_err(|why| {
+            let why = format!("the files are not all deleted yet: credentials are {why}");
+            Refusal::new(libc::EAGAIN, &why)
+        })?;
+        let (table, _) = disk.head();
+        let prefixes = self.prefixes();
+        let shown = table.objects.iter().filter(|(key, _)| !prefixes.hides(key));
+        let deletes: Vec<_> = shown
+            .map(|(key, known)| async {
+                let deleted = delete(disk, &bucket, key, Some(known)).await;
+                if super::fault("crash-mid-files") {
+                    std::process::abort();
+                }
+                match deleted {
+                    Err(error) if error.is::<Moved>() => {
+                        eprintln!("file-system: disk {}: {error}: it stays there", disk.id);
+                        Ok(())
+                    }
+                    deleted => deleted,
+                }
+            })
+            .collect();
+        futures_util::stream::iter(deletes)
+            .buffer_unordered(MIRRORS_AT_ONCE)
+            .try_collect::<()>()
+            .await
+            .map_err(|error| {
+                let why = bucket.scrubbed(error);
+                Refusal::new(
+                    libc::EAGAIN,
+                    &format!("the files are not all deleted yet: {why:#}"),
+                )
+            })
+    }
+
     /// Lists the bucket now and brings the tree up to date with it.
     pub async fn list(&self, disk: &Disk) -> anyhow::Result<()> {
-        let _gate = self.gate.lock().await;
+        let _gate = self.enter().await.map_err(refused)?;
 
         self.list_gated(disk).await
     }
@@ -560,7 +640,7 @@ impl Plain {
     /// Lists the bucket of a new disk, which imports what the prefix already holds, or waits for the
     /// listing that is on its way.
     pub async fn list_first(&self, disk: &Disk) -> anyhow::Result<()> {
-        let _gate = self.gate.lock().await;
+        let _gate = self.enter().await.map_err(refused)?;
         match self.unlisted.load(Ordering::SeqCst) {
             true => self.list_gated(disk).await,
             false => Ok(()),
@@ -659,7 +739,7 @@ impl Plain {
     /// Empties `disk` of the part of a listing that got in before the server stopped. Refused when
     /// anyone but the import changed it, as versions could that served a disk before it was listed.
     pub async fn undo_import(&self, disk: &Disk) -> anyhow::Result<()> {
-        let _gate = self.gate.lock().await;
+        let _gate = self.enter().await.map_err(refused)?;
         if disk.head().1 != disk.last_commit(BUCKET_WRITER) {
             bail!(
                 "the disk holds changes that are not of its bucket: save them, delete it with ?purge=1 and create it again"
@@ -701,7 +781,7 @@ impl Plain {
         disk: &Disk,
         listing: ImportListing,
     ) -> anyhow::Result<Vec<(String, String, u64)>> {
-        let _gate = self.gate.lock().await;
+        let _gate = self.enter().await.map_err(refused)?;
         let ImportListing {
             arrivals: taken,
             mut not_imported,
@@ -835,7 +915,7 @@ impl Plain {
     /// there. The caller holds every writer (`LeaseTable::hold_all`). It waits for a round in
     /// flight, which plans with the list it read at its start.
     pub async fn set_exclude(&self, disk: &Disk, mut config: Config) -> Result<(), Refusal> {
-        let _gate = self.gate.lock().await;
+        let _gate = self.enter().await?;
         // It may have been listed since `config` was read.
         config.unlisted = self.unlisted();
         let (before, after) = (self.prefixes(), Arc::new(config.prefixes()));
@@ -1098,6 +1178,7 @@ impl Plain {
             relist_every: shared.plain_relist,
             read_only: read_only,
             skipped: Mutex::new(HashSet::new()),
+            stopped: AtomicBool::new(false),
             not_imported: Mutex::new(BTreeMap::new()),
             hidden: Mutex::default(),
             unlisted: AtomicBool::new(unlisted),
@@ -1347,7 +1428,7 @@ impl Plain {
         bucket: &Bucket,
         dirty: &mut HashMap<String, i64>,
     ) -> anyhow::Result<Option<Duration>> {
-        let _gate = self.gate.lock().await;
+        let _gate = self.enter().await.map_err(refused)?;
         let listed_at = *lock(&self.listed_at);
         if self.relist.load(Ordering::SeqCst)
             || listed_at.is_none_or(|at| at.elapsed() >= self.relist_every)
@@ -2268,8 +2349,9 @@ async fn commit_unchanged(
     data: &[&[u8]],
 ) -> anyhow::Result<Option<i64>> {
     let changed = AtomicBool::new(false);
+    let id = disk.last_commit(BUCKET_WRITER) + 1;
     let committed = disk
-        .commit_shared(None, |table| {
+        .commit_shared(Some((BUCKET_WRITER, id)), |table| {
             if table
                 .inodes
                 .get(&ino)

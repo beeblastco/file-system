@@ -9,6 +9,7 @@ import FileSystem.Import
 import FileSystem.Listing
 import FileSystem.Absent
 import FileSystem.Fence
+import FileSystem.Purge
 import FileSystem.Switch
 
 /-!
@@ -56,6 +57,8 @@ structure Faults where
   offsetTooFar : Bool := false
   /-- The variants of `Fence.Broken`. -/
   fence : Fence.Broken := {}
+  /-- The variants of `Purge.Broken`. -/
+  purge : Purge.Broken := {}
   /-- A switch to `ack: store` is answered with nothing put in the store. -/
   switchPutsNothing : Bool := false
   /-- A commit under `ack: store` is answered from the data dir. -/
@@ -118,6 +121,10 @@ structure St where
   imports : List (String × ImportM) := []
   /-- The disk of the scenario `fence`, whose file `a` is 97. -/
   fenced : Option Fence.Disk := none
+  /-- The same disk as `Purge.lean` has it, one state for all disks of the id. -/
+  purged : Purge.State := {}
+  /-- What the server calls the identities of `purged`, latest first. -/
+  identities : List String := []
   /-- The disk of the scenario `switch`. -/
   switched : Switch.State := {}
   problems : Array String
@@ -541,6 +548,9 @@ def runFence (op : String) (step answer : Json) : M Unit := do
     let from_ := nat (field answer "json") "tokens_from"
     expect "tokens are taken from after the request on" true (decide (now < from_))
     save (some { cut := from_ })
+    let identity := str (field answer "json") "identity"
+    expect "an identity of its own" false (st.identities.contains identity)
+    modify fun s => { s with purged := Purge.step {} s.purged .make, identities := identity :: s.identities }
   | "fence_restart" => pure ()
   | "fence_half" => save (st.fenced.map fun d => Fence.first now d (request d))
   | "fence_read" =>
@@ -551,6 +561,7 @@ def runFence (op : String) (step answer : Json) : M Unit := do
     | some d =>
       expect "status" 200 status
       save (some { d with files := file :: d.files })
+      modify fun s => { s with purged := Purge.step {} s.purged .write }
     | none => expect "status" 404 status
   | "fence_open" =>
     let state : Fence.State := { disk := st.fenced }
@@ -564,14 +575,29 @@ def runFence (op : String) (step answer : Json) : M Unit := do
       | .delete => d.trashed
       | .undelete _ => !d.trashed
       | .purge => false
+    let purged := st.purged
+    -- The identities are numbered from 0 in the order they came.
+    let number (name : String) : Nat :=
+      ((st.identities.reverse.findIdx? (· == name)).getD st.identities.length)
+    let seen : Option Purge.Seen := (step.getObjValAs? Nat "if_seq").toOption.map fun seq =>
+      { identity := number (str step "if_identity"), seq := seq }
+    let refused := match purged.disk, seen with
+      | some e, some seen => !d.purging && !Purge.fits st.faults.purge e seen
+      | _, _ => false
     if !broken.noFence && r.fence < d.fence then
       expect "status" 409 status
       expect "code" "fenced" (str (field answer "json") "code")
       expect "fence" d.fence (nat (field answer "json") "fence")
+    else if r.act == .purge && refused then
+      expect "status" 409 status
+      expect "code" "changed" (str (field answer "json") "code")
+      expect "head_seq" ((purged.disk.map (·.seq)).getD 0) (nat (field answer "json") "head_seq")
     else if nothingToDo || !Fence.passes broken d r then expect "status" 404 status
     else
       expect "status" 204 status
       save (Fence.whole now d r)
+      if r.act == .purge then
+        modify fun s => { s with purged := { s.purged with disk := none } }
   | other => problem s!"unknown step {other}"
 
 /-- A disk switched between `ack: local` and `ack: store` (`Switch.lean`), where only the rule uploads. -/
@@ -898,6 +924,8 @@ def parseFaults : List String → Faults → Except String (Faults × List Strin
       | "no-fence" => some { f with fence.noFence := true }
       | "whole-seconds" => some { f with fence.seconds := true }
       | "purge-forgotten" => some { f with fence.noMark := true }
+      | "no-seq" => some { f with purge.noSeq := true }
+      | "no-identity" => some { f with purge.noIdentity := true }
       | "switch-puts-nothing" => some { f with switchPutsNothing := true }
       | "store-is-local" => some { f with storeIsLocal := true }
       | _ => none

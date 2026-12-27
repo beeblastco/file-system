@@ -225,7 +225,10 @@ impl Server {
         if self.trashed(id) {
             return Ok(None);
         }
-        self.open_disk(id).await
+        let disk = self.open_disk(id).await?;
+
+        // Another server may have put it in the trash: this one hears of it as it opens the disk.
+        Ok(disk.filter(|_| !self.trashed(id)))
     }
 
     /// `disk` for a caller that has proved nothing yet: a disk this server does not know is none,
@@ -258,10 +261,15 @@ impl Server {
                 if let Some(mut closing) = closing {
                     let _ = closing.wait_for(|closed| *closed).await;
                 }
-                Disk::open(&self.shared, id)
+                let disk = Disk::open(&self.shared, id)
                     .await
                     .map_err(Some)?
-                    .ok_or(None::<anyhow::Error>)
+                    .ok_or(None)?;
+                if disk.standing.deleted_at.is_some() {
+                    lock(&self.trash).insert(id.to_string(), disk.standing);
+                }
+
+                Ok::<_, Option<anyhow::Error>>(disk)
             })
             .await;
         let opened = opened.cloned();
@@ -452,7 +460,7 @@ impl Server {
             if !self.standing(&id).await.is_ok_and(|kept| is_due(&kept)) {
                 continue;
             }
-            match admin::purge(self, &id, None).await {
+            match admin::purge(self, &id, None, Default::default()).await {
                 Ok(()) => eprintln!("file-system: disk {id}: purged from the trash"),
                 Err(error) => {
                     eprintln!("file-system: disk {id}: not purged from the trash yet: {error}")
@@ -491,12 +499,18 @@ impl Server {
                 .await
                 .map_err(failed)?;
             let next = change(kept).unwrap_or(kept);
+            if next != kept && fault("standing-refused") {
+                return Err(disk::storage("injected fault"));
+            }
             if next != kept
                 && !disk::write_standing(store.as_ref(), id, next, mode)
                     .await
                     .map_err(failed)?
             {
                 continue;
+            }
+            if next != kept && fault("standing-unclear") {
+                return Err(disk::storage("injected fault"));
             }
             let mut trash = lock(&self.trash);
             match next.deleted_at {

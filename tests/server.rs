@@ -3995,6 +3995,76 @@ fn store_ack_survives_losing_the_data_dir() {
     );
 }
 
+/// Only the request that makes a disk says when it acknowledges. An old one sent again, and a second
+/// create at the same time, change nothing and hear what is in force; `PATCH` changes it.
+#[test]
+fn a_create_sets_the_ack_of_a_new_disk_alone() {
+    let server = Harness::start(&[]);
+    let put = |disk: &str, ack: &str| {
+        let body = json!({ "ack": ack });
+        let (status, made) = server.json("PUT", &format!("/v1/disks/{disk}"), Some(body));
+
+        (status, made["ack"].as_str().unwrap_or_default().to_string())
+    };
+    for (first, second) in [("store", "local"), ("local", "store")] {
+        assert_eq!(put(first, first), (201, first.to_string()));
+        assert_eq!(put(first, second), (200, first.to_string()));
+        let path = format!("/v1/disks/{first}");
+        assert_eq!(server.json("GET", &path, None).1["ack"], first);
+        let changed = server.json("PATCH", &path, Some(json!({ "ack": second })));
+        assert_eq!((changed.0, &changed.1["ack"]), (200, &json!(second)));
+        assert_eq!(put(first, first), (200, second.to_string()));
+        // An answer to a create that says nothing of it shows the one in force too.
+        let quiet = server.json("PUT", &path, None);
+        assert_eq!((quiet.0, &quiet.1["ack"]), (200, &json!(second)));
+    }
+    let quiet = server.json("PUT", "/v1/disks/quiet", None);
+    assert_eq!((quiet.0, &quiet.1["ack"]), (201, &json!("local")));
+    let bucket = tempfile::tempdir().unwrap();
+    let plain = json!({ "plain": { "store": format!("file://{}", bucket.path().display()) } });
+    for status in [201, 200] {
+        let made = server.json("PUT", "/v1/disks/plain", Some(plain.clone()));
+        assert_eq!((made.0, &made.1["ack"]), (status, &json!("local")));
+    }
+    for round in 0..8 {
+        let disk = format!("both-{round}");
+        let answers: Vec<(&str, (u16, String))> = std::thread::scope(|scope| {
+            let asked = ["store", "local", "store", "local"]
+                .map(|ack| (ack, scope.spawn(|| put(&disk, ack))));
+
+            asked.map(|(ack, made)| (ack, made.join().unwrap())).into()
+        });
+        let made: Vec<&str> = answers
+            .iter()
+            .filter(|(_, (status, _))| *status == 201)
+            .map(|(ack, _)| *ack)
+            .collect();
+        assert_eq!(made.len(), 1, "{answers:?}");
+        assert!(
+            answers.iter().all(|(_, (_, ack))| ack == made[0]),
+            "{answers:?}"
+        );
+    }
+}
+
+/// A server that ends right after it made a disk with `ack: store` made it so: the request sent again finds
+/// the disk there and changes nothing.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn a_disk_cut_off_as_it_was_made_has_its_ack() {
+    let mut server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "crash-after-create")]);
+    let body = json!({ "ack": "store" });
+    server.ask_and_hang_up("PUT", "/v1/disks/main", &body);
+    let started = Instant::now();
+    while !server.exited() {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.restart_with_env(&[]);
+    let again = server.json("PUT", "/v1/disks/main", Some(body));
+    assert_eq!((again.0, &again.1["ack"]), (200, &json!("store")));
+}
+
 /// Switching a live disk between the two rules loses nothing that was acknowledged by either: the server
 /// is killed right after the switch is answered, and goes on with its store alone after the one to
 /// `store`.

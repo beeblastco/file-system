@@ -1599,7 +1599,8 @@ fn replay_import_cut_off() {
 
 /// Deletes, undeletes and purges of one disk with their fences: in order, late, twice, without a fence, cut
 /// off half way, and across a restart, with an upload, a read and a mount after each. Then a disk made
-/// again under the same id.
+/// again under the same id, and purges that name the disk they saw: this one, the one before it at the same
+/// seq, and this one before its latest write.
 #[test]
 #[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
 fn replay_fence() {
@@ -1652,9 +1653,29 @@ fn replay_fence() {
     let seventh = fenced.stamp();
     fenced.create();
     fenced.looks(&[sixth, seventh]);
+    let empty = fenced.sees();
     fenced.write("c");
-    fenced.ask("purge", None, None);
+    let old = fenced.sees();
+    fenced.purge(Some(1), &empty);
+    fenced.purge(Some(1), &old);
     fenced.looks(&[seventh]);
+    fenced.create();
+    fenced.write("c");
+    fenced.purge(None, &old);
+    let now = fenced.sees();
+    fenced.write("a");
+    fenced.purge(Some(2), &now);
+    fenced.ask("delete", Some(1), None);
+    fenced.purge(None, &now);
+    fenced.ask("undelete", Some(1), None);
+    fenced.looks(&[]);
+    let last = fenced.sees();
+    fenced.half_purge(&last);
+    fenced.purge(None, &old);
+    fenced.create();
+    fenced.write("b");
+    fenced.purge(None, &last);
+    fenced.looks(&[]);
     fenced.trace.save();
 }
 
@@ -1678,25 +1699,57 @@ impl Fenced {
             .api(&self.server, step, "PUT", "/v1/disks/f", None);
     }
 
+    /// A purge on the condition that the disk is as `seen`.
+    fn purge(&mut self, fence: Option<u64>, seen: &(u64, String)) {
+        let (path, step) = seen_purge("fence_ask", fence, seen);
+        self.trace.api(&self.server, step, "DELETE", &path, None);
+    }
+
+    /// `purge` that the server ends in the middle of. It starts again.
+    fn half_purge(&mut self, seen: &(u64, String)) {
+        self.server.wait_uploaded("f");
+        let (path, step) = seen_purge("fence_half", None, seen);
+        self.cut_off("DELETE", &path, "crash-mid-purge");
+        self.trace.push(step, Value::Null);
+    }
+
+    /// The seq and the identity that the disk shows.
+    fn sees(&self) -> (u64, String) {
+        let status = self.server.json("GET", "/v1/disks/f", None).1;
+
+        (
+            status["head_seq"].as_u64().unwrap(),
+            status["identity"].as_str().unwrap().to_string(),
+        )
+    }
+
     /// The same as `ask`, but the hook `point` ends the server on the way. It starts again.
     fn half(&mut self, act: &str, fence: u64, before: Option<u64>, point: &str) {
         if act == "delete" {
             self.server.wait_uploaded("f");
         }
+        let (method, path) = fenced_call(act, Some(fence), before);
+        let now = self.cut_off(method, &path, point);
+        let step =
+            json!({ "op": "fence_half", "act": act, "fence": fence, "before": before, "now": now });
+        self.trace.push(step, Value::Null);
+    }
+
+    /// Sends a request that the hook `point` ends the server on, and starts it again. Returns when it was
+    /// sent.
+    fn cut_off(&mut self, method: &str, path: &str, point: &str) -> u64 {
         self.server
             .restart_with_env(&[("FILE_SYSTEM_FAULT", point)]);
-        let (method, path) = fenced_call(act, Some(fence), before);
         let now = unix_now_ms();
-        self.server.ask_and_hang_up(method, &path, &Value::Null);
+        self.server.ask_and_hang_up(method, path, &Value::Null);
         let started = Instant::now();
         while !self.server.exited() {
             assert!(started.elapsed() < Duration::from_secs(10), "{point}");
             std::thread::sleep(Duration::from_millis(20));
         }
         self.server.restart_with_env(&[]);
-        let step =
-            json!({ "op": "fence_half", "act": act, "fence": fence, "before": before, "now": now });
-        self.trace.push(step, Value::Null);
+
+        now
     }
 
     /// Reads every file there may be, and mounts with a token of each of `stamps`.
@@ -1739,6 +1792,17 @@ impl Fenced {
         self.trace
             .api(&self.server, step, "PUT", &path, Some(name.as_bytes()));
     }
+}
+
+/// The path of a purge that names the disk as it was `seen`, and its step `op`.
+fn seen_purge(op: &str, fence: Option<u64>, (seq, identity): &(u64, String)) -> (String, Value) {
+    let (_, path) = fenced_call("purge", fence, None);
+    let step = json!({
+        "op": op, "act": "purge", "fence": fence, "before": null, "now": unix_now_ms(),
+        "if_seq": seq, "if_identity": identity,
+    });
+
+    (format!("{path}&if_seq={seq}&if_identity={identity}"), step)
 }
 
 /// Method and path of a delete, a purge or an undelete.

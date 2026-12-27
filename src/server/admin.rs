@@ -59,6 +59,8 @@ const DELETE_BATCH: usize = 10_000;
 const DEFAULT_FILE_MODE: u32 = 0o666;
 /// How long the `pause-delete` test hook holds a delete after it started, to let a mount try.
 const FAULT_PAUSE: Duration = Duration::from_secs(2);
+/// How long a purge waits before it asks a store again that did not answer whether it began.
+const STORE_POLL: Duration = Duration::from_secs(1);
 /// The first Unix millisecond of March 1973. A time in seconds is below it until the year 5138.
 const FIRST_MILLIS: u64 = 100_000_000_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -140,11 +142,23 @@ struct DelegationQuery {
 }
 
 /// Flags of a disk delete: `purge=1` deletes it now instead of moving it to the trash. `fence` orders
-/// the deletes and undeletes of a disk: one lower than the highest accepted changes nothing.
+/// the deletes and undeletes of a disk: one lower than the highest accepted changes nothing. `if_seq`
+/// with `if_identity`, and `files`, are for a purge, see `Terms`.
 #[derive(Deserialize)]
 struct DeleteQuery {
     fence: Option<u64>,
     purge: Option<u8>,
+    if_seq: Option<u64>,
+    if_identity: Option<String>,
+    files: Option<u8>,
+}
+
+/// What a purge asks: with `seen` it goes through only while the disk is as it was then, and with `files`
+/// the files of a plain disk go from its bucket too.
+#[derive(Clone, Default)]
+pub(super) struct Terms {
+    seen: Option<disk::Seen>,
+    files: bool,
 }
 
 /// Flags of a POST to a file: `append=1` is required, `create=1` makes a missing file first.
@@ -165,7 +179,7 @@ struct BranchRequest {
 /// starts with the files of that bucket prefix, less the key prefixes in its `exclude`, and
 /// copies them in (`import.rs`). `label` names
 /// the disk for people; sent again it replaces the one there is. `ack: "store"` acknowledges
-/// durable commits once the store holds them.
+/// durable commits once the store holds them, and counts only in the request that makes the disk.
 #[derive(Default, Deserialize)]
 struct CreateRequest {
     plain: Option<PlainRequest>,
@@ -935,11 +949,34 @@ async fn delete_disk(
 ) -> Api<StatusCode> {
     check_disk_id(&id)?;
     let turn = server.turn(&id);
-    let _alone = turn.write().await;
-    if query.purge.is_some_and(|purge| purge != 0) {
-        purge(&server, &id, query.fence).await?;
+    let half = query.if_seq.is_some() != query.if_identity.is_some();
+    let terms = Terms {
+        seen: query
+            .if_seq
+            .zip(query.if_identity)
+            .map(|(seq, identity)| disk::Seen {
+                seq: seq,
+                identity: identity,
+            }),
+        files: query.files.is_some_and(|files| files != 0),
+    };
+    let purges = query.purge.is_some_and(|purge| purge != 0);
+    if half || (terms.files && terms.seen.is_none()) || (terms.seen.is_some() && !purges) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "if_seq and if_identity go together, with purge=1, and files=1 goes with both",
+        ));
+    }
+    if purges {
+        let purged = tokio::spawn(async move {
+            let _alone = turn.write().await;
+
+            purge(&server, &id, query.fence, terms).await
+        });
+        purged.await.map_err(internal)??;
         return Ok(StatusCode::NO_CONTENT);
     }
+    let _alone = turn.write().await;
     let kept = server.standing(&id).await?;
     fits(&kept, query.fence)?;
     if kept.purging || (kept.deleted_at.is_some() && query.fence.is_none()) {
@@ -998,12 +1035,10 @@ async fn undelete_disk(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Deletes disk `id` for good, in the trash or not: refused while a writable mount holds it or
-/// a branch reads it. From the check on, no writable mount may join; when the delete stops short
-/// before removing anything, they may again. Once objects are being removed the disk stays
-/// closed even when that fails, as part of its data may be gone: a second purge finishes the
-/// job. The caller holds the disk's turn alone.
-pub(super) async fn purge(server: &Server, id: &str, fence: Option<u64>) -> Api<()> {
+/// Deletes disk `id` for good, in the trash or not. Once that began the disk stays closed even when this
+/// fails, as part of its data may be gone: a second purge finishes the job, on the terms of the first. The
+/// caller holds the disk's turn alone and lets this run to its end.
+pub(super) async fn purge(server: &Server, id: &str, fence: Option<u64>, terms: Terms) -> Api<()> {
     let kept = server.standing(id).await?;
     fits(&kept, fence)?;
     let Some(disk) = server.open_disk(id).await? else {
@@ -1015,44 +1050,117 @@ pub(super) async fn purge(server: &Server, id: &str, fence: Option<u64>) -> Api<
 
         return Ok(());
     };
-    disk.begin_delete()?;
-    let ready = async {
-        if super::fault("pause-delete") {
-            tokio::time::sleep(FAULT_PAUSE).await;
-        }
-        let branches = disk.children().await?;
-        if !branches.is_empty() {
-            let named = branches.join(", ");
-            return Err(ApiError {
-                status: StatusCode::CONFLICT,
-                body: json!({
-                    "error": format!("a branch still reads this disk's data: {named}"),
-                    "branches": branches,
-                }),
-            });
-        }
-        if disk.plain.is_some() {
-            disk.flush().await?;
-        }
-        let now = unix_now_ms();
-        change_standing(server, id, fence, |kept| Standing {
-            deleted_at: kept.deleted_at.or(Some(now)),
-            purging: true,
-            ..kept
-        })
-        .await
+    let began = match kept.purging {
+        true => Ok(kept.files),
+        false => begin_purge(server, &disk, fence, terms).await,
     };
-    if let Err(error) = ready.await {
+    let files = began.inspect_err(|_| {
         disk.cancel_delete();
-        return Err(error);
-    }
+        if let Some(plain) = &disk.plain {
+            plain.go_on();
+        }
+    })?;
     if let Some(import) = &disk.import {
         import.halt().await;
+    }
+    if let Some(plain) = disk.plain.as_ref().filter(|_| files) {
+        plain.delete_files(&disk).await?;
     }
     disk.destroy().await?;
     server.forget(id);
 
     Ok(())
+}
+
+/// Writes down that the purge of a disk began, and answers whether its files go too. Refused while a
+/// writable mount holds the disk or a branch reads it, and with `changed` when it is not as `terms` says
+/// it was seen. From that check on no change is taken, so none is answered that the purge then takes away.
+/// After an error nothing began, and the caller lets writers in again.
+async fn begin_purge(server: &Server, disk: &Disk, fence: Option<u64>, terms: Terms) -> Api<bool> {
+    let files = terms.files && disk.plain.is_some();
+    if let Some(plain) = disk.plain.as_ref().filter(|_| files) {
+        plain.stand_still().await?;
+    }
+    if let Some(seq) = disk.begin_delete(terms.seen.as_ref())? {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            body: json!({
+                "error": "the disk changed since if_seq, or is another one than if_identity",
+                "code": "changed",
+                "head_seq": seq,
+            }),
+        });
+    }
+    if super::fault("pause-delete") {
+        tokio::time::sleep(FAULT_PAUSE).await;
+    }
+    let branches = disk.children().await?;
+    if !branches.is_empty() {
+        let named = branches.join(", ");
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            body: json!({
+                "error": format!("a branch still reads this disk's data: {named}"),
+                "branches": branches,
+            }),
+        });
+    }
+    if files && !disk.head().0.uploads.is_empty() {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an upload to the bucket ended without an answer: try again once the bucket is listed",
+        ));
+    }
+    if disk.plain.is_some() && !files {
+        disk.flush().await?;
+    }
+    if terms.seen.is_some() {
+        disk.check_owner().await?;
+    }
+    let (id, now) = (disk.id.as_str(), unix_now_ms());
+    let before = server.standing(id).await?;
+    let written = change_standing(server, id, fence, |kept| Standing {
+        deleted_at: kept.deleted_at.or(Some(now)),
+        purging: true,
+        files: files,
+        ..kept
+    })
+    .await;
+    if let Err(error) = written {
+        // The store may have it and its answer got lost. No write is taken before that is known.
+        if !stand_at_last(server, id, |_| None).await.purging {
+            return Err(error);
+        }
+    }
+    if terms.seen.is_some()
+        && let Err(lost) = disk.check_owner().await
+    {
+        // The other server may have answered writes by now, and nothing is gone yet.
+        let back = |kept| Standing {
+            deleted_at: before.deleted_at,
+            purging: false,
+            files: false,
+            ..kept
+        };
+        stand_at_last(server, id, |kept| Some(back(kept))).await;
+        return Err(lost.into());
+    }
+
+    Ok(files)
+}
+
+/// `Server::stand` for a purge that may not end before the store answered.
+async fn stand_at_last(
+    server: &Server,
+    id: &str,
+    change: impl Fn(Standing) -> Option<Standing>,
+) -> Standing {
+    loop {
+        match server.stand(id, &change).await {
+            Ok(standing) => return standing,
+            Err(_) => tokio::time::sleep(STORE_POLL).await,
+        }
+    }
 }
 
 /// Prometheus text: the server's connections, open disks and free data dir space, and per
@@ -1809,7 +1917,8 @@ async fn set_credentials(
     Path(id): Path<String>,
     Json(request): Json<CredentialsRequest>,
 ) -> Api<StatusCode> {
-    let disk = existing(&server, &id).await?;
+    // Also for one whose purge deletes its files and waits for keys that work.
+    let disk = there(&server, &id).await?;
     let config = match (&disk.plain, &disk.import) {
         (Some(plain), _) => plain.config(),
         (None, Some(import)) => import.source_config(),
@@ -2312,11 +2421,20 @@ async fn make_disk(
             uid: owner.uid.unwrap_or(0),
             gid: owner.gid.unwrap_or(0),
         };
+        if request.ack == Some(disk::Ack::Store) {
+            disk::ack_from_store(server.shared.store.as_ref(), id).await?;
+        }
         disk::create(&server.shared, id, root)?;
+        if super::fault("crash-after-create") {
+            std::process::abort();
+        }
         born().await;
         server.learn(id);
     }
     let disk = existing(server, id).await?;
+    if let Some(ack) = request.ack.filter(|_| !made_before) {
+        disk.set_ack(ack).await?;
+    }
     settle(server, &disk, request).await?;
     if let (Some(plain), Some(asked)) = (&disk.plain, &request.plain) {
         if let Some(credentials) = &asked.credentials {
@@ -2334,12 +2452,15 @@ async fn make_disk(
             .await
             .map_err(bad_bucket)?;
     }
+    let status = match made_before {
+        true => StatusCode::OK,
+        false => StatusCode::CREATED,
+    };
 
-    Ok((StatusCode::CREATED, created(&disk)).into_response())
+    Ok((status, created(&disk)).into_response())
 }
 
-/// Puts the label, the limits and the acknowledgement of a create in force. What is in force
-/// already is not written again.
+/// Puts the label and the limits of a create in force. What is in force already is not written again.
 async fn settle(server: &Server, disk: &Disk, request: &CreateRequest) -> Api<()> {
     if let Some(label) = &request.label {
         disk.set_label(label).await?;
@@ -2347,9 +2468,6 @@ async fn settle(server: &Server, disk: &Disk, request: &CreateRequest) -> Api<()
     }
     if let Some(limits) = request.limits {
         disk.set_limits(limits).await?;
-    }
-    if let Some(ack) = request.ack {
-        disk.set_ack(ack).await?;
     }
 
     Ok(())

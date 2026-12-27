@@ -5,7 +5,7 @@
 mod common;
 
 use common::Harness;
-use file_system::proto::{Audience, Claims, mint_token, unix_now, unix_now_ms};
+use file_system::proto::{Audience, Claims, Kind, ROOT_INO, mint_token, unix_now, unix_now_ms};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -349,4 +349,220 @@ fn arrive(server: &Harness, request: &Sent) -> u16 {
         Act::Purge => delete(server, &format!("fence={fence}&purge=1")).0,
         Act::Undelete { before } => undelete(server, &format!("fence={fence}&before={before}")).0,
     }
+}
+
+fn head_seq(server: &Harness) -> u64 {
+    let status = server.json("GET", "/v1/disks/d", None).1;
+
+    status["head_seq"].as_u64().unwrap()
+}
+
+/// The terms of a purge that takes the disk as it is now, or as it was at `seq`.
+fn terms(server: &Harness, seq: Option<u64>) -> String {
+    let status = server.json("GET", "/v1/disks/d", None).1;
+    let seq = seq.unwrap_or_else(|| status["head_seq"].as_u64().unwrap());
+    let identity = status["identity"].as_str().unwrap();
+
+    format!("purge=1&if_seq={seq}&if_identity={identity}")
+}
+
+/// What a purge gets that names another `head_seq` than the disk's: nothing changed, and the one there is.
+fn changed(answer: &(u16, Value), head_seq: u64) -> bool {
+    answer.0 == 409 && answer.1["code"] == "changed" && answer.1["head_seq"] == head_seq
+}
+
+/// Whoever read `head_seq` before it decided to purge takes away only what there was then: a write since
+/// refuses the purge, which leaves the disk as it was. A mount that writes refuses it as ever.
+#[test]
+fn a_purge_takes_only_what_its_caller_saw() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    assert_eq!(write(&server, "a"), 200);
+    let seen = head_seq(&server);
+    let old = token(unix_now_ms());
+    assert_eq!(write(&server, "b"), 200);
+    let refused = delete(&server, &format!("fence=3&{}", terms(&server, Some(seen))));
+    assert!(changed(&refused, seen + 1), "{refused:?}");
+    assert!(reads(&server, "a") && reads(&server, "b") && opens(&server, &old));
+    assert_eq!(delete(&server, "fence=1").0, 204, "the fence is as it was");
+    assert_eq!(undelete(&server, "fence=1").0, 204);
+
+    let seen = seen + 1;
+    let mut writer = server.connect(&server.token("d", true), "writer").unwrap();
+    for if_seq in [seen, seen - 1] {
+        let held = delete(&server, &terms(&server, Some(if_seq)));
+        assert_eq!((held.0, &held.1["code"]), (409, &Value::Null), "{}", held.1);
+    }
+    writer.commit_create(ROOT_INO, "c", Kind::File);
+    writer.bye();
+    let late = delete(&server, &terms(&server, Some(seen)));
+    assert!(late.0 == 409 && late.1["code"] == "changed", "{late:?}");
+    let halves = [
+        "if_seq=1&if_identity=x",
+        "purge=1&if_seq=1",
+        "purge=1&if_identity=x",
+        "files=1",
+        "purge=1&files=1",
+    ];
+    for query in halves {
+        assert_eq!(delete(&server, query).0, 400, "{query}");
+    }
+    assert!(reads(&server, "a") && reads(&server, "b"));
+
+    let query = format!("fence=5&{}", terms(&server, None));
+    assert_eq!(delete(&server, "fence=4").0, 204);
+    assert_eq!(delete(&server, &query).0, 204, "from the trash");
+    assert_eq!(delete(&server, &query).0, 404);
+}
+
+/// A write that comes between the check of `if_seq` and the purge waits for how the purge ends, at the
+/// file API and at the mounts: gone through, there is no disk to write to; refused, the write goes in. The
+/// `pause-delete` hook holds the purge for 2 s after the check.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn no_write_gets_between_the_check_and_the_purge() {
+    for refused in [false, true] {
+        let server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "pause-delete")]);
+        assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+        assert_eq!(write(&server, "a"), 200);
+        if refused {
+            let branch = json!({ "new_disk": "kid" });
+            let made = server.json("POST", "/v1/disks/d/branches", Some(branch));
+            assert_eq!(made.0, 201);
+        }
+        let query = terms(&server, None);
+        let (purged, wrote, joined) = std::thread::scope(|scope| {
+            let purging = scope.spawn(|| delete(&server, &query));
+            std::thread::sleep(Duration::from_millis(500));
+            let writing = scope.spawn(|| write(&server, "b"));
+            let joined = server.connect(&server.token("d", true), "writer").err();
+
+            (purging.join().unwrap(), writing.join().unwrap(), joined)
+        });
+        assert_eq!(joined, Some(libc::EBUSY));
+        match refused {
+            true => {
+                assert_eq!((purged.0, wrote), (409, 200), "{}", purged.1);
+                assert!(reads(&server, "a") && reads(&server, "b"));
+                assert!(server.connect(&server.token("d", true), "writer").is_ok());
+            }
+            false => assert_eq!((purged.0, wrote), (204, 404), "{}", purged.1),
+        }
+    }
+}
+
+/// Two closes of one workspace: the first looked at the disk, the second purged it, and a new message made
+/// it again and brought it to the same seq. The first purge may not take the new disk away, nor may the
+/// second when it arrives once more.
+#[test]
+fn a_purge_never_takes_a_disk_that_was_made_again() {
+    let server = Harness::start(&[]);
+    let make = || {
+        assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+        assert_eq!(write(&server, "a"), 200);
+
+        (head_seq(&server), terms(&server, None))
+    };
+    let (seen, first) = make();
+    let second = format!("fence=2&{first}");
+    assert_eq!(delete(&server, &second).0, 204);
+    let (now, _) = make();
+    assert_eq!(now, seen, "the story needs the same seq");
+    for late in [&first, &second] {
+        let refused = delete(&server, late);
+        assert!(changed(&refused, now), "{refused:?}");
+        assert!(reads(&server, "a"));
+    }
+    assert_eq!(delete(&server, "fence=1").0, 204, "the fence is as it was");
+}
+
+/// Once files are going, the purge sent again finishes it, whatever has become of `head_seq`.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn a_purge_that_began_asks_for_no_seq_again() {
+    let mut server = Harness::start(&["--trash-days", "30"]);
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    assert_eq!(write(&server, "a"), 200);
+    server.wait_uploaded("d");
+    let query = terms(&server, None);
+    server.restart_with_env(&[("FILE_SYSTEM_FAULT", "crash-mid-purge")]);
+    cut_off(&mut server, "DELETE", &format!("/v1/disks/d?{query}"));
+    server.restart_with_env(&[]);
+    assert_eq!(delete(&server, "purge=1&if_seq=99999&if_identity=x").0, 204);
+    assert_eq!(delete(&server, &query).0, 404);
+}
+
+/// The caller hangs up in the middle of a purge: it goes on to its end, and the disk is not left closed to
+/// writers.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn a_purge_ends_without_its_caller() {
+    let server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "pause-delete")]);
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    let path = format!("/v1/disks/d?{}", terms(&server, None));
+    server.ask_and_hang_up("DELETE", &path, &json!({}));
+    let started = Instant::now();
+    while server.json("GET", "/v1/disks/d", None).0 != 404 {
+        assert!(started.elapsed() < Duration::from_secs(10), "it stopped");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Another server took the disk over and answered a write that this one knows nothing of: before the purge
+/// came, or while it was written down (the `pause-fence` hook holds it for 2 s there). The purge is refused.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn a_server_that_lost_the_disk_purges_nothing() {
+    for during in [false, true] {
+        let s3 = common::s3::FakeS3::start();
+        let env = s3.env();
+        let mut env: Vec<(&str, &str)> =
+            env.iter().map(|(name, at)| (*name, at.as_str())).collect();
+        let second = Harness::start_at("s3://bucket/disks", &[], &env);
+        env.push(("FILE_SYSTEM_FAULT", "pause-fence"));
+        let first = Harness::start_at("s3://bucket/disks", &[], &env);
+        let made = first.json("PUT", "/v1/disks/d", Some(json!({ "ack": "store" })));
+        assert_eq!(made.0, 201, "{}", made.1);
+        assert_eq!(write(&first, "a"), 200);
+        let query = terms(&first, None);
+        let purge = || delete(&first, &query);
+        let answer = match during {
+            false => {
+                assert_eq!(write(&second, "b"), 200);
+                purge()
+            }
+            true => std::thread::scope(|scope| {
+                let purging = scope.spawn(purge);
+                std::thread::sleep(Duration::from_secs(1));
+                assert_eq!(write(&second, "b"), 200);
+                purging.join().unwrap()
+            }),
+        };
+        assert_eq!(answer.0, 503, "{during}: {}", answer.1);
+        assert!(reads(&second, "a") && reads(&second, "b"), "{during}");
+        drop(first);
+        let third = Harness::start_at("s3://bucket/disks", &[], &env[..env.len() - 1]);
+        assert!(reads(&third, "a") && reads(&third, "b"), "{during}");
+    }
+}
+
+/// The store wrote down that a purge began and its answer got lost: the purge goes on, as what stands says
+/// so. The other way round nothing began, and the disk takes writes again.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn a_purge_whose_record_is_unclear_looks_at_what_stands() {
+    let env = [("FILE_SYSTEM_FAULT", "standing-unclear")];
+    let server = Harness::start_with_env(&[], &env);
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    assert_eq!(write(&server, "a"), 200);
+    let query = terms(&server, None);
+    assert_eq!(delete(&server, &query).0, 204);
+    assert_eq!(server.json("GET", "/v1/disks/d", None).0, 404);
+
+    let server = Harness::start_with_env(&[], &[("FILE_SYSTEM_FAULT", "standing-refused")]);
+    assert_eq!(server.json("PUT", "/v1/disks/d", None).0, 201);
+    let query = terms(&server, None);
+    assert_eq!(delete(&server, &query).0, 500);
+    assert_eq!(write(&server, "a"), 200);
+    assert!(reads(&server, "a"));
 }

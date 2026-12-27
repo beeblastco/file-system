@@ -186,6 +186,8 @@ pub struct Disk {
     shared: Arc<Shared>,
     state: Mutex<State>,
     store: Arc<dyn ObjectStore>,
+    /// Whether it was in the trash when it was opened.
+    pub standing: Standing,
     sync: Mutex<SyncState>,
     synced: Condvar,
     upload_gate: tokio::sync::Mutex<()>,
@@ -625,6 +627,14 @@ struct Seed {
     table: Table,
 }
 
+/// A disk as a caller saw it. The seq of one made again under the same id starts at 0 too, so only both
+/// together say that nothing changed since.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub seq: u64,
+    pub identity: String,
+}
+
 /// Whether a disk is in the trash and what may take it out or put it in, as the store keeps it. One
 /// record, so that the fence and what came with it are kept or lost together.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -635,6 +645,9 @@ pub struct Standing {
     pub fence: u64,
     /// Set before the first object of a purged disk goes: it does not come back from then on.
     pub purging: bool,
+    /// With `purging`: the files of a plain disk go from its bucket too.
+    #[serde(default)]
+    pub files: bool,
 }
 
 /// When a durable commit of a disk is acknowledged: once its log record is synced in the data
@@ -858,19 +871,22 @@ impl Disk {
         })
     }
 
-    /// Starts a delete: refused while a writable mount is connected or within its grace, and
-    /// from then on no writable mount may join. `cancel_delete` undoes it when the delete fails.
-    pub fn begin_delete(&self) -> Result<(), Refusal> {
+    /// Starts a delete: refused while a writable mount is connected or within its grace. From then on no
+    /// writable mount may join and nobody's change is taken (`commit_with`), until `cancel_delete`. When
+    /// the disk is not as `seen`, nothing starts and this answers the seq it stands at.
+    pub fn begin_delete(&self, seen: Option<&Seen>) -> Result<Option<u64>, Refusal> {
         let mut state = self.lock();
         if state.leases.busy(Instant::now()) {
             return Err(Refusal::new(libc::EBUSY, "a client has the disk mounted"));
         }
-        state.deleting = true;
+        let seq = state.head.seq;
+        state.deleting =
+            seen.is_none_or(|seen| seen.seq == seq && seen.identity == self.birth.identity);
 
-        Ok(())
+        Ok((!state.deleting).then_some(seq))
     }
 
-    /// Lets writable mounts join again after a delete that did not go through.
+    /// Lets writers in again after a delete that did not go through.
     pub fn cancel_delete(&self) {
         self.lock().deleting = false;
     }
@@ -1785,9 +1801,20 @@ impl Disk {
         recovered.head.begin(first_ino);
         let mark = mark_above(first_ino)?;
         block_in_place(|| write_mark(shared, id, mark))?;
-        if let Some(owner) = owner.get() {
-            let run = recovered.head.writers.run();
-            raise_mark(store.as_ref(), id, owner, (mark, run)).await?;
+        let raised = async {
+            match owner.get() {
+                Some(owner) => {
+                    let run = recovered.head.writers.run();
+                    raise_mark(store.as_ref(), id, owner, (mark, run)).await
+                }
+                None => Ok(()),
+            }
+        };
+        // Read once the disk is this server's: a purge by the one that had it asks for its owner after
+        // it wrote that it began, so one of the two hears of the other.
+        let ((standing, _), ()) = tokio::try_join!(read_standing(store.as_ref(), id), raised)?;
+        if let Some(plain) = plain.as_ref().filter(|_| standing.purging) {
+            plain.stop();
         }
         let usage = block_in_place(|| recovered.head.table.usage());
         let clock_ns = block_in_place(|| recovered.head.table.latest_ctime())
@@ -1834,6 +1861,7 @@ impl Disk {
             line: Arc::new(Line::new(id)),
             birth: birth,
             shared: shared.clone(),
+            standing: standing,
             sync: Mutex::new(SyncState {
                 failed: false,
                 leader: false,
@@ -1845,7 +1873,7 @@ impl Disk {
                 changes: Changes::starting_at(recovered.head.seq),
                 clock_ns: clock_ns,
                 closed: false,
-                deleting: false,
+                deleting: standing.purging,
                 fenced: None,
                 gc_horizon: gc_horizon,
                 head: recovered.head,
@@ -3160,6 +3188,12 @@ impl Disk {
             if !resent && self.immutable() && changes_files(&change) {
                 return Err(Refusal::new(libc::EROFS, "the disk is immutable"));
             }
+            if state.deleting && !is_of_the_mirror(origin, &change) {
+                return Err(Refusal::new(
+                    libc::EAGAIN,
+                    "the disk is being deleted, try again",
+                ));
+            }
             match resent {
                 true => Committed {
                     seq: state.head.seq,
@@ -3718,6 +3752,19 @@ impl Disk {
         Ok(())
     }
 
+    /// Refuses with ESTALE when another server took the disk over. One the store has yet to hear of is
+    /// this server's.
+    pub async fn check_owner(&self) -> Result<(), Refusal> {
+        if self.owner.get().is_some() && !self.still_owner().await.map_err(storage)? {
+            return Err(Refusal::new(
+                libc::ESTALE,
+                "another server took over this disk",
+            ));
+        }
+
+        Ok(())
+    }
+
     /// True while the owner object in the store still names this server instance.
     async fn still_owner(&self) -> anyhow::Result<bool> {
         let bytes = self
@@ -3740,12 +3787,7 @@ impl Disk {
         if self.owner.get().is_none() {
             return Ok(Collected::default());
         }
-        if !self.still_owner().await.map_err(storage)? {
-            return Err(Refusal::new(
-                libc::ESTALE,
-                "another server took over this disk",
-            ));
-        }
+        self.check_owner().await?;
         let sizes: HashMap<u64, u64> = store::list(store, &store::segs(&self.id))
             .await
             .map_err(storage)?
@@ -4207,6 +4249,21 @@ pub fn create(shared: &Shared, id: &str, root: Owner) -> Result<bool, Refusal> {
     block_in_place(|| write_seed(shared, id, &seed)).map_err(storage)
 }
 
+/// Has the disk `id`, which is about to be made, wait for the store with its first commit on. What an
+/// earlier try left stays.
+pub async fn ack_from_store(store: &dyn ObjectStore, id: &str) -> Result<(), Refusal> {
+    let access = Access {
+        ack: Ack::Store,
+        ..Access::default()
+    };
+    let record = serde_json::to_vec(&access).map_err(storage)?;
+    put_as(store, &store::access(id), record.into(), PutMode::Create)
+        .await
+        .map_err(storage)?;
+
+    Ok(())
+}
+
 /// Finds what an earlier run left in the data dir. Returns the disks the server's store does
 /// not list: those not in it yet, after pinning the segments they point into, and plain disks.
 /// Also returns the disks that have local work, which are opened without waiting for a client:
@@ -4569,6 +4626,14 @@ fn changes_files(change: &Change) -> bool {
         Change::Restore(..) => true,
         Change::Snapshot(_) | Change::DropSnapshot(_) => false,
     }
+}
+
+/// True for what the server itself commits as it brings a plain disk and its bucket in line.
+fn is_of_the_mirror(origin: Option<(&str, u64)>, change: &Change) -> bool {
+    let bookkeeping =
+        matches!(change, Change::Ops(ops, _) if ops.iter().all(LogOp::is_bookkeeping));
+
+    bookkeeping || origin.is_some_and(|(client_id, _)| client_id == plain::BUCKET_WRITER)
 }
 
 /// Refuses inode numbers a mount picked outside the ranges set aside for it, or one kept for a removed

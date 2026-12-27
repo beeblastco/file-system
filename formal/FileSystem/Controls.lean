@@ -26,6 +26,7 @@ import FileSystem.Turns
 import FileSystem.Session
 import FileSystem.Birth
 import FileSystem.Fence
+import FileSystem.Purge
 import FileSystem.Switch
 import FileSystem.Full
 import FileSystem.Hide
@@ -1409,5 +1410,11 @@ theorem Q_a_writer_works_ahead_by_old_rules :
       (Rules.run {} inputs).ahead = [] ∧
       (Rules.run {} (inputs ++ [.told 2, .says 2, .grant 2])).ahead = [2] := by
   decide
+
+/-- A purge that checks the seq alone takes away a disk made again under the same id. -/
+theorem without_the_identity_a_purge_takes_a_new_disk :
+    (Purge.run { noIdentity := true } {} Purge.story).lost.any (·.2.identity == 1) = true ∧
+    (Purge.run Purge.Real {} Purge.story).lost.any (·.2.identity == 1) = false :=
+  Purge.story_needs_the_identity
 
 end FileSystem.Controls

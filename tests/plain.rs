@@ -450,6 +450,14 @@ fn head_seq(server: &Harness, disk: &str) -> u64 {
     status["head_seq"].as_u64().unwrap()
 }
 
+/// The call that purges the disk and its files if it is as it is now.
+fn purge_path(server: &Harness, disk: &str) -> String {
+    let (_, status) = server.json("GET", &format!("/v1/disks/{disk}"), None);
+    let (seq, identity) = (&status["head_seq"], status["identity"].as_str().unwrap());
+
+    format!("/v1/disks/{disk}?purge=1&files=1&if_seq={seq}&if_identity={identity}")
+}
+
 /// The inode of `name` in the root directory of `tree`.
 fn ino_of(tree: &[Node], name: &str) -> u64 {
     let root = tree.iter().find(|node| node.attr.ino == ROOT_INO).unwrap();
@@ -937,6 +945,160 @@ fn newer_change_wins_between_a_mount_and_the_bucket() {
         };
         assert!(bucket.objects().iter().any(copy), "{:?}", bucket.objects());
     }
+}
+
+/// A purge with `files=1` also deletes the files of the disk from the customer's bucket: not what a rule
+/// hides, not what is outside its prefix, and not an object that someone changed or made since the disk
+/// last looked. Cut off half way, it is finished by the next one or by the server itself, and what someone
+/// put there meanwhile stays.
+#[test]
+#[cfg_attr(not(feature = "faults"), ignore = "needs --features faults")]
+fn a_purge_takes_the_files_of_the_disk_with_it() {
+    for cut in [None, Some("crash-mid-files"), Some("crash-mid-purge")] {
+        let bucket = Bucket::new();
+        for key in [
+            "old.txt",
+            "dir/deep.txt",
+            "changed.txt",
+            "hidden/keep.txt",
+            "a/node_modules/x",
+        ] {
+            bucket.write(key, b"theirs");
+        }
+        let outside = bucket.root().parent().unwrap().join("outside.txt");
+        fs::write(&outside, b"theirs").unwrap();
+        let fault: Vec<(&str, &str)> = cut.iter().map(|at| ("FILE_SYSTEM_FAULT", *at)).collect();
+        let mut server = Harness::start_with_env(&ONE_LISTING, &fault);
+        let plain = json!({
+            "store": bucket.url(),
+            "exclude": ["hidden/"],
+            "exclude_patterns": ["*/node_modules/"],
+        });
+        create_plain(&server, "own", plain);
+        put_file(&server, "own", "/ours.txt", b"ours");
+        settles(&server, "own");
+        assert_eq!(bucket.object("ours.txt").as_deref(), Some(&b"ours"[..]));
+        bucket.write("changed.txt", b"theirs, after the listing");
+        bucket.write("new.txt", b"theirs, after the listing");
+        let before = purge_path(&server, "own");
+        put_file(&server, "own", "/unsent.txt", b"ours");
+        let refused = server.json("DELETE", &before, None);
+        assert_eq!((refused.0, &refused.1["code"]), (409, &json!("changed")));
+        assert!(bucket.object("old.txt").is_some());
+        let purge = purge_path(&server, "own");
+        match cut {
+            None => assert_eq!(server.json("DELETE", &purge, None).0, 204),
+            Some(point) => {
+                server.ask_and_hang_up("DELETE", &purge, &json!({}));
+                eventually("the crash", Duration::from_secs(10), || server.exited());
+                bucket.write("later.txt", b"theirs, after the crash");
+                server.restart_with_env(&[]);
+                let again = server.json("DELETE", "/v1/disks/own?purge=1", None).0;
+                assert!([204, 404].contains(&again), "{point}: {again}");
+                assert!(bucket.object("later.txt").is_some(), "{point}");
+                fs::remove_file(bucket.root().join("later.txt")).unwrap();
+            }
+        }
+        assert_eq!(
+            bucket.objects(),
+            [
+                "a/node_modules/x=theirs",
+                "changed.txt=theirs, after the listing",
+                "hidden/keep.txt=theirs",
+                "new.txt=theirs, after the listing",
+            ],
+            "{cut:?}"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"theirs");
+        assert_eq!(server.json("GET", "/v1/disks/own", None).0, 404);
+    }
+}
+
+/// Someone puts another object at a key right after the purge looked at it: the delete carries the etag the
+/// disk knows, and the object stays.
+#[test]
+fn a_purge_deletes_each_object_on_its_condition() {
+    let s3 = FakeS3::start();
+    s3.set("own/a.txt", Some(b"theirs"));
+    s3.set("own/b.txt", Some(b"theirs"));
+    s3.set("own/dir/", Some(b""));
+    s3.set("owner/a.txt", Some(b"another prefix"));
+    let server = Harness::start(&["--allow-private-endpoints"]);
+    create_plain(&server, "own", fake_bucket(&s3));
+    let path = purge_path(&server, "own");
+    s3.meddle("DELETE", "own/a.txt", b"newer");
+    let purged = server.json("DELETE", &path, None);
+    assert_eq!(purged.0, 204, "{}", purged.1);
+    let left: Vec<(String, Vec<u8>)> = s3.objects().into_iter().collect();
+    assert_eq!(
+        left,
+        [
+            ("own/a.txt".to_string(), b"newer".to_vec()),
+            ("owner/a.txt".to_string(), b"another prefix".to_vec()),
+        ]
+    );
+}
+
+/// The bucket refuses a delete in the middle: the purge has begun, says that it is not done, and the next
+/// one ends it, with new keys when the old ones ran out.
+#[test]
+fn a_purge_goes_on_when_the_bucket_takes_deletes_again() {
+    let s3 = FakeS3::start();
+    for key in ["own/a.txt", "own/b.txt"] {
+        s3.set(key, Some(b"theirs"));
+    }
+    let server = Harness::start(&["--allow-private-endpoints"]);
+    let plain = fake_bucket(&s3);
+    create_plain(&server, "own", plain.clone());
+    let mut keys = plain["credentials"].clone();
+    for name in ["store", "region", "endpoint"] {
+        keys[name] = plain[name].clone();
+    }
+    let path = purge_path(&server, "own");
+    s3.refuse_deletes(true);
+    assert_eq!(server.json("DELETE", &path, None).0, 503);
+    assert_eq!(server.json("GET", "/v1/disks/own", None).0, 404);
+    s3.set("own/later.txt", Some(b"theirs"));
+    s3.refuse_deletes(false);
+    assert_eq!(
+        server
+            .json("PUT", "/v1/disks/own/credentials", Some(keys))
+            .0,
+        204
+    );
+    assert_eq!(server.json("DELETE", &path, None).0, 204);
+    let left: Vec<String> = s3.objects().into_keys().collect();
+    assert_eq!(left, ["own/later.txt"]);
+}
+
+/// `files=1` needs a bucket that it can delete from before anything goes, and changes nothing on a managed
+/// disk, whose files go in any case.
+#[test]
+fn files_go_only_where_they_can() {
+    let server = Harness::start(&[]);
+    assert_eq!(server.json("PUT", "/v1/disks/managed", None).0, 201);
+    put_file(&server, "managed", "/a", b"a");
+    let path = purge_path(&server, "managed");
+    assert_eq!(server.json("DELETE", &path, None).0, 204);
+
+    let s3 = FakeS3::start();
+    s3.set("own/a.txt", Some(b"theirs"));
+    let mut server = Harness::start(&["--allow-private-endpoints"]);
+    let mut open = fake_bucket(&s3);
+    open.as_object_mut().unwrap().remove("credentials");
+    open["anonymous"] = json!(true);
+    create_plain(&server, "own", fake_bucket(&s3));
+    create_plain(&server, "open", open);
+    server.restart();
+    for (disk, status) in [("open", 403), ("own", 503)] {
+        let path = purge_path(&server, disk);
+        assert_eq!(server.json("DELETE", &path, None).0, status, "{disk}");
+        assert_eq!(
+            server.json("GET", &format!("/v1/disks/{disk}"), None).0,
+            200
+        );
+    }
+    assert!(s3.object("own/a.txt").is_some());
 }
 
 /// Another tool changes or makes an object after the listing and before this server's upload to

@@ -31,6 +31,7 @@ struct State {
     meddler: Option<Meddler>,
     parts: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
     refuses_conditions: bool,
+    refuses_deletes: bool,
     refuses_puts: bool,
     denies: Denies,
     scope: Option<Scope>,
@@ -148,6 +149,11 @@ impl FakeS3 {
     /// From now on the endpoint answers 501 to a write on a condition, as some stores do.
     pub fn refuse_conditions(&self) {
         self.state.lock().unwrap().refuses_conditions = true;
+    }
+
+    /// Whether the endpoint answers every DELETE with 503.
+    pub fn refuse_deletes(&self, refuse: bool) {
+        self.state.lock().unwrap().refuses_deletes = refuse;
     }
 
     /// Whether the endpoint answers every PUT with 503 once it has its body.
@@ -307,7 +313,7 @@ fn answer(
     if let Some(meddler) = state.meddler.take_if(comes) {
         state.objects.insert(meddler.key, meddler.body);
     }
-    if method == "PUT" && state.refuses_puts {
+    if (method == "PUT" && state.refuses_puts) || (method == "DELETE" && state.refuses_deletes) {
         return ("503 Slow Down", Vec::new(), Vec::new());
     }
     if writes {

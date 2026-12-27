@@ -985,6 +985,22 @@ theorem a_retried_request_changes_nothing (d d' : Fence.Disk) (r : Fence.Request
     (h : Fence.whole now d r = some d') : Fence.whole later d' r = some d' :=
   Fence.twice_is_once d d' r now later h
 
+/-! ## A purge that names the disk it saw (`Purge.lean`) -/
+
+/-- What a purge takes away was in the very disk that its caller saw, and no newer than what it saw there,
+whatever comes between its steps and however late it arrives. -/
+theorem a_purge_takes_only_what_its_caller_saw (inputs : List Purge.Input) :
+    ∀ l ∈ (Purge.run Purge.Real {} inputs).lost,
+      l.2.identity = l.1.identity ∧ l.2.seq ≤ l.1.seq :=
+  Purge.takes_only_what_was_seen inputs
+
+/-- A write that was answered is in the disk that is there, or a purge took it whose caller had seen it. -/
+theorem a_write_goes_only_with_a_purge_that_saw_it (inputs : List Purge.Input) :
+    let s := Purge.run Purge.Real {} inputs
+    ∀ w ∈ s.answered, (∃ d, s.disk = some d ∧ w ∈ d.writes) ∨
+      ∃ seen, (seen, w) ∈ s.lost ∧ seen.identity = w.identity ∧ w.seq ≤ seen.seq :=
+  Purge.answered_is_kept inputs
+
 /-! ## A mount on a full disk (`Full.lean`) -/
 
 /-- Whatever a mount holds and however full the disk is: the queue ends empty, each change is on the
